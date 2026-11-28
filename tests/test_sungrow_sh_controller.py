@@ -681,6 +681,8 @@ class _FakeSungrowController:
 
     async def set_charge_rate_limit(self, kw: float) -> bool:
         self.charge_rate_limits.append(kw)
+        if kw == 0 and getattr(self, "fail_zero_charge_limit", False):
+            return False
         return True
 
     async def set_discharge_rate_limit(self, kw: float) -> bool:
@@ -2253,6 +2255,86 @@ def test_sungrow_repeated_idle_hold_skips_known_rejected_zero_discharge_cap():
     # One rejected 0 W write proves the 10 W minimum; later holds use it directly
     # and the normal limit is still restored when the hold ends.
     assert fake_controller.discharge_rate_limits == [0, 0.01, 0.01, 0.01, 10.0, 0.01]
+
+
+def _new_restartable_sungrow_coordinator(SungrowEnergyCoordinator, store, host="192.0.2.20"):
+    fake_controller = _FakeSungrowController()
+    fake_controller.fail_zero_discharge_limit = True
+    fake_controller.fail_zero_charge_limit = True
+    coordinator = _new_sungrow_coordinator(SungrowEnergyCoordinator, fake_controller)
+    coordinator.host, coordinator.port, coordinator.slave_id = host, 502, 1
+    coordinator.data = {"battery_max_discharge_power": 10.0}
+    coordinator._zero_cap_rejection_store = store
+    coordinator._zero_cap_rejections_loaded = False
+    return coordinator, fake_controller
+
+
+def test_sungrow_restart_reuses_remembered_10w_caps_without_zero_probe():
+    """Ticket #191: daily HA restarts repeated the rejected 0 W probe each day."""
+    SungrowEnergyCoordinator, restore = _load_sungrow_energy_coordinator()
+    store = _FakeStore()
+
+    async def run():
+        first, first_ctl = _new_restartable_sungrow_coordinator(
+            SungrowEnergyCoordinator, store
+        )
+        assert await first.set_no_discharge_mode()
+        assert await first.apply_solar_export_charge_hold()
+
+        restarted, restarted_ctl = _new_restartable_sungrow_coordinator(
+            SungrowEnergyCoordinator, store
+        )
+        assert await restarted.set_no_discharge_mode()
+        assert await restarted.apply_solar_export_charge_hold()
+        return first_ctl, restarted_ctl
+
+    try:
+        first_ctl, restarted_ctl = asyncio.run(run())
+    finally:
+        restore()
+
+    assert first_ctl.discharge_rate_limits == [0, 0.01]
+    assert first_ctl.charge_rate_limits[-2:] == [0.0, 0.01]
+    assert store.data == {"device": "192.0.2.20:502:1", "discharge": True, "charge": True}
+    # After the restart neither rejected 0 W write is sent again.
+    assert restarted_ctl.discharge_rate_limits == [0.01]
+    assert 0 not in restarted_ctl.charge_rate_limits
+    assert restarted_ctl.charge_rate_limits[-1] == 0.01
+
+
+def test_sungrow_remembered_zero_rejection_ignored_for_other_inverter_or_bad_store():
+    SungrowEnergyCoordinator, restore = _load_sungrow_energy_coordinator()
+
+    class BrokenStore(_FakeStore):
+        async def async_load(self):
+            raise OSError("storage unavailable")
+
+    async def run():
+        other_store = _FakeStore(
+            {"device": "192.0.2.99:502:1", "discharge": True, "charge": True}
+        )
+        other, other_ctl = _new_restartable_sungrow_coordinator(
+            SungrowEnergyCoordinator, other_store
+        )
+        other_ctl.fail_zero_discharge_limit = False
+        assert await other.set_no_discharge_mode()
+
+        broken, broken_ctl = _new_restartable_sungrow_coordinator(
+            SungrowEnergyCoordinator, BrokenStore()
+        )
+        assert await broken.set_no_discharge_mode()
+        return other_ctl, broken_ctl, other_store
+
+    try:
+        other_ctl, broken_ctl, other_store = asyncio.run(run())
+    finally:
+        restore()
+
+    # A record for another inverter address does not skip this one's 0 W cap.
+    assert other_ctl.discharge_rate_limits == [0]
+    assert other_store.saved == []
+    # An unreadable store falls back to the in-session probe and 10 W.
+    assert broken_ctl.discharge_rate_limits == [0, 0.01]
 
 
 def test_sungrow_idle_hold_keeps_trying_zero_cap_after_unrelated_write_failure():

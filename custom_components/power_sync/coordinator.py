@@ -6814,6 +6814,7 @@ class SungrowEnergyCoordinator(DataUpdateCoordinator):
     _EXPORT_CONTROL_STORAGE_VERSION = 1
     _AC_INVERTER_ENERGY_STORAGE_VERSION = 1
     _DAILY_ENERGY_BASELINE_STORAGE_VERSION = 1
+    _ZERO_CAP_REJECTION_STORAGE_VERSION = 1
     _INVALID_U32_ENERGY_KWH = 0xFFFFFFFF * 0.1
 
     def __init__(
@@ -6892,6 +6893,18 @@ class SungrowEnergyCoordinator(DataUpdateCoordinator):
         self._pre_control_discharge_limit_kw: float | None = None
         self._zero_discharge_cap_rejected = False
         self._zero_charge_cap_rejected = False
+        # Remember a demonstrated 0 W cap rejection across restarts so the
+        # first hold after each restart does not repeat the rejected write.
+        self._zero_cap_rejection_store = (
+            Store(
+                hass,
+                self._ZERO_CAP_REJECTION_STORAGE_VERSION,
+                f"{DOMAIN}.sungrow_zero_cap_rejection.{entry_id}",
+            )
+            if entry_id
+            else None
+        )
+        self._zero_cap_rejections_loaded = False
         self._pre_control_export_limit_w: int | None = None
         self._pre_control_export_limit_captured = False
         # Which subsystem owns the captured export-limit baseline.  Solar
@@ -7892,6 +7905,7 @@ class SungrowEnergyCoordinator(DataUpdateCoordinator):
         10 W minimum. Holds are re-applied every optimiser cycle, so remember a
         demonstrated zero rejection instead of repeating the rejected write.
         """
+        await self._ensure_zero_cap_rejections_loaded()
         if not getattr(self, "_zero_discharge_cap_rejected", False):
             if await self._controller.set_discharge_rate_limit(0):
                 return True
@@ -7902,8 +7916,61 @@ class SungrowEnergyCoordinator(DataUpdateCoordinator):
                     "Sungrow rejected a 0 W discharge cap but accepted 10 W; "
                     "later discharge holds will use 10 W directly"
                 )
+                await self._persist_zero_cap_rejections()
             return bool(limit_ok)
         return bool(await self._controller.set_discharge_rate_limit(0.01))
+
+    def _zero_cap_rejection_device_key(self) -> str:
+        return (
+            f"{getattr(self, 'host', '')}:{getattr(self, 'port', '')}:"
+            f"{getattr(self, 'slave_id', '')}"
+        )
+
+    async def _ensure_zero_cap_rejections_loaded(self) -> None:
+        """Load 0 W cap rejections demonstrated before the last restart."""
+        if getattr(self, "_zero_cap_rejections_loaded", False):
+            return
+        self._zero_cap_rejections_loaded = True
+        store = getattr(self, "_zero_cap_rejection_store", None)
+        if store is None:
+            return
+        try:
+            state = await store.async_load()
+        except Exception as err:
+            _LOGGER.warning(
+                "Could not load remembered Sungrow 0 W cap rejections: %s", err
+            )
+            return
+        # Ignore a record saved for a different inverter address.
+        if (
+            not isinstance(state, dict)
+            or state.get("device") != self._zero_cap_rejection_device_key()
+        ):
+            return
+        if state.get("discharge") is True:
+            self._zero_discharge_cap_rejected = True
+        if state.get("charge") is True:
+            self._zero_charge_cap_rejected = True
+
+    async def _persist_zero_cap_rejections(self) -> None:
+        """Save demonstrated 0 W cap rejections so a restart reuses 10 W."""
+        store = getattr(self, "_zero_cap_rejection_store", None)
+        if store is None:
+            return
+        try:
+            await store.async_save(
+                {
+                    "device": self._zero_cap_rejection_device_key(),
+                    "discharge": bool(
+                        getattr(self, "_zero_discharge_cap_rejected", False)
+                    ),
+                    "charge": bool(getattr(self, "_zero_charge_cap_rejected", False)),
+                }
+            )
+        except Exception as err:
+            _LOGGER.warning(
+                "Could not save remembered Sungrow 0 W cap rejection: %s", err
+            )
 
     async def restore_no_discharge_mode(self) -> bool:
         """Restore Sungrow from scheduled EV no-discharge preserve mode."""
@@ -8472,6 +8539,7 @@ class SungrowEnergyCoordinator(DataUpdateCoordinator):
         if not self._native_control_allowed("Sungrow solar-export charge hold"):
             return False
         async with self._modbus_lock, self._controller:
+            await self._ensure_zero_cap_rejections_loaded()
             if not getattr(self, "_zero_charge_cap_rejected", False):
                 if await self._controller.set_charge_rate_limit(0.0):
                     return True
@@ -8484,6 +8552,7 @@ class SungrowEnergyCoordinator(DataUpdateCoordinator):
                         "Sungrow rejected a 0 W charge cap but accepted 10 W; "
                         "later solar-export holds will use 10 W directly"
                     )
+                    await self._persist_zero_cap_rejections()
                 return bool(limit_ok)
             return bool(
                 await self._controller.set_charge_rate_limit(SUNGROW_CHARGE_HOLD_MAX_KW)

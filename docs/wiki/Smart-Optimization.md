@@ -551,7 +551,8 @@ therefore remains on normal control when its required entity, device, current
 normal value, or verification readback is unavailable. On Sungrow firmware that
 rejects a 0 W charge limit, the hold uses the inverter's 10 W minimum instead;
 PowerSync treats a 10 W readback as its own hold, never as the normal limit to
-restore.
+restore. PowerSync remembers that rejection for that inverter across restarts,
+so later charge and discharge holds send 10 W directly.
 
 A solar-export hold also requires a known finite site export cap. PowerSync
 auto-detects one only where the battery connection reports its own limit —
