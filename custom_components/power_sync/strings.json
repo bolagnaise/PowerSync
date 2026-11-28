@@ -19,24 +19,24 @@
       },
       "agl": {
         "title": "AGL Battery Rewards",
-      "description": "PowerSync models AGL as a static retail tariff. You can opt in to the configured Ausgrid seasonal TOU import schedule, then enter the rates and supply charge shown on your address-specific offer, or retain manual tariff entry. The evening feed-in rate applies every day from 17:00 to 21:00. AGL VPP events are separate and are not controlled by this supplier integration.",
-      "data": {
-        "agl_import_schedule": "Import tariff setup",
-        "agl_summer_offpeak_import_rate": "Summer off-peak import rate",
-        "agl_summer_peak_import_rate": "Summer peak import rate",
-        "agl_winter_offpeak_import_rate": "April-October off-peak import rate",
-        "agl_winter_peak_import_rate": "Winter peak import rate",
+        "description": "PowerSync models AGL as a static retail tariff. You can opt in to the configured Ausgrid seasonal TOU import schedule, then enter the rates and supply charge shown on your address-specific offer, or retain manual tariff entry. The evening feed-in rate applies every day from 17:00 to 21:00. AGL VPP events are separate and are not controlled by this supplier integration.",
+        "data": {
+          "agl_import_schedule": "Import tariff setup",
+          "agl_summer_offpeak_import_rate": "Summer off-peak import rate",
+          "agl_summer_peak_import_rate": "Summer peak import rate",
+          "agl_winter_offpeak_import_rate": "April-October off-peak import rate",
+          "agl_winter_peak_import_rate": "Winter peak import rate",
           "agl_battery_rewards_peak_export_rate": "17:00-21:00 feed-in tariff",
           "agl_battery_rewards_offpeak_export_rate": "Off-peak feed-in tariff",
           "daily_supply_charge": "Daily supply charge ($)",
           "monthly_supply_charge": "Monthly supply charge ($)"
         },
-      "data_description": {
-        "agl_import_schedule": "Automatic Ausgrid seasonal TOU uses 15:00-21:00 peak every day in November-March and June-August; April-May and September-October are all off-peak. Choose manual entry for a different offer.",
-        "agl_summer_offpeak_import_rate": "Enter the cents/kWh rate from your configured AGL/Ausgrid offer (November through March).",
-        "agl_summer_peak_import_rate": "Enter your daily 15:00-21:00 peak rate in cents/kWh (November through March).",
-        "agl_winter_offpeak_import_rate": "Enter your off-peak rate in cents/kWh for April through October, including the all-off-peak April-May and September-October months.",
-        "agl_winter_peak_import_rate": "Enter your daily 15:00-21:00 peak rate in cents/kWh (June through August only).",
+        "data_description": {
+          "agl_import_schedule": "Automatic Ausgrid seasonal TOU uses 15:00-21:00 peak every day in November-March and June-August; April-May and September-October are all off-peak. Choose manual entry for a different offer.",
+          "agl_summer_offpeak_import_rate": "Enter the cents/kWh rate from your configured AGL/Ausgrid offer (November through March).",
+          "agl_summer_peak_import_rate": "Enter your daily 15:00-21:00 peak rate in cents/kWh (November through March).",
+          "agl_winter_offpeak_import_rate": "Enter your off-peak rate in cents/kWh for April through October, including the all-off-peak April-May and September-October months.",
+          "agl_winter_peak_import_rate": "Enter your daily 15:00-21:00 peak rate in cents/kWh (June through August only).",
           "agl_battery_rewards_peak_export_rate": "Total export rate, not a bonus added to the off-peak rate. AGL currently advertises 28c/kWh; confirm your offer.",
           "agl_battery_rewards_offpeak_export_rate": "Export rate outside 17:00-21:00. AGL currently advertises 3c/kWh; confirm your offer.",
           "daily_supply_charge": "Fixed daily supply charge from your current AGL offer. This is also used by demand-charge cost tracking.",
@@ -88,13 +88,12 @@
       },
       "flow_power_setup": {
         "title": "Flow Power pricing",
-        "description": "Enter your base rate and network tariff from your Flow Power bill.",
+        "description": "Enter your base rate from your Flow Power bill.",
         "data": {
           "flow_power_plan_id": "Residential plan",
           "flow_power_plan_region": "Plan region",
           "flow_power_tiered_export": "Configure custom export tiers (Account-specific only)",
           "flow_power_state": "NEM region",
-          "network_tariff_combined": "Network tariff",
           "flow_power_base_rate": "Base rate",
           "flow_power_happy_hour_end": "Happy Hour plan end time",
           "flowpower_api_key": "Flow Power API key"
@@ -103,7 +102,6 @@
           "flow_power_plan_id": "Choose the exact written plan on your account. Legacy / unclassified preserves saved settings; official plans use quota-aware terms from their effective date.",
           "flow_power_plan_region": "Choose the plan's published region. This is separate from the NEM wholesale-price region; QLD1 is not automatically treated as SEQ.",
           "flow_power_state": "Your NEM region determines which wholesale price feed is used. Check your bill if unsure.",
-          "network_tariff_combined": "Select the network tariff that matches your electricity bill.",
           "flow_power_base_rate": "The base energy rate from your Flow Power contract, before wholesale adjustments.",
           "flow_power_happy_hour_end": "Select the Happy Hour end time stated on your Flow Power plan or fact sheet. This changes the Happy Hour window only; the separate Happy Hour export-rate setting remains unchanged.",
           "flowpower_api_key": "Optional for AEMO Direct; required for Flow Power API prices and account metrics. Get it from the Flow Power app under More > Web Data Access."
@@ -136,17 +134,13 @@
         "submit": "Next"
       },
       "flow_power_tariff": {
-        "title": "Network tariff (v2 formula)",
-        "description": "Configure your DNSP network tariff for the corrected PEA formula with GST, network charges, and daily averaging. Select Skip to use the legacy formula.",
+        "title": "Network tariff",
+        "description": "Select your network tariff for accurate PEA pricing. Leave as None to use the simple formula.",
         "data": {
-          "skip_tariff": "Skip (use legacy formula)",
-          "fp_network": "Network distributor (DNSP)",
-          "fp_tariff_code": "Tariff code"
+          "fp_network_tariff_combined": "Network & tariff code"
         },
         "data_description": {
-          "skip_tariff": "Check this to skip the v2 tariff setup and use the simpler legacy PEA formula instead.",
-          "fp_network": "Your local network distributor (DNSP). Filtered by your NEM region.",
-          "fp_tariff_code": "The tariff code from your electricity bill (e.g. RESELE, 6900)."
+          "fp_network_tariff_combined": "Your DNSP and tariff code combined (e.g. 'Ausgrid — RESELE'). Filtered by your NEM region. Select None to use the simple formula."
         },
         "submit": "Next"
       },
@@ -269,30 +263,6 @@
           "globird_zerocharge_import_cap_kwh": "Only used when GloBird plan is ZeroHero custom. This is the configured daily-average kWh allowance. PowerSync multiplies it by the number of days in the local calendar month to form the ZeroCharge free-import pool."
         },
         "submit": "Next"
-      },
-      "globird_portal": {
-        "title": "GloBird portal",
-        "description": "Connect your GloBird account to expose billing, usage, latest data, ZeroHero readiness, and cost summary sensors.",
-        "data": {
-          "connect_globird_portal": "Connect GloBird portal account"
-        },
-        "data_description": {
-          "connect_globird_portal": "When enabled, PowerSync fetches account and usage metrics from the GloBird portal. Pricing optimization continues to use the existing PowerSync tariff/AEMO model."
-        },
-        "submit": "Next"
-      },
-      "globird_portal_login": {
-        "title": "GloBird portal login",
-        "description": "Enter your GloBird portal credentials.",
-        "data": {
-          "globird_email": "Email address",
-          "globird_password": "Password"
-        },
-        "data_description": {
-          "globird_email": "The email address you use to log in to the GloBird portal.",
-          "globird_password": "Your GloBird portal password. Stored securely in Home Assistant."
-        },
-        "submit": "Connect"
       },
       "epex": {
         "title": "EPEX day-ahead pricing",
@@ -1197,6 +1167,30 @@
           "custom_solar_power_entity": "Solar power",
           "custom_load_power_entity": "Home load power"
         }
+      },
+      "globird_portal": {
+        "title": "GloBird portal",
+        "description": "Connect your GloBird account to expose billing, usage, latest data, ZeroHero readiness, and cost summary sensors.",
+        "data": {
+          "connect_globird_portal": "Connect GloBird portal account"
+        },
+        "data_description": {
+          "connect_globird_portal": "When enabled, PowerSync fetches account and usage metrics from the GloBird portal. Pricing optimization continues to use the existing PowerSync tariff/AEMO model."
+        },
+        "submit": "Next"
+      },
+      "globird_portal_login": {
+        "title": "GloBird portal login",
+        "description": "Enter your GloBird portal credentials.",
+        "data": {
+          "globird_email": "Email address",
+          "globird_password": "Password"
+        },
+        "data_description": {
+          "globird_email": "The email address you use to log in to the GloBird portal.",
+          "globird_password": "Your GloBird portal password. Stored securely in Home Assistant."
+        },
+        "submit": "Connect"
       }
     },
     "error": {
@@ -1287,7 +1281,15 @@
       "solaredge_connect_failed": "Could not connect to SolarEdge via Modbus or find a matching SolarEdge active power limit entity. Check Modbus TCP, power-control settings, firmware/grid profile support, and the entity prefix.",
       "solaredge_rated_power_required": "Enter the SolarEdge inverter rated AC power in watts.",
       "amber_smartshift_auth": "Amber sign-in failed. Check your email and password. Unsupported sign-in challenges require completing sign-in with Amber.",
-      "amber_smartshift_connection": "Unable to connect the Amber battery. Confirm Smart Shift enrollment, matching Amber pricing site, required meters for automatic operation, and that previous PowerSync overrides have finished cleanup."
+      "amber_smartshift_connection": "Unable to connect the Amber battery. Confirm Smart Shift enrollment, matching Amber pricing site, required meters for automatic operation, and that previous PowerSync overrides have finished cleanup.",
+      "alphaess_host_required": "Enter the IP address of your AlphaESS inverter.",
+      "alphaess_connection_failed": "Could not connect to the AlphaESS inverter over Modbus. Check the IP address, port and slave ID, and that Modbus TCP is enabled.",
+      "alphaess_no_data": "Connected to the AlphaESS inverter, but it returned no data. Check the slave ID and that the inverter is online.",
+      "alphaess_cloud_invalid": "AlphaESS Cloud rejected the App ID or App Secret. Check them in the AlphaESS Open API portal.",
+      "alphaess_cloud_partial": "Enter both the AlphaESS Cloud App ID and App Secret, or leave both empty.",
+      "invalid_connection_profile": "That connection method is not available for the selected battery system.",
+      "battery_integration_missing_telemetry": "The selected battery integration is not providing the required sensors yet. Make sure it is set up and its entities are available, then try again.",
+      "no_site_selected": "Select a site to continue."
     },
     "abort": {
       "already_configured": "PowerSync is already configured. To change settings, use the Configure button on the integration card.",
@@ -1368,7 +1370,47 @@
       "additional_solar_source_required": "Select a registered solar power sensor from another integration. PowerSync totals cannot be used as their own input.",
       "additional_solar_already_included": "This source is already covered by the primary solar reading or whole-site override. Leave additional solar disabled.",
       "additional_solar_invalid_load_basis": "Choose a supported Home Load source.",
-      "additional_solar_unsupported_source": "Use whole-site meter inputs with Amber Smart Shift; additive solar accounting needs a local battery coordinator."
+      "additional_solar_unsupported_source": "Use whole-site meter inputs with Amber Smart Shift; additive solar accounting needs a local battery coordinator.",
+      "alphaess_cloud_invalid": "AlphaESS Cloud rejected the App ID or App Secret. Check them in the AlphaESS Open API portal.",
+      "alphaess_cloud_partial": "Enter both the AlphaESS Cloud App ID and App Secret, or leave both empty.",
+      "alphaess_connection_failed": "Could not connect to the AlphaESS inverter over Modbus. Check the IP address, port and slave ID, and that Modbus TCP is enabled.",
+      "alphaess_host_required": "Enter the IP address of your AlphaESS inverter.",
+      "alphaess_no_data": "Connected to the AlphaESS inverter, but it returned no data. Check the slave ID and that the inverter is online.",
+      "anker_solix_ha_not_installed": "The selected Anker HA integration is not installed or has no configured entries. Install and configure it before selecting this connection type.",
+      "anker_solix_host_required": "Enter the local IP address of the Anker SOLIX X1 system.",
+      "cloud_flow_grid_entity_required": "Select a grid power sensor -- it is required to enable the PowerSync Cloud energy-flow reporter.",
+      "esy_sunhome_no_device": "No ESY Sunhome device found in the selected integration entry. Verify the ESY Sunhome integration is set up and has a paired device.",
+      "foxess_cloud_required": "FoxESS Cloud API key is required for Cloud API-only setup.",
+      "foxess_host_required": "IP address is required -- enter the local IP of your FoxESS inverter.",
+      "foxess_serial_required": "Serial port path is required -- e.g. /dev/ttyUSB0 for a USB-to-RS485 adapter.",
+      "fronius_reserva_connect_failed": "Failed to validate Fronius GEN24 storage entities. Check the selected integration entry and try again.",
+      "fronius_reserva_missing_entities": "Could not find the required Fronius GEN24 storage entities in the selected fronius_modbus integration entry. The first missing entity was: {first_missing}. Make sure the integration is installed, the system is online, and storage entities have been created in Home Assistant.",
+      "goodwe_connect_failed": "Cannot connect to GoodWe inverter. Verify the IP address is correct and the inverter is powered on and reachable from Home Assistant.",
+      "goodwe_ems_entities_missing": "Could not find the GoodWe HA EMS entities for that prefix. Check that the GoodWe Experimental integration exposes matching EMS mode and EMS power limit entities such as select.goodwe_ems_mode and number.goodwe_ems_power_limit, then enter only the prefix.",
+      "invalid_display_currency": "Select Automatic, AUD, EUR, GBP, NZD, or SEK.",
+      "invalid_site": "Select a Flow Power site from the list.",
+      "invalid_time": "Enter a valid 24-hour time in HH:MM format.",
+      "missing_credentials": "Email and password are both required. Enter your Sigenergy account credentials.",
+      "modbus_host_required": "IP address is required -- enter the local IP of your Sigenergy inverter or gateway.",
+      "neovolt_capacity_invalid": "Enter positive battery capacities in kWh, separated by commas.",
+      "neovolt_connect_failed": "Failed to validate Neovolt entities. Check the selected integration entry and try again.",
+      "neovolt_missing_entities": "Could not find the required Neovolt entities in the selected Neovolt integration entry. Make sure the integration is installed, the system is online, and its entities have been created in Home Assistant.",
+      "no_prices": "No prices found for this tariff and region combination. Verify your Octopus product and GSP region match your account.",
+      "no_token_provided": "Paste a token in the field above. See the hint text for where to find it.",
+      "saj_connect_failed": "Failed to validate SAJ H2 entities. Check the selected integration entry and try again.",
+      "saj_missing_entities": "Could not find the required SAJ H2 entities in the selected saj_h2_modbus integration entry. Make sure the integration is installed, the inverter is online, and its entities have been created in Home Assistant.",
+      "solaredge_connect_failed": "Could not connect to SolarEdge via Modbus or find a matching SolarEdge active power limit entity. Check Modbus TCP, power-control settings, firmware/grid profile support, and the entity prefix.",
+      "solaredge_host_required": "Enter the SolarEdge inverter IP address, or enter an HA entity prefix for entity fallback.",
+      "solaredge_rated_power_required": "Enter the SolarEdge inverter rated AC power in watts.",
+      "solax_connect_failed": "Failed to validate Solax entities. Check the selected integration entry and try again.",
+      "solax_missing_entities": "Could not find the required solax_modbus entities in the selected integration entry. The first missing entity was: {first_missing}. Make sure you selected the correct Solax Modbus integration. If your entities use a prefix like solax_modbus, enter that in Entity prefix override.",
+      "sungrow_host_required": "IP address is required -- enter the local IP of your Sungrow inverter or WiNet-S dongle.",
+      "sungrow_ihomemanager_plaintext_port_required": "iHomeManager support requires a non-SSL forwarding channel on port 503 or 504. Enable that channel in iHomeManager settings and enter the matching port.",
+      "sungrow_modbus_conflict": "The AC inverter curtailment path cannot use the same Sungrow Modbus IP, port, and slave ID as the battery system. Disable this option for a hybrid-only setup, or configure a separate AC-coupled/string inverter endpoint.",
+      "tesla_fleet_not_installed": "Tesla Fleet integration is not installed in Home Assistant. Add it from Settings > Devices & Services > Add Integration > Tesla Fleet, then return here.",
+      "zaptec_auth_failed": "Zaptec Cloud login failed. Check that your email and password are correct.",
+      "zaptec_installation_unavailable": "Zaptec Cloud did not report an installation for the selected charger. Check the charger and its installation in the Zaptec Portal.",
+      "zaptec_missing_credentials": "Both email and password are required for Zaptec Cloud authentication."
     },
     "step": {
       "optimizer_access": {
@@ -1402,6 +1444,7 @@
           "saj_h2_connection": "SAJ H2 connection",
           "fronius_reserva_connection": "Fronius GEN24 storage connection",
           "neovolt_connection": "Neovolt connection",
+          "solaredge_connection": "SolarEdge connection",
           "anker_solix": "Anker Solix connection",
           "custom_battery": "Custom external controller",
           "optimization": "Smart Optimization",
@@ -1599,24 +1642,24 @@
       },
       "agl_options": {
         "title": "AGL Battery Rewards",
-      "description": "Update your AGL offer details and supply charge. Automatic Ausgrid seasonal TOU is opt-in and saves the configured seasonal import periods; manual tariff entry remains available. PowerSync applies the evening feed-in rate every day from 17:00 to 21:00.",
-      "data": {
-        "agl_import_schedule": "Import tariff setup",
-        "agl_summer_offpeak_import_rate": "Summer off-peak import rate",
-        "agl_summer_peak_import_rate": "Summer peak import rate",
-        "agl_winter_offpeak_import_rate": "April-October off-peak import rate",
-        "agl_winter_peak_import_rate": "Winter peak import rate",
+        "description": "Update your AGL offer details and supply charge. Automatic Ausgrid seasonal TOU is opt-in and saves the configured seasonal import periods; manual tariff entry remains available. PowerSync applies the evening feed-in rate every day from 17:00 to 21:00.",
+        "data": {
+          "agl_import_schedule": "Import tariff setup",
+          "agl_summer_offpeak_import_rate": "Summer off-peak import rate",
+          "agl_summer_peak_import_rate": "Summer peak import rate",
+          "agl_winter_offpeak_import_rate": "April-October off-peak import rate",
+          "agl_winter_peak_import_rate": "Winter peak import rate",
           "agl_battery_rewards_peak_export_rate": "17:00-21:00 feed-in tariff",
           "agl_battery_rewards_offpeak_export_rate": "Off-peak feed-in tariff",
           "daily_supply_charge": "Daily supply charge ($)",
           "monthly_supply_charge": "Monthly supply charge ($)"
         },
-      "data_description": {
-        "agl_import_schedule": "Automatic Ausgrid seasonal TOU uses 15:00-21:00 peak every day in November-March and June-August; April-May and September-October are all off-peak. Choose manual entry for a different offer.",
-        "agl_summer_offpeak_import_rate": "Enter the cents/kWh rate from your configured AGL/Ausgrid offer (November through March).",
-        "agl_summer_peak_import_rate": "Enter your daily 15:00-21:00 peak rate in cents/kWh (November through March).",
-        "agl_winter_offpeak_import_rate": "Enter your off-peak rate in cents/kWh for April through October, including the all-off-peak April-May and September-October months.",
-        "agl_winter_peak_import_rate": "Enter your daily 15:00-21:00 peak rate in cents/kWh (June through August only).",
+        "data_description": {
+          "agl_import_schedule": "Automatic Ausgrid seasonal TOU uses 15:00-21:00 peak every day in November-March and June-August; April-May and September-October are all off-peak. Choose manual entry for a different offer.",
+          "agl_summer_offpeak_import_rate": "Enter the cents/kWh rate from your configured AGL/Ausgrid offer (November through March).",
+          "agl_summer_peak_import_rate": "Enter your daily 15:00-21:00 peak rate in cents/kWh (November through March).",
+          "agl_winter_offpeak_import_rate": "Enter your off-peak rate in cents/kWh for April through October, including the all-off-peak April-May and September-October months.",
+          "agl_winter_peak_import_rate": "Enter your daily 15:00-21:00 peak rate in cents/kWh (June through August only).",
           "agl_battery_rewards_peak_export_rate": "Total export rate, not a bonus added to the off-peak rate. AGL currently advertises 28c/kWh; confirm your offer.",
           "agl_battery_rewards_offpeak_export_rate": "Export rate outside 17:00-21:00. AGL currently advertises 3c/kWh; confirm your offer.",
           "daily_supply_charge": "Fixed daily supply charge from your current AGL offer. This is also used by demand-charge cost tracking.",
@@ -2242,7 +2285,6 @@
         "description": "Configure TOU sync, export boost, spike protection, and curtailment. Changes apply after the next sync cycle.",
         "data": {
           "update_amber_token": "Update Amber API token",
-          "amber_site_id": "Amber site",
           "auto_sync_enabled": "Sync TOU schedule automatically",
           "amber_forecast_type": "Amber price forecast",
           "battery_curtailment_enabled": "Enable battery export curtailment",
@@ -2266,7 +2308,8 @@
           "inverter_entity_prefix": "Inverter entity prefix",
           "inverter_host": "IP address / hostname",
           "inverter_port": "Port",
-          "inverter_slave_id": "Modbus slave ID"
+          "inverter_slave_id": "Modbus slave ID",
+          "amber_site_id": "Amber site"
         },
         "data_description": {
           "inverter_entity_prefix": "Prefix of the inverter entities. For number.envoy_123_dpel_limit, enter envoy_123; for sensor.goodwe_pv_power, enter goodwe.",
@@ -2284,7 +2327,8 @@
           "export_min_price": "Floor price after offset. Example: Amber 12c + Offset 5c = 17c, bumped to Floor 20c.",
           "export_boost_threshold": "Only apply boost when the actual Amber price (before boost) is at or above this value. Use 0 to always boost.",
           "chip_mode_enabled": "Suppress exports during configured hours unless price exceeds threshold. The inverse of export boost.",
-          "chip_mode_threshold": "Allow exports only when the price is at or above this value during chip mode hours."
+          "chip_mode_threshold": "Allow exports only when the price is at or above this value during chip mode hours.",
+          "amber_site_id": "The Amber site PowerSync reads prices for. Change it only if you moved house or have more than one site."
         },
         "submit": "Save"
       },
@@ -2297,17 +2341,12 @@
           "flow_power_tiered_export": "Configure custom export tiers (Account-specific only)",
           "flow_power_state": "NEM region",
           "flow_power_price_source": "Price source",
-          "network_tariff_combined": "Network tariff",
           "flow_power_base_rate": "Base rate",
           "flow_power_export_rate": "Happy Hour export rate",
           "flow_power_happy_hour_end": "Happy Hour plan end time",
           "pea_enabled": "Enable PEA pricing (recommended)",
           "auto_sync_enabled": "Enable automatic TOU sync",
-          "update_flow_power_api_key": "Enter or replace Flow Power API key",
-          "fp_network": "Network distributor (DNSP)",
-          "fp_tariff_code": "Tariff code",
-          "fp_twap_override": "TWAP override",
-          "fp_amber_markup": "Amber comparison markup"
+          "update_flow_power_api_key": "Enter or replace Flow Power API key"
         },
         "data_description": {
           "flow_power_plan_id": "Choose the exact written plan on your account. Legacy / unclassified preserves saved settings; official plans use quota-aware terms from their effective date.",
@@ -2317,11 +2356,7 @@
           "flow_power_happy_hour_end": "Select the Happy Hour end time stated on your Flow Power plan or fact sheet. This changes the Happy Hour window only; the separate Happy Hour export-rate setting remains unchanged.",
           "pea_enabled": "PEA reflects how Flow Power actually bills you: final rate moves with wholesale prices. Disable for flat network tariff rates.",
           "auto_sync_enabled": "Automatically upload TOU tariff schedules to your battery based on current prices.",
-          "update_flow_power_api_key": "Opens a secure API-key entry page. Leave disabled to keep the currently stored key unchanged.",
-          "fp_network": "Your local network distributor (DNSP). Filtered by your NEM region.",
-          "fp_tariff_code": "The tariff code from your electricity bill (e.g. RESELE, 6900).",
-          "fp_twap_override": "Override the dynamic 30-day TWAP with a fixed value. Leave empty for the rolling average.",
-          "fp_amber_markup": "Retailer margin for the Amber comparison sensor. Regional default is pre-filled."
+          "update_flow_power_api_key": "Opens a secure API-key entry page. Leave disabled to keep the currently stored key unchanged."
         },
         "submit": "Next"
       },
@@ -2373,10 +2408,13 @@
         "submit": "Next"
       },
       "flow_power_network_options": {
-        "title": "Flow Power advanced options",
-        "description": "Advanced network tariff overrides. Most users do not need to change these settings.",
+        "title": "Flow Power network & tariff",
+        "description": "Select your network tariff for accurate PEA pricing. Advanced overrides for manual rate entry are at the bottom.",
         "data": {
+          "fp_network_tariff_combined": "Network & tariff code",
+          "fp_twap_override": "TWAP override",
           "fp_billing_day": "Billing day of month",
+          "fp_amber_markup": "Amber comparison markup",
           "pea_custom_value": "Custom PEA override",
           "network_use_manual_rates": "Use manual network rates",
           "network_tariff_type": "Network tariff type",
@@ -2392,8 +2430,11 @@
           "network_include_gst": "Include GST (10%)"
         },
         "data_description": {
+          "fp_network_tariff_combined": "Your DNSP and tariff code (e.g. 'Ausgrid — RESELE'). Filtered by your NEM region. Select None for the simple formula.",
+          "fp_twap_override": "Override the dynamic 30-day TWAP with a fixed value. Set to 0 for automatic rolling average.",
           "fp_billing_day": "Day of the month your Flow Power billing period starts (1–28). Anchors the TWAP reference to your billing cycle so it converges to the price you're actually settled on. Default 1.",
-          "pea_custom_value": "Override the calculated PEA with a fixed amount. Leave empty for automatic calculation.",
+          "fp_amber_markup": "Retailer margin for the Amber comparison sensor. Regional default is pre-filled.",
+          "pea_custom_value": "Override the calculated PEA with a fixed amount. Set to 0 for automatic calculation.",
           "network_use_manual_rates": "Enter network tariff rates manually instead of using the automatic lookup.",
           "network_other_fees": "Additional per-kWh fees not covered by the network tariff (metering, environmental charges, etc.).",
           "network_include_gst": "Add 10% GST on top of the network tariff rates."
@@ -2500,8 +2541,8 @@
           "epex_region": "Choose a supported EPEX bidding zone: DE, AT, BE, NL, DK1, DK2, or SE1-SE4.",
           "epex_surcharge": "Fixed network fees, levies, and other charges in ct/kWh. Added to the wholesale price before tax.",
           "epex_tax_percent": "VAT percentage applied on top of the total price. Example: 21 for Belgium, 19 for Germany.",
-          "epex_export_rate": "Fixed feed-in tariff in EUR ct/kWh. Used when Fixed export rate is selected; leave at 0 if unconfigured.",
           "epex_export_source": "Choose Fixed export rate (the default), Raw EPEX wholesale forecast, or Custom export price sensor. Raw wholesale values are modelled EPEX Predictor EUR ct/kWh values: import surcharges, network fees, levies, and tax are excluded. Negative wholesale prices remain visible but do not create optimizer export revenue.",
+          "epex_export_rate": "Fixed feed-in tariff in EUR ct/kWh. Used when Fixed export rate is selected; leave at 0 if unconfigured.",
           "epex_import_price_entity": "Optional Home Assistant sensor for actual import costs. Use ct/kWh or EUR/kWh; a price_values attribute can provide a forecast.",
           "epex_export_price_entity": "Optional Home Assistant sensor for actual export earnings. Use ct/kWh or EUR/kWh; a price_values attribute can provide a forecast.",
           "auto_sync_enabled": "Automatically upload TOU tariff schedules to your battery.",
@@ -3004,20 +3045,47 @@
           "custom_solar_power_entity": "Solar power",
           "custom_load_power_entity": "Home load power"
         }
+      },
+      "solaredge_connection": {
+        "title": "SolarEdge battery and curtailment",
+        "description": "Configure SolarEdge Home Battery telemetry, battery dispatch, and active-power curtailment. Dispatch uses writable SolarEdge HA storage-control entities; Modbus TCP and inverter-side power control must be enabled on the inverter for curtailment.",
+        "data": {
+          "solaredge_host": "Inverter IP address",
+          "solaredge_port": "Modbus port",
+          "solaredge_slave_id": "Modbus slave ID",
+          "solaredge_rated_power_w": "Rated AC power",
+          "solaredge_entity_prefix": "HA entity prefix fallback",
+          "solaredge_dc_curtailment_enabled": "Enable SolarEdge export curtailment"
+        },
+        "data_description": {
+          "solaredge_host": "Local IP of the SolarEdge inverter or Modbus leader. Leave blank only when using HA entity fallback.",
+          "solaredge_port": "Default Modbus TCP port is 502.",
+          "solaredge_slave_id": "Default is 1. Only change if the inverter uses another Modbus unit ID.",
+          "solaredge_rated_power_w": "Rated AC output in watts. Used to convert load-following requests into SolarEdge's 0-100% active power limit.",
+          "solaredge_entity_prefix": "Optional. Used when direct Modbus is unavailable and a SolarEdge Modbus HA integration exposes entities such as number.solaredge_active_power_limit.",
+          "solaredge_dc_curtailment_enabled": "When enabled, PowerSync sets SolarEdge active power to 0% during uneconomic export periods and restores it to 100% when export recovers, independently of battery export curtailment. Monitoring Mode also requires curtailment-control permission."
+        },
+        "submit": "Connect"
       }
     },
     "abort": {
-      "solar_production_restore_pending": "The saved PV production setting could not be restored. Settings were not changed. Check inverter availability and retry."
+      "solar_production_restore_pending": "The saved PV production setting could not be restored. Settings were not changed. Check inverter availability and retry.",
+      "esy_sunhome_not_installed": "The ESY Sunhome integration is not installed. Install it via HACS (search 'ESY Sunhome') and add a device before continuing.",
+      "fronius_reserva_not_installed": "The Fronius Modbus integration is not installed. Install it via HACS and add your GEN24 BYD or Reserva storage system before continuing.",
+      "monitoring_cleanup_failed": "Monitoring Mode was not enabled because PowerSync could not safely release its current battery control. Check the logs and try again.",
+      "neovolt_not_installed": "The Neovolt Modbus integration is not installed. Install it via HACS and add your Neovolt/Bytewatt system before continuing.",
+      "saj_h2_not_installed": "The SAJ H2 Modbus integration is not installed. Install it via HACS (search 'SAJ H2 Inverter Modbus') and add your inverter before continuing.",
+      "solax_not_installed": "The Solax Modbus integration is not installed. Install it via HACS (search 'Solax Modbus') and add your inverter before continuing."
     }
   },
   "issues": {
     "tesla_ble_bridge_update": {
-      "title": "Update the Tesla BLE bridge \u201c{prefix}\u201d",
-      "description": "The Tesla BLE bridge **{prefix}** runs firmware that doesn\u2019t report your car\u2019s charging limit, and its charging-amps maximum is {amps_max} A. Home Assistant refuses any charging current above that maximum, so Boost, Solar Surplus and Smart Schedule can never charge faster over Bluetooth, even if your car and charger allow more.\n\nUpdate the bridge to the PowerSync bridge firmware v2.12.1870 or newer, with `charging_amps_max` set to `\"48\"`. Keep its device name, keys and pairing. The car then applies its own limit, and PowerSync reads it.\n\nFollow [Update your Tesla BLE bridge]({guide}).\n\nThis notice clears automatically once the bridge reports the car\u2019s charging limit."
+      "title": "Update the Tesla BLE bridge “{prefix}”",
+      "description": "The Tesla BLE bridge **{prefix}** runs firmware that doesn’t report your car’s charging limit, and its charging-amps maximum is {amps_max} A. Home Assistant refuses any charging current above that maximum, so Boost, Solar Surplus and Smart Schedule can never charge faster over Bluetooth, even if your car and charger allow more.\n\nUpdate the bridge to the PowerSync bridge firmware v2.12.1870 or newer, with `charging_amps_max` set to `\"48\"`. Keep its device name, keys and pairing. The car then applies its own limit, and PowerSync reads it.\n\nFollow [Update your Tesla BLE bridge]({guide}).\n\nThis notice clears automatically once the bridge reports the car’s charging limit."
     },
     "tesla_ble_bridge_capped": {
-      "title": "Tesla BLE bridge \u201c{prefix}\u201d limits charging to {amps_max} A",
-      "description": "Your car accepts up to **{car_limit} A** from its charger, but the Tesla BLE bridge **{prefix}** was built with a charging-amps maximum of **{amps_max} A**. Home Assistant refuses any charging current above that, so every Bluetooth charging mode stays at {amps_max} A or below.\n\nRebuild the bridge with `charging_amps_max` set to `\"48\"` and reinstall it. See [Update your Tesla BLE bridge]({guide}).\n\nThis notice clears automatically once the bridge maximum is at or above your car\u2019s limit."
+      "title": "Tesla BLE bridge “{prefix}” limits charging to {amps_max} A",
+      "description": "Your car accepts up to **{car_limit} A** from its charger, but the Tesla BLE bridge **{prefix}** was built with a charging-amps maximum of **{amps_max} A**. Home Assistant refuses any charging current above that, so every Bluetooth charging mode stays at {amps_max} A or below.\n\nRebuild the bridge with `charging_amps_max` set to `\"48\"` and reinstall it. See [Update your Tesla BLE bridge]({guide}).\n\nThis notice clears automatically once the bridge maximum is at or above your car’s limit."
     },
     "goodwe_recovery_identity": {
       "title": "GoodWe recovery is waiting for its original device",
@@ -3028,8 +3096,8 @@
       "description": "The original local settings request for Tesla site {site_id} is {outcome}. Attempted settings: {updates}.\n\n{status}\n\nThe request contained a full configuration snapshot and, while unresolved, may still apply after newer changes. A timeout, signature expiry, matching readback or Home Assistant restart does not prove it has finished.\n\nTo resume through cloud under supervision, open **Developer tools > Actions**, select **PowerSync: Resume Powerwall settings through cloud** (`power_sync.resume_powerwall_settings`) and enter:\n\n- Entry ID: `{entry_id}`\n- Site ID: `{site_id}`\n- Incident ID: `{incident_id}`\n- Acknowledge: enabled\n\nThis action only resumes access. Then use **Restore Normal** or make the intended settings change and verify Tesla settings and measured Battery/Grid Power. The action retains the incident and original restore evidence; cloud confirmation does not settle the old request. {local_policy} Ignoring this notice does not resume control.\n\nRestore Normal finishes a current forcing override. Once that owner has finished, the retained basis is a reference for supervised manual settings recovery and is never replayed over newer intent. If the old write later changes settings, explicitly apply the intended settings again.\n\nOriginal restore basis retained: {restore_basis}"
     },
     "tesla_dependency_conflict": {
-      "title": "Restore Home Assistant\u2019s Tesla libraries",
-      "description": "Installed Tesla libraries have incompatible versions:\n\n{conflicts}\n\nAn earlier PowerSync update may have changed these shared libraries. PowerSync no longer installs the shared Tesla protocol library, but updating or restarting can leave the previous version installed.\n\n1. Confirm PowerSync **v2.12.1403 or newer** is installed through HACS.\n2. Create a Home Assistant backup.\n3. On **Home Assistant OS**, open **Terminal & SSH** and run `ha core rebuild`. Wait for Home Assistant to finish starting, then check **Tesla Fleet, Teslemetry, or Tessie** in **Settings > Devices & services**. Rebuilding restores Core\u2019s packaged environment without changing the Core version or your configuration.\n\nFor a **Container** installation, recreate the container from the same official Home Assistant image, preserving your configuration volume. For other installations, restore the Python environment appropriate to your exact Home Assistant version. Avoid manually pinning shared Tesla or protobuf packages.\n\nThis notice clears after a startup check confirms compatible libraries. If the integration still fails, capture its first complete startup traceback and the exact Home Assistant and PowerSync versions. Recovery is not confirmed until the affected integration loads."
+      "title": "Restore Home Assistant’s Tesla libraries",
+      "description": "Installed Tesla libraries have incompatible versions:\n\n{conflicts}\n\nAn earlier PowerSync update may have changed these shared libraries. PowerSync no longer installs the shared Tesla protocol library, but updating or restarting can leave the previous version installed.\n\n1. Confirm PowerSync **v2.12.1403 or newer** is installed through HACS.\n2. Create a Home Assistant backup.\n3. On **Home Assistant OS**, open **Terminal & SSH** and run `ha core rebuild`. Wait for Home Assistant to finish starting, then check **Tesla Fleet, Teslemetry, or Tessie** in **Settings > Devices & services**. Rebuilding restores Core’s packaged environment without changing the Core version or your configuration.\n\nFor a **Container** installation, recreate the container from the same official Home Assistant image, preserving your configuration volume. For other installations, restore the Python environment appropriate to your exact Home Assistant version. Avoid manually pinning shared Tesla or protobuf packages.\n\nThis notice clears after a startup check confirms compatible libraries. If the integration still fails, capture its first complete startup traceback and the exact Home Assistant and PowerSync versions. Recovery is not confirmed until the affected integration loads."
     },
     "solar_export_limit_not_configured": {
       "title": "Set your maximum grid export for Profit Max solar export",
