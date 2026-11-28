@@ -673,3 +673,74 @@ def test_spread_export_respects_different_confidence_values_across_source_interv
     spread = coordinator._spread_export_schedule(schedule, True, export_reserve_floor=0.2, export_prices=[10, 10, 5, 5])
     assert [a.power_w for a in spread.actions] == pytest.approx([4000, 4000, 1000, 1000], abs=0.1)
     assert sum(a.power_w for a in spread.actions) == pytest.approx(sum(a.power_w for a in actions), abs=0.1)
+
+
+def test_spread_export_does_not_move_pre_refill_export_past_a_grid_charge(opt_module):
+    """Ticket 474: a flat export price spanning a free-import refill must not
+    let Spread export carry pre-refill export energy into the afternoon.
+
+    The LP exports just before a free-import charge (the energy is refilled
+    for nothing). The same 5c base export rate continues after the refill,
+    so the allowed window spans the charge. Spreading across it moved part of
+    the pre-refill export to the late afternoon, after the battery was full,
+    which drew down the energy reserved for the later premium-export window.
+    """
+    coordinator = _coordinator(opt_module, "covau")
+    coordinator.battery_system = "goodwe"  # target-export-power brand
+    coordinator._config.spread_export_enabled = True
+    coordinator._config.max_discharge_w = 5000
+    coordinator._config.battery_capacity_wh = 18000
+
+    start = datetime(2026, 11, 29, 0, 0, tzinfo=timezone.utc)
+
+    def _slot(pos, action, *, soc, charge=0.0, discharge=0.0, power=None):
+        return opt_module.ScheduleAction(
+            timestamp=start + timedelta(minutes=5 * pos),
+            action=action,
+            power_w=(charge or discharge) if power is None else power,
+            soc=soc,
+            battery_charge_w=charge,
+            battery_discharge_w=discharge,
+        )
+
+    actions = [
+        # LP: export before the free-import refill.
+        _slot(0, "export", soc=0.62, discharge=5000),
+        _slot(1, "export", soc=0.58, discharge=5000),
+        # Free-import refill to full.
+        _slot(2, "charge", soc=0.80, charge=5000),
+        _slot(3, "charge", soc=1.00, charge=5000),
+        # Afternoon: battery full, LP holds it for the later premium window.
+        _slot(4, "self_consumption", soc=1.00),
+        _slot(5, "self_consumption", soc=1.00),
+        _slot(6, "self_consumption", soc=1.00),
+        _slot(7, "self_consumption", soc=1.00),
+    ]
+    schedule = opt_module.OptimizationSchedule(
+        actions=actions,
+        predicted_cost=0,
+        predicted_savings=0,
+        last_updated=start,
+    )
+
+    spread = coordinator._spread_export_schedule(
+        schedule,
+        [True] * len(actions),
+        export_reserve_floor=0.48,
+        export_prices=[0.05] * len(actions),
+    )
+
+    for pos in range(4, 8):
+        assert spread.actions[pos].action == "self_consumption", (
+            f"slot {pos} after the refill was turned into "
+            f"{spread.actions[pos].action!r}"
+        )
+        assert spread.actions[pos].soc == pytest.approx(1.0)
+    assert spread.actions[0].action == "export"
+    assert spread.actions[1].action == "export"
+    assert spread.actions[0].power_w + spread.actions[1].power_w == pytest.approx(
+        10000.0, abs=0.2
+    )
+    assert spread.actions[2].action == "charge"
+    assert spread.actions[3].action == "charge"
+    assert spread.actions[3].soc == pytest.approx(1.0)

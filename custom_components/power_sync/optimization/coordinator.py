@@ -14773,8 +14773,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             available_wh = max(0.0, soc - floor) * capacity_wh
             return available_wh * max(efficiency, 0.001) / interval_hours
 
+        def _charges_battery(action: ScheduleAction) -> bool:
+            return getattr(action, "action", None) == "charge" or (
+                float(getattr(action, "battery_charge_w", 0.0) or 0.0) > 0
+            )
+
         while idx < n:
-            if not allowed[idx]:
+            # A planned charge ends the window: export before a refill is
+            # backed by that refill, so it must not move to slots after it.
+            if not allowed[idx] or _charges_battery(actions[idx]):
                 idx += 1
                 continue
 
@@ -14783,6 +14790,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             while (
                 idx < n
                 and allowed[idx]
+                and not _charges_battery(actions[idx])
                 and (
                     prices is None
                     or abs(prices[idx] - window_price) <= 1e-6
