@@ -8129,6 +8129,77 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
         return PowerSyncOptionsFlow()
 
 
+_EV_CHARGING_TOP_LEVEL_FIELDS = frozenset({CONF_EV_CHARGING_ENABLED, CONF_EV_PROVIDER})
+
+# Collapsible groups on the options EV charging screen. Stored option keys are
+# unchanged; sections only nest the submitted form data.
+EV_CHARGING_SECTIONS: dict[str, frozenset[str]] = {
+    "tesla_esphome_ble": frozenset({
+        CONF_TESLA_BLE_ENTITY_PREFIX,
+        CONF_TESLA_BLE_VEHICLE_MAPPING,
+    }),
+    "ocpp_charger": frozenset({CONF_OCPP_ENABLED, CONF_OCPP_PORT}),
+    "zaptec_charger": frozenset({
+        CONF_ZAPTEC_CHARGER_ENTITY,
+        CONF_ZAPTEC_INSTALLATION_ID,
+        CONF_ZAPTEC_STANDALONE_ENABLED,
+    }),
+    "generic_charger": frozenset({
+        CONF_GENERIC_CHARGER_ENABLED,
+        CONF_GENERIC_CHARGER_SWITCH_ENTITY,
+        CONF_GENERIC_CHARGER_AMPS_ENTITY,
+        CONF_GENERIC_CHARGER_STATUS_ENTITY,
+        CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV,
+        CONF_GENERIC_CHARGER_POWER_ENTITY,
+        CONF_GENERIC_CHARGER_SOC_ENTITY,
+        CONF_GENERIC_CHARGER_SOC_ENTITY_2,
+        CONF_GENERIC_CHARGER_START_CONFIRMATION_TIMEOUT,
+        CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH,
+    }),
+    "sigenergy_charger": frozenset({
+        CONF_SIGENERGY_CHARGER_ENABLED,
+        CONF_SIGENERGY_CHARGER_TYPE,
+        CONF_SIGENERGY_CHARGER_HOST,
+        CONF_SIGENERGY_CHARGER_PORT,
+        CONF_SIGENERGY_CHARGER_SLAVE_ID,
+        CONF_SIGENERGY_CHARGER_CHARGE_POWER_LIMIT_ENTITY,
+        CONF_SIGENERGY_CHARGER_DISCHARGE_POWER_LIMIT_ENTITY,
+    }),
+}
+
+
+def _flatten_ev_charging_sections(user_input: dict[str, Any]) -> dict[str, Any]:
+    """Return EV charging form input with section values lifted to the top level."""
+    flat: dict[str, Any] = {}
+    for key, value in user_input.items():
+        if key in EV_CHARGING_SECTIONS and isinstance(value, dict):
+            flat.update(value)
+        else:
+            flat[key] = value
+    return flat
+
+
+def _ev_charging_expanded_sections(
+    values: dict[str, Any], errors: dict[str, str]
+) -> set[str]:
+    """Expand sections that are in use or hold a validation error."""
+    expanded = {
+        name for name, fields in EV_CHARGING_SECTIONS.items()
+        if fields & set(errors)
+    }
+    if values.get(CONF_EV_PROVIDER) in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
+        expanded.add("tesla_esphome_ble")
+    if values.get(CONF_OCPP_ENABLED):
+        expanded.add("ocpp_charger")
+    if values.get(CONF_ZAPTEC_CHARGER_ENTITY) or values.get(CONF_ZAPTEC_STANDALONE_ENABLED):
+        expanded.add("zaptec_charger")
+    if values.get(CONF_GENERIC_CHARGER_ENABLED):
+        expanded.add("generic_charger")
+    if values.get(CONF_SIGENERGY_CHARGER_ENABLED):
+        expanded.add("sigenergy_charger")
+    return expanded
+
+
 class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
     """Handle options flow for PowerSync."""
 
@@ -16300,6 +16371,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         """Step for EV Charging and OCPP configuration."""
         errors: dict[str, str] = {}
         if user_input is not None:
+            user_input = _flatten_ev_charging_sections(user_input)
             if CONF_GENERIC_CHARGER_START_CONFIRMATION_TIMEOUT in user_input:
                 try:
                     _validate_generic_charger_confirmation_timeout(
@@ -16376,6 +16448,10 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             self._get_option(CONF_GENERIC_CHARGER_SOC_ENTITY_2)
         )
 
+        def _ev_suggested(key: str) -> dict[str, Any] | None:
+            value = _normalize_optional_entity(self._get_option(key))
+            return {"suggested_value": value} if value else None
+
         schema_dict: dict[vol.Marker, Any] = {
             # EV Charging settings
             vol.Optional(
@@ -16416,8 +16492,8 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             # Zaptec settings
             vol.Optional(
                 CONF_ZAPTEC_CHARGER_ENTITY,
-                default=self._get_option(CONF_ZAPTEC_CHARGER_ENTITY, ""),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+                description=_ev_suggested(CONF_ZAPTEC_CHARGER_ENTITY),
+            ): EntitySelector(EntitySelectorConfig()),
             vol.Optional(
                 CONF_ZAPTEC_INSTALLATION_ID,
                 default=self._get_option(CONF_ZAPTEC_INSTALLATION_ID, ""),
@@ -16446,7 +16522,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     if current_generic_switch_entity
                     else None
                 ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            ): EntitySelector(EntitySelectorConfig()),
             vol.Optional(
                 CONF_GENERIC_CHARGER_AMPS_ENTITY,
                 description=(
@@ -16454,7 +16530,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     if current_generic_amps_entity
                     else None
                 ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            ): EntitySelector(EntitySelectorConfig(domain=["number", "input_number"])),
             vol.Optional(
                 CONF_GENERIC_CHARGER_STATUS_ENTITY,
                 description=(
@@ -16462,7 +16538,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     if current_generic_status_entity
                     else None
                 ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            ): EntitySelector(EntitySelectorConfig()),
             vol.Optional(
                 CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV,
                 default=self._get_option(CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV, False),
@@ -16474,7 +16550,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     if current_generic_power_entity
                     else None
                 ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            ): EntitySelector(EntitySelectorConfig(domain="sensor")),
             vol.Optional(
                 CONF_GENERIC_CHARGER_SOC_ENTITY,
                 description=(
@@ -16482,7 +16558,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     if current_generic_soc_entity
                     else None
                 ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            ): EntitySelector(EntitySelectorConfig(domain="sensor")),
             vol.Optional(
                 CONF_GENERIC_CHARGER_SOC_ENTITY_2,
                 description=(
@@ -16490,7 +16566,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     if current_generic_soc_entity_2
                     else None
                 ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            ): EntitySelector(EntitySelectorConfig(domain="sensor")),
             vol.Optional(
                 CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH,
                 description=(
@@ -16547,23 +16623,44 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             )),
             vol.Optional(
                 CONF_SIGENERGY_CHARGER_CHARGE_POWER_LIMIT_ENTITY,
-                default=self._get_option(
-                    CONF_SIGENERGY_CHARGER_CHARGE_POWER_LIMIT_ENTITY,
-                    "",
-                ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+                description=_ev_suggested(CONF_SIGENERGY_CHARGER_CHARGE_POWER_LIMIT_ENTITY),
+            ): EntitySelector(EntitySelectorConfig(domain="number")),
             vol.Optional(
                 CONF_SIGENERGY_CHARGER_DISCHARGE_POWER_LIMIT_ENTITY,
-                default=self._get_option(
-                    CONF_SIGENERGY_CHARGER_DISCHARGE_POWER_LIMIT_ENTITY,
-                    "",
-                ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+                description=_ev_suggested(CONF_SIGENERGY_CHARGER_DISCHARGE_POWER_LIMIT_ENTITY),
+            ): EntitySelector(EntitySelectorConfig(domain="number")),
         }
+
+        if self._get_option(CONF_OCPP_PORT, DEFAULT_OCPP_PORT) == DEFAULT_OCPP_PORT:
+            # Legacy setting: only shown to installs that changed it.
+            schema_dict = {
+                marker: value for marker, value in schema_dict.items()
+                if marker.schema != CONF_OCPP_PORT
+            }
+        values = {**dict(self.config_entry.options), **(user_input or {})}
+        expanded = _ev_charging_expanded_sections(values, errors)
+        grouped_schema: dict[Any, Any] = {}
+        for marker, value in schema_dict.items():
+            if marker.schema in _EV_CHARGING_TOP_LEVEL_FIELDS:
+                grouped_schema[marker] = value
+        for section_name, fields in EV_CHARGING_SECTIONS.items():
+            # Each section opens with its enable toggle.
+            section_schema = dict(sorted(
+                (
+                    (marker, value) for marker, value in schema_dict.items()
+                    if marker.schema in fields
+                ),
+                key=lambda item: not item[0].schema.endswith("_enabled"),
+            ))
+            if section_schema:
+                grouped_schema[vol.Required(section_name)] = section(
+                    vol.Schema(section_schema),
+                    {"collapsed": section_name not in expanded},
+                )
 
         return self.async_show_form(
             step_id="ev_charging",
-            data_schema=vol.Schema(schema_dict),
+            data_schema=vol.Schema(grouped_schema),
             errors=errors,
         )
 

@@ -598,14 +598,13 @@ def test_ev_charging_tesla_ble_vehicle_mapping_is_translated():
     for path in (STRINGS_PATH, TRANSLATIONS_PATH):
         payload = json.loads(path.read_text())
         assert "invalid_tesla_ble_vehicle_mapping" in payload["options"]["error"]
-        for step_name in ("ev_charging_setup", "ev_charging"):
-            step = payload["options"]["step"][step_name]
-            assert step["data"]["tesla_ble_vehicle_mapping"] == (
-                "Tesla VIN to BLE bridge mapping"
-            )
-            assert "VIN=prefix" in step["data_description"][
-                "tesla_ble_vehicle_mapping"
-            ]
+        step = payload["options"]["step"]["ev_charging"]["sections"]["tesla_esphome_ble"]
+        assert step["data"]["tesla_ble_vehicle_mapping"] == (
+            "Tesla VIN to BLE bridge mapping"
+        )
+        assert "VIN=prefix" in step["data_description"][
+            "tesla_ble_vehicle_mapping"
+        ]
 
 
 def test_ev_charging_save_preserves_fallback_generic_soc_sensor():
@@ -768,14 +767,22 @@ def test_ev_charging_generic_entity_fields_are_clearable_in_form_schema():
         assert '"suggested_value"' in marker_source, key
 
 
+
+def _ev_charging_text(payload: dict) -> dict:
+    """Return the EV charging step text with section fields merged in."""
+    step = payload["options"]["step"]["ev_charging"]
+    merged = {"data": dict(step["data"]), "data_description": dict(step["data_description"])}
+    for section_text in step.get("sections", {}).values():
+        merged["data"].update(section_text["data"])
+        merged["data_description"].update(section_text.get("data_description", {}))
+    return merged
+
+
 def test_ev_charging_fallback_generic_soc_sensor_is_translated():
     for path in (STRINGS_PATH, TRANSLATIONS_PATH):
         data = json.loads(path.read_text())
-        for section, step_name in (
-            ("options", "ev_charging_setup"),
-            ("options", "ev_charging"),
-        ):
-            step = data[section]["step"][step_name]
+        for step_name in ("ev_charging",):
+            step = _ev_charging_text(data)
 
             assert (
                 step["data"]["generic_charger_soc_entity_2"]
@@ -813,8 +820,8 @@ def test_ev_charging_sigenergy_charger_fields_are_translated():
 
     for path in (STRINGS_PATH, TRANSLATIONS_PATH):
         data = json.loads(path.read_text())
-        for step_name in ("ev_charging_setup", "ev_charging"):
-            step = data["options"]["step"][step_name]
+        for step_name in ("ev_charging",):
+            step = _ev_charging_text(data)
 
             for key in sigenergy_keys:
                 assert key in step["data"], f"{path.name}: {step_name}.data.{key}"
@@ -3749,7 +3756,7 @@ def test_globird_tariff_guidance_is_translated():
         options_step = data["options"]["step"]["globird_options"]
 
         assert "{threshold_hint}" in config_step["description"]
-        assert options_step["title"] == "Globird / AEMO settings"
+        assert options_step["title"] == "GloBird / AEMO settings"
         assert "tariff source" in options_step["description"]
 
 
@@ -3841,8 +3848,8 @@ def test_generic_confirmation_timeout_has_translated_form_help():
     key = "generic_charger_start_confirmation_timeout_seconds"
     for path in (STRINGS_PATH, TRANSLATIONS_PATH):
         payload = json.loads(path.read_text())
-        for step_name in ("ev_charging_setup", "ev_charging"):
-            form = payload["options"]["step"][step_name]
+        for step_name in ("ev_charging",):
+            form = _ev_charging_text(payload)
             assert key in form["data"]
             assert "150" in form["data_description"][key]
             assert "30–300" in form["data_description"][key]
@@ -3869,7 +3876,7 @@ def test_switch_only_price_level_priority_options_round_trip():
                     "self": SimpleNamespace(_get_option=saved.get)})
         assert data[key] is expected
     for path in (STRINGS_PATH, TRANSLATIONS_PATH):
-        fields = json.loads(path.read_text())["options"]["step"]["ev_charging"]
+        fields = _ev_charging_text(json.loads(path.read_text()))
         assert key in fields["data"] and key in fields["data_description"]
 
 

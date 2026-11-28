@@ -229,9 +229,9 @@
           "aemo_spike_threshold": "Spike threshold"
         },
         "data_description": {
-          "aemo_spike_enabled": "Required for Globird and AEMO VPP plans that include spike export payments. Disable if your plan does not pay for spike exports.",
+          "aemo_spike_enabled": "Required for GloBird and AEMO VPP plans that include spike export payments. Disable if your plan does not pay for spike exports.",
           "aemo_region": "Your NEM region determines which AEMO price feed is monitored. Check your electricity bill if unsure.",
-          "aemo_spike_threshold": "Battery exports when the AEMO wholesale price exceeds this value. Default 3,000 in the selected market price unit matches most Globird and VPP plans. Only change if your plan specifies a different threshold."
+          "aemo_spike_threshold": "Battery exports when the AEMO wholesale price exceeds this value. Default 3,000 in the selected market price unit matches most GloBird and VPP plans. Only change if your plan specifies a different threshold."
         },
         "submit": "Next"
       },
@@ -841,7 +841,7 @@
         },
         "data_description": {
           "tesla_api_provider": "Controls how PowerSync reads and writes your Powerwall TOU schedule. PowerSync.cc is free and handles OAuth for you.",
-          "tesla_ev_api_provider": "Only needed if you want PowerSync to send commands to a Tesla vehicle (e.g. start/stop charging). Choose None if you only have a Powerwall or use BLE."
+          "tesla_ev_api_provider": "Only needed if PowerSync should send commands to a Tesla vehicle (for example start/stop charging). Choose None if you only have a Powerwall, or you control the car only over local Bluetooth (Tesla BLE (ESPHome) or Teslemetry Bluetooth). Both mode needs a vehicle API provider."
         },
         "submit": "Next"
       },
@@ -1214,7 +1214,7 @@
       "tesla_fleet_not_installed": "Tesla Fleet integration is not installed in Home Assistant. Add it from Settings > Devices & Services > Add Integration > Tesla Fleet, then return here.",
       "powerwall_gateway_invalid": "Enter a bare Powerwall IP/hostname or an HTTP(S) URL without credentials, a path, query, or invalid port.",
       "aemo_region_required": "Select your NEM region when spike detection is enabled. Check your electricity bill for your NEM zone.",
-      "aemo_required_in_aemo_mode": "Spike detection is recommended for Globird and VPP plans with spike export payments. Disable only if your plan does not include this feature.",
+      "aemo_required_in_aemo_mode": "Spike detection is recommended for GloBird and VPP plans with spike export payments. Disable only if your plan does not include this feature.",
       "missing_credentials": "Email and password are both required. Enter your Sigenergy account credentials.",
       "invalid_device_id": "Device ID must be exactly 13 digits. Leave blank if your account does not require one.",
       "no_stations": "No Sigenergy stations found. Check that your Sigenergy account has at least one commissioned station.",
@@ -1548,7 +1548,14 @@
           "optimization_max_grid_import_w": "Maximum grid import",
           "optimization_allow_grid_charge": "Allow grid charging"
         },
-        "submit": "Save"
+        "submit": "Save",
+        "data_description": {
+          "custom_battery_level_entity": "State of charge as a percentage.",
+          "custom_battery_power_entity": "Battery power. Positive means discharging; negative means charging.",
+          "custom_grid_power_entity": "Grid power. Positive means importing; negative means exporting.",
+          "custom_load_power_entity": "Current total home/site load.",
+          "optimization_max_grid_export_w": "Site/DNSP export cap in kW. Auto-detected only when your inverter reports its own export limit; otherwise Profit Max solar export stays off until you set this. Set 0 for zero-export sites. This does not limit battery power used by house loads."
+        }
       },
       "alphaess_connection": {
         "title": "AlphaESS connection",
@@ -1564,7 +1571,10 @@
           "alphaess_cloud_app_secret": "Cloud App Secret",
           "alphaess_cloud_serial": "Cloud serial number"
         },
-        "submit": "Save"
+        "submit": "Save",
+        "data_description": {
+          "alphaess_dc_curtailment_enabled": "Reduce DC solar output independently of battery export curtailment. Requires local Modbus control; Monitoring Mode also requires curtailment-control permission."
+        }
       },
       "anker_solix": {
         "title": "Anker Solix connection",
@@ -1580,7 +1590,18 @@
           "anker_solix_max_charge_kw": "Maximum charge power",
           "anker_solix_max_discharge_kw": "Maximum discharge power"
         },
-        "submit": "Save"
+        "submit": "Save",
+        "data_description": {
+          "anker_solix_connection_type": "Direct X1 Modbus uses local TCP port 502. Official HA bridges through anker_solix_official. Cloud HA bridges through the unofficial anker_solix integration and may be telemetry-only.",
+          "anker_solix_modbus_host": "Local IP address of the Anker SOLIX X1 system. Third-party control and Modbus TCP must be enabled in Anker settings.",
+          "anker_solix_modbus_port": "Default: 502.",
+          "anker_solix_modbus_slave_id": "Default: 1.",
+          "anker_solix_config_entry_id": "Optional. Select the Anker HA integration entry PowerSync should read from when more than one is configured.",
+          "anker_solix_entity_prefix": "Optional. Used when Anker entities have a shared prefix and PowerSync needs help matching the right device.",
+          "anker_solix_battery_capacity_kwh": "Usable battery capacity in kWh. Used by the LP optimizer when the Anker path does not expose rated energy.",
+          "anker_solix_max_charge_kw": "Maximum charge power in kW. Used by dispatch commands and the LP optimizer.",
+          "anker_solix_max_discharge_kw": "Maximum discharge/export power in kW. Used by dispatch commands and the LP optimizer."
+        }
       },
       "history_relink": {
         "title": "Sungrow history relink",
@@ -1677,13 +1698,20 @@
           "covau_export_energy_entity": "PCC export energy meter",
           "covau_refresh_public_plan": "Refresh this public plan snapshot"
         },
-        "submit": "Save"
+        "submit": "Save",
+        "data_description": {
+          "covau_import_energy_entity": "Preferred: select a monotonic total_increasing connection-point import energy sensor in kWh. Leave blank only to use continuous power-integrated estimation.",
+          "covau_export_energy_entity": "Preferred: select a monotonic total_increasing connection-point export energy sensor in kWh. Leave blank only to use continuous power-integrated estimation."
+        }
       },
       "tesla_site": {
         "title": "Tesla energy site",
         "description": "Choose the Tesla energy site to use after changing your battery control method. PowerSync will reload after saving.",
         "data": {
           "tesla_energy_site_id": "Tesla energy site"
+        },
+        "data_description": {
+          "tesla_energy_site_id": "The Powerwall or Solar site that PowerSync will control. If you have multiple Tesla sites, choose the one at this address."
         }
       },
       "tesla_connection": {
@@ -1697,7 +1725,7 @@
         },
         "data_description": {
           "tesla_api_provider": "Controls how PowerSync reads and writes your Powerwall TOU schedule. PowerSync.cc is free and handles OAuth for you.",
-          "tesla_ev_api_provider": "Only needed if you want PowerSync to send commands to a Tesla vehicle (e.g. start/stop charging). Choose None if you only have a Powerwall or use BLE.",
+          "tesla_ev_api_provider": "Only needed if PowerSync should send commands to a Tesla vehicle (for example start/stop charging). Choose None if you only have a Powerwall, or you control the car only over local Bluetooth (Tesla BLE (ESPHome) or Teslemetry Bluetooth). Both mode needs a vehicle API provider.",
           "powerwall_local_ip": "Optional. Provides direct LAN access for live local polling and fast gateway writes — pairing handles authentication via RSA signing, no password required.",
           "update_teslemetry_token": "Paste a new token to rotate it. Leave blank to keep your existing token."
         },
@@ -2152,7 +2180,12 @@
           "tesla_api_provider": "Tesla Energy API provider",
           "tesla_ev_api_provider": "Tesla EV API provider"
         },
-        "submit": "Save"
+        "submit": "Save",
+        "data_description": {
+          "electricity_provider": "If your retailer is not listed, choose Other / Custom TOU to enter rates manually.",
+          "tesla_api_provider": "Controls how PowerSync reads and writes your Powerwall TOU schedule. PowerSync.cc is free and handles OAuth for you.",
+          "tesla_ev_api_provider": "Only needed if PowerSync should send commands to a Tesla vehicle (for example start/stop charging). Choose None if you only have a Powerwall, or you control the car only over local Bluetooth (Tesla BLE (ESPHome) or Teslemetry Bluetooth). Both mode needs a vehicle API provider."
+        }
       },
       "init_sigenergy": {
         "title": "Sigenergy settings",
@@ -2328,7 +2361,14 @@
           "export_boost_threshold": "Only apply boost when the actual Amber price (before boost) is at or above this value. Use 0 to always boost.",
           "chip_mode_enabled": "Suppress exports during configured hours unless price exceeds threshold. The inverse of export boost.",
           "chip_mode_threshold": "Allow exports only when the price is at or above this value during chip mode hours.",
-          "amber_site_id": "The Amber site PowerSync reads prices for. Change it only if you moved house or have more than one site."
+          "export_boost_start": "Start time for the export boost window (24-hour format).",
+          "export_boost_end": "End time for the export boost window (24-hour format).",
+          "chip_mode_start": "Start time for the chip mode window (24-hour format).",
+          "chip_mode_end": "End time for the chip mode window (24-hour format).",
+          "inverter_brand": "The brand of your AC-coupled solar inverter. PowerSync uses brand-specific protocols for shutdown commands.",
+          "inverter_host": "Local IP address of your inverter or gateway.",
+          "inverter_port": "502 for Modbus (Sungrow, Fronius, GoodWe, Huawei), 443 for Enphase.",
+          "inverter_slave_id": "Usually 1. GoodWe uses 247 by default."
         },
         "submit": "Save"
       },
@@ -2372,7 +2412,8 @@
           "export_window_start": "Export window start",
           "export_window_end": "Export window end"
         },
-        "submit": "Next"
+        "submit": "Next",
+        "data_description": {}
       },
       "flow_power_amber_token": {
         "title": "Amber API token",
@@ -2442,7 +2483,7 @@
         "submit": "Save"
       },
       "globird_options": {
-        "title": "Globird / AEMO settings",
+        "title": "GloBird / AEMO settings",
         "description": "Configure your GloBird tariff source/model and optional AEMO spike export. Portal account login is available from the Provider portal login page in the main Configure menu.\n\n{tariff_hint}",
         "data": {
           "globird_plan": "GloBird plan",
@@ -2471,9 +2512,9 @@
           "globird_zerocharge_start": "Only used when GloBird plan is ZeroHero custom. Jul 2026 free import starts at 12:00.",
           "globird_zerocharge_end": "Only used when GloBird plan is ZeroHero custom. Jul 2026 free import ends at 15:00.",
           "globird_zerocharge_import_cap_kwh": "Only used when GloBird plan is ZeroHero custom. This is the configured daily-average kWh allowance. PowerSync multiplies it by the number of days in the local calendar month to form the ZeroCharge free-import pool.",
-          "aemo_spike_enabled": "Required for Globird and AEMO VPP plans that include spike export payments. Disable if your plan does not pay for spike exports.",
+          "aemo_spike_enabled": "Required for GloBird and AEMO VPP plans that include spike export payments. Disable if your plan does not pay for spike exports.",
           "aemo_region": "Your NEM region determines which AEMO price feed is monitored. Check your electricity bill if unsure.",
-          "aemo_spike_threshold": "Battery exports when the AEMO wholesale price exceeds this value. Default 3,000 in the selected market price unit matches most Globird and VPP plans. Only change if your plan specifies a different threshold.",
+          "aemo_spike_threshold": "Battery exports when the AEMO wholesale price exceeds this value. Default 3,000 in the selected market price unit matches most GloBird and VPP plans. Only change if your plan specifies a different threshold.",
           "configure_custom_tariff": "Recommended: TOU rates are needed for accurate price sensors, optimization, and EV charging."
         },
         "submit": "Next"
@@ -2744,71 +2785,6 @@
         },
         "submit": "Save"
       },
-      "ev_charging_setup": {
-        "title": "EV charging setup",
-        "description": "Configure EV charger control. Each section is independent -- only enable the charger(s) that match your setup.",
-        "data": {
-          "ev_charging_enabled": "Enable Tesla EV charging",
-          "ev_provider": "Tesla control method",
-          "optimization_ev_integration": "Include PowerSync EV plans in battery optimization",
-          "optimization_use_historical_ev_data": "Use historical EV data",
-          "optimization_planned_ev_load_entity": "External planned EV load forecast sensor",
-          "tesla_ble_entity_prefix": "Tesla BLE entity prefix",
-          "tesla_ble_vehicle_mapping": "Tesla VIN to BLE bridge mapping",
-          "ocpp_enabled": "Enable OCPP charger integration",
-          "ocpp_port": "Legacy OCPP WebSocket port",
-          "zaptec_charger_entity": "Zaptec charger entity (HA)",
-          "zaptec_installation_id": "Zaptec installation ID",
-          "zaptec_standalone_enabled": "Enable Zaptec Cloud API",
-          "generic_charger_enabled": "Enable generic charger",
-          "generic_charger_switch_entity": "Charger switch entity",
-          "generic_charger_amps_entity": "Charger amps entity",
-          "generic_charger_status_entity": "Connector status sensor",
-          "generic_charger_power_entity": "EV charging power sensor",
-          "generic_charger_soc_entity": "EV battery SoC sensor",
-          "generic_charger_soc_entity_2": "Fallback EV battery SoC sensor",
-          "generic_charger_start_confirmation_timeout_seconds": "Generic charger start confirmation timeout",
-          "generic_charger_battery_capacity_kwh": "Usable EV battery capacity",
-          "sigenergy_charger_enabled": "Enable Sigenergy EV charger",
-          "sigenergy_charger_type": "Sigenergy charger type",
-          "sigenergy_charger_host": "Sigenergy charger Modbus host",
-          "sigenergy_charger_port": "Sigenergy charger Modbus port",
-          "sigenergy_charger_slave_id": "Sigenergy charger slave ID",
-          "sigenergy_charger_charge_power_limit_entity": "EVDC charge power limit entity",
-          "sigenergy_charger_discharge_power_limit_entity": "EVDC discharge power limit entity"
-        },
-        "data_description": {
-          "ev_charging_enabled": "Enable smart charging for Tesla vehicles. Not required for OCPP or Zaptec chargers.",
-          "ev_provider": "Tesla Fleet API / Teslemetry = cloud API. Tesla BLE (ESPHome) = local Bluetooth through an ESPHome bridge. Teslemetry Bluetooth = local Bluetooth through the Teslemetry Bluetooth integration in Home Assistant, detected automatically. Both = either local Bluetooth option with Fleet API fallback; choose it when the car also has a Teslemetry or Tesla Fleet integration.",
-          "optimization_ev_integration": "Adds demand from PowerSync-managed EV charging plans to Smart Optimization. Leave this off when the external planned EV load sensor already represents the same charging demand.",
-          "optimization_use_historical_ev_data": "Learn weekday return times and remaining driving consumption while the car is away. Actual battery data takes over on return. Needs recorded vehicle SOC and home presence; your EV charging rules still apply.",
-          "optimization_planned_ev_load_entity": "Optional sensor with a planned_load attribute for forecast-only EV demand. PowerSync includes it in the battery forecast but does not control that charger.",
-          "tesla_ble_entity_prefix": "Only used for ESPHome bridges (Tesla BLE (ESPHome) or Both). Must match your ESPHome device name(s). For multiple vehicles: my_tesla, wifes_tesla. Default: tesla_ble. Not needed for Teslemetry Bluetooth.",
-          "tesla_ble_vehicle_mapping": "Required for multiple Fleet vehicles in Both mode. Enter VIN=prefix pairs separated by commas, for example 5YJTEST0000000001=tesla_bridge_a,5YJTEST0000000002=tesla_bridge_b. Unmapped vehicles use Fleet commands only.",
-          "ocpp_enabled": "Use chargers exposed by the HACS OCPP integration for status, sessions, and smart charging control.",
-          "ocpp_port": "Legacy setting kept for existing installs. PowerSync uses the HACS OCPP integration for charger communication.",
-          "zaptec_charger_entity": "Entity ID from the Zaptec HA integration (e.g. switch.zaptec_charger). Leave blank if using standalone mode.",
-          "zaptec_installation_id": "Installation device ID for current limiting. Found in the Zaptec HA integration device list. Leave blank to auto-detect.",
-          "zaptec_standalone_enabled": "Connect directly to Zaptec Cloud API without the HA integration. Credentials are entered on the next page.",
-          "generic_charger_enabled": "Control any charger with a switch entity in Home Assistant (e.g. Evnex, Wallbox).",
-          "generic_charger_switch_entity": "Entity ID of the switch that starts/stops charging (e.g. switch.evnex_charge_now). Required.",
-          "generic_charger_amps_entity": "Entity ID for charge current control in amps. Leave blank if not supported.",
-          "generic_charger_status_entity": "Entity ID reporting connector status. Recognised: charging, preparing, suspended_evse, suspended_ev, finishing. Leave blank to skip.",
-          "generic_charger_power_entity": "Entity ID reporting measured EV charging power in W or kW. Used for dashboard power and charging-state detection; leave blank if unavailable.",
-          "generic_charger_soc_entity": "EV battery percentage sensor for generic charging or a single OCPP charger. Generic charger control can stay disabled for OCPP. Used for display and target SoC charging.",
-          "generic_charger_soc_entity_2": "Optional alternative percentage sensor for the same car. Used when the primary SoC sensor is unavailable or invalid; not a second vehicle.",
-          "generic_charger_start_confirmation_timeout_seconds": "Seconds to wait for fresh charging status or measured power after starting. Default 150 seconds; choose 30–300 seconds for your charger. An accepted command alone does not confirm charging.",
-          "generic_charger_battery_capacity_kwh": "Optional usable capacity for the anonymous EV connected to this shared charger. Leave blank to use the estimated 60 kWh fallback.",
-          "sigenergy_charger_enabled": "Use Sigenergy Modbus for EVAC/EVDC charger status and start/stop control.",
-          "sigenergy_charger_type": "EVAC supports repeated starts. EVDC keeps conservative one-shot start protection; dynamic rate control is enabled when a charge power limit number entity is configured or detected.",
-          "sigenergy_charger_host": "IP address of the Sigenergy Modbus endpoint. Defaults to the inverter Modbus host when blank.",
-          "sigenergy_charger_port": "Modbus TCP port. Default: 502.",
-          "sigenergy_charger_slave_id": "Modbus slave ID for the charger or inverter exposing the EV charger registers.",
-          "sigenergy_charger_charge_power_limit_entity": "Optional HA number entity for EVDC max charging power in kW. Leave blank to auto-detect number.sigen_inverter_dc_charger_max_charging_power_limit.",
-          "sigenergy_charger_discharge_power_limit_entity": "Optional HA number entity for EVDC max discharging power in kW. Stored for V2X capability visibility; PowerSync does not schedule EVDC discharge."
-        },
-        "submit": "Save"
-      },
       "zaptec_cloud": {
         "title": "Zaptec Cloud login",
         "description": "Enter your Zaptec account credentials. PowerSync will auto-discover your chargers and installations.",
@@ -2837,62 +2813,104 @@
       },
       "ev_charging": {
         "title": "EV charging settings",
-        "description": "Update your EV charger configuration. Changes take effect immediately.",
+        "description": "Choose how PowerSync controls your Tesla, then open the section for each charger you use. Changes take effect immediately.",
         "data": {
           "ev_charging_enabled": "Enable Tesla EV charging",
-          "ev_provider": "Tesla control method",
-          "tesla_ble_entity_prefix": "Tesla BLE entity prefix",
-          "tesla_ble_vehicle_mapping": "Tesla VIN to BLE bridge mapping",
-          "ocpp_enabled": "Enable OCPP charger integration",
-          "ocpp_port": "Legacy OCPP WebSocket port",
-          "zaptec_charger_entity": "Zaptec charger entity (HA)",
-          "zaptec_installation_id": "Zaptec installation ID",
-          "zaptec_standalone_enabled": "Enable Zaptec Cloud API",
-          "generic_charger_enabled": "Enable generic charger",
-          "generic_charger_switch_entity": "Charger switch entity",
-          "generic_charger_amps_entity": "Charger amps entity",
-          "generic_charger_prioritise_price_level_ev": "Prioritise switch-only charging in Price Level",
-          "generic_charger_status_entity": "Connector status sensor",
-          "generic_charger_power_entity": "EV charging power sensor",
-          "generic_charger_soc_entity": "EV battery SoC sensor",
-          "generic_charger_soc_entity_2": "Fallback EV battery SoC sensor",
-          "generic_charger_start_confirmation_timeout_seconds": "Generic charger start confirmation timeout",
-          "generic_charger_battery_capacity_kwh": "Usable EV battery capacity",
-          "sigenergy_charger_enabled": "Enable Sigenergy EV charger",
-          "sigenergy_charger_type": "Sigenergy charger type",
-          "sigenergy_charger_host": "Sigenergy charger Modbus host",
-          "sigenergy_charger_port": "Sigenergy charger Modbus port",
-          "sigenergy_charger_slave_id": "Sigenergy charger slave ID",
-          "sigenergy_charger_charge_power_limit_entity": "EVDC charge power limit entity",
-          "sigenergy_charger_discharge_power_limit_entity": "EVDC discharge power limit entity"
+          "ev_provider": "Tesla control method"
         },
         "data_description": {
-          "ev_charging_enabled": "Enable smart charging for Tesla vehicles. Not required for OCPP or Zaptec chargers.",
-          "ev_provider": "Tesla Fleet API / Teslemetry = cloud API. Tesla BLE (ESPHome) = local Bluetooth through an ESPHome bridge. Teslemetry Bluetooth = local Bluetooth through the Teslemetry Bluetooth integration in Home Assistant, detected automatically. Both = either local Bluetooth option with Fleet API fallback; choose it when the car also has a Teslemetry or Tesla Fleet integration.",
-          "tesla_ble_entity_prefix": "Only used for ESPHome bridges (Tesla BLE (ESPHome) or Both). Must match your ESPHome device name(s). For multiple vehicles: my_tesla, wifes_tesla. Default: tesla_ble. Not needed for Teslemetry Bluetooth.",
-          "tesla_ble_vehicle_mapping": "Required for multiple Fleet vehicles in Both mode. Enter VIN=prefix pairs separated by commas, for example 5YJTEST0000000001=tesla_bridge_a,5YJTEST0000000002=tesla_bridge_b. Unmapped vehicles use Fleet commands only.",
-          "ocpp_enabled": "Use chargers exposed by the HACS OCPP integration for status, sessions, and smart charging control.",
-          "ocpp_port": "Legacy setting kept for existing installs. PowerSync uses the HACS OCPP integration for charger communication.",
-          "zaptec_charger_entity": "Entity ID from the Zaptec HA integration (e.g. switch.zaptec_charger). Leave blank if using standalone mode.",
-          "zaptec_installation_id": "Installation device ID for current limiting. Leave blank to auto-detect.",
-          "zaptec_standalone_enabled": "Connect directly to Zaptec Cloud API without the HA integration.",
-          "generic_charger_enabled": "Control any charger with a switch entity in Home Assistant.",
-          "generic_charger_switch_entity": "Entity ID of the switch that starts/stops charging. Required.",
-          "generic_charger_amps_entity": "Entity ID for charge current control in amps. Leave blank if not supported.",
-          "generic_charger_prioritise_price_level_ev": "When grid charging is allowed and phase-aware EV load management is off, let the inverter manage battery charging while the switch-only EV charger runs. Dynamic EV still checks grid import headroom and the EV charging plan.",
-          "generic_charger_status_entity": "Entity ID reporting connector status. Leave blank to skip plug detection.",
-          "generic_charger_power_entity": "Entity ID reporting measured EV charging power in W or kW. Used for dashboard power and charging-state detection; leave blank if unavailable.",
-          "generic_charger_soc_entity": "EV battery percentage sensor for generic charging or a single OCPP charger. Generic charger control can stay disabled for OCPP. Leave blank if unavailable.",
-          "generic_charger_soc_entity_2": "Optional alternative percentage sensor for the same car. Used when the primary SoC sensor is unavailable or invalid; not a second vehicle.",
-          "generic_charger_start_confirmation_timeout_seconds": "Seconds to wait for fresh charging status or measured power after starting. Default 150 seconds; choose 30–300 seconds for your charger. An accepted command alone does not confirm charging.",
-          "generic_charger_battery_capacity_kwh": "Optional usable capacity for the anonymous EV connected to this shared charger. Leave blank to use the estimated 60 kWh fallback.",
-          "sigenergy_charger_enabled": "Use Sigenergy Modbus for EVAC/EVDC charger status and start/stop control.",
-          "sigenergy_charger_type": "EVAC supports repeated starts. EVDC keeps conservative one-shot start protection; dynamic rate control is enabled when a charge power limit number entity is configured or detected.",
-          "sigenergy_charger_host": "IP address of the Sigenergy Modbus endpoint. Defaults to the inverter Modbus host when blank.",
-          "sigenergy_charger_port": "Modbus TCP port. Default: 502.",
-          "sigenergy_charger_slave_id": "Modbus slave ID for the charger or inverter exposing the EV charger registers.",
-          "sigenergy_charger_charge_power_limit_entity": "Optional HA number entity for EVDC max charging power in kW. Leave blank to auto-detect number.sigen_inverter_dc_charger_max_charging_power_limit.",
-          "sigenergy_charger_discharge_power_limit_entity": "Optional HA number entity for EVDC max discharging power in kW. Stored for V2X capability visibility; PowerSync does not schedule EVDC discharge."
+          "ev_charging_enabled": "Let PowerSync control charging for Tesla vehicles. Not needed for OCPP, Zaptec, generic or Sigenergy chargers; set those up in their sections below.",
+          "ev_provider": "Tesla Fleet API / Teslemetry = cloud API. Tesla BLE (ESPHome) = local Bluetooth through an ESPHome bridge. Teslemetry Bluetooth = local Bluetooth through the Teslemetry Bluetooth integration in Home Assistant, detected automatically. Both = either local Bluetooth option with Fleet API fallback; choose it when the car also has a Teslemetry or Tesla Fleet integration."
+        },
+        "sections": {
+          "tesla_esphome_ble": {
+            "name": "Tesla BLE (ESPHome) bridge",
+            "description": "Only used with the Tesla BLE (ESPHome) or Both control method. Teslemetry Bluetooth needs nothing here.",
+            "data": {
+              "tesla_ble_entity_prefix": "Tesla BLE entity prefix",
+              "tesla_ble_vehicle_mapping": "Tesla VIN to BLE bridge mapping"
+            },
+            "data_description": {
+              "tesla_ble_entity_prefix": "Only used for ESPHome bridges (Tesla BLE (ESPHome) or Both). Must match your ESPHome device name(s). For multiple vehicles: my_tesla, wifes_tesla. Default: tesla_ble. Not needed for Teslemetry Bluetooth.",
+              "tesla_ble_vehicle_mapping": "Only needed when Both mode controls more than one car. Enter VIN=prefix pairs separated by commas, for example 5YJTEST0000000001=tesla_bridge_a,5YJTEST0000000002=tesla_bridge_b. Cars without a mapping use Fleet API commands only."
+            }
+          },
+          "ocpp_charger": {
+            "name": "OCPP charger",
+            "description": "Chargers added through the HACS OCPP integration.",
+            "data": {
+              "ocpp_enabled": "Enable OCPP charger integration",
+              "ocpp_port": "OCPP WebSocket port (old setting)"
+            },
+            "data_description": {
+              "ocpp_enabled": "Use chargers exposed by the HACS OCPP integration for status, sessions, and smart charging control.",
+              "ocpp_port": "Kept only because this install changed it. PowerSync now talks to chargers through the HACS OCPP integration, so this port is not used."
+            }
+          },
+          "zaptec_charger": {
+            "name": "Zaptec charger",
+            "description": "Use the Zaptec Home Assistant integration, or connect to Zaptec Cloud directly.",
+            "data": {
+              "zaptec_charger_entity": "Zaptec charger entity (HA)",
+              "zaptec_installation_id": "Zaptec installation ID",
+              "zaptec_standalone_enabled": "Enable Zaptec Cloud API"
+            },
+            "data_description": {
+              "zaptec_charger_entity": "Charger entity from the Zaptec HA integration (e.g. switch.zaptec_charger). Leave blank if using standalone mode.",
+              "zaptec_installation_id": "Installation device ID for current limiting. Leave blank to auto-detect.",
+              "zaptec_standalone_enabled": "Connect directly to Zaptec Cloud API without the HA integration."
+            }
+          },
+          "generic_charger": {
+            "name": "Generic charger",
+            "description": "Any charger Home Assistant can switch on and off, with optional current control and sensors.",
+            "data": {
+              "generic_charger_enabled": "Enable generic charger",
+              "generic_charger_switch_entity": "Charger switch entity",
+              "generic_charger_amps_entity": "Charger amps entity",
+              "generic_charger_prioritise_price_level_ev": "Prioritise switch-only charging in Price Level",
+              "generic_charger_status_entity": "Connector status sensor",
+              "generic_charger_power_entity": "EV charging power sensor",
+              "generic_charger_soc_entity": "EV battery SoC sensor",
+              "generic_charger_soc_entity_2": "Fallback EV battery SoC sensor",
+              "generic_charger_start_confirmation_timeout_seconds": "Generic charger start confirmation timeout",
+              "generic_charger_battery_capacity_kwh": "Usable EV battery capacity"
+            },
+            "data_description": {
+              "generic_charger_enabled": "Control any charger with a switch entity in Home Assistant.",
+              "generic_charger_switch_entity": "The switch that starts/stops charging. Required.",
+              "generic_charger_amps_entity": "Entity for charge current control in amps. Leave blank if not supported.",
+              "generic_charger_prioritise_price_level_ev": "When grid charging is allowed and phase-aware EV load management is off, let the inverter manage battery charging while the switch-only EV charger runs. Dynamic EV still checks grid import headroom and the EV charging plan.",
+              "generic_charger_status_entity": "Entity reporting connector status. Leave blank to skip plug detection.",
+              "generic_charger_power_entity": "Entity reporting measured EV charging power in W or kW. Used for dashboard power and charging-state detection; leave blank if unavailable.",
+              "generic_charger_soc_entity": "EV battery percentage sensor for generic charging or a single OCPP charger. Generic charger control can stay disabled for OCPP. Leave blank if unavailable.",
+              "generic_charger_soc_entity_2": "Optional alternative percentage sensor for the same car. Used when the primary SoC sensor is unavailable or invalid; not a second vehicle.",
+              "generic_charger_start_confirmation_timeout_seconds": "Seconds to wait for fresh charging status or measured power after starting. Default 150 seconds; choose 30–300 seconds for your charger. An accepted command alone does not confirm charging.",
+              "generic_charger_battery_capacity_kwh": "Optional usable capacity for the anonymous EV connected to this shared charger. Leave blank to use the estimated 60 kWh fallback."
+            }
+          },
+          "sigenergy_charger": {
+            "name": "Sigenergy EV charger",
+            "description": "Sigenergy EVAC or EVDC charger controlled over Modbus.",
+            "data": {
+              "sigenergy_charger_enabled": "Enable Sigenergy EV charger",
+              "sigenergy_charger_type": "Sigenergy charger type",
+              "sigenergy_charger_host": "Sigenergy charger Modbus host",
+              "sigenergy_charger_port": "Sigenergy charger Modbus port",
+              "sigenergy_charger_slave_id": "Sigenergy charger slave ID",
+              "sigenergy_charger_charge_power_limit_entity": "EVDC charge power limit entity",
+              "sigenergy_charger_discharge_power_limit_entity": "EVDC discharge power limit entity"
+            },
+            "data_description": {
+              "sigenergy_charger_enabled": "Use Sigenergy Modbus for EVAC/EVDC charger status and start/stop control.",
+              "sigenergy_charger_type": "EVAC supports repeated starts. EVDC keeps conservative one-shot start protection; dynamic rate control is enabled when a charge power limit number entity is configured or detected.",
+              "sigenergy_charger_host": "IP address of the Sigenergy Modbus endpoint. Defaults to the inverter Modbus host when blank.",
+              "sigenergy_charger_port": "Modbus TCP port. Default: 502.",
+              "sigenergy_charger_slave_id": "Modbus slave ID for the charger or inverter exposing the EV charger registers.",
+              "sigenergy_charger_charge_power_limit_entity": "Optional HA number entity for EVDC max charging power in kW. Leave blank to auto-detect number.sigen_inverter_dc_charger_max_charging_power_limit.",
+              "sigenergy_charger_discharge_power_limit_entity": "Optional HA number entity for EVDC max discharging power in kW. Stored for V2X capability visibility; PowerSync does not schedule EVDC discharge."
+            }
+          }
         },
         "submit": "Save"
       },
