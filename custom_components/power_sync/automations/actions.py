@@ -10676,10 +10676,11 @@ async def _stop_zaptec_charging(
         return False
 
     try:
-        if pending_start or charger_mode != "charging":
-            await zaptec["client"].deauthorize_and_stop(zaptec["charger_id"])
-        else:
-            await zaptec["client"].stop_charging(zaptec["charger_id"])
+        # Pause with StopChargingFinal, which keeps the charger session
+        # authorized so a later ResumeCharging can restart it.  Deauthorizing
+        # here would force the owner to re-authorize the charger (app/RFID)
+        # after every price-driven stop.
+        await zaptec["client"].stop_charging(zaptec["charger_id"])
         _LOGGER.info("Zaptec stop accepted by Cloud API")
         return True
     except Exception as e:

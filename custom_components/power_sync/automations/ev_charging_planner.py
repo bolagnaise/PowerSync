@@ -1290,7 +1290,9 @@ async def is_ev_plugged_in(
                 mode = zaptec_cached.get("charger_operation_mode", "")
                 power_w = zaptec_cached.get("total_charge_power_w", 0)
                 cable_locked = zaptec_cached.get("cable_locked", False)
-                plugged = mode in ("charging", "connected_waiting") or power_w > 50 or cable_locked
+                plugged = mode in (
+                    "charging", "connected_waiting", "charging_paused", "connected_finished",
+                ) or power_w > 50 or cable_locked
                 _LOGGER.debug("Zaptec plugged_in check: mode=%s, power=%sW, cable_locked=%s → %s",
                               mode, power_w, cable_locked, plugged)
                 return plugged
@@ -12344,7 +12346,7 @@ class PriceLevelChargingExecutor:
                 f"{reason}; fresh Zaptec charging telemetry"
             )
 
-        # A successful deauthorize/stop command is not itself a
+        # A successful stop command is not itself a
         # physical readback.  Keep the policy lifecycle pending until
         # a poll begun after the command shows that charging has ceased.
         if vehicle_state.stop_pending:

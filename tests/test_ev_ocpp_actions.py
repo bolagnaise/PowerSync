@@ -14491,7 +14491,7 @@ def test_zaptec_waiting_stop_does_not_ignore_phase_current():
     assert asyncio.run(actions._action_stop_ev_charging(
         hass, _zaptec_entry("installation-1"), {"charger_type": "zaptec"},
     ))
-    assert client.calls == [("deauthorize_and_stop", "charger-1")]
+    assert client.calls == [("stop_charging", "charger-1")]
 
 
 def test_zaptec_resume_reuses_only_freshly_verified_unchanged_allocation(monkeypatch):
@@ -14523,7 +14523,7 @@ def test_zaptec_resume_reuses_only_freshly_verified_unchanged_allocation(monkeyp
     ]
 
 
-def test_zaptec_waiting_pending_start_deauthorizes_exact_charger():
+def test_zaptec_waiting_pending_start_pauses_without_deauthorizing():
     hass, client = _zaptec_hass({"charger_operation_mode": "connected_waiting"})
 
     result = asyncio.run(
@@ -14540,7 +14540,40 @@ def test_zaptec_waiting_pending_start_deauthorizes_exact_charger():
     )
 
     assert result is True
-    assert client.calls == [("deauthorize_and_stop", "charger-1")]
+    assert client.calls == [("stop_charging", "charger-1")]
+
+
+@pytest.mark.parametrize("stop_mode", ["connected_waiting", "charging"])
+def test_zaptec_price_stop_keeps_authorization_for_next_resume(stop_mode):
+    """Ticket 186: a price stop must not deauthorize the charger.
+
+    DeauthorizeAndStop ends the authorized session, so a charger that
+    requires authorization sits waiting for the app/RFID and the next
+    price-level start cannot restart it.  The stop must be a reversible
+    StopChargingFinal pause that the next start resumes.
+    """
+    hass, client = _zaptec_hass({
+        "charger_operation_mode": stop_mode, "total_charge_power_w": 0,
+        "cable_locked": True,
+    })
+    entry = _zaptec_entry("installation-1")
+
+    assert asyncio.run(actions._set_vehicle_amps_unchecked(
+        hass, entry, "zaptec_standalone", 0,
+        {"charger_type": "zaptec", "_zaptec_pending_start": True},
+    )) is True
+    assert client.calls == [("stop_charging", "charger-1")]
+
+    # The charger reports the final-stop pause; the next cheap price resumes it.
+    hass.data["power_sync"]["entry-1"]["zaptec_cached_state"].update(
+        charger_operation_mode="charging_paused", schedule_active=False,
+    )
+    client.calls.clear()
+    assert asyncio.run(actions._action_start_ev_charging(
+        hass, entry, {"charger_type": "zaptec", "amps": 16},
+    ))
+    assert ("resume_charging", "charger-1") in client.calls
+    assert all(call[0] != "deauthorize_and_stop" for call in client.calls)
 
 
 def test_zaptec_already_charging_updates_current_without_resume():
