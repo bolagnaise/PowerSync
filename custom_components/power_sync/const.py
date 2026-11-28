@@ -1536,6 +1536,7 @@ SWITCH_TYPE_PROFIT_MAX_MODE = "profit_max_mode"
 SWITCH_TYPE_COST_NEUTRAL = "cost_neutral"
 SWITCH_TYPE_CHARGE_BY_TIME = "charge_by_time"
 SWITCH_TYPE_OPTIMIZATION_DISABLE_IDLE = "optimization_disable_idle"
+SWITCH_TYPE_CONTROLLED_CALIBRATION = "controlled_calibration"
 SWITCH_TYPE_OPTIMIZATION_SPREAD_EXPORT = "optimization_spread_export"
 SWITCH_TYPE_OPTIMIZATION_SPREAD_IMPORT = "optimization_spread_import"
 SWITCH_TYPE_OPTIMIZATION_ENABLED = "optimization_enabled"
@@ -2139,6 +2140,8 @@ CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS = (
 CONF_OPTIMIZATION_SPREAD_EXPORT_ENABLED = "optimization_spread_export_enabled"
 CONF_OPTIMIZATION_SPREAD_IMPORT_ENABLED = "optimization_spread_import_enabled"
 CONF_OPTIMIZATION_DISABLE_IDLE = "optimization_disable_idle"
+# Opt-in: plan Tesla CalibrationRequested as one deep discharge + full charge.
+CONF_OPTIMIZATION_CONTROLLED_CALIBRATION = "optimization_controlled_calibration"
 CONF_OPTIMIZATION_BATTERY_EFFICIENCY_LEARNING = (
     "optimization_battery_efficiency_learning"
 )

@@ -1121,6 +1121,9 @@ class BatteryOptimizer:
         # window for today's HH.
         self.pre_window_soc_target: float = 0.0
         self.pre_window_slot: int | None = None
+        # Solve-local controlled-calibration SOC targets, keyed by slot
+        # boundary (SOC after that many slots): (floor, ceiling) in 0-1.
+        self._soc_target_bounds: dict[int, tuple[float | None, float | None]] | None = None
         self.pre_window_solar_credit_factor: float = PRE_WINDOW_SOLAR_CREDIT_FACTOR
         self.pre_window_solar_buffer_soc: float = PRE_WINDOW_SOLAR_BUFFER_SOC
         # Provider-neutral learned forecast shortfall. ``None`` preserves the
@@ -1343,6 +1346,118 @@ class BatteryOptimizer:
     @_record_optimizer_cycle
     @capture_attempt
     def optimize(
+        self,
+        import_prices: list[float],
+        export_prices: list[float],
+        solar_forecast: list[float],
+        load_forecast: list[float],
+        current_soc: float,
+        cost_function: str = "cost",
+        acquisition_cost_kwh: float = 0.0,
+        allow_battery_export: bool | list[bool] = False,
+        block_battery_charge: bool | list[bool] = False,
+        allow_grid_charge: bool = True,
+        grid_charge_allowed: bool | list[bool] | None = None,
+        export_bonus_prices: list[float] | None = None,
+        export_bonus_cap_kwh: float | None = None,
+        import_bonus_prices: list[float] | None = None,
+        import_bonus_cap_kwh: float | None = None,
+        export_reserve_floor: float | list[float] | None = None,
+        schedule_timestamps: list[datetime] | None = None,
+        priority_export_slots: bool | list[bool] | None = None,
+        priority_export_enabled: bool = False,
+        disable_idle: bool = False,
+        grid_export_limits_w: list[float | None] | None = None,
+        prevent_simultaneous_grid_flow: bool = False,
+        cost_neutral_earnings_cap: float | None = None,
+        cost_neutral_slots: bool | list[bool] | None = None,
+        cost_neutral_forecast_import_cost: float = 0.0,
+        cost_neutral_fixed_cost_allowance: float | None = None,
+        cost_neutral_plan: CostNeutralPlan | None = None,
+        profit_max_solar_export_slots: bool | list[bool] | None = None,
+        manual_control: dict[str, Any] | None = None,
+        ev_plan: EVChargePlan | None = None,
+        price_valid_slots: list[bool] | None = None,
+        acquisition_cost_known_zero: bool = False,
+        initial_solar_energy_kwh: float = 0.0,
+        soc_ceiling_slots: list[float | None] | None = None,
+        soc_floor_slots: list[float | None] | None = None,
+    ) -> OptimizerResult:
+        """Run the LP optimization with optional SOC targets.
+
+        ``soc_ceiling_slots`` and ``soc_floor_slots`` are optional per-slot SOC
+        bounds (0-1) for the battery state at the END of that slot. They are
+        used by controlled Powerwall calibration to plan one deep discharge
+        and a full refill. Each target is capped to what the battery can
+        physically reach, and if the targets still leave no usable plan the
+        solve is repeated without them, so a calibration request can never
+        cost the household its ordinary plan.
+        """
+        def _core() -> OptimizerResult:
+            return self._optimize_core(
+            import_prices=import_prices,
+            export_prices=export_prices,
+            solar_forecast=solar_forecast,
+            load_forecast=load_forecast,
+            current_soc=current_soc,
+            cost_function=cost_function,
+            acquisition_cost_kwh=acquisition_cost_kwh,
+            allow_battery_export=allow_battery_export,
+            block_battery_charge=block_battery_charge,
+            allow_grid_charge=allow_grid_charge,
+            grid_charge_allowed=grid_charge_allowed,
+            export_bonus_prices=export_bonus_prices,
+            export_bonus_cap_kwh=export_bonus_cap_kwh,
+            import_bonus_prices=import_bonus_prices,
+            import_bonus_cap_kwh=import_bonus_cap_kwh,
+            export_reserve_floor=export_reserve_floor,
+            schedule_timestamps=schedule_timestamps,
+            priority_export_slots=priority_export_slots,
+            priority_export_enabled=priority_export_enabled,
+            disable_idle=disable_idle,
+            grid_export_limits_w=grid_export_limits_w,
+            prevent_simultaneous_grid_flow=prevent_simultaneous_grid_flow,
+            cost_neutral_earnings_cap=cost_neutral_earnings_cap,
+            cost_neutral_slots=cost_neutral_slots,
+            cost_neutral_forecast_import_cost=cost_neutral_forecast_import_cost,
+            cost_neutral_fixed_cost_allowance=cost_neutral_fixed_cost_allowance,
+            cost_neutral_plan=cost_neutral_plan,
+            profit_max_solar_export_slots=profit_max_solar_export_slots,
+            manual_control=manual_control,
+            ev_plan=ev_plan,
+            price_valid_slots=price_valid_slots,
+            acquisition_cost_known_zero=acquisition_cost_known_zero,
+            initial_solar_energy_kwh=initial_solar_energy_kwh,
+            )
+
+        targets = self._normalize_soc_targets(
+            soc_ceiling_slots, soc_floor_slots, len(import_prices or [])
+        )
+        if targets is None:
+            self._soc_target_bounds = None
+            return _core()
+        self._soc_target_bounds = targets
+        try:
+            result = _core()
+        finally:
+            self._soc_target_bounds = None
+        if (
+            result.feasible
+            and result.solver_used == "highs"
+            and not result.lp_stats.get("fallback_reason")
+        ):
+            result.lp_stats["soc_targets_applied"] = len(targets)
+            return result
+        _LOGGER.warning(
+            "Optimizer: calibration SOC targets left no usable plan (%s); "
+            "re-planning without them",
+            result.lp_stats.get("fallback_reason") or result.solver_used,
+        )
+        fallback = _core()
+        fallback.lp_stats["soc_targets_dropped"] = True
+        return fallback
+
+    def _optimize_core(
         self,
         import_prices: list[float],
         export_prices: list[float],
@@ -2042,6 +2157,35 @@ class BatteryOptimizer:
         # Pad with the caller-supplied default
         return arr + [default] * (target_len - len(arr))
 
+    @staticmethod
+    def _normalize_soc_targets(
+        ceilings: list[float | None] | None,
+        floors: list[float | None] | None,
+        n_steps: int,
+    ) -> dict[int, tuple[float | None, float | None]] | None:
+        """Return valid per-boundary SOC targets, or None when there are none."""
+        targets: dict[int, tuple[float | None, float | None]] = {}
+        for kind, values in (("ceiling", ceilings), ("floor", floors)):
+            if not isinstance(values, (list, tuple)):
+                continue
+            for idx, raw in enumerate(values[:n_steps]):
+                if raw is None or isinstance(raw, bool):
+                    continue
+                try:
+                    value = float(raw)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not math.isfinite(value):
+                    continue
+                value = max(0.0, min(1.0, value))
+                floor, ceiling = targets.get(idx + 1, (None, None))
+                if kind == "ceiling":
+                    ceiling = value if ceiling is None else min(ceiling, value)
+                else:
+                    floor = value if floor is None else max(floor, value)
+                targets[idx + 1] = (floor, ceiling)
+        return targets or None
+
     def _normalize_battery_export_flags(
         self,
         allow_battery_export: bool | list[bool],
@@ -2690,6 +2834,13 @@ class BatteryOptimizer:
             # Keep the pre-window SOC deadline on an exact internal boundary.
             if self.pre_window_slot is not None and idx < self.pre_window_slot < end:
                 end = self.pre_window_slot
+            # Calibration SOC targets also need exact internal boundaries.
+            soc_targets = getattr(self, "_soc_target_bounds", None)
+            if soc_targets:
+                for boundary in range(idx + 1, end):
+                    if boundary in soc_targets:
+                        end = boundary
+                        break
 
             periods.append(
                 _LpPeriod(
@@ -3104,6 +3255,86 @@ class BatteryOptimizer:
                 )
 
         return ceilings
+
+    def _reachable_soc_targets(
+        self,
+        *,
+        periods: list[_LpPeriod],
+        soc_0: float,
+        p_load: list[float],
+        p_solar: list[float],
+        p_dt: list[float],
+        p_allow_export: list[bool],
+        p_grid_charge_allowed: list[bool],
+        p_mode: list[str | None],
+        charge_pinned: list[bool],
+        allow_grid_charge: bool,
+        natural_floor: float,
+        export_floor: float,
+        export_limits_kw: list[float],
+    ) -> tuple[list[float | None], list[float | None]]:
+        """Map calibration SOC targets to LP boundaries, capped to reachability.
+
+        A target the battery cannot physically reach is relaxed to the best
+        reachable SOC (with a small margin), so the targets steer the plan
+        without making the LP infeasible. Earlier targets constrain the
+        reachable range for later ones: a refill after a deep discharge starts
+        from the drained level, not from the opening SOC.
+        """
+        p_n = len(periods)
+        floors: list[float | None] = [None] * (p_n + 1)
+        ceilings: list[float | None] = [None] * (p_n + 1)
+        targets = getattr(self, "_soc_target_bounds", None)
+        if not targets:
+            return floors, ceilings
+        cap = max(1e-9, self.capacity_kwh)
+        eff = max(1e-9, self.efficiency)
+        margin = 0.005
+        high = low = max(0.0, min(1.0, soc_0))
+        for t, period in enumerate(periods):
+            dt = p_dt[t]
+            if charge_pinned[t] or p_mode[t] == "export":
+                charge_kw = 0.0
+            else:
+                charge_kw = self._charge_limit_kw(
+                    p_load[t],
+                    p_solar[t],
+                    False
+                    if p_mode[t] == "self_use"
+                    else allow_grid_charge and p_grid_charge_allowed[t],
+                )
+            net_load_kw = max(0.0, p_load[t] - p_solar[t])
+            natural_kw = min(self.max_discharge_kw, net_load_kw)
+            natural_low = max(
+                min(low, natural_floor), low - natural_kw * dt / (eff * cap)
+            )
+            if p_allow_export[t] and p_mode[t] in (None, "export"):
+                surplus_kw = max(0.0, p_solar[t] - p_load[t])
+                export_kw = min(
+                    self.max_discharge_kw,
+                    net_load_kw + max(0.0, export_limits_kw[t] - surplus_kw),
+                )
+                export_low = max(
+                    min(low, export_floor), low - export_kw * dt / (eff * cap)
+                )
+                low = min(natural_low, export_low)
+            else:
+                low = natural_low
+            high = min(1.0, high + charge_kw * eff * dt / cap)
+            floor, ceiling = targets.get(period.end, (None, None))
+            if ceiling is not None:
+                effective = max(ceiling, low + margin)
+                if effective < 1.0 - 1e-9:
+                    ceilings[t + 1] = effective
+                    high = min(high, effective)
+                    low = min(low, effective)
+            if floor is not None:
+                effective = min(floor, high - margin)
+                if effective > 0.0:
+                    floors[t + 1] = effective
+                    low = max(low, effective)
+                    high = max(high, effective)
+        return floors, ceilings
 
     def _expand_period_values(
         self,
@@ -6683,11 +6914,35 @@ class BatteryOptimizer:
         bounds.extend((0.0, 1.0) for _ in cost_neutral_final_solar_days)
         bounds.extend((0.0, None) for _ in refill_pairs)
 
+        soc_target_floors, soc_target_ceilings = self._reachable_soc_targets(
+            periods=periods,
+            soc_0=soc_0,
+            p_load=p_load,
+            p_solar=p_solar,
+            p_dt=p_dt,
+            p_allow_export=p_allow_export,
+            p_grid_charge_allowed=p_grid_charge_allowed,
+            p_mode=p_mode,
+            charge_pinned=charge_pinned_periods,
+            allow_grid_charge=allow_grid_charge,
+            natural_floor=self_consumption_floor,
+            export_floor=export_reserve_floor,
+            export_limits_kw=period_grid_export_limits_kw,
+        )
         bounds.append((soc_0 * cap, soc_0 * cap))
         for t in range(1, p_n + 1):
             upper_soc = solar_prefill_ceilings[t]
+            if soc_target_ceilings[t] is not None:
+                upper_soc = (
+                    soc_target_ceilings[t]
+                    if upper_soc is None
+                    else min(upper_soc, soc_target_ceilings[t])
+                )
             upper = cap if upper_soc is None else upper_soc * cap
-            lower = reserve_floor[t] * cap
+            lower_soc = reserve_floor[t]
+            if soc_target_floors[t] is not None:
+                lower_soc = max(lower_soc, soc_target_floors[t])
+            lower = lower_soc * cap
             bounds.append((lower, max(lower, upper)))
 
         A_eq = A_eq.tocsr()

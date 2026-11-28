@@ -1700,3 +1700,24 @@ def test_force_discharge_is_not_refusal_when_behaviour_is_expected(force_state, 
     _confirm_export_refusal(coord, entry_data, _refused_discharge_snapshot(**changes))
     assert not entry_data.get("calibration_export_refused")
     assert replans == []
+
+
+def test_calibration_request_flag_tracks_raw_request_for_controlled_calibration():
+    """Controlled calibration plans on the raw request, even with no takeover."""
+    entry_data: dict = {}
+    coord, _notifications = _calibration_coordinator(entry_data)
+    request = _calibration_snapshot(False, _LINGERING_REQUEST_ALERTS)
+    request.alerts = list(_LINGERING_REQUEST_ALERTS)
+
+    asyncio.run(coord._sync_calibration_alert(request))
+    assert entry_data["calibration_request_raised"] is True
+    # A request alone never pauses control.
+    assert not entry_data.get("calibration_suspected")
+
+    unknown = _calibration_snapshot(False)
+    unknown.alerts = None
+    asyncio.run(coord._sync_calibration_alert(unknown))
+    assert entry_data["calibration_request_raised"] is True
+
+    asyncio.run(coord._sync_calibration_alert(_calibration_snapshot(False)))
+    assert entry_data["calibration_request_raised"] is False

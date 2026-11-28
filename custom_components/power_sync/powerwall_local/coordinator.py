@@ -50,6 +50,7 @@ from ..tesla_calibration import (
     clear_calibration_export_refusal,
     dispatch_calibration_state,
     powerwall_calibration_alert_active,
+    powerwall_calibration_alert_names,
     powerwall_calibration_request_only,
     set_calibration_source,
 )
@@ -384,6 +385,11 @@ class PowerwallLocalCoordinator(DataUpdateCoordinator[PowerwallSnapshot | None])
             return
 
         alert_active = powerwall_calibration_alert_active(snap.alerts)
+        # Controlled calibration plans against the raw request, independent
+        # of whether Tesla has taken over or the owner acknowledged it.
+        entry_data["calibration_request_raised"] = (
+            "calibrationrequested" in powerwall_calibration_alert_names(snap.alerts)
+        )
         if not alert_active:
             # A valid poll without any calibration alert ends a reset
             # acknowledgement; the next CalibrationRequested pauses again.

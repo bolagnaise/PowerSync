@@ -852,7 +852,8 @@ async def test_real_coordinator_closure_records_override_and_restores_on_error(a
         "grid_export_limits_w": None, "cost_neutral_cap": None, "cost_neutral_slots": None,
         "cost_neutral_forecast_import_cost": 0.0, "cost_neutral_fixed_cost_allowance": None,
         "cost_neutral_plan": None, "profit_max_solar_export_slots": None,
-        "manual_control_payload": None, "ev_charge_plan": None}
+        "manual_control_payload": None, "ev_charge_plan": None,
+        "calibration_soc_ceilings": None, "calibration_soc_floors": None}
     exec(compile(ast.Module(body=[method], type_ignores=[]), "coordinator-closure", "exec"), namespace)
     rec = capture.CaptureRecorder(source_binding(COMPONENT, module), currency="AUD")
     with capture.record_cycle(optimizer, rec):

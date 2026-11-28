@@ -695,3 +695,74 @@ def test_calibration_export_refusal_never_pauses_charging(opt_module, calibratio
     )
     asyncio.run(coordinator._execute_optimizer_action(action))
     assert bool([c for c in calls if c[0] == "charge"]) is expect_charge, calls
+
+
+def _controlled_calibration_coordinator(opt_module, entry_data, *, enabled=True):
+    coordinator = _coordinator(opt_module)
+    coordinator.battery_system = "tesla"
+    coordinator.entry_id = "entry-1"
+    coordinator.hass = SimpleNamespace(data={"power_sync": {"entry-1": entry_data}})
+    coordinator._config.battery_capacity_wh = 54000
+    coordinator._config.max_charge_w = 20000
+    coordinator._config.max_discharge_w = 20000
+    coordinator._config.backup_reserve = 0.05
+    coordinator._config.controlled_calibration_enabled = enabled
+    return coordinator
+
+
+def _controlled_calibration_call(opt_module, coordinator, soc=0.7):
+    start = opt_module.dt_util.now()
+    n = 48
+    stamps = [start + timedelta(minutes=30 * (i + 1)) for i in range(n)]
+    return coordinator._controlled_calibration_targets(
+        schedule_timestamps=stamps,
+        import_prices=[0.3] * n,
+        export_prices=[0.1] * n,
+        solar_forecast=[0.0] * n,
+        load_forecast=[1.0] * n,
+        soc=soc,
+        battery_export_allowed=[True] * n,
+        grid_charge_allowed=[True] * n,
+    )
+
+
+@pytest.mark.parametrize(
+    ("entry_data", "enabled", "battery_system", "reason"),
+    [
+        ({"calibration_request_raised": True}, False, "tesla", None),
+        ({"calibration_request_raised": True}, True, "sigenergy", None),
+        ({}, True, "tesla", "no_calibration_request"),
+        (
+            {"calibration_request_raised": True, "calibration_suspected": True},
+            True,
+            "tesla",
+            "tesla_calibration_running",
+        ),
+    ],
+)
+def test_controlled_calibration_only_plans_eligible_requests(
+    opt_module, entry_data, enabled, battery_system, reason
+):
+    coordinator = _controlled_calibration_coordinator(
+        opt_module, entry_data, enabled=enabled
+    )
+    coordinator.battery_system = battery_system
+    assert _controlled_calibration_call(opt_module, coordinator) == (None, None)
+    status = coordinator._last_controlled_calibration
+    assert status["active"] is False
+    assert status.get("reason") == reason
+
+
+def test_controlled_calibration_plans_drain_and_refill_for_request(opt_module):
+    coordinator = _controlled_calibration_coordinator(
+        opt_module, {"calibration_request_raised": True}
+    )
+    ceilings, floors = _controlled_calibration_call(opt_module, coordinator)
+    assert ceilings is not None and floors is not None
+    assert min(v for v in ceilings if v is not None) == pytest.approx(0.10)
+    assert coordinator._last_controlled_calibration["phase"] == "draining"
+
+    # Tesla taking over (BatteryCalibration or takeover latch) clears it.
+    coordinator.hass.data["power_sync"]["entry-1"]["calibration_suspected"] = True
+    assert _controlled_calibration_call(opt_module, coordinator) == (None, None)
+    assert coordinator._controlled_calibration_state.phase == "idle"

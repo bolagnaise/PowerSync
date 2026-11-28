@@ -31,7 +31,7 @@ INPUT_FIELDS = (
     "cost_neutral_forecast_import_cost", "cost_neutral_fixed_cost_allowance",
     "cost_neutral_plan", "profit_max_solar_export_slots", "manual_control",
     "ev_plan", "price_valid_slots", "acquisition_cost_known_zero",
-    "initial_solar_energy_kwh",
+    "initial_solar_energy_kwh", "soc_ceiling_slots", "soc_floor_slots",
 )
 STATE_FIELDS = (
     "_acquisition_cost_known_zero", "_active_grid_export_limits_w",
@@ -39,6 +39,7 @@ STATE_FIELDS = (
     "_last_grid_export_limits_w", "_prevent_simultaneous_grid_flow",
     "_quota_export_caps_by_group", "_quota_export_group_ids",
     "_quota_import_caps_by_group", "_quota_import_group_ids", "_relaxing",
+    "_soc_target_bounds",
     "allow_greedy_fallback", "backup_reserve", "capacity_kwh", "capacity_wh",
     "charge_efficiency",
     "discharge_efficiency", "dt_hours", "economic_round_trip_efficiency",
@@ -56,7 +57,7 @@ STATE_FIELDS = (
 )
 OPTIONAL_STATE = frozenset((
     "_acquisition_cost_known_zero", "_initial_solar_energy_kwh", "_relaxing",
-    "allow_greedy_fallback",
+    "_soc_target_bounds", "allow_greedy_fallback",
 ))
 # These are intentionally mutated by optimize(), not concurrent configuration.
 SOLVE_MUTATIONS = (OPTIONAL_STATE - {"allow_greedy_fallback"}) | {

@@ -56,6 +56,8 @@ from .const import (
     SWITCH_TYPE_COST_NEUTRAL,
     SWITCH_TYPE_CHARGE_BY_TIME,
     SWITCH_TYPE_OPTIMIZATION_DISABLE_IDLE,
+    SWITCH_TYPE_CONTROLLED_CALIBRATION,
+    CONF_OPTIMIZATION_CONTROLLED_CALIBRATION,
     SWITCH_TYPE_OPTIMIZATION_SPREAD_EXPORT,
     SWITCH_TYPE_OPTIMIZATION_SPREAD_IMPORT,
     SWITCH_TYPE_OPTIMIZATION_ENABLED,
@@ -379,6 +381,18 @@ async def async_setup_entry(
     hass.data[DOMAIN][entry.entry_id]["switch_add_disable_idle"] = (
         _add_disable_idle_switch
     )
+
+    if battery_system == "tesla":
+        def _add_controlled_calibration_switch(coordinator: Any) -> None:
+            async_add_entities([
+                ControlledCalibrationSwitch(
+                    hass=hass, entry=entry, coordinator=coordinator
+                )
+            ])
+
+        hass.data[DOMAIN][entry.entry_id]["switch_add_controlled_calibration"] = (
+            _add_controlled_calibration_switch
+        )
 
     from .powerwall_host import local_battery_dispatch_configured
     local_power_targets = battery_system == "tesla" and local_battery_dispatch_configured(entry.data)
@@ -1726,6 +1740,71 @@ class DisableIdleModeSwitch(SwitchEntity):
         """Disable no-idle mode."""
         self._attr_is_on = False
         changed = self._coordinator.set_disable_idle_enabled(False)
+        await _reoptimize_if_enabled(self._coordinator, changed)
+        self.async_write_ha_state()
+
+
+class ControlledCalibrationSwitch(SwitchEntity):
+    """Plan Tesla calibration requests as one deep discharge and full charge."""
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, coordinator: Any) -> None:
+        """Initialize the switch."""
+        self.hass = hass
+        self._entry = entry
+        self._coordinator = coordinator
+        self._attr_unique_id = f"{entry.entry_id}_{SWITCH_TYPE_CONTROLLED_CALIBRATION}"
+        self._attr_suggested_object_id = (
+            f"power_sync_{SWITCH_TYPE_CONTROLLED_CALIBRATION}"
+        )
+        self._attr_name = "Controlled Calibration"
+        self._attr_icon = "mdi:battery-sync"
+        self._attr_is_on = bool(
+            entry.options.get(
+                CONF_OPTIMIZATION_CONTROLLED_CALIBRATION,
+                entry.data.get(CONF_OPTIMIZATION_CONTROLLED_CALIBRATION, False),
+            )
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Register for setting changes made outside this switch."""
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                f"{DOMAIN}_{self._entry.entry_id}_controlled_calibration",
+                self._handle_update,
+            )
+        )
+
+    @callback
+    def _handle_update(self, enabled: bool) -> None:
+        self._attr_is_on = bool(enabled)
+        self.async_write_ha_state()
+
+    @property
+    def device_info(self):
+        return family_device_info(self._entry.entry_id, SENSOR_FAMILY_LP_OPTIMIZER)
+
+    @property
+    def is_on(self) -> bool:
+        return bool(getattr(self._coordinator, "controlled_calibration_enabled", False))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        status = getattr(self._coordinator, "_last_controlled_calibration", None)
+        return dict(status) if isinstance(status, dict) else {}
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        self._attr_is_on = True
+        changed = self._coordinator.set_controlled_calibration_enabled(True)
+        await _reoptimize_if_enabled(self._coordinator, changed)
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        self._attr_is_on = False
+        changed = self._coordinator.set_controlled_calibration_enabled(False)
         await _reoptimize_if_enabled(self._coordinator, changed)
         self.async_write_ha_state()
 

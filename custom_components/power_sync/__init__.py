@@ -51721,6 +51721,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             add_disable_idle = hass.data[DOMAIN][entry.entry_id].pop("switch_add_disable_idle", None)
             if add_disable_idle:
                 add_disable_idle(optimization_coordinator)
+            add_controlled_calibration = hass.data[DOMAIN][entry.entry_id].pop(
+                "switch_add_controlled_calibration", None
+            )
+            if add_controlled_calibration:
+                add_controlled_calibration(optimization_coordinator)
             add_spread_export = hass.data[DOMAIN][entry.entry_id].pop("switch_add_spread_export", None)
             if add_spread_export:
                 add_spread_export(optimization_coordinator)

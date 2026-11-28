@@ -652,6 +652,34 @@ percent below that lower level, PowerSync keeps the earlier plan that reached
 it rather than dropping to a self-consumption hold without grid charging. The 24-hour Action Plan and battery-power graph
 show those periods as self-consumption and battery-to-home power.
 
+## Controlled Calibration (Tesla Powerwall)
+
+When a Powerwall needs to recalibrate its charge level, the gateway raises
+**CalibrationRequested** and later runs its own full discharge and charge at a
+time it picks, which can land in a cheap import window. **Controlled
+Calibration** (off by default, under the optimizer's configuration switches)
+plans that cycle for you instead:
+
+1. **Drain.** The plan discharges the battery to 10% before the cheapest refill
+   window in the forecast, spending the energy on household load and, where
+   battery export is allowed, on export at the best prices before that window.
+2. **Refill.** The battery charges to 100% in that window, from solar first and
+   from the grid where grid charging is allowed.
+3. **Hold.** The battery stays full for one hour, then normal planning resumes.
+
+PowerSync never drains below your hardware backup reserve. If the reserve is
+above 10%, the drain stops at the reserve. Your existing export, grid-charging,
+price-cap and blackout settings still apply. If they make 10% or 100%
+unreachable in the forecast, the plan gets as close as it can rather than
+breaking. The cycle only runs while a paired gateway reports the request on
+the local network. It stops as soon as Tesla starts its own calibration or
+the request clears. A request still raised a day after a completed cycle gets
+one more attempt.
+
+The switch's attributes show the current phase (`draining`, `refilling`,
+`holding` or `completed`), the planned refill window, and the reason for any
+wait. The optimizer API reports the same data under `controlled_calibration`.
+
 ## EV charging in the plan
 
 When Smart Schedule EV charging is configured, the optimizer plans the car and

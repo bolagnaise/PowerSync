@@ -72,6 +72,12 @@ from .manual_control import (
     ManualControlProjection,
     build_manual_control_projection,
 )
+from .controlled_calibration import (
+    ControlledCalibrationInputs,
+    ControlledCalibrationState,
+    PHASE_IDLE as CONTROLLED_CALIBRATION_IDLE,
+    plan_controlled_calibration,
+)
 from .price_level_projection import (
     PriceLevelProjection,
     build_price_level_projection,
@@ -470,6 +476,7 @@ class OptimizationConfig:
     spread_export_enabled: bool = False
     spread_import_enabled: bool = False
     disable_idle_enabled: bool = False
+    controlled_calibration_enabled: bool = False
     battery_efficiency_learning_enabled: bool = True
     auto_apply_reserve_enabled: bool = False
     manual_backup_reserve: float | None = None
@@ -688,6 +695,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_manual_control_projection: dict[str, Any] = {
             "active": False,
         }
+        self._controlled_calibration_state = ControlledCalibrationState()
+        self._last_controlled_calibration: dict[str, Any] = {"enabled": False}
 
         # Data collection components
         self._load_estimator: LoadEstimator | None = None
@@ -1687,6 +1696,162 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def disable_idle_enabled(self) -> bool:
         """Return whether optimizer IDLE actions are disabled."""
         return self._should_disable_idle_schedule()
+
+    @property
+    def controlled_calibration_enabled(self) -> bool:
+        """Return whether Tesla calibration requests are planned as a cycle."""
+        return bool(getattr(self._config, "controlled_calibration_enabled", False))
+
+    def set_controlled_calibration_enabled(self, enabled: bool) -> bool:
+        """Enable or disable controlled Powerwall calibration."""
+        enabled = bool(enabled)
+        if self.controlled_calibration_enabled == enabled:
+            return False
+        self._config.controlled_calibration_enabled = enabled
+        if not enabled:
+            self._controlled_calibration_state = ControlledCalibrationState()
+            self._last_controlled_calibration = {"enabled": False}
+        _LOGGER.info(
+            "Controlled Powerwall calibration %s",
+            "ENABLED" if enabled else "DISABLED",
+        )
+        if self.hass and self.entry_id:
+            from homeassistant.helpers.dispatcher import async_dispatcher_send
+
+            from ..const import DOMAIN
+
+            async_dispatcher_send(
+                self.hass,
+                f"{DOMAIN}_{self.entry_id}_controlled_calibration",
+                enabled,
+            )
+        if self._entry:
+            from ..const import CONF_OPTIMIZATION_CONTROLLED_CALIBRATION, DOMAIN
+
+            new_data = dict(self._entry.data)
+            new_options = dict(self._entry.options)
+            persisted_before = (dict(new_data), dict(new_options))
+            new_data[CONF_OPTIMIZATION_CONTROLLED_CALIBRATION] = enabled
+            new_options[CONF_OPTIMIZATION_CONTROLLED_CALIBRATION] = enabled
+            if (new_data, new_options) != persisted_before:
+                self.hass.data.setdefault(DOMAIN, {}).setdefault(
+                    self.entry_id, {}
+                )["_skip_reload"] = True
+                self.hass.config_entries.async_update_entry(
+                    self._entry,
+                    data=new_data,
+                    options=new_options,
+                )
+        return True
+
+    def _controlled_calibration_targets(
+        self,
+        *,
+        schedule_timestamps: list[datetime],
+        import_prices: list[float],
+        export_prices: list[float],
+        solar_forecast: list[float],
+        load_forecast: list[float],
+        soc: float,
+        battery_export_allowed: list[bool],
+        grid_charge_allowed: list[bool],
+    ) -> tuple[list[float | None] | None, list[float | None] | None]:
+        """Return LP SOC targets for an eligible Tesla calibration request.
+
+        Runs only when the owner enabled Controlled Calibration, a paired
+        gateway reports ``CalibrationRequested``, and Tesla is not already
+        running its own calibration.  Any other state resets the cycle.
+        """
+        state = getattr(self, "_controlled_calibration_state", None)
+        if state is None:
+            state = self._controlled_calibration_state = ControlledCalibrationState()
+        if self.battery_system != "tesla" or not self.controlled_calibration_enabled:
+            state.reset()
+            self._last_controlled_calibration = {
+                "enabled": self.controlled_calibration_enabled,
+                "active": False,
+                "phase": CONTROLLED_CALIBRATION_IDLE,
+            }
+            return None, None
+        from ..const import DOMAIN as _CAL_DOMAIN
+
+        entry_data = self.hass.data.get(_CAL_DOMAIN, {}).get(self.entry_id, {})
+        if not isinstance(entry_data, dict):
+            entry_data = {}
+        requested = bool(entry_data.get("calibration_request_raised"))
+        tesla_running = bool(entry_data.get("calibration_suspected"))
+        if not requested or tesla_running:
+            if state.phase != CONTROLLED_CALIBRATION_IDLE:
+                _LOGGER.info(
+                    "Controlled calibration: %s — clearing the planned cycle",
+                    "Tesla is running its own calibration"
+                    if tesla_running
+                    else "calibration request cleared",
+                )
+            state.reset()
+            self._last_controlled_calibration = {
+                "enabled": True,
+                "active": False,
+                "phase": CONTROLLED_CALIBRATION_IDLE,
+                "request_raised": requested,
+                "reason": (
+                    "tesla_calibration_running" if tesla_running
+                    else "no_calibration_request"
+                ),
+            }
+            return None, None
+        n = min(
+            len(schedule_timestamps),
+            len(import_prices),
+            len(export_prices),
+            len(solar_forecast),
+            len(load_forecast),
+        )
+        optimizer = self._optimizer
+        hardware_known = bool(getattr(optimizer, "hardware_reserve_known", False))
+        natural_floor = (
+            float(getattr(optimizer, "hardware_reserve", 0.0) or 0.0)
+            if hardware_known
+            else float(self._config.backup_reserve or 0.0)
+        )
+        previous_phase = state.phase
+        plan = plan_controlled_calibration(
+            state,
+            ControlledCalibrationInputs(
+                now=dt_util.now(),
+                timestamps=list(schedule_timestamps[:n]),
+                import_prices=list(import_prices[:n]),
+                export_prices=list(export_prices[:n]),
+                solar_kw=list(solar_forecast[:n]),
+                load_kw=list(load_forecast[:n]),
+                current_soc=soc,
+                capacity_kwh=self._config.battery_capacity_wh / 1000.0,
+                max_charge_kw=self._config.max_charge_w / 1000.0,
+                max_discharge_kw=self._config.max_discharge_w / 1000.0,
+                efficiency=float(getattr(optimizer, "efficiency", 0.9) or 0.9),
+                export_allowed=[bool(v) for v in battery_export_allowed[:n]]
+                + [False] * max(0, n - len(battery_export_allowed)),
+                grid_charge_allowed=[bool(v) for v in grid_charge_allowed[:n]]
+                + [False] * max(0, n - len(grid_charge_allowed)),
+                allow_grid_charge=bool(self._config.allow_grid_charge),
+                natural_floor_soc=max(0.0, min(1.0, natural_floor)),
+            ),
+        )
+        if state.phase != previous_phase:
+            _LOGGER.info(
+                "Controlled calibration: %s -> %s (SOC %.1f%%, refill window %s to %s)",
+                previous_phase,
+                state.phase,
+                soc * 100,
+                state.refill_start,
+                state.refill_end,
+            )
+        self._last_controlled_calibration = {
+            "enabled": True,
+            "request_raised": True,
+            **plan.status,
+        }
+        return plan.soc_ceiling_slots, plan.soc_floor_slots
 
     @property
     def battery_efficiency_learning_enabled(self) -> bool:
@@ -5444,6 +5609,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._config.disable_idle_enabled = raw_disable_idle
             if self._should_disable_idle_schedule():
                 _LOGGER.info("No Idle mode: ENABLED")
+            from ..const import CONF_OPTIMIZATION_CONTROLLED_CALIBRATION
+            self._config.controlled_calibration_enabled = bool(
+                self._entry.options.get(
+                    CONF_OPTIMIZATION_CONTROLLED_CALIBRATION,
+                    self._entry.data.get(
+                        CONF_OPTIMIZATION_CONTROLLED_CALIBRATION, False
+                    ),
+                )
+            )
+            if self._config.controlled_calibration_enabled:
+                _LOGGER.info("Controlled Powerwall calibration: ENABLED")
 
             self._config.amber_forecast_confidence_enabled = (
                 self._entry.options.get(
@@ -8433,6 +8609,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except Exception:
                     regression_recorder = None
 
+            (
+                calibration_soc_ceilings,
+                calibration_soc_floors,
+            ) = self._controlled_calibration_targets(
+                schedule_timestamps=schedule_timestamps,
+                import_prices=import_prices,
+                export_prices=export_prices,
+                solar_forecast=solar_forecast,
+                load_forecast=load_forecast,
+                soc=soc,
+                battery_export_allowed=battery_export_allowed,
+                grid_charge_allowed=grid_charge_allowed,
+            )
+
             async def _run_optimizer_once(
                 reserve_floor: float | None = None,
                 export_reserve_floor: float | list[float] | None = None,
@@ -8495,6 +8685,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             if self._battery_provenance_is_usable()
                             else 0.0
                         ),
+                        calibration_soc_ceilings,
+                        calibration_soc_floors,
                     ))
                     try:
                         solved = await asyncio.shield(job)
@@ -23485,6 +23677,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         data["calibration_source"] = _cal_entry_data.get("calibration_source")
         data["calibration_sources"] = list(
             _cal_entry_data.get("calibration_sources") or []
+        )
+        data["calibration_request_raised"] = bool(
+            _cal_entry_data.get("calibration_request_raised", False)
+        )
+        data["controlled_calibration"] = dict(
+            getattr(self, "_last_controlled_calibration", None)
+            or {"enabled": self.controlled_calibration_enabled}
         )
         data["export_reserve_decision"] = self._current_export_reserve_decision(
             ca,
