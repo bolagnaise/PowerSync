@@ -1765,7 +1765,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         state = getattr(self, "_controlled_calibration_state", None)
         if state is None:
             state = self._controlled_calibration_state = ControlledCalibrationState()
-        if self.battery_system != "tesla" or not self.controlled_calibration_enabled:
+        if (
+            getattr(self, "battery_system", None) != "tesla"
+            or not self.controlled_calibration_enabled
+        ):
             state.reset()
             self._last_controlled_calibration = {
                 "enabled": self.controlled_calibration_enabled,
