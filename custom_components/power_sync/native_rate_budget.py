@@ -16,6 +16,8 @@ from uuid import uuid4
 _LOGGER = logging.getLogger(__name__)
 
 RUNTIME_KEY = "power_sync_native_rate_budget"
+# An away reading must hold this long before an away car's reservation goes.
+AWAY_SETTLE_SECONDS = 120
 
 
 def vin_label(vin):
@@ -61,6 +63,7 @@ class SharedRateBudget:
         self.managed_tasks = {}
         self.managed_settle = {}
         self.managed_local_settle = {}
+        self.managed_away_settle = {}
 
     async def drain_storage(self):
         while self.storage_tasks:
@@ -641,6 +644,58 @@ class SharedRateBudget:
                 "the car %s", vin_label(vin),
                 "is unplugged" if sample.get("state") == "disconnected" else "stopped")
             return True
+
+
+    async def release_managed_away(self, vin, *, location, is_current=None):
+        """Retire demand for a car that is away from this site's meter.
+
+        An away car cannot draw from this site, whatever happened to its last
+        command, so neither its owner, its command-recovery history nor a
+        missing local reading should keep reserving site headroom (live
+        2026-11-30: an away car held 7.6 kW for 18 hours). The away reading
+        must persist for ``AWAY_SETTLE_SECONDS`` before the reservation goes.
+        """
+        task = asyncio.create_task(self._release_managed_away(
+            vin, location, is_current=is_current))
+        self.storage_tasks.add(task)
+        task.add_done_callback(self.storage_tasks.discard)
+        return await asyncio.shield(task)
+
+    async def _release_managed_away(self, vin, location, *, is_current=None):
+        async with self.lock:
+            record = self.managed.get(vin)
+            task = self.managed_tasks.get(vin)
+            if record is None or (task is not None and not task.done()):
+                self.managed_away_settle.pop(vin, None)
+                return False
+            if is_current is not None and is_current() is not True:
+                return False
+            now = self.clock()
+            first = self.managed_away_settle.get(vin)
+            if first is None or first[1] != record.get("attempt_id") or now < first[0]:
+                self.managed_away_settle[vin] = (now, record.get("attempt_id"))
+                return False
+            if now-first[0] < AWAY_SETTLE_SECONDS:
+                return False
+            managed = deepcopy(self.managed)
+            managed.pop(vin)
+            await self.store.async_save({"entries": self.entries, "managed": managed})
+            if self.managed.get(vin) is not record or (is_current is not None and is_current() is not True):
+                await self.store.async_save({"entries": self.entries, "managed": self.managed})
+                return False
+            self.managed = managed
+            self.managed_settle.pop(vin, None)
+            self.managed_local_settle.pop(vin, None)
+            self.managed_away_settle.pop(vin, None)
+            self.revision += 1
+            _LOGGER.info(
+                "EV headroom reservation released for %s: the car is away (%s), so it "
+                "cannot draw from this site", vin_label(vin), location)
+            return True
+
+    def clear_managed_away(self, vin):
+        """Forget a pending away observation once the car is seen at home."""
+        self.managed_away_settle.pop(vin, None)
 
 
 class EntryRateJournal:

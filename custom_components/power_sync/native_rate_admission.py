@@ -427,6 +427,8 @@ async def refresh_managed_records(hass, budget, *, vins=None, site=None, native_
         if site is not None and record.get("site") != site:
             continue
         runtime = hass.data.get("power_sync", {}).get(record.get("entry_id"), {})
+        if await _release_if_away(hass, budget, runtime, vin, is_current):
+            continue
         local = (runtime.get("powerwall_local") or {}).get("coordinator")
         if not getattr(local, "last_update_success", False):
             _LOGGER.debug("EV headroom reservation kept for %s: no current local Powerwall reading",
@@ -534,6 +536,40 @@ async def refresh_managed_records(hass, budget, *, vins=None, site=None, native_
             "charging": not settled, "owner_active": owner is not None,
             "source_identity": native["source"] if native is not None else setting_identity},
             is_current=current_scope)
+
+
+_AWAY_CHECK_INTERVAL_SECONDS = 30
+_NOT_AWAY = {"", "home", "unknown", "unavailable", "none"}
+
+
+async def _release_if_away(hass, budget, runtime, vin, is_current):
+    """Release the reservation of a car whose own location says it is away.
+
+    Checked at most every ``_AWAY_CHECK_INTERVAL_SECONDS`` per VIN. A home,
+    unknown or unavailable location never releases; the budget additionally
+    requires the away reading to persist before it retires the demand.
+    """
+    entry = runtime.get("entry") if isinstance(runtime, dict) else None
+    if entry is None:
+        return False
+    checked = getattr(budget, "managed_away_checked_at", None)
+    if checked is None:
+        checked = budget.managed_away_checked_at = {}
+    now = time.monotonic()
+    if now - checked.get(vin, -math.inf) < _AWAY_CHECK_INTERVAL_SECONDS:
+        return False
+    checked[vin] = now
+    try:
+        from .automations.ev_charging_planner import get_ev_location
+        location = str(await get_ev_location(hass, entry, vehicle_vin=vin) or "").strip().lower()
+    except Exception as err:  # noqa: BLE001 - a failed read keeps the reservation
+        _LOGGER.debug("EV headroom reservation kept for %s: location read failed (%s)",
+                      vin_label(vin), type(err).__name__)
+        return False
+    if location in _NOT_AWAY:
+        budget.clear_managed_away(vin)
+        return False
+    return await budget.release_managed_away(vin, location=location, is_current=is_current)
 
 
 async def _settle_from_local_ble(hass, budget, entry, runtime, registry, vin, record, is_current):
