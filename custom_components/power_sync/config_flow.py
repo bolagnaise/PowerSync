@@ -3904,6 +3904,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
         default_discharge_kw = default_discharge_w / 1000
 
         if user_input is not None:
+            user_input = _flatten_optimization_sections(user_input)
             optimization_provider = user_input.get(
                 CONF_OPTIMIZATION_PROVIDER,
                 OPT_PROVIDER_POWERSYNC,
@@ -4351,7 +4352,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
 
         return self.async_show_form(
             step_id="ml_options",
-            data_schema=vol.Schema(schema_fields),
+            data_schema=vol.Schema(_group_optimization_schema(schema_fields)),
             description_placeholders={},
         )
 
@@ -8127,6 +8128,102 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
     ) -> PowerSyncOptionsFlow:
         """Get the options flow for this handler."""
         return PowerSyncOptionsFlow()
+
+
+# Collapsible groups on the setup optimization screen. They must match the
+# section_fields map in _async_step_optimization (checked by tests).
+OPTIMIZATION_SECTION_FIELDS: dict[str, frozenset[str]] = {
+    "core_goals": frozenset({
+        CONF_OPTIMIZATION_PROVIDER,
+        CONF_OPTIMIZATION_ENABLED,
+        CONF_BATTERY_GOAL,
+        CONF_DAILY_SUPPLY_CHARGE,
+        CONF_CHARGE_BY_TIME_ENABLED,
+        CONF_CHARGE_BY_TIME_TARGET_TIME,
+        CONF_CHARGE_BY_TIME_TARGET_SOC,
+    }),
+    "reserve_controls": frozenset({
+        CONF_OPTIMIZATION_BACKUP_RESERVE,
+        CONF_OPTIMIZATION_AUTO_APPLY_RESERVE,
+        CONF_HARDWARE_BACKUP_RESERVE,
+    }),
+    "battery_forecast_inputs": frozenset({
+        CONF_OPTIMIZATION_USE_HISTORICAL_EV_DATA,
+        CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+        CONF_OPTIMIZATION_BATTERY_CAPACITY_WH,
+        CONF_OPTIMIZATION_MAX_CHARGE_W,
+        CONF_OPTIMIZATION_MAX_DISCHARGE_W,
+        CONF_OPTIMIZATION_BATTERY_EFFICIENCY_LEARNING,
+        CONF_OPTIMIZATION_LOAD_ENTITY,
+        CONF_OPTIMIZATION_EV_INTEGRATION,
+        CONF_OPTIMIZATION_PLANNED_EV_LOAD_ENTITY,
+        CONF_OPTIMIZATION_BACKUP_ENERGY_WH,
+        CONF_OPTIMIZATION_BACKUP_ENERGY_MAX_POWER_W,
+        CONF_OPTIMIZATION_BACKUP_ENERGY_START,
+        CONF_OPTIMIZATION_BACKUP_ENERGY_END,
+    }),
+    "grid_site_constraints": frozenset({
+        CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
+        CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE,
+        CONF_OPTIMIZATION_GRID_CHARGE_SOC_CAP,
+        CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS,
+        CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
+        CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
+        CONF_OPTIMIZATION_MIN_EXPORT_PRICE,
+    }),
+    "dispatch_behaviour": frozenset({
+        CONF_TESLA_FORCE_DISCHARGE_BUY_PRICE,
+        CONF_TESLA_FORCE_DISCHARGE_SELL_PRICE,
+        CONF_OPTIMIZATION_SPREAD_EXPORT_ENABLED,
+        CONF_OPTIMIZATION_SPREAD_IMPORT_ENABLED,
+        CONF_OPTIMIZATION_DISABLE_IDLE,
+        CONF_MONITORING_MODE,
+        CONF_NEOVOLT_SURPLUS_BALANCER_MODE,
+    }),
+    "ai_explanations": frozenset({
+        CONF_OPTIMIZATION_AI_SUMMARY_PROVIDER,
+        CONF_OPTIMIZATION_AI_SUMMARY_API_KEY,
+        CONF_OPTIMIZATION_AI_SUMMARY_CLEAR_API_KEY,
+        CONF_OPTIMIZATION_AI_SUMMARY_LOCAL_ENDPOINT,
+        CONF_OPTIMIZATION_AI_SUMMARY_LOCAL_MODEL,
+        CONF_OPTIMIZATION_AI_SUMMARY_LOCAL_TIMEOUT,
+        CONF_OPTIMIZATION_AI_SUMMARY_OPENROUTER_MODEL,
+        CONF_OPTIMIZATION_AI_SUMMARY_OPENAI_MODEL,
+        CONF_OPTIMIZATION_AI_SUMMARY_AUTO_REFRESH,
+        CONF_OPTIMIZATION_AI_SUMMARY_AUTO_REFRESH_INTERVAL,
+    }),
+}
+
+
+def _flatten_optimization_sections(user_input: dict[str, Any]) -> dict[str, Any]:
+    """Return optimization form input with section values lifted to the top level."""
+    flat: dict[str, Any] = {}
+    for key, value in user_input.items():
+        if key in OPTIMIZATION_SECTION_FIELDS and isinstance(value, dict):
+            flat.update(value)
+        else:
+            flat[key] = value
+    return flat
+
+
+def _group_optimization_schema(schema_fields: dict[Any, Any]) -> dict[Any, Any]:
+    """Group setup optimization fields into sections; unknown fields stay visible."""
+    placed = set().union(*OPTIMIZATION_SECTION_FIELDS.values())
+    grouped: dict[Any, Any] = {
+        marker: value for marker, value in schema_fields.items()
+        if marker.schema not in placed
+    }
+    for section_name, fields in OPTIMIZATION_SECTION_FIELDS.items():
+        section_schema = {
+            marker: value for marker, value in schema_fields.items()
+            if marker.schema in fields
+        }
+        if section_schema:
+            grouped[vol.Required(section_name)] = section(
+                vol.Schema(section_schema),
+                {"collapsed": section_name != "core_goals"},
+            )
+    return grouped
 
 
 _EV_CHARGING_TOP_LEVEL_FIELDS = frozenset({CONF_EV_CHARGING_ENABLED, CONF_EV_PROVIDER})
