@@ -2801,6 +2801,7 @@ def fake_actions(monkeypatch):
     actions._dynamic_ev_state = {}
     actions._is_vehicle_charge_complete = AsyncMock(return_value=False)
     actions._release_stopped_scheduled_tesla = AsyncMock(return_value=False)
+    actions._scheduled_tesla_charge_complete = AsyncMock(return_value=False)
 
     actions._dynamic_ev_full_soc_reason = AsyncMock(return_value=None)
     monkeypatch.setitem(sys.modules, "power_sync.automations.actions", actions)
@@ -10637,6 +10638,38 @@ def test_scheduled_owner_with_fresh_stopped_telemetry_retries_start(
         f.actions._action_start_ev_charging_dynamic.assert_not_awaited()
         assert f.actions._dynamic_ev_state["entry-1"][vin] is f.original_state
         assert f.ownership.get_active_ev_owner_mode(f.hass, f.entry, vin) == "scheduled"
+
+
+def test_scheduled_releases_a_completed_tesla_without_restarting_it(stopped_scheduled_session):
+    """Ticket 183: a car that finished at its own limit is released, not restarted."""
+    f = stopped_scheduled_session
+    vin = f.vin
+
+    async def release_completed(_hass, _entry, vehicle_vin):
+        return await f.actions._action_stop_ev_charging_dynamic(
+            f.hass, f.entry,
+            {"vehicle_id": vehicle_vin, "stop_charging": False, "_expected_state": f.original_state},
+        )
+
+    f.actions._release_stopped_scheduled_tesla = AsyncMock(side_effect=release_completed)
+    f.actions._scheduled_tesla_charge_complete = AsyncMock(return_value=True)
+
+    asyncio.run(f.coordinator.evaluate({}, 10))
+    assert f.ownership.get_active_ev_owner_mode(f.hass, f.entry, vin) is None
+
+    for _ in range(2):
+        asyncio.run(f.coordinator.evaluate({}, 10))
+        view = f.scheduled.get_state()
+        assert view["vehicle_results"][vin]["reason"] == "Vehicle reports charge complete"
+        assert view["is_charging"] is False
+        assert view["preserve_home_battery_active"] is False
+    f.actions._action_start_ev_charging_dynamic.assert_not_awaited()
+    assert f.ownership.get_active_ev_owner_mode(f.hass, f.entry, vin) is None
+
+    # Raising the limit clears Complete; Scheduled may start again.
+    f.actions._scheduled_tesla_charge_complete = AsyncMock(return_value=False)
+    asyncio.run(f.coordinator.evaluate({}, 10))
+    f.actions._action_start_ev_charging_dynamic.assert_awaited_once()
 
 
 def test_scheduled_withheld_tesla_start_keeps_one_controller_without_reporting_charging(

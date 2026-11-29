@@ -13304,6 +13304,14 @@ class ScheduledChargingExecutor:
                     if not await self._pending_stop_observed(vin, self._pending_stops[vin]):
                         continue
                     self._pending_stops.pop(vin, None)
+                from .actions import _scheduled_tesla_charge_complete
+
+                if await _scheduled_tesla_charge_complete(self.hass, self.config_entry, vin):
+                    # A car at its own charge limit draws nothing; do not
+                    # start it again or hold the home battery for it.
+                    results[vin]["reason"] = "Vehicle reports charge complete"
+                    _LOGGER.debug("Scheduled charging: %s reports charge complete; not starting", vin[:8])
+                    continue
                 if self._state.price_gap_hold:
                     # Phase 2: the grace only keeps existing sessions; a car
                     # not yet charging waits for the retail price.

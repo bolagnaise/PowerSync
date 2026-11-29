@@ -13838,7 +13838,9 @@ def test_solar_surplus_uses_exact_wall_connector_contactor_for_standby_draw(
     [
         ("Stopped", 0, 1, False, False, True),
         ("Charging", 0, 1, False, False, False),
-        ("Complete", 0, 1, False, False, False),
+        # Ticket 183: a car finished at its own limit is released without a
+        # Stop; Scheduled then declines to restart it while it is Complete.
+        ("Complete", 0, 1, False, False, True),
         ("Stopped", 8, 1, False, False, False),
         ("Stopped", 0, 900, False, False, False),
         ("Stopped", 0, 1, True, False, False),
@@ -13987,6 +13989,97 @@ def test_scheduled_vin_reconciles_from_paired_ble_when_native_status_unusable(
     assert asyncio.run(actions._release_stopped_scheduled_tesla(hass, entry, vehicle)) is released
     assert get_ev_ownership(hass, entry, vehicle)[1] is (None if released else lease)
     stop.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("native_state", "native_age", "native_amps", "ble_state", "released"),
+    [
+        # Ticket 183: the car finished at its own charge limit mid-window.
+        ("Charging", 900, 0, "Complete", True),
+        ("Complete", 0, 0, "Complete", True),
+        ("Complete", 0, 0, "Stopped", True),
+        ("Complete", 0, 9, "Complete", False),
+        ("Charging", 0, 0, "Complete", False),
+        ("Charging", 900, 0, "Charging", False),
+    ],
+)
+def test_scheduled_vin_releases_a_car_that_completed_at_its_limit(
+    monkeypatch, native_state, native_age, native_amps, ble_state, released,
+):
+    from power_sync.automations.ev_ownership import claim_ev_ownership, get_ev_ownership
+
+    now = datetime.now(timezone.utc)
+    receipt = (now - timedelta(seconds=2)).isoformat()
+    vehicle = "5YJTEST00000000R4"
+    status_id = "sensor.test_vehicle_charging"
+    current_id = "sensor.test_vehicle_charger_current"
+    power_id = "sensor.test_vehicle_charger_power"
+    hass = _Hass([
+        _State(status_id, native_state, last_reported=now - timedelta(seconds=native_age)),
+        _State(current_id, str(native_amps), {"unit_of_measurement": "A"}, last_reported=now),
+        _State(power_id, "0", {"unit_of_measurement": "W"}, last_reported=now),
+        _State("sensor.car_charging_state", ble_state, last_reported=now),
+        _State("sensor.car_charging_state_received", receipt),
+        _State("sensor.car_charge_current", "0", {"unit_of_measurement": "A"}, last_reported=now),
+        _State("sensor.car_charge_current_received", receipt),
+        _State("sensor.car_charge_power", "unavailable", last_reported=now),
+        _State("sensor.car_charge_power_received", receipt),
+    ])
+    _install_native_ha_writer(hass, vehicle, status_id, current_id, power_id, platform="teslemetry")
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+    stop = AsyncMock()
+    monkeypatch.setattr(actions, "_action_stop_ev_charging", stop)
+    entry = _Entry()
+    entry.options = {
+        "ev_provider": actions.EV_PROVIDER_BOTH,
+        "tesla_ble_entity_prefix": "car",
+        "tesla_ble_vehicle_mapping": f"{vehicle}=car",
+    }
+    lease = claim_ev_ownership(hass, entry, vehicle, owner_mode="scheduled")
+    actions._dynamic_ev_state[entry.entry_id] = {vehicle: {
+        "active": True,
+        "current_amps": 32,
+        "last_start_command_at": now - timedelta(minutes=10),
+        "params": {"owner_mode": "scheduled", "charger_type": "tesla"},
+    }}
+
+    assert asyncio.run(actions._release_stopped_scheduled_tesla(hass, entry, vehicle)) is released
+    assert get_ev_ownership(hass, entry, vehicle)[1] is (None if released else lease)
+    stop.assert_not_awaited()  # releasing control never sends Stop
+
+
+@pytest.mark.parametrize(
+    ("ble_state", "ble_age", "native_state", "complete", "status_id"),
+    [
+        ("Complete", 2, "Charging", True, "sensor.test_vehicle_charging"),    # a current bridge report wins
+        ("Stopped", 2, "Complete", False, "sensor.test_vehicle_charging"),    # limit raised; bridge is current
+        ("Complete", 900, "Charging", False, "sensor.test_vehicle_charging"),  # stale bridge falls back to native
+        ("Complete", 900, "Complete", True, "sensor.test_vehicle_charging"),
+        ("Complete", 900, "Complete", True, "sensor.test_vehicle_charge_state"),
+    ],
+)
+def test_scheduled_charge_complete_prefers_a_current_paired_ble_report(
+    monkeypatch, ble_state, ble_age, native_state, complete, status_id,
+):
+    now = datetime.now(timezone.utc)
+    vehicle = "5YJTEST00000000R4"
+    current_id = "sensor.test_vehicle_charger_current"
+    hass = _Hass([
+        _State(status_id, native_state, last_reported=now),
+        _State(current_id, "0", {"unit_of_measurement": "A"}, last_reported=now),
+        _State("sensor.car_charging_state", ble_state, last_reported=now),
+        _State("sensor.car_charging_state_received", (now - timedelta(seconds=ble_age)).isoformat()),
+    ])
+    _install_native_ha_writer(hass, vehicle, status_id, current_id, platform="teslemetry")
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+    entry = _Entry()
+    entry.options = {
+        "ev_provider": actions.EV_PROVIDER_BOTH,
+        "tesla_ble_entity_prefix": "car",
+        "tesla_ble_vehicle_mapping": f"{vehicle}=car",
+    }
+
+    assert asyncio.run(actions._scheduled_tesla_charge_complete(hass, entry, vehicle)) is complete
 
 
 @pytest.mark.parametrize("recovered", [False, True])

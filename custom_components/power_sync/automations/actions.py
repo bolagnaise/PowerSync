@@ -1671,6 +1671,53 @@ async def _reconcile_stopped_smart_schedule_tesla(
     return True
 
 
+# A car that finished at its own charge limit reports Complete. It draws
+# nothing until the limit is raised, so Scheduled treats it like Stopped.
+_SCHEDULED_STOPPED_STATES = frozenset({"stopped", "complete"})
+
+
+def _scheduled_ble_prefix(
+    hass: HomeAssistant, config_entry: ConfigEntry, vehicle_id: str,
+) -> str | None:
+    """Return the configured BLE loadpoint for this exact Scheduled vehicle."""
+    config = {**config_entry.data, **config_entry.options}
+    prefix = vehicle_id[4:]
+    if vehicle_id.startswith("ble_"):
+        if config.get(CONF_EV_PROVIDER) != EV_PROVIDER_TESLA_BLE or prefix not in resolve_ble_prefixes(hass, config):
+            return None
+        return prefix
+    if config.get(CONF_EV_PROVIDER) == EV_PROVIDER_BOTH and _is_explicit_tesla_vin(vehicle_id):
+        return _resolve_ble_prefix_for_vehicle(hass, config_entry, vehicle_id) or None
+    return None
+
+
+async def _scheduled_tesla_charge_complete(
+    hass: HomeAssistant, config_entry: ConfigEntry, vehicle_id: str,
+) -> bool:
+    """Whether the car reports it finished charging at its own limit.
+
+    A current paired BLE report is authoritative. Otherwise use the exact-VIN
+    native charging state, as Price-level charging does before a start.
+    """
+    from ..tesla_ble import get_tesla_ble_charging_state, get_tesla_ble_observed_at
+
+    prefix = _scheduled_ble_prefix(hass, config_entry, vehicle_id)
+    if prefix:
+        charging = get_tesla_ble_charging_state(hass, prefix)
+        if charging is not None and is_current_ev_power_observation(
+            get_tesla_ble_observed_at(hass, charging)
+        ):
+            return str(getattr(charging, "state", "")).strip().lower() == "complete"
+    if vehicle_id.startswith("ble_"):
+        return False
+    # Resolve the same exact-vehicle sensor that the Scheduled release reads.
+    entity_id = await _get_tesla_ev_entity(
+        hass, r"sensor\..*_(charging_state|charging|charge_state)(?:_\d+)?$",
+        vehicle_id, warn_on_missing=False, config_entry=config_entry,
+    )
+    return await _is_vehicle_charge_complete(hass, vehicle_id, entity_id)
+
+
 def _has_fresh_scheduled_ble_stop(
     hass: HomeAssistant, config_entry: ConfigEntry, vehicle_id: str, started_at: datetime | None,
 ) -> bool:
@@ -1682,16 +1729,8 @@ def _has_fresh_scheduled_ble_stop(
         get_tesla_ble_observed_at,
     )
 
-    config = {**config_entry.data, **config_entry.options}
-    prefix = vehicle_id[4:]
-    if vehicle_id.startswith("ble_"):
-        if config.get(CONF_EV_PROVIDER) != EV_PROVIDER_TESLA_BLE or prefix not in resolve_ble_prefixes(hass, config):
-            return False
-    elif config.get(CONF_EV_PROVIDER) == EV_PROVIDER_BOTH and _is_explicit_tesla_vin(vehicle_id):
-        prefix = _resolve_ble_prefix_for_vehicle(hass, config_entry, vehicle_id)
-        if not prefix:
-            return False
-    else:
+    prefix = _scheduled_ble_prefix(hass, config_entry, vehicle_id)
+    if not prefix:
         return False
 
     def fresh(sample):
@@ -1701,7 +1740,10 @@ def _has_fresh_scheduled_ble_stop(
         )
 
     charging = get_tesla_ble_charging_state(hass, prefix)
-    if str(getattr(charging, "state", "")).strip().lower() != "stopped" or not fresh(charging):
+    if (
+        str(getattr(charging, "state", "")).strip().lower() not in _SCHEDULED_STOPPED_STATES
+        or not fresh(charging)
+    ):
         return False
 
     current = get_tesla_ble_charge_current_state(hass, prefix)
@@ -1733,9 +1775,12 @@ def _scheduled_tesla_last_known_stopped(
     hass: HomeAssistant, config_entry: ConfigEntry, vehicle_id: str, native_status: str | None,
     native_readings: tuple = (),
 ) -> bool:
-    """Whether the car last reported Stopped and no reading of any age shows draw."""
+    """Whether the car last reported Stopped/Complete and no reading of any age shows draw."""
     if native_status is not None:
-        return native_status == "stopped" and not any(map(_reading_shows_draw, native_readings))
+        return (
+            native_status in _SCHEDULED_STOPPED_STATES
+            and not any(map(_reading_shows_draw, native_readings))
+        )
     from ..tesla_ble import (
         get_tesla_ble_charge_current_state, get_tesla_ble_charge_power_state,
         get_tesla_ble_charging_state,
@@ -1746,7 +1791,7 @@ def _scheduled_tesla_last_known_stopped(
     if config.get(CONF_EV_PROVIDER) != EV_PROVIDER_TESLA_BLE or prefix not in resolve_ble_prefixes(hass, config):
         return False
     charging = get_tesla_ble_charging_state(hass, prefix)
-    if str(getattr(charging, "state", "")).strip().lower() != "stopped":
+    if str(getattr(charging, "state", "")).strip().lower() not in _SCHEDULED_STOPPED_STATES:
         return False
     return not any(map(_reading_shows_draw, (
         get_tesla_ble_charge_power_state(hass, prefix),
@@ -1791,7 +1836,9 @@ async def _release_stopped_scheduled_tesla(
         native_status_fresh = is_current_ev_power_observation(observed_at) and (
             started_at is None or _datetime_is_after(observed_at, started_at)
         )
-        if native_status_fresh and native_status not in {"stopped", "", "unknown", "unavailable", "none"}:
+        if native_status_fresh and native_status not in {
+            *_SCHEDULED_STOPPED_STATES, "", "unknown", "unavailable", "none",
+        }:
             return False
 
         current_entity = await _get_tesla_ev_entity(
@@ -1813,7 +1860,7 @@ async def _release_stopped_scheduled_tesla(
             return False
 
         native_confirmed = (
-            native_status_fresh and native_status == "stopped"
+            native_status_fresh and native_status in _SCHEDULED_STOPPED_STATES
             and (amps is not None or power_available)
         )
 
