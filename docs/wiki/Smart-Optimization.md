@@ -747,6 +747,18 @@ In **Settings → Devices & services → PowerSync → Configure → Smart Optim
 
 Automatic requests explain the newest materially changed committed plan after the interval, with a short debounce. Optimizer refreshes and battery controls continue independently. Manual **Refresh Explanation** remains immediate, and an older explanation stays marked stale when the plan changes. Changing AI settings cancels queued automatic work; restarting Home Assistant resets the timer.
 
+## Smart Schedule settings learned from your trips
+
+PowerSync already records each car's state of charge and home presence for arrival forecasts. From that history, **EV Charging** shows **Suggested from this car's trips** under the car's Smart Schedule plan:
+
+- **Departure times**: the usual time the car first leaves each weekday, from at least three matching days that are within about an hour of each other. The time is rounded down to the quarter hour so the car is ready slightly early, and only offered when it differs from your saved time by 30 minutes or more.
+- **No regular trip**: a weekday with a saved departure but no trips over at least three observed days is offered for removal.
+- **Target SOC**: your usual daily use (the 80th percentile across at least five trips) plus a 15% reserve, rounded up to 5% and kept between 30% and 100%. Trips that charged while away are ignored.
+
+Nothing changes until you press **Apply suggestions**. To apply learned departure times and targets automatically once a day, tick **Apply learned departure times and target automatically each day** for that car.
+
+PowerSync also warns when a car's settings cannot be met. With **Limit grid import** and **Stop at battery floor** both on, the car can only charge from the home battery above its floor and from solar. If even a full home battery cannot lift the car from its usual plug-in level to the target, PowerSync shows the reachable target and offers either **Set target to …%** or **Allow grid after the battery floor**. These battery and grid choices are never applied automatically.
+
 ## Multiple cars sharing one generic charger
 
 In **EV Charging → Shared charger vehicles**, add each car with its SOC sensor and usable battery capacity. Each car keeps its own Smart Schedule target and weekly departure times. Select the car before plugging it in; selecting it restores those saved settings.

@@ -5211,6 +5211,7 @@ const EV_PANEL_PATHS = {
   scheduled: 'power_sync/ev/scheduled_charging/settings',
   autoStatus: 'power_sync/ev/auto_schedule/status',
   autoSettings: 'power_sync/ev/auto_schedule/settings',
+  autoSuggestions: 'power_sync/ev/auto_schedule/suggestions',
   autoToggle: 'power_sync/ev/auto_schedule/toggle',
   sharedCharger: 'power_sync/ev/shared_charger',
   vehicleConfig: 'power_sync/ev/vehicle_config',
@@ -6376,6 +6377,7 @@ class PowerSyncEVPanel extends HTMLElement {
           <h3 class="loadpoint-name">${this._escHtml(this._loadpointLabel(loadpoint))}</h3>
           <div class="state-line">${this._escHtml(owner)}${source ? ` | ${this._escHtml(source)}` : ''}${countdown ? ` | ${this._escHtml(countdown)}` : ''}</div>
           ${this._smartSchedulePlanHtml(loadpoint)}
+          ${this._smartScheduleSuggestionsHtml(loadpoint)}
           ${this._delayTimerHtml(loadpoint)}
           ${loadpoint.blocking_reason ? `<div class="state-line">${this._escHtml(loadpoint.blocking_reason)}</div>` : ''}
           <div class="metrics">
@@ -6415,6 +6417,49 @@ class PowerSyncEVPanel extends HTMLElement {
           weekday: 'short', hour: '2-digit', minute: '2-digit',
           timeZoneName: 'short',
         });
+  }
+
+  _smartScheduleSuggestionsHtml(loadpoint) {
+    const state = this._smartScheduleStateFor(loadpoint);
+    const advice = state?.setting_suggestions;
+    if (!advice || advice.status !== 'ready') return '';
+    const vehicleId = String(loadpoint?.loadpoint_id || '');
+    const suggestions = Array.isArray(advice.suggestions) ? advice.suggestions : [];
+    const conflicts = Array.isArray(advice.conflicts) ? advice.conflicts : [];
+    if (!suggestions.length && !conflicts.length) return '';
+    const disabled = this._savingKey ? 'disabled' : '';
+    const describe = (item) => {
+      if (item.kind === 'departure_time') {
+        return `${item.weekday_name}: leave ${item.suggested}${item.current ? ` (saved ${item.current})` : ''}, from ${item.sample_days} trips`;
+      }
+      if (item.kind === 'remove_departure') {
+        return `${item.weekday_name}: no regular trip seen; remove the ${item.current} departure`;
+      }
+      if (item.kind === 'target_soc') {
+        return `Target ${item.suggested}%${item.current != null ? ` (saved ${item.current}%)` : ''}: daily use is about ${item.typical_daily_use_soc}%`;
+      }
+      return '';
+    };
+    const conflictHtml = conflicts.map((conflict) => {
+      const options = (conflict.options || []).map((option) => {
+        const label = option.action === 'set_target_soc'
+          ? `Set target to ${option.target_soc}%`
+          : 'Allow grid after the battery floor';
+        return `<button class="command" data-suggestion-option="${this._escAttr(vehicleId)}" data-option="${this._escAttr(JSON.stringify(option))}" ${disabled}>${this._escHtml(label)}</button>`;
+      }).join('');
+      return `<div class="planned-window" role="alert">${this._escHtml(conflict.message || '')}<div class="departure-actions">${options}</div></div>`;
+    }).join('');
+    const listHtml = suggestions.length ? `
+      <details class="planned-window"><summary>Suggested from this car's trips (${suggestions.length})</summary>
+        <ul>${suggestions.map((item) => `<li>${this._escHtml(describe(item))}</li>`).join('')}</ul>
+        <div class="departure-actions">
+          <button class="command" data-suggestion-accept="${this._escAttr(vehicleId)}" ${disabled}>Apply suggestions</button>
+        </div>
+        <label class="state-line"><input type="checkbox" data-suggestion-auto="${this._escAttr(vehicleId)}" ${advice.auto_apply ? 'checked' : ''} ${disabled}>
+          Apply learned departure times and target automatically each day</label>
+        <div class="state-line">${advice.auto_apply ? 'Auto-apply is on for this car. Battery and grid policy changes always need your choice.' : 'Nothing changes until you apply.'}</div>
+      </details>` : '';
+    return `${conflictHtml}${listHtml}`;
   }
 
   _smartSchedulePlanHtml(loadpoint) {
@@ -7248,6 +7293,31 @@ class PowerSyncEVPanel extends HTMLElement {
     });
     this.shadowRoot.querySelectorAll('[data-shared-save]').forEach((button) => {
       button.addEventListener('click', () => this._saveSharedVehicle(button.dataset.sharedSave === 'new', sharedAtRender));
+    });
+    this.shadowRoot.querySelectorAll('[data-suggestion-accept]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const vehicleId = button.dataset.suggestionAccept;
+        this._runCommand(`suggestions:${vehicleId}`, EV_PANEL_PATHS.autoSuggestions,
+          { vehicle_id: vehicleId, accept: 'all' }, 'Suggested Smart Schedule settings applied');
+      });
+    });
+    this.shadowRoot.querySelectorAll('[data-suggestion-auto]').forEach((input) => {
+      input.addEventListener('change', () => {
+        const vehicleId = input.dataset.suggestionAuto;
+        this._runCommand(`suggestions:${vehicleId}`, EV_PANEL_PATHS.autoSettings,
+          { vehicle_id: vehicleId, auto_apply_suggestions: !!input.checked },
+          input.checked ? 'Learned settings will be applied automatically' : 'Auto-apply turned off');
+      });
+    });
+    this.shadowRoot.querySelectorAll('[data-suggestion-option]').forEach((button) => {
+      button.addEventListener('click', () => {
+        let option = null;
+        try { option = JSON.parse(button.dataset.option || 'null'); } catch (_err) { option = null; }
+        if (!option) return;
+        const vehicleId = button.dataset.suggestionOption;
+        this._runCommand(`suggestions:${vehicleId}`, EV_PANEL_PATHS.autoSuggestions,
+          { vehicle_id: vehicleId, option }, 'Smart Schedule setting updated');
+      });
     });
     this.shadowRoot.querySelector('[data-shared-delete]')?.addEventListener('click', (event) => {
       this._runCommand('shared:delete', EV_PANEL_PATHS.sharedCharger,

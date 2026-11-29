@@ -1783,3 +1783,201 @@ async def test_target_sync_uses_exact_vehicle_reports_and_tracks_only_its_limit_
     manager.request = Mock()
     await track.call_args.args[2](None)
     manager.request.assert_called_once_with(vin)
+
+
+# --- History-driven setting suggestions -------------------------------------
+
+from datetime import timedelta as _timedelta
+from types import SimpleNamespace as _NS
+
+_BRISBANE = timezone(_timedelta(hours=10))
+
+
+def _commute_points(weeks=4, *, start_soc=70.0, use=37.0):
+    points = []
+    monday = datetime(2026, 11, 2, tzinfo=_BRISBANE)
+    for offset in range(weeks * 7):
+        day = monday + _timedelta(days=offset)
+        if day.weekday() >= 5:
+            points.append(_NS(timestamp=day.replace(hour=9), soc=start_soc, home=True))
+            continue
+        out = day.replace(hour=7, minute=40)
+        points += [
+            _NS(timestamp=out - _timedelta(hours=1), soc=start_soc, home=True),
+            _NS(timestamp=out, soc=start_soc - 2, home=False),
+            _NS(timestamp=day.replace(hour=18), soc=start_soc - use, home=True),
+        ]
+    return points
+
+
+def _suggestion_executor(monkeypatch, *, points, settings, store=object()):
+    executor = object.__new__(ev_planner.AutoScheduleExecutor)
+    recorder = _NS(history_points=lambda vehicle_id: list(points))
+    coordinator = _NS(_ev_history_recorder=recorder,
+                      _config=_NS(battery_capacity_wh=46_000))
+    executor.hass = _NS(data={"power_sync": {"entry": {
+        "optimization_coordinator": coordinator, "store": store,
+    }}})
+    executor.config_entry = _NS(entry_id="entry")
+    executor._settings = {settings.vehicle_id: settings}
+    executor.get_settings = lambda vehicle_id: executor._settings[vehicle_id]
+    saved = []
+
+    async def save(store_arg, vehicle_id, update, **_kwargs):
+        saved.append((vehicle_id, dict(update)))
+        for key, value in update.items():
+            setattr(executor._settings[vehicle_id], key, value)
+        return executor._settings[vehicle_id]
+
+    executor.async_save_settings_update = save
+    monkeypatch.setattr(ev_planner.dt_util, "now",
+                        lambda: datetime(2026, 11, 29, 19, 0, tzinfo=_BRISBANE))
+    return executor, saved
+
+
+def _w3rt1e_settings(**overrides):
+    data = {
+        "enabled": True, "vehicle_id": "VIN8420", "target_soc": 70,
+        "battery_capacity_kwh": 86,
+        "departure_times": {str(d): "07:30" for d in range(7)},
+        "limit_grid_import": True, "stop_at_battery_floor": True,
+        "consume_battery_level": 30,
+    }
+    data.update(overrides)
+    settings = ev_planner.AutoScheduleSettings.from_dict(data)
+    settings.effective_battery_capacity_kwh = 86.0
+    return settings
+
+
+def test_auto_apply_suggestions_is_opt_in_and_round_trips():
+    assert ev_planner.AutoScheduleSettings.from_dict({}).auto_apply_suggestions is False
+    assert ev_planner.AutoScheduleSettings.from_dict(
+        {"auto_apply_suggestions": "yes"}).auto_apply_suggestions is False
+    settings = ev_planner.AutoScheduleSettings.from_dict({"auto_apply_suggestions": True})
+    assert settings.to_dict()["auto_apply_suggestions"] is True
+    assert ev_planner.AutoScheduleSettings.from_dict(
+        settings.to_dict()).auto_apply_suggestions is True
+
+
+def test_setting_suggestions_report_learning_without_history(monkeypatch):
+    executor, _saved = _suggestion_executor(
+        monkeypatch, points=[], settings=_w3rt1e_settings())
+    result = executor.setting_suggestions("VIN8420")
+    assert result["status"] == "learning"
+    assert result["suggestions"] == [] and result["conflicts"] == []
+
+
+def test_setting_suggestions_flag_w3rt1e_and_learn_the_routine(monkeypatch):
+    executor, _saved = _suggestion_executor(
+        monkeypatch, points=_commute_points(), settings=_w3rt1e_settings())
+    result = executor.setting_suggestions("VIN8420")
+    assert result["status"] == "ready" and result["auto_apply"] is False
+    kinds = {(s["kind"], s.get("weekday")) for s in result["suggestions"]}
+    assert ("remove_departure", 5) in kinds and ("remove_departure", 6) in kinds
+    [conflict] = result["conflicts"]
+    assert conflict["kind"] == "target_unreachable_without_grid"
+    assert {"action": "set_target_soc", "target_soc": 65} in conflict["options"]
+
+
+def test_accepting_suggestions_saves_only_what_was_accepted(monkeypatch):
+    executor, saved = _suggestion_executor(
+        monkeypatch, points=_commute_points(), settings=_w3rt1e_settings())
+    outcome = asyncio.run(executor.async_apply_setting_suggestions(
+        object(), "VIN8420", kinds=["remove_departure"]))
+    assert saved == [("VIN8420", {"departure_times": {str(d): "07:30" for d in range(5)}})]
+    assert outcome["applied"] == saved[0][1]
+    # The policy was not touched.
+    settings = executor._settings["VIN8420"]
+    assert settings.limit_grid_import is True and settings.stop_at_battery_floor is True
+
+
+def test_conflict_options_must_match_the_current_suggestion(monkeypatch):
+    executor, saved = _suggestion_executor(
+        monkeypatch, points=_commute_points(), settings=_w3rt1e_settings())
+    with pytest.raises(ValueError):
+        asyncio.run(executor.async_apply_setting_suggestions(
+            object(), "VIN8420",
+            option={"action": "set_target_soc", "target_soc": 20}))
+    assert saved == []
+    asyncio.run(executor.async_apply_setting_suggestions(
+        object(), "VIN8420",
+        option={"action": "allow_grid_after_floor", "stop_at_battery_floor": False}))
+    assert saved == [("VIN8420", {"stop_at_battery_floor": False})]
+
+
+@pytest.mark.parametrize("opted_in", [False, True])
+def test_auto_apply_runs_once_a_day_only_when_opted_in(monkeypatch, opted_in):
+    settings = _w3rt1e_settings(auto_apply_suggestions=opted_in)
+    executor, saved = _suggestion_executor(
+        monkeypatch, points=_commute_points(), settings=settings)
+    asyncio.run(executor._auto_apply_setting_suggestions())
+    asyncio.run(executor._auto_apply_setting_suggestions())
+    if not opted_in:
+        assert saved == []
+        return
+    assert len(saved) == 1
+    _vehicle, update = saved[0]
+    # Departures/target only; never the battery or grid policy.
+    assert set(update) <= {"departure_times", "target_soc"}
+    assert "stop_at_battery_floor" not in update and "limit_grid_import" not in update
+
+
+def _suggestions_view(hass, entry):
+    tree = ast.parse((ROOT / "__init__.py").read_text())
+    views = [n for n in tree.body if isinstance(n, ast.ClassDef)
+             and n.name == "AutoScheduleSuggestionsView"]
+    assert views, "AutoScheduleSuggestionsView must exist"
+    namespace = {
+        "HomeAssistantView": object, "HomeAssistant": object, "ConfigEntry": object,
+        "DOMAIN": "power_sync",
+        "web": types.SimpleNamespace(json_response=lambda data, status=200: (status, data)),
+        "_LOGGER": logging.getLogger(__name__),
+    }
+    exec(compile(ast.Module(body=views, type_ignores=[]), "suggestion_view", "exec"), namespace)
+    return namespace["AutoScheduleSuggestionsView"](hass, entry)
+
+
+@pytest.mark.asyncio
+async def test_suggestions_api_lists_and_applies_through_the_saved_settings(
+    smart_schedule_routes, monkeypatch,
+):
+    executor, runtime, saved, _storage, get_post, status, _toggle, request = smart_schedule_routes
+    code, _ = await get_post.post(request({
+        "enabled": True, "target_soc": 70, "battery_capacity_kwh": 86,
+        "departure_times": {str(d): "07:30" for d in range(7)},
+        "limit_grid_import": True, "stop_at_battery_floor": True,
+        "consume_battery_level": 30,
+    }))
+    assert code == 200
+    runtime["optimization_coordinator"] = types.SimpleNamespace(
+        _ev_history_recorder=types.SimpleNamespace(
+            history_points=lambda vehicle_id: _commute_points() if vehicle_id == "car" else []),
+        _config=types.SimpleNamespace(battery_capacity_wh=46_000),
+    )
+    monkeypatch.setattr(ev_planner.dt_util, "now",
+                        lambda: datetime(2026, 11, 29, 19, 0, tzinfo=_BRISBANE))
+    view = _suggestions_view(executor.hass, executor.config_entry)
+
+    code, listed = await view.get(types.SimpleNamespace(query={"vehicle_id": "car"}))
+    assert code == 200 and listed["suggestions"]["car"]["status"] == "ready"
+    assert listed["suggestions"]["car"]["conflicts"]
+
+    code, status_body = await status.get(types.SimpleNamespace(query={}))
+    assert code == 200
+    assert status_body["states"]["car"]["setting_suggestions"]["status"] == "ready"
+    assert status_body["settings"]["car"]["auto_apply_suggestions"] is False
+
+    code, bad = await view.post(types.SimpleNamespace(
+        json=AsyncMock(return_value={"vehicle_id": "car", "accept": ["stop_at_battery_floor"]})))
+    assert code == 400 and not bad["success"]
+    code, missing = await view.post(types.SimpleNamespace(
+        json=AsyncMock(return_value={"vehicle_id": "nope", "accept": "all"})))
+    assert code == 404
+
+    code, applied = await view.post(types.SimpleNamespace(
+        json=AsyncMock(return_value={"vehicle_id": "car", "accept": ["remove_departure"]})))
+    assert code == 200 and applied["success"]
+    assert applied["applied"]["departure_times"] == {str(d): "07:30" for d in range(5)}
+    durable = saved["auto_schedule_settings"]["car"]
+    assert set(durable["departure_times"]) == {str(d) for d in range(5)}
+    assert durable["limit_grid_import"] is True and durable["stop_at_battery_floor"] is True
