@@ -1393,6 +1393,51 @@ def test_cost_neutral_ev_reassigns_existing_grid_import_after_projection(
         assert sources is None
 
 
+@pytest.mark.parametrize(
+    "battery_allowed,soc,floor,accepted",
+    [
+        (True, 0.38, 0.30, True),
+        (False, 0.38, 0.30, False),
+        (True, 0.30, 0.30, False),
+        (True, None, 0.30, False),
+    ],
+    ids=["allowed-above-floor", "battery-not-allowed", "at-floor", "unknown-soc"],
+)
+def test_cost_neutral_ev_moves_grid_plan_onto_self_consumption_battery(
+    optimizer_module, battery_allowed, soc, floor, accepted,
+):
+    """Live 2026-11-29 slot: the LP chose grid, the emitted slot self-consumes.
+
+    Smart Schedule allowed the home battery down to 30%, but the plan was
+    discarded every cycle because battery supply counted only where the LP had
+    itself chosen it.
+    """
+    module = optimizer_module
+    schedule = module.OptimizationSchedule(
+        actions=[module.ScheduleAction(
+            timestamp=_timestamps(1)[0], action="self_consumption", power_w=8855.0,
+            soc=soc, battery_discharge_w=8855.0, ev_charge_w=7360.0,
+        )],
+        predicted_cost=0.0,
+        predicted_savings=0.0,
+    )
+    sources = module._reconcile_ev_sources_to_schedule(
+        {"car": [7.36]}, {"car": {"grid": [7.36], "solar": [0.0], "battery": [0.0]}},
+        schedule, [0.0], [1.495], [0.0],
+        grid_reallocation_allowed={"car": [True]},
+        solar_reallocation_allowed={"car": [True]},
+        battery_reallocation_allowed={"car": [battery_allowed]},
+        battery_floor_soc={"car": [floor]},
+    )
+    if accepted:
+        assert sources is not None
+        assert sources["car"]["battery"] == pytest.approx([7.36])
+        assert sources["car"]["grid"] == pytest.approx([0.0])
+        assert sources["car"]["solar"] == pytest.approx([0.0])
+    else:
+        assert sources is None
+
+
 def test_cost_neutral_keeps_grid_enabled_ev_plan_during_free_battery_charge(
     optimizer_module,
 ):

@@ -346,6 +346,8 @@ def _reconcile_ev_sources_to_schedule(
     solar_reallocation_allowed: dict[str, list[bool]] | None = None,
     max_grid_import_kw: float | None = None,
     battery_grid_charge_allowed: list[bool] | None = None,
+    battery_reallocation_allowed: dict[str, list[bool]] | None = None,
+    battery_floor_soc: dict[str, list[float]] | None = None,
 ) -> dict[str, dict[str, list[float]]] | None:
     """Reattribute EV draw to sources available in the emitted schedule.
 
@@ -462,10 +464,23 @@ def _reconcile_ev_sources_to_schedule(
             can_add_solar = prior[car]["solar"] > 1e-9 or (
                 slot < len(solar_allowed) and solar_allowed[slot]
             )
+            # A self-consumption slot can serve the car from the battery even
+            # where the LP chose grid. Accept that only where this car permits
+            # battery supply and the emitted SOC is still above its floor.
+            battery_allowed = (battery_reallocation_allowed or {}).get(car, [])
+            floors = (battery_floor_soc or {}).get(car, [])
+            slot_soc = getattr(action, "soc", None)
+            can_add_battery = prior[car]["battery"] > 1e-9 or (
+                slot < len(battery_allowed)
+                and battery_allowed[slot]
+                and isinstance(slot_soc, (int, float))
+                and math.isfinite(slot_soc)
+                and slot_soc > (floors[slot] if slot < len(floors) else 1.0) + 1e-6
+            )
             limits[car] = {
                 "grid": target if can_add_grid else prior[car]["grid"],
                 "solar": target if can_add_solar else 0.0,
-                "battery": target if prior[car]["battery"] > 1e-9 else 0.0,
+                "battery": target if can_add_battery else 0.0,
             }
         allocated = _allocate_ev_sources_for_slot(target_by_vehicle, prior, limits, budgets)
         if (
@@ -487,6 +502,19 @@ def _reconcile_ev_sources_to_schedule(
             budgets["solar"] += min(solar_to_battery, budgets["grid"])
             allocated = _allocate_ev_sources_for_slot(target_by_vehicle, prior, limits, budgets)
         if allocated is None:
+            # The caller discards the whole plan; record which slot and source
+            # could not be matched so the failure is diagnosable from logs.
+            _LOGGER.warning(
+                "EV source reconcile failed at slot %d (action=%s): ev=%.3f kW "
+                "budgets grid=%.3f solar=%.3f battery=%.3f; solved sources %s; "
+                "limits %s; schedule charge=%.3f discharge=%.3f import=%.3f "
+                "house=%.3f solar=%.3f",
+                slot, getattr(action, "action", None), total_ev_kw,
+                budgets["grid"], budgets["solar"], budgets["battery"],
+                [{k: round(v, 3) for k, v in item.items()} for item in prior.values()],
+                [{k: round(v, 3) for k, v in item.items()} for item in limits.values()],
+                charge, discharge, grid_import, house, solar,
+            )
             return None
         for car, by_source in allocated.items():
             for source, amount in by_source.items():
@@ -1045,6 +1073,8 @@ class OptimizerResult:
     # Keep solver-resolved eligibility for the final schedule reconciliation.
     ev_grid_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
     ev_solar_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
+    ev_battery_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
+    ev_battery_floor_soc: dict[str, list[float]] = field(default_factory=dict)
     battery_grid_charge_allowed: list[bool] = field(default_factory=list)
 
 
@@ -7284,6 +7314,8 @@ class BatteryOptimizer:
         ev_source_kw_by_vehicle: dict[str, dict[str, list[float]]] = {}
         ev_grid_reallocation_allowed: dict[str, list[bool]] = {}
         ev_solar_reallocation_allowed: dict[str, list[bool]] = {}
+        ev_battery_reallocation_allowed: dict[str, list[bool]] = {}
+        ev_battery_floor_soc: dict[str, list[float]] = {}
         if ev_charge_active:
             for vehicle in range(n_ev_vehicles):
                 # HiGHS can leave trace power in an inactive period within
@@ -7337,19 +7369,37 @@ class BatteryOptimizer:
                     # A below-minimum-SOC start granted by the solver must use solar.
                     grid_allowed = [False] * n
                     solar_allowed = [False] * n
+                    battery_allowed = [False] * n
+                    battery_floor = [1.0] * n
                     for t, period in enumerate(periods):
+                        solar_exception = x[ev_solar_exception_var(vehicle, t)] >= 0.5
                         allowed = (
                             p_ev_allow_grid[vehicle][t]
                             and not p_ev_limit_grid_import[vehicle][t]
-                            and x[ev_solar_exception_var(vehicle, t)] < 0.5
+                            and not solar_exception
                         )
                         grid_allowed[period.start:period.end] = [allowed] * period.slot_count
                         solar_allowed[period.start:period.end] = [
                             p_ev_allow_solar[vehicle][t]
                         ] * period.slot_count
+                        battery_allowed[period.start:period.end] = [
+                            p_ev_allow_battery[vehicle][t]
+                            and not p_ev_preserve_battery[vehicle][t]
+                            and not solar_exception
+                        ] * period.slot_count
+                        battery_floor[period.start:period.end] = [
+                            float(p_ev_battery_floor_soc[vehicle][t])
+                        ] * period.slot_count
+                    previous_floor = ev_battery_floor_soc.get(vehicle_id)
+                    ev_battery_floor_soc[vehicle_id] = (
+                        [max(a, b) for a, b in zip(previous_floor, battery_floor)]
+                        if previous_floor is not None
+                        else battery_floor
+                    )
                     for permissions, allowed_slots in (
                         (ev_grid_reallocation_allowed, grid_allowed),
                         (ev_solar_reallocation_allowed, solar_allowed),
+                        (ev_battery_reallocation_allowed, battery_allowed),
                     ):
                         prior = permissions.get(vehicle_id)
                         permissions[vehicle_id] = (
@@ -7468,6 +7518,8 @@ class BatteryOptimizer:
                 solar_reallocation_allowed=ev_solar_reallocation_allowed,
                 max_grid_import_kw=self.max_grid_import_kw,
                 battery_grid_charge_allowed=battery_grid_charge_allowed,
+                battery_reallocation_allowed=ev_battery_reallocation_allowed,
+                battery_floor_soc=ev_battery_floor_soc,
             )
             if reconciled_sources is None:
                 raise ValueError(
@@ -7607,6 +7659,8 @@ class BatteryOptimizer:
             },
             ev_grid_reallocation_allowed=ev_grid_reallocation_allowed,
             ev_solar_reallocation_allowed=ev_solar_reallocation_allowed,
+            ev_battery_reallocation_allowed=ev_battery_reallocation_allowed,
+            ev_battery_floor_soc=ev_battery_floor_soc,
             battery_grid_charge_allowed=battery_grid_charge_allowed,
         )
 
@@ -11751,6 +11805,10 @@ class BatteryOptimizer:
                 ),
                 max_grid_import_kw=self.max_grid_import_kw,
                 battery_grid_charge_allowed=getattr(result, "battery_grid_charge_allowed", None),
+                battery_reallocation_allowed=getattr(
+                    result, "ev_battery_reallocation_allowed", None
+                ),
+                battery_floor_soc=getattr(result, "ev_battery_floor_soc", None),
             )
             if reconciled_sources is None:
                 _LOGGER.warning(
