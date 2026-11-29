@@ -501,6 +501,40 @@ def _reconcile_ev_sources_to_schedule(
             # overlapping grid and solar capacities from being counted twice.
             budgets["solar"] += min(solar_to_battery, budgets["grid"])
             allocated = _allocate_ev_sources_for_slot(target_by_vehicle, prior, limits, budgets)
+        if allocated is None and discharge > 0 and grid_import > 0:
+            # Energy is fungible within a slot: the same meter flows can be
+            # read as grid serving the house while the battery serves the car.
+            # A grid-limited car fed from the battery needs that reading. Move
+            # the house onto existing import first; the EV totals are unchanged.
+            grid_to_house_first = min(
+                house_deficit, max(0.0, grid_import - grid_to_battery)
+            )
+            battery_to_house_after_grid = max(
+                0.0, house_deficit - grid_to_house_first
+            )
+            house_first_budgets = {
+                "grid": max(
+                    0.0, grid_import - grid_to_house_first - grid_to_battery
+                ),
+                "solar": budgets["solar"],
+                "battery": max(
+                    0.0,
+                    discharge - battery_to_house_after_grid - battery_export,
+                ),
+            }
+            if max_grid_import_kw is not None:
+                house_first_budgets["grid"] = min(
+                    house_first_budgets["grid"],
+                    max(
+                        0.0,
+                        max_grid_import_kw - grid_to_house_first - grid_to_battery,
+                    ),
+                )
+            allocated = _allocate_ev_sources_for_slot(
+                target_by_vehicle, prior, limits, house_first_budgets
+            )
+            if allocated is not None:
+                budgets = house_first_budgets
         if allocated is None:
             # The caller discards the whole plan; record which slot and source
             # could not be matched so the failure is diagnosable from logs.

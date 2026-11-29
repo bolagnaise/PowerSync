@@ -1438,6 +1438,42 @@ def test_cost_neutral_ev_moves_grid_plan_onto_self_consumption_battery(
         assert sources is None
 
 
+@pytest.mark.parametrize("import_kw,accepted", [(1.013, True), (0.5, False)])
+def test_cost_neutral_battery_only_ev_keeps_house_on_grid_import(
+    optimizer_module, import_kw, accepted,
+):
+    """Live 2026-11-29 slot 104: a grid-limited car is fed by the battery.
+
+    The LP planned 7.36 kW battery-to-car and 1.013 kW grid-to-house. Counting
+    the battery against the house first made 1.013 kW of the car "grid", which
+    the car is not allowed, and the whole plan was discarded. With less import
+    than the house needs, the battery truly must cover part of the house.
+    """
+    module = optimizer_module
+    schedule = module.OptimizationSchedule(
+        actions=[module.ScheduleAction(
+            timestamp=_timestamps(1)[0], action="self_consumption", power_w=7360.0,
+            soc=0.36, battery_discharge_w=7360.0, ev_charge_w=7360.0,
+        )],
+        predicted_cost=0.0,
+        predicted_savings=0.0,
+    )
+    sources = module._reconcile_ev_sources_to_schedule(
+        {"car": [7.36]}, {"car": {"grid": [0.0], "solar": [0.0], "battery": [7.36]}},
+        schedule, [0.0], [1.013], [import_kw],
+        grid_reallocation_allowed={"car": [False]},
+        solar_reallocation_allowed={"car": [True]},
+        battery_reallocation_allowed={"car": [True]},
+        battery_floor_soc={"car": [0.30]},
+    )
+    if accepted:
+        assert sources is not None
+        assert sources["car"]["battery"] == pytest.approx([7.36])
+        assert sources["car"]["grid"] == pytest.approx([0.0])
+    else:
+        assert sources is None
+
+
 def test_cost_neutral_keeps_grid_enabled_ev_plan_during_free_battery_charge(
     optimizer_module,
 ):
