@@ -12520,3 +12520,40 @@ def test_away_timer_restarts_when_the_tracker_drops_out(monkeypatch):
     site.clock[0] += site.settle
     asyncio.run(site.refresh())
     assert _AWAY_VIN not in site.budget.managed
+
+
+@pytest.mark.parametrize(
+    ("bridge_states", "released"),
+    [
+        # Codex review on #242: a legacy node-only status is not vehicle contact.
+        ({"binary_sensor.tesla_ble_status": "on"}, True),
+        ({"binary_sensor.tesla_ble_status": "on", "binary_sensor.tesla_ble_ble_status": "off"}, True),
+        # The bridge's BLE link to the car does contradict an away tracker.
+        ({"binary_sensor.tesla_ble_status": "on", "binary_sensor.tesla_ble_ble_status": "on"}, False),
+    ],
+)
+def test_only_vehicle_contact_overrides_an_away_tracker(monkeypatch, bridge_states, released):
+    site = _away_release_site(monkeypatch, "not_home", extra_states=bridge_states)
+    admission = importlib.import_module("power_sync.native_rate_admission")
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+    monkeypatch.setattr(planner, "_configured_ble_prefixes", lambda entry, vin, hass=None: ["tesla_ble"])
+    asyncio.run(site.refresh())
+    site.clock[0] += site.settle
+    asyncio.run(site.refresh())
+    assert (_AWAY_VIN not in site.budget.managed) is released
+    assert admission._ble_reaches_vehicle(site.hass, "tesla_ble") is (not released)
+
+
+def test_recent_receipted_vehicle_reply_overrides_an_away_tracker(monkeypatch):
+    stamp = datetime.now(timezone.utc).replace(microsecond=0)
+    packet = '{"v":1,"t":"%s","x":"Stopped"}' % stamp.isoformat().replace("+00:00", "Z")
+    site = _away_release_site(monkeypatch, "not_home", extra_states={
+        "sensor.tesla_ble_charging_state": "Stopped",
+        "sensor.tesla_ble_charging_state_sample": packet,
+    })
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+    monkeypatch.setattr(planner, "_configured_ble_prefixes", lambda entry, vin, hass=None: ["tesla_ble"])
+    asyncio.run(site.refresh())
+    site.clock[0] += site.settle
+    asyncio.run(site.refresh())
+    assert _AWAY_VIN in site.budget.managed

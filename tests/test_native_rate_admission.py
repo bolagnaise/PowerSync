@@ -1516,7 +1516,6 @@ def _away_planner(monkeypatch, admission, location):
 
     module.get_ev_location = get_ev_location
     module._configured_ble_prefixes = lambda entry, vin, hass=None: []
-    module._tesla_ble_presence_says_home = lambda hass, prefix: False
     monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(admission.m, '_AWAY_CHECK_INTERVAL_SECONDS', 0)
     return seen

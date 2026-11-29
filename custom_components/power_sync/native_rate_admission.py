@@ -544,6 +544,39 @@ _AWAY_REPORT_MAX_AGE_SECONDS = 30 * 60
 _NOT_AWAY = {"", "home", "unknown", "unavailable", "none"}
 
 
+_BLE_VEHICLE_REPLY_MAX_AGE_SECONDS = 300
+
+
+def _ble_reaches_vehicle(hass, prefix):
+    """Whether this bridge currently has vehicle-specific contact with the car.
+
+    Only the bridge's BLE connection to the vehicle, or a receipted vehicle
+    charge-state reply from the last few minutes, counts. The ESPHome node's
+    own online status says nothing about where the car is.
+    """
+    from datetime import datetime, timezone
+    from .tesla_ble import (
+        get_tesla_ble_charging_state,
+        get_tesla_ble_companion_state,
+        get_tesla_ble_observed_at,
+        tesla_ble_status_entity_ids,
+    )
+    connection = hass.states.get(tesla_ble_status_entity_ids(prefix)[1])
+    if connection is not None and str(connection.state).lower() == "on":
+        return True
+    charging = get_tesla_ble_charging_state(hass, prefix)
+    entity_id = getattr(charging, "entity_id", "")
+    if not entity_id or not any(
+            get_tesla_ble_companion_state(hass, entity_id, suffix) is not None
+            for suffix in ("_sample", "_received")):
+        return False
+    observed = get_tesla_ble_observed_at(hass, charging)
+    if observed is None:
+        return False
+    age = (datetime.now(timezone.utc) - observed).total_seconds()
+    return 0 <= age <= _BLE_VEHICLE_REPLY_MAX_AGE_SECONDS
+
+
 async def _release_if_away(hass, budget, runtime, vin, is_current):
     """Release the reservation of a car whose own location says it is away.
 
@@ -568,9 +601,9 @@ async def _release_if_away(hass, budget, runtime, vin, is_current):
         location = str(await planner.get_ev_location(
             hass, entry, vehicle_vin=vin, allow_cached=False,
             max_report_age_seconds=_AWAY_REPORT_MAX_AGE_SECONDS) or "").strip().lower()
-        # A bridge that can currently see the car contradicts an away tracker.
+        # A bridge that currently reaches the car contradicts an away tracker.
         if location not in _NOT_AWAY and any(
-                planner._tesla_ble_presence_says_home(hass, prefix)
+                _ble_reaches_vehicle(hass, prefix)
                 for prefix in planner._configured_ble_prefixes(entry, vin, hass=hass)):
             location = "home"
     except Exception as err:  # noqa: BLE001 - a failed read keeps the reservation
