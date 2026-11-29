@@ -166,3 +166,105 @@ async def test_settings_diagnostics_remain_responsive_during_unknown_provider_ef
         release.set()
         await driver
     assert site.snapshot()["uncertain_effects"] == before
+
+
+def register_journal(hass):
+    """Exercise the action, its required field and its response registration."""
+    from unittest.mock import Mock
+    import voluptuous as vol
+
+    tree = ast.parse((ROOT / "__init__.py").read_text())
+    node = next(node for node in tree.body if getattr(node, "name", "") == "_register_powerwall_journal_action")
+    namespace = {
+        "__package__": PKG, "DOMAIN": "power_sync", "HomeAssistantError": ValueError,
+        "SupportsResponse": NS(ONLY="only"),
+    }
+    exec(compile(ast.Module([node], type_ignores=[]), "<journal registration>", "exec",
+                 flags=__import__("__future__").annotations.compiler_flag), namespace)
+    hass.services = Mock()
+    namespace[node.name](hass)
+    args, kwargs = hass.services.async_register.call_args
+    assert args[:2] == ("power_sync", "get_powerwall_command_journal")
+    assert kwargs["supports_response"] == "only"
+    with pytest.raises(vol.Invalid):
+        kwargs["schema"]({})
+    return args[2]
+
+
+@pytest.mark.asyncio
+async def test_read_local_journal_during_upstream_401(settings_view_type, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    hass, site, runtime, _ = setup_site()
+    peer = {"powerwall_site_control": site, "pending_tesla_restore": {"site_id": "123"}}
+    other = core.coordinator_for(hass, site_id="456")
+    hass.data["power_sync"].update({"peer": peer, "other": {"powerwall_site_control": other}})
+    hass.config_entries.async_get_entry = lambda key: NS(domain="power_sync") if key in hass.data["power_sync"] else None
+    hass.auth = NS(async_get_user=AsyncMock(return_value=NS(is_admin=True)))
+    call = NS(context=NS(user_id="admin"), data={"entry_id": "entry-a"})
+    runtime["powerwall_settings_pending"] = {"id": "incident", "resume_cloud": True}
+
+    class Unauthorised(Reply):
+        status = 401
+
+        async def text(self):
+            return "provider rejected credentials"
+
+    monkeypatch.setitem(settings_view_type.get.__globals__, "async_get_clientsession",
+                        lambda _: NS(get=lambda *args, **kwargs: Unauthorised()))
+    response = await settings_view_type(hass).get(None)
+    assert response.status == 502
+    error = json.loads(response.body)
+    assert error["success"] is False and error["upstream_status"] == 401
+    assert error["journal_action"] == "power_sync.get_powerwall_command_journal"
+    assert "backup_reserve" not in error
+    handler = register_journal(hass)
+    monkeypatch.setitem(settings_view_type.get.__globals__, "async_get_clientsession",
+                        lambda _: pytest.fail("journal contacted upstream"))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pending():
+        entered.set()
+        await release.wait()
+
+    writer = asyncio.create_task(site.run_write("test write", pending, entry_id="entry-a"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        writer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await writer
+        before = site.snapshot()
+        snapshot = await asyncio.wait_for(handler(call), 2)
+        assert snapshot["site_id"] == "123"
+        for key in ("operations", "effects", "uncertain_effects", "submitted_tasks"):
+            assert snapshot[key] == before[key] and snapshot[key]
+        assert set(snapshot["obligations"]) == {"entry-a", "peer"}
+        assert snapshot["obligations"]["entry-a"]["settings_incident_id"] == "incident"
+        assert snapshot["obligations"]["peer"]["legacy_restore_pending"] is True
+        assert not other.snapshot()["obligations"]
+    finally:
+        release.set()
+        await asyncio.gather(writer, return_exceptions=True)
+        await asyncio.gather(*site._jobs, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_journal_refuses_unauthorised_or_unavailable_entry():
+    from unittest.mock import AsyncMock
+
+    hass, site, _, _ = setup_site()
+    handler = register_journal(hass)
+    hass.auth = NS(async_get_user=AsyncMock(return_value=NS(is_admin=False)))
+    call = NS(context=NS(user_id="user"), data={"entry_id": "entry-a"})
+    for user_id in ("user", None):
+        call.context.user_id = user_id
+        with pytest.raises(ValueError, match="administrator"):
+            await handler(call)
+    hass.auth.async_get_user.return_value.is_admin = True
+    call.context.user_id = "admin"
+    hass.config_entries.async_get_entry = lambda key: NS(domain="power_sync") if key == "unloaded" else None
+    for key in ("missing", "unloaded"):
+        call.data["entry_id"] = key
+        with pytest.raises(ValueError, match="unavailable"):
+            await handler(call)
+    assert not site.snapshot()["obligations"]
