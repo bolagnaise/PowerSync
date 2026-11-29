@@ -53,6 +53,12 @@ Backup preparation schedules a native timed window to charge fully and retain en
 
 End this backup window ends only the window owned by PowerSync. A replacement created elsewhere is left untouched. Check backup status reconciles an interrupted request using native readback; checking a healthy window leaves it running. Recovery never restarts or extends a backup window. The native window has its own fixed end time.
 
+## Save the live Powerwall command journal
+
+In Home Assistant, open **Developer tools → Actions → PowerSync: Read Powerwall command journal**, select the PowerSync entry for the site, then run the action and copy the response. This requires a Home Assistant administrator and works when the Tesla provider is offline or rejects authentication.
+
+Save the response before reloading the entry or restarting Home Assistant Core. It contains the site's operations, effects with uncertain outcomes, submitted tasks and restoration obligations by config entry. A submitted task records a command attempt. Check device readback to establish its physical outcome.
+
 ## Other V1R capabilities reviewed
 
 | Capability | PowerSync use |
