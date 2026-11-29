@@ -88,6 +88,7 @@ def _strategy_script(board_missing: bool) -> str:
     'select.power_sync_force_charge_duration': s('30', { options: ['15', '30', '60'] }),
     'switch.power_sync_monitoring_mode': s('on'),
     'switch.power_sync_optimization_enabled': s('on'),
+    'switch.power_sync_controlled_calibration': s('off'),
   };
   const hass = {
     states,
@@ -150,6 +151,11 @@ def test_generate_hands_every_card_to_the_board():
     assert out["optCard"]["entities"]["enabled"] == "switch.power_sync_optimization_enabled"
     assert out["optCard"]["entities"]["monitoring"] == "switch.power_sync_monitoring_mode"
     assert ["switch.power_sync_monitoring_mode", "main", "switch"] in out["optCard"]["groups"]
+    # Tesla's Controlled Calibration switch is announced as an optimiser
+    # setting, so the settings card must list it.
+    assert [
+        "switch.power_sync_controlled_calibration", "tuning", "switch"
+    ] in out["optCard"]["groups"]
     assert "select.power_sync_operation_mode" in out["pwRows"]
     assert out["controls"]["mode"] == "sensor.power_sync_battery_mode"
     assert out["nowEntities"]["exportEarnings"] == "sensor.power_sync_daily_export_earnings"

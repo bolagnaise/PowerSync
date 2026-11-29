@@ -9672,6 +9672,7 @@ function _boardCards(ctx) {
         { group: 'goal', kind: 'switch', entity: optEntities.chargeByTime, label: 'Charge by time', editor: 'charge_by_time', help: 'Reaches a target charge by a set time, whatever the goal' },
         { group: 'tuning', kind: 'switch', entity: reg('switch', 'optimization_auto_apply_reserve'), label: 'Apply recommended reserve', editor: 'reserve', help: 'Sets the export floor from the forecast' },
         { group: 'tuning', kind: 'switch', entity: reg('switch', 'optimization_disable_idle'), label: 'Disable idle', help: 'Uses the battery instead of holding it' },
+        { group: 'tuning', kind: 'switch', entity: reg('switch', 'controlled_calibration'), label: 'Controlled calibration', help: 'Plans a Powerwall calibration request around cheap prices' },
         { group: 'tuning', kind: 'switch', entity: reg('switch', 'optimization_spread_export'), label: 'Spread export', help: 'Exports across more intervals at lower power' },
         { group: 'tuning', kind: 'switch', entity: reg('switch', 'optimization_spread_import'), label: 'Spread import', help: 'Charges across more intervals at lower power' },
         { group: 'tuning', kind: 'switch', entity: reg('switch', 'amber_forecast_confidence'), label: 'Amber forecast confidence', help: 'Plans around Amber price uncertainty' },
