@@ -37,6 +37,21 @@ def optimizer_plan_dispatch(function):
     return guarded
 
 
+def plan_detached_context():
+    """Return a context copy without the dispatching plan's revision fence.
+
+    A long-lived session monitor started from an optimizer dispatch must keep
+    enforcing licence generation and policy, but not the economic-mode
+    revision of the plan that started it. Otherwise changing the battery goal
+    reads as licence loss and the monitor restores normal operation mid-charge.
+    """
+    import contextvars
+
+    context = contextvars.copy_context()
+    context.run(_plan_current.set, None)
+    return context
+
+
 def require_current_optimizer_plan():
     current = _plan_current.get()
     if current is not None and not _recovering.get() and not current():

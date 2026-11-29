@@ -16,6 +16,21 @@ import time
 from uuid import uuid4
 
 
+def _monitor_task(coro):
+    """Run a session monitor outside the dispatching optimizer plan's fence.
+
+    The monitor re-checks licence and control policy every interval for the
+    life of the session. Inheriting the dispatch context would also bind it to
+    that plan's economic-mode revision, so a battery-goal change would end an
+    active charge instead of letting the replan decide.
+    """
+    try:
+        from ..licensing.guard import plan_detached_context
+    except ImportError:  # standalone use outside the integration package
+        return asyncio.create_task(coro)
+    return asyncio.create_task(coro, context=plan_detached_context())
+
+
 class NativeMaxChargeError(Exception):
     """Charging was rejected, superseded, expired or could not be restored."""
 
@@ -329,7 +344,7 @@ class NativeMaxChargeSession:
                 # Record possible mutation before the first provider command.
                 self.record["phase"] = "applying"
                 await self._save()
-                self._watch_task = asyncio.create_task(self._watch(token, generation))
+                self._watch_task = _monitor_task(self._watch(token, generation))
                 async def apply():
                     fence()  # storage/admission awaits must not extend a grant
                     prepare = getattr(self.adapter, "prepare", None)
@@ -394,7 +409,7 @@ class NativeMaxChargeSession:
                     except BaseException:
                         # Keep the durable intent and a cleanup-only retry.
                         if self.record and (not self._watch_task or self._watch_task.done()):
-                            self._watch_task = asyncio.create_task(self._watch(token, generation))
+                            self._watch_task = _monitor_task(self._watch(token, generation))
                 raise
 
     async def _restore_locked(self):
@@ -557,7 +572,7 @@ class NativeMaxChargeSession:
                 await self._restore_locked()
             except BaseException:
                 if self.record:
-                    self._watch_task = asyncio.create_task(
+                    self._watch_task = _monitor_task(
                         self._watch(self.record["id"], self._generation))
                 raise
         return not self.pending
