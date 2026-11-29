@@ -1,0 +1,365 @@
+            return web.json_response(
+                {
+                    "success": True,
+                    "backup_reserve": 0,
+                    "operation_mode": "self_consumption",
+                    "grid_export_rule": grid_export_rule,
+                    "grid_charging_enabled": True,
+                    "solar_curtailment_enabled": solar_curtailment_enabled,
+                    "manual_export_override": entry_data.get("manual_export_override", False),
+                    "capabilities": {},
+                }
+            )
+        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        if is_goodwe:
+            # Return current export rule derived from curtailment state
+            entry_data = self._hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+            curtailment_state = entry_data.get("goodwe_curtailment_state", "normal")
+            grid_export_rule = "never" if curtailment_state == "curtailed" else "battery_ok"
+            solar_curtailment_enabled = any(
+                get_effective_solar_curtailment_configuration(entry)
+            )
+            return web.json_response(
+                {
+                    "success": True,
+                    "backup_reserve": 0,
+                    "operation_mode": "self_consumption",
+                    "grid_export_rule": grid_export_rule,
+                    "grid_charging_enabled": True,
+                    "solar_curtailment_enabled": solar_curtailment_enabled,
+                    "manual_export_override": entry_data.get("manual_export_override", False),
+                    "capabilities": {},
+                }
+            )
+        if is_foxess:
+            _LOGGER.info("Powerwall settings not available for FoxESS battery systems")
+            return web.json_response(
+                {
+                    "success": False,
+                    "error": "Powerwall settings are not available for FoxESS battery systems",
+                    "reason": "foxess_not_supported"
+                },
+                status=200
+            )
+        if is_neovolt_pw:
+            _LOGGER.info("Powerwall settings not available for Neovolt battery systems")
+            return web.json_response(
+                {
+                    "success": False,
+                    "error": "Powerwall settings are not available for Neovolt battery systems",
+                    "reason": "neovolt_not_supported",
+                    "battery_system": BATTERY_SYSTEM_NEOVOLT,
+                },
+                status=200
+            )
+        if is_sigenergy:
+            _LOGGER.info("Powerwall settings not available for Sigenergy battery systems")
+            return web.json_response(
+                {
+                    "success": False,
+                    "error": "Powerwall settings are not available for Sigenergy battery systems",
+                    "reason": "sigenergy_not_supported"
+                },
+                status=200
+            )
+        if is_sungrow:
+            _LOGGER.info("Powerwall settings not available for Sungrow battery systems")
+            return web.json_response(
+                {
+                    "success": False,
+                    "error": "Powerwall settings are not available for Sungrow battery systems",
+                    "reason": "sungrow_not_supported"
+                },
+                status=200
+            )
+
+        try:
+            current_token, provider = get_tesla_api_token(self._hass, entry)
+            site_id = entry.data.get(CONF_TESLA_ENERGY_SITE_ID)
+
+            if not site_id or not current_token:
+                return web.json_response(
+                    {"success": False, "error": "Missing Tesla site ID or token"},
+                    status=503
+                )
+
+            session = async_get_clientsession(self._hass)
+            headers = {
+                "Authorization": f"Bearer {current_token}",
+                "Content-Type": "application/json",
+            }
+            api_base = get_tesla_api_base_url(provider, entry.data.get(CONF_FLEET_API_BASE_URL))
+
+            # Fetch site info
+            async with session.get(
+                f"{api_base}/api/1/energy_sites/{site_id}/site_info",
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as response:
+                if response.status != 200:
+                    text = await response.text()
+                    _LOGGER.error(f"Failed to get site info: {response.status} - {text}")
+                    return web.json_response(
+                        {"success": False, "error": f"Failed to get site info: {response.status}"},
+                        status=500
+                    )
+                data = await response.json()
+                site_info = data.get("response", {})
+
+            # Extract settings from site_info
+            backup_reserve = site_info.get("backup_reserve_percent", 20)
+            operation_mode = site_info.get("default_real_mode", "autonomous")
+
+            # Get grid settings from components
+            components = site_info.get("components", {})
+            # Try components first, then site_info
+            api_export_rule = components.get("customer_preferred_export_rule") or site_info.get("customer_preferred_export_rule")
+            grid_charging_enabled = tesla_grid_charging_enabled_from_site_info(site_info)
+            entry_data = self._hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+            if grid_charging_enabled is None:
+                remembered_preferences = entry_data.get(
+                    "tesla_grid_charging_preferences", {}
+                )
+                if isinstance(remembered_preferences, dict):
+                    remembered = remembered_preferences.get(str(site_id))
+                    if isinstance(remembered, bool):
+                        grid_charging_enabled = remembered
+            grid_charging_state_known = grid_charging_enabled is not None
+            if grid_charging_enabled is None:
+                # Older mobile clients interpret null as enabled. Fail closed
+                # for that API while exposing whether the value was observed.
+                grid_charging_enabled = False
+
+            # For VPP users, the API doesn't return customer_preferred_export_rule
+            # Use non_export_configured to derive the value, or default to battery_ok
+            if api_export_rule is None:
+                non_export = components.get("non_export_configured", False)
+                api_export_rule = "never" if non_export else "battery_ok"
+
+            # Check if solar curtailment is enabled - if so, use server's target rule
+            # (more accurate than stale Tesla API values)
+            solar_curtailment_enabled = any(
+                get_effective_solar_curtailment_configuration(entry)
+            )
+
+            if solar_curtailment_enabled:
+                # Use cached rule (what server is targeting) if available
+                entry_data = self._hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+                cached_rule = entry_data.get("cached_export_rule")
+                if cached_rule:
+                    grid_export_rule = cached_rule
+                    _LOGGER.debug(f"Using server's target export rule '{cached_rule}' (API reported '{api_export_rule}')")
+                else:
+                    grid_export_rule = api_export_rule
+            else:
+                grid_export_rule = api_export_rule
+    try:
+        lovelace_data = hass.data.get("lovelace")
+        if lovelace_data is None:
+            _LOGGER.debug("Lovelace data not available, skipping dashboard auto-creation")
+            return
+
+        # Check if dashboard already exists. Preserve user-managed Lovelace
+        # layouts; only initialize empty legacy shells that have no cards.
+        if "power-sync" in lovelace_data.dashboards:
+            existing = lovelace_data.dashboards["power-sync"]
+            try:
+                config = await existing.async_load(False)
+                if config and isinstance(config, dict) and "strategy" in config:
+                    _LOGGER.debug("PowerSync dashboard already uses strategy")
+                    return
+                if _is_empty_lovelace_dashboard_config(config):
+                    _LOGGER.info("Initializing empty PowerSync dashboard with strategy mode")
+                    await existing.async_save({
+                        "strategy": {"type": "custom:power-sync-strategy"}
+                    })
+                    _LOGGER.info("PowerSync dashboard initialized with strategy successfully")
+                else:
+                    _LOGGER.info(
+                        "PowerSync dashboard already has a custom Lovelace layout; "
+                        "leaving it unchanged"
+                    )
+            except Exception:
+                _LOGGER.debug("Could not check/migrate existing dashboard", exc_info=True)
+            return
+
+        _LOGGER.info("Auto-creating PowerSync dashboard...")
+
+        dashboard_item = {
+            "id": "power-sync",
+            "url_path": "power-sync",
+            "title": "PowerSync",
+            "icon": "mdi:battery-charging",
+            "show_in_sidebar": True,
+            "require_admin": False,
+            "mode": "storage",
+        }
+
+        # Persist to lovelace_dashboards store so it survives HA restarts.
+        # On next restart, HA's lovelace component will load this from the store
+        # and register the dashboard automatically via DashboardsCollection.
+        store = Store(hass, 1, "lovelace_dashboards")
+        data = await store.async_load()
+        items = data.get("items", []) if data else []
+
+        if not any(item.get("url_path") == "power-sync" for item in items):
+            items.append(dashboard_item)
+            await store.async_save({"items": items})
+
+        # Create LovelaceStorage and register panel for immediate use
+        # (without requiring HA restart)
+        lovelace_store = LovelaceStorage(hass, dashboard_item)
+        lovelace_data.dashboards["power-sync"] = lovelace_store
+
+        frontend.async_register_built_in_panel(
+            hass,
+            "lovelace",
+            frontend_url_path="power-sync",
+            sidebar_title="PowerSync",
+            sidebar_icon="mdi:battery-charging",
+            config={"mode": MODE_STORAGE},
+            require_admin=False,
+        )
+
+        # Save the strategy config (persists to .storage/lovelace.power-sync)
+        await lovelace_store.async_save({
+            "strategy": {"type": "custom:power-sync-strategy"}
+        })
+
+        _LOGGER.info("PowerSync dashboard auto-created successfully")
+
+    except Exception:
+        _LOGGER.warning("Could not auto-create PowerSync dashboard", exc_info=True)
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Set up the PowerSync integration (global, runs once)."""
+    from .notification_preferences import NotificationSettingsView, async_get_notification_preferences
+
+    await async_get_notification_preferences(hass)
+    hass.http.register_view(NotificationSettingsView(hass))
+
+    # Register static path for the dashboard strategy JS
+    frontend_dir = str(pathlib.Path(__file__).parent / "frontend")
+    try:
+        from homeassistant.components.http import StaticPathConfig
+        await hass.http.async_register_static_paths([
+            StaticPathConfig("/power_sync/frontend", frontend_dir, True),
+        ])
+    except (ImportError, AttributeError):
+        # Older HA versions
+        hass.http.register_static_path("/power_sync/frontend", frontend_dir, True)
+
+    # Auto-create the PowerSync dashboard and register Lovelace resource
+    # AFTER HA is fully started (ensures lovelace component and its
+    # ResourceStorageCollection are fully initialized — registering the
+    # resource before lovelace has loaded can wipe the entire resources list)
+    from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+
+    async def _on_ha_started(event=None):
+        from .tesla_dependencies import async_check_tesla_dependencies
+
+        await async_check_tesla_dependencies(hass)
+        await _ensure_lovelace_resource(hass)
+        await _ensure_powersync_dashboard(hass)
+
+    if hass.is_running:
+        # HA already started (integration reloaded or late setup) — run now
+        hass.async_create_task(_on_ha_started())
+    else:
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
+
+    return True
+
+
+_last_api_error_notification: dict[str, float] = {}
+_API_ERROR_COOLDOWN_SECONDS = 300  # 5 minutes between same notification
+
+async def _notify_api_error(hass, title: str, message: str) -> None:
+    """Send push notification for API errors with cooldown to prevent spam.
+
+    Tesla's Fleet API can return 504 Gateway Timeout in bursts (e.g. at the
+    top of each hour). Without cooldown, the user gets multiple identical
+    notifications within seconds. This deduplicates by title — same error
+    title is suppressed for 5 minutes after the first notification.
+    """
+    import time
+    now = time.time()
+    last_sent = _last_api_error_notification.get(title, 0)
+    if now - last_sent < _API_ERROR_COOLDOWN_SECONDS:
+        _LOGGER.debug("Suppressing duplicate notification '%s' (cooldown %ds remaining)", title, int(_API_ERROR_COOLDOWN_SECONDS - (now - last_sent)))
+        return
+
+    try:
+        from .automations.actions import _send_expo_push
+        await _send_expo_push(hass, f"⚠️ {title}", message, notification_type="connection_error")
+        _last_api_error_notification[title] = now
+    except Exception:
+        pass  # Don't let notification failures cascade
+
+
+def _preload_powerwall_local_modules() -> None:
+    """Import protobuf C extension off the event loop.
+
+    google.protobuf loads a native C extension (google._upb._message) on first
+    import via importlib.import_module, which blocks the HA event loop and
+    triggers a WARNING. Importing the transport module here (called via
+    hass.async_add_executor_job) populates sys.modules before the async setup
+    chain needs them, so subsequent imports in the event loop are no-ops.
+    """
+    from .powerwall_local import transport  # noqa: F401
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    device_entry,
+) -> bool:
+    """Allow legacy pack removal and manual removal of inactive GloBird pricing."""
+    identifiers = getattr(device_entry, "identifiers", set()) or set()
+    legacy_prefix = f"{config_entry.entry_id}_pw_"
+    if any(
+        domain == DOMAIN and str(identifier).startswith(legacy_prefix)
+        for domain, identifier in identifiers
+    ):
+        return True
+    electricity_provider = config_entry.options.get(
+        CONF_ELECTRICITY_PROVIDER,
+        config_entry.data.get(CONF_ELECTRICITY_PROVIDER),
+    )
+    if electricity_provider in (None, "", "globird"):
+        return False
+    return (DOMAIN, f"{config_entry.entry_id}_globird_pricing") in identifiers
+
+
+class NetworkEnvelopeView(HomeAssistantView):
+    """Read-only network export envelope endpoint."""
+
+    url = "/api/power_sync/network_envelope"
+    name = "api:power_sync:network_envelope"
+    requires_auth = True
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self._hass = hass
+        self._entry = entry
+
+    async def get(self, request: web.Request) -> web.Response:
+        """Return the entry's current atomic network envelope snapshot."""
+        entry_data = self._hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
+        manager = entry_data.get("network_envelope_manager")
+        if manager is None:
+            return web.json_response(
+                {
+                    "success": False,
+                    "error": "Network export envelope is not initialized",
+                },
+                status=503,
+            )
+        return web.json_response(
+            {
+                "success": True,
+                "network_envelope": manager.snapshot.to_dict(),
+            }
+        )
+
+
