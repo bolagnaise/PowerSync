@@ -417,6 +417,70 @@ async def test_new_plan_reclaims_only_completed_same_producer_session_route(case
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["rate", "limit"])
+@pytest.mark.parametrize("variant", ["owner_mode_updated", "new_session", "producer_changed", "foreign_owner", "unresolved", "revoked", "stale_scheduled_retry"])
+async def test_owned_dynamic_rate_rebinds_unchanged_producer_after_lease_change(case, variant, operation):
+    """Ticket 207: Solar Surplus Rate must not stay refused for a live owned session.
+
+    The native route is pinned to the lease snapshot that issued Start. An
+    in-place owner-mode update or a new session for the same PowerSync owner
+    changes that snapshot while the session still runs, so every later Rate
+    reported ``route_identity_changed`` and was never sent.
+    """
+    import ast
+    from collections.abc import Mapping
+    from pathlib import Path
+    from conftest import load_source_node
+    c = case
+    await worker(c).async_tick()
+    c.owners[VIN_A] = {"owner": "powersync", "owner_mode": "price_level", "session_id": "s1"}
+    ticket = await recovery.async_begin_attempt(c.hass, c.entry, VIN_A,
+        {"kind": "ha"}, "start", "switch.fallback")
+    assert ticket and await recovery.async_finish_attempt(ticket, "accepted_unconfirmed")
+    history = deepcopy(c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]["attempts"])
+    if variant == "new_session":
+        c.owners[VIN_A] = {"owner": "powersync", "owner_mode": "solar_surplus", "session_id": "s2"}
+    else:
+        c.owners[VIN_A] = {"owner": "powersync", "owner_mode": "solar_surplus", "session_id": "s1"}
+    if variant == "producer_changed":
+        c.registry["switch.fallback"].unique_id = "replacement"
+    elif variant == "foreign_owner":
+        c.owners[VIN_A]["owner"] = "external"
+    elif variant == "unresolved":
+        c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]["attempts"]["u"] = {
+            "attempt_id": "u", "route": {"kind": "ha"}, "outcome": "sent_unknown"}
+        history = deepcopy(c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]["attempts"])
+    blocked = recovery.get_vehicle_route(c.hass, c.entry, VIN_A)
+    assert blocked["kind"] == "blocked"
+    source = Path(__file__).parents[1] / "custom_components/power_sync/automations/actions.py"
+    node = load_source_node(source, "_tesla_transport_route")
+    scope = {"__name__": "power_sync.automations._route_probe", "__package__": "power_sync.automations",
+        "DOMAIN": "power_sync", "Mapping": Mapping,
+        "_tesla_transport_authority": lambda *a, **k: lambda: variant != "revoked"}
+
+    async def reconcile(*_args, **_kwargs):
+        return None
+
+    scope["_tesla_reconcile_native_history"] = reconcile
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), str(source), "exec"), scope)
+    params = {"vehicle_vin": VIN_A, "owner_mode": "solar_surplus"}
+    if variant == "stale_scheduled_retry":
+        # A Scheduled retry that no longer owns its retry must not resume.
+        params["_tesla_scheduled_rate_recovery_current"] = lambda: False
+    route = await scope["_tesla_transport_route"](c.hass, c.entry, params, operation)
+    if variant in {"owner_mode_updated", "new_session"} or (
+            variant == "stale_scheduled_retry" and operation == "limit"):
+        assert route["kind"] == "ha"
+        assert route["entity_id"] == "switch.fallback"
+        assert route["session_scope"]["owner_mode"] == "solar_surplus"
+        assert route["session_scope"]["session_id"] == c.owners[VIN_A]["session_id"]
+    else:
+        assert route["kind"] == "blocked"
+    assert c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]["attempts"] == history
+    assert not c.hass.services.calls
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blocker", ["none", "foreign_owner", "unresolved", "denied"])
 async def test_ended_native_session_pin_is_released_only_when_nothing_holds_it(case, blocker):
     """A restart that clears ownership must not leave the native pin blocking forever."""

@@ -6439,15 +6439,22 @@ async def _tesla_transport_route(hass, entry, params, operation):
         return {"kind": "blocked", "reason": "ble_stop_recovery_active"}
     route = get_vehicle_route(hass, entry, vehicle)
     rate_retry_current = params.get("_tesla_scheduled_rate_recovery_current")
-    resume_for_rate = operation == "rate" and callable(rate_retry_current) and rate_retry_current()
-    if (operation == "start" or resume_for_rate) and route and route.get("reason") == "route_identity_changed":
+    scheduled_retry = operation == "rate" and callable(rate_retry_current)
+    # A live PowerSync session can change its lease snapshot without ending
+    # (an in-place owner-mode update or a new session id for the same owner).
+    # Rate/Limit then carry the unchanged producer onto the current lease
+    # through the same exact-binding resume as Start; a Scheduled retry must
+    # additionally still own its retry.
+    resume_owned = operation in {"rate", "limit"} and (
+        not scheduled_retry or rate_retry_current())
+    if (operation == "start" or resume_owned) and route and route.get("reason") == "route_identity_changed":
         from ..tesla_ev_recovery import async_resume_completed_native_route
 
         authority = _tesla_transport_authority(
             hass, entry, params, operation=operation, ignore_recovery_gate=True)
 
         def can_resume():
-            return authority() and (not resume_for_rate or rate_retry_current())
+            return authority() and (not scheduled_retry or rate_retry_current())
 
         if await async_resume_completed_native_route(hass, entry, vehicle, authorize=can_resume):
             route = get_vehicle_route(hass, entry, vehicle)
