@@ -12459,3 +12459,135 @@ def test_plan_capacity_uses_phase_load_management_margin_during_battery_overlap(
     # Without phase load management the Home Power limit is unchanged.
     store["home_power_settings"]["phase_load_management_enabled"] = False
     assert planner._get_grid_capacity_kw() == pytest.approx(20 * 230 * 3 / 1000)
+
+
+# --- Away release uses current location evidence (real planner -> reservation) ---
+
+_AWAY_VIN = "LRWYHCEK3PC907290"
+
+
+def _away_release_site(monkeypatch, tracker_state, *, reported_age=timedelta(0), extra_states=None):
+    """Real get_ev_location + refresh_managed_records + SharedRateBudget."""
+    admission = importlib.import_module("power_sync.native_rate_admission")
+    budget_module = importlib.import_module("power_sync.native_rate_budget")
+    states = {"device_tracker.tessy_location": tracker_state, **(extra_states or {})}
+    hass = _FakeHass(states=states)
+    tracker = hass.states.get("device_tracker.tessy_location")
+    tracker.last_reported = datetime.now(timezone.utc) - reported_age
+    hass.device_registry = SimpleNamespace(devices={
+        "device-1": SimpleNamespace(id="device-1", identifiers={("tesla_fleet", _AWAY_VIN)}),
+    })
+    hass.entity_registry = SimpleNamespace(entities={
+        "device_tracker.tessy_location": SimpleNamespace(
+            entity_id="device_tracker.tessy_location", device_id="device-1"),
+    })
+    monkeypatch.setattr(_ha_dr, "async_get", lambda _hass: _hass.device_registry)
+    monkeypatch.setattr(admission, "_AWAY_CHECK_INTERVAL_SECONDS", 0)
+    clock = [1_800_000_000.0]
+
+    class Store:
+        data = None
+        async def async_load(self): return self.data
+        async def async_save(self, data): self.data = data
+
+    budget = budget_module.SharedRateBudget(Store(), clock=lambda: clock[0])
+    entry = _FakeConfigEntry()
+    hass.data["power_sync"]["entry-1"]["entry"] = entry
+    hass.data[budget_module.RUNTIME_KEY] = budget
+    budget.managed[_AWAY_VIN] = {
+        "entry_id": "entry-1", "site": "site", "identity": "esphome:e:d:amps",
+        "entity_id": "number.teslable_charging_amps", "target_amps": 28,
+        "target_w": 6132.0, "reserved_w": 7584.0, "watts_per_amp": 219.0,
+        "submitted_at": clock[0] - 3600, "operation": "rate", "uncertain": True,
+        "attempt_id": "attempt-1",
+    }
+
+    async def refresh():
+        await admission.refresh_managed_records(hass, budget)
+
+    return SimpleNamespace(hass=hass, budget=budget, clock=clock, refresh=refresh,
+                           settle=budget_module.AWAY_SETTLE_SECONDS, tracker=tracker)
+
+
+def test_current_away_tracker_releases_the_reservation_after_settling(monkeypatch):
+    site = _away_release_site(monkeypatch, "not_home")
+    asyncio.run(site.refresh())
+    assert _AWAY_VIN in site.budget.managed
+    site.clock[0] += site.settle
+    asyncio.run(site.refresh())
+    assert _AWAY_VIN not in site.budget.managed
+
+
+@pytest.mark.parametrize("later_state", ["unavailable", "unknown"])
+def test_cached_away_after_tracker_drops_out_keeps_the_reservation(monkeypatch, later_state):
+    """A remembered away reading is not evidence the car is still away."""
+    site = _away_release_site(monkeypatch, "not_home")
+    asyncio.run(site.refresh())  # starts the away timer and fills the location cache
+    site.tracker.state = later_state
+    # The ordinary location read still falls back to the cached away value.
+    assert asyncio.run(ev_planner.get_ev_location(
+        site.hass, _FakeConfigEntry(), vehicle_vin=_AWAY_VIN)) == "not_home"
+    for _ in range(3):
+        site.clock[0] += site.settle
+        asyncio.run(site.refresh())
+    assert _AWAY_VIN in site.budget.managed
+
+
+def test_stale_away_report_keeps_the_reservation(monkeypatch):
+    site = _away_release_site(monkeypatch, "not_home", reported_age=timedelta(hours=2))
+    for _ in range(3):
+        asyncio.run(site.refresh())
+        site.clock[0] += site.settle
+    assert _AWAY_VIN in site.budget.managed
+
+
+def test_away_timer_restarts_when_the_tracker_drops_out(monkeypatch):
+    site = _away_release_site(monkeypatch, "not_home")
+    asyncio.run(site.refresh())
+    site.clock[0] += site.settle - 1
+    site.tracker.state = "unavailable"
+    asyncio.run(site.refresh())
+    site.tracker.state = "not_home"
+    site.clock[0] += 2
+    asyncio.run(site.refresh())
+    assert _AWAY_VIN in site.budget.managed
+    site.clock[0] += site.settle
+    asyncio.run(site.refresh())
+    assert _AWAY_VIN not in site.budget.managed
+
+
+@pytest.mark.parametrize(
+    ("bridge_states", "released"),
+    [
+        # Codex review on #242: a legacy node-only status is not vehicle contact.
+        ({"binary_sensor.tesla_ble_status": "on"}, True),
+        ({"binary_sensor.tesla_ble_status": "on", "binary_sensor.tesla_ble_ble_status": "off"}, True),
+        # The bridge's BLE link to the car does contradict an away tracker.
+        ({"binary_sensor.tesla_ble_status": "on", "binary_sensor.tesla_ble_ble_status": "on"}, False),
+    ],
+)
+def test_only_vehicle_contact_overrides_an_away_tracker(monkeypatch, bridge_states, released):
+    site = _away_release_site(monkeypatch, "not_home", extra_states=bridge_states)
+    admission = importlib.import_module("power_sync.native_rate_admission")
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+    monkeypatch.setattr(planner, "_configured_ble_prefixes", lambda entry, vin, hass=None: ["tesla_ble"])
+    asyncio.run(site.refresh())
+    site.clock[0] += site.settle
+    asyncio.run(site.refresh())
+    assert (_AWAY_VIN not in site.budget.managed) is released
+    assert admission._ble_reaches_vehicle(site.hass, "tesla_ble") is (not released)
+
+
+def test_recent_receipted_vehicle_reply_overrides_an_away_tracker(monkeypatch):
+    stamp = datetime.now(timezone.utc).replace(microsecond=0)
+    packet = '{"v":1,"t":"%s","x":"Stopped"}' % stamp.isoformat().replace("+00:00", "Z")
+    site = _away_release_site(monkeypatch, "not_home", extra_states={
+        "sensor.tesla_ble_charging_state": "Stopped",
+        "sensor.tesla_ble_charging_state_sample": packet,
+    })
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+    monkeypatch.setattr(planner, "_configured_ble_prefixes", lambda entry, vin, hass=None: ["tesla_ble"])
+    asyncio.run(site.refresh())
+    site.clock[0] += site.settle
+    asyncio.run(site.refresh())
+    assert _AWAY_VIN in site.budget.managed
