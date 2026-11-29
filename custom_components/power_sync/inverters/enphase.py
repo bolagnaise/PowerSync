@@ -125,6 +125,10 @@ class EnphaseController(InverterController):
         self._installed_capacity_w: Optional[float] = None
         self._der_available: Optional[bool] = None   # None = unknown, True = works, False = broken
         self._agf_available: Optional[bool] = None   # None = unknown, True = works, False = broken
+        # True while a PowerSync curtailment in this process left DPEL
+        # disabled or used DER/AGF, so restore must actively re-enable the
+        # high DPEL export limit rather than honour a disabled gateway DPEL.
+        self._restore_requires_dpel_enable = False
         self._profile_switching_supported: Optional[bool] = None
         self._current_profile: Optional[str] = None
         self._token_obtained_at: Optional[datetime] = None
@@ -1715,6 +1719,7 @@ class EnphaseController(InverterController):
                     else:
                         _LOGGER.info(f"Successfully curtailed Enphase system at {self.host} via DPEL (zero export)")
                     self._dpel_supported = True
+                    self._restore_requires_dpel_enable = False
                     await asyncio.sleep(1)
                     return True
                 # Second try: disable DPEL — only safe if the gateway's BASE
@@ -1733,6 +1738,7 @@ class EnphaseController(InverterController):
                             f"(disabled, falling back to base grid profile)"
                         )
                         self._dpel_supported = True
+                        self._restore_requires_dpel_enable = True
                         await asyncio.sleep(1)
                         return True
                 else:
@@ -1755,6 +1761,7 @@ class EnphaseController(InverterController):
                         _LOGGER.info(f"Successfully curtailed Enphase system at {self.host} via DER (load following: {export_limit_w}W)")
                     else:
                         _LOGGER.info(f"Successfully curtailed Enphase system at {self.host} via DER (zero export)")
+                    self._restore_requires_dpel_enable = True
                     await asyncio.sleep(1)
                     return True
                 if not available:
@@ -1788,6 +1795,7 @@ class EnphaseController(InverterController):
                         f"Successfully curtailed Enphase system at {self.host} via AGF profile switching "
                         f"to '{self._zero_export_profile}'. Note: May take 30-60 seconds to propagate to microinverters."
                     )
+                    self._restore_requires_dpel_enable = True
                     await asyncio.sleep(5)
                     return True
                 if not available:
@@ -1845,12 +1853,41 @@ class EnphaseController(InverterController):
                 current_dpel = await self._get_dpel_settings()
                 if current_dpel:
                     _LOGGER.info(f"Current DPEL settings: {current_dpel}")
+                # An owner who chooses "Disable Existing Settings" on the
+                # Envoy clears the relay table, so the gateway reports DPEL
+                # disabled with no relay_config. PowerSync's merged, primary
+                # and boolean-fallback DPEL writes (including the zero-export
+                # disable fallback) all send a relay_config, so a disabled
+                # DPEL without one is treated as the owner's setting.
+                # Re-enabling it would override the owner's setting on every
+                # restore check without releasing anything. Keep the previous
+                # re-enable whenever PowerSync's own curtailment in this
+                # process disabled DPEL or used DER/AGF, or a zero-export
+                # profile is configured.
+                dpel_settings = (
+                    current_dpel.get("dynamic_pel_settings", current_dpel)
+                    if isinstance(current_dpel, dict)
+                    else None
+                )
+                if (
+                    isinstance(dpel_settings, dict)
+                    and dpel_settings.get("enable", dpel_settings.get("enabled")) is False
+                    and dpel_settings.get("relay_config") in (None, {}, [])
+                    and not self._restore_requires_dpel_enable
+                    and not self._zero_export_profile
+                ):
+                    _LOGGER.info(
+                        "Gateway DPEL is already disabled and PowerSync holds no "
+                        "Enphase limit; leaving the gateway's DPEL setting unchanged"
+                    )
+                    return True
                 # Try high export limit values - effectively unlimited for restore
                 # 99999W first (effectively unlimited), then fall back to smaller values
                 for limit_value in [50000]:
                     _LOGGER.debug(f"Trying DPEL restore with limit={limit_value}")
                     success, available = await self._set_dpel(enabled=True, limit_watts=limit_value)
                     if success:
+                        self._restore_requires_dpel_enable = False
                         _LOGGER.info(f"Successfully restored Enphase system at {self.host} via DPEL (limit={limit_value})")
                         await asyncio.sleep(1)
                         return True

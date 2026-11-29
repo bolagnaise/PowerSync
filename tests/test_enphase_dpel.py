@@ -512,3 +512,151 @@ def test_production_limit_ceiling_uses_gateway_installed_capacity():
         assert state.is_curtailed is True
     finally:
         restore_module()
+
+
+def _restore_harness(module, current_dpel, **controller_kwargs):
+    controller = module.EnphaseController("192.0.2.10", **controller_kwargs)
+    calls = []
+
+    async def connect() -> bool:
+        return True
+
+    async def get_dpel_settings():
+        return current_dpel
+
+    async def set_dpel(enabled, limit_watts=0, use_production_limit=False):
+        calls.append((enabled, limit_watts))
+        return True, True
+
+    async def no_sleep(_seconds):
+        return None
+
+    controller.connect = connect
+    controller._get_dpel_settings = get_dpel_settings
+    controller._set_dpel = set_dpel
+    return controller, calls, no_sleep
+
+
+def test_restore_leaves_owner_disabled_gateway_dpel_disabled(monkeypatch):
+    """Ticket 205: the owner chose "Disable Existing Settings" on the Envoy.
+
+    The positive-price restore check must not re-enable export limiting when
+    PowerSync holds no Enphase limit.
+    """
+    module, restore_module = _load_enphase_controller_module()
+    try:
+        controller, calls, no_sleep = _restore_harness(
+            module, {"dynamic_pel_settings": {"enable": False}}
+        )
+        monkeypatch.setattr(module.asyncio, "sleep", no_sleep)
+
+        assert asyncio.run(controller.restore()) is True
+        assert calls == []
+    finally:
+        restore_module()
+
+
+def test_restore_still_reenables_dpel_after_powersync_disabled_it(monkeypatch):
+    module, restore_module = _load_enphase_controller_module()
+    try:
+        controller, calls, no_sleep = _restore_harness(
+            module, {"dynamic_pel_settings": {"enable": False}}
+        )
+        monkeypatch.setattr(module.asyncio, "sleep", no_sleep)
+
+        async def set_dpel(enabled, limit_watts=0, use_production_limit=False):
+            calls.append((enabled, limit_watts))
+            # Gateway rejects the zero-export enable but accepts the disable
+            # fallback, so PowerSync curtails via the zero-export base profile.
+            return (not enabled), True
+
+        controller._set_dpel = set_dpel
+        assert asyncio.run(controller.curtail()) is True
+        assert calls == [(True, 0), (False, 0)]
+
+        calls.clear()
+
+        async def set_dpel_ok(enabled, limit_watts=0, use_production_limit=False):
+            calls.append((enabled, limit_watts))
+            return True, True
+
+        controller._set_dpel = set_dpel_ok
+        assert asyncio.run(controller.restore()) is True
+        assert calls == [(True, 50000)]
+        assert controller._restore_requires_dpel_enable is False
+    finally:
+        restore_module()
+
+
+def test_restore_keeps_enabled_gateway_dpel_restore_write(monkeypatch):
+    module, restore_module = _load_enphase_controller_module()
+    try:
+        controller, calls, no_sleep = _restore_harness(
+            module,
+            {"dynamic_pel_settings": {"enable": True, "export_limit": False, "limit_value_W": 0.0}},
+        )
+        monkeypatch.setattr(module.asyncio, "sleep", no_sleep)
+
+        assert asyncio.run(controller.restore()) is True
+        assert calls == [(True, 50000)]
+    finally:
+        restore_module()
+
+
+def test_restore_with_zero_export_profile_keeps_reenabling_disabled_dpel(monkeypatch):
+    module, restore_module = _load_enphase_controller_module()
+    try:
+        controller, calls, no_sleep = _restore_harness(
+            module,
+            {"dynamic_pel_settings": {"enable": False}},
+            zero_export_profile="Zero Export",
+        )
+        monkeypatch.setattr(module.asyncio, "sleep", no_sleep)
+
+        assert asyncio.run(controller.restore()) is True
+        assert calls == [(True, 50000)]
+    finally:
+        restore_module()
+
+
+
+def test_fresh_controller_restore_reenables_powersync_disabled_dpel(monkeypatch):
+    """After a restart the in-memory curtail record is gone. A disabled DPEL
+    that still carries PowerSync's structured relay_config may be PowerSync's
+    own zero-export disable fallback, so restore must still re-enable it."""
+    module, restore_module = _load_enphase_controller_module()
+    try:
+        controller, calls, no_sleep = _restore_harness(
+            module,
+            {
+                "dynamic_pel_settings": {
+                    "enable": False,
+                    "export_limit": True,
+                    "limit_value_W": 0.0,
+                    "installed_capacity": 13896.0,
+                    "relay_config": module.EnphaseController._dpel_relay_config(100.0),
+                }
+            },
+        )
+        monkeypatch.setattr(module.asyncio, "sleep", no_sleep)
+
+        assert asyncio.run(controller.restore()) is True
+        assert calls == [(True, 50000)]
+    finally:
+        restore_module()
+
+
+def test_fresh_controller_restore_reenables_boolean_relay_disabled_dpel(monkeypatch):
+    """Older firmware accepts relay_config=False; that readback may be
+    PowerSync's own disable fallback, not the owner's Envoy setting."""
+    module, restore_module = _load_enphase_controller_module()
+    try:
+        controller, calls, no_sleep = _restore_harness(
+            module, {"dynamic_pel_settings": {"enable": False, "relay_config": False}}
+        )
+        monkeypatch.setattr(module.asyncio, "sleep", no_sleep)
+
+        assert asyncio.run(controller.restore()) is True
+        assert calls == [(True, 50000)]
+    finally:
+        restore_module()
