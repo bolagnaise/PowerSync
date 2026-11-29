@@ -1184,7 +1184,13 @@ def test_dashboard_ev_departure_editor_uses_auto_schedule_settings_api():
     assert "grid-column: 1 / -1;" in source
     assert "repeat(auto-fit, minmax(145px, 1fr))" in source
     assert 'class="smart-details"' in source
-    assert '</button>\n          <div class="departure-editor">' in source
+    # The departure editor lives under the row's collapsed Advanced section,
+    # after the Smart Schedule on/off button.
+    advanced = source.index('<details class="smart-advanced"><summary>Advanced</summary>')
+    toggle = source.rindex('data-smart-toggle=', 0, advanced)
+    editor = source.index('<div class="departure-editor">', advanced)
+    closing = source.index('</details>', editor)
+    assert toggle < advanced < editor < closing
 
 
 def test_ev_panel_hides_zero_amps_while_charging_without_amp_telemetry():
