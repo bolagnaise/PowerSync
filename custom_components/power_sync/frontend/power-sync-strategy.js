@@ -6106,6 +6106,19 @@ class PowerSyncEVPanel extends HTMLElement {
           padding-top: 8px;
           border-top: 1px solid var(--divider-color);
         }
+        .smart-advanced {
+          grid-column: 1 / -1;
+          padding-top: 6px;
+          border-top: 1px solid var(--divider-color);
+        }
+        .smart-advanced > summary {
+          cursor: pointer;
+          color: var(--secondary-text-color);
+          font-size: 12px;
+          font-weight: 700;
+        }
+        .smart-simple { margin-top: 6px; }
+        .smart-simple label.state-line { display: flex; gap: 6px; align-items: center; }
         .departure-title {
           margin-bottom: 6px;
           color: var(--secondary-text-color);
@@ -6419,6 +6432,48 @@ class PowerSyncEVPanel extends HTMLElement {
         });
   }
 
+  _smartSimpleHtml(vehicleId, vehicle) {
+    const disabled = this._savingKey ? 'disabled' : '';
+    const advice = this._data?.autoStatus?.states?.[vehicleId]?.setting_suggestions;
+    const learning = vehicle.auto_apply_suggestions !== false;
+    let learned = '';
+    if (learning) {
+      if (advice?.status === 'ready') {
+        const days = advice.history_days ? ` from ${advice.history_days} days of trips` : '';
+        const plugIn = advice.typical_plug_in_soc != null ? `; usually plugs in around ${Math.round(advice.typical_plug_in_soc)}%` : '';
+        learned = `Learning departure times and target${days}${plugIn}.`;
+      } else {
+        learned = 'Learning this car\'s routine. Your saved times and target apply until there are a few trips to learn from.';
+      }
+    }
+    const source = vehicle.charge_source || 'custom';
+    const options = [
+      ['cheapest', 'Cheapest (grid when cheap)'],
+      ['solar_battery', 'Solar + home battery only'],
+      ['solar_only', 'Solar only'],
+    ];
+    const floor = vehicle.home_battery_floor || 30;
+    return `
+      <div class="smart-simple">
+        <label class="state-line"><input type="checkbox" data-suggestion-auto="${this._escAttr(vehicleId)}" ${learning ? 'checked' : ''} ${disabled}>
+          Learn departure times and target from my trips</label>
+        ${learned ? `<div class="state-line">${this._escHtml(learned)}</div>` : ''}
+        <div class="capacity-editor">
+          <label>Charge from
+            <select data-charge-source="${this._escAttr(vehicleId)}" ${disabled}>
+              ${source === 'custom' ? '<option value="custom" selected>Custom (see Advanced)</option>' : ''}
+              ${options.map(([value, label]) => `<option value="${value}" ${value === source ? 'selected' : ''}>${this._escHtml(label)}</option>`).join('')}
+            </select>
+          </label>
+          <label ${source === 'solar_battery' ? '' : 'hidden'} data-home-floor-label="${this._escAttr(vehicleId)}">Keep home battery above (%)
+            <input type="number" min="1" max="100" step="1" data-home-floor="${this._escAttr(vehicleId)}" value="${this._escAttr(floor)}">
+          </label>
+          <button class="command" data-charge-source-save="${this._escAttr(vehicleId)}" ${disabled}>Save</button>
+        </div>
+      </div>
+    `;
+  }
+
   _smartScheduleSuggestionsHtml(loadpoint) {
     const state = this._smartScheduleStateFor(loadpoint);
     const advice = state?.setting_suggestions;
@@ -6456,7 +6511,7 @@ class PowerSyncEVPanel extends HTMLElement {
           <button class="command" data-suggestion-accept="${this._escAttr(vehicleId)}" ${disabled}>Apply suggestions</button>
         </div>
         <label class="state-line"><input type="checkbox" data-suggestion-auto="${this._escAttr(vehicleId)}" ${advice.auto_apply ? 'checked' : ''} ${disabled}>
-          Apply learned departure times and target automatically each day</label>
+          Learn departure times and target from my trips</label>
         <div class="state-line">${advice.auto_apply ? 'Auto-apply is on for this car. Battery and grid policy changes always need your choice.' : 'Nothing changes until you apply.'}</div>
       </details>` : '';
     return `${conflictHtml}${listHtml}`;
@@ -6952,6 +7007,12 @@ class PowerSyncEVPanel extends HTMLElement {
             <div class="smart-name">${this._escHtml(name)}</div>
             <div class="smart-meta">Target ${this._escHtml(vehicle.target_soc ?? '--')}% | Departure ${this._escHtml(departure)}${vehicle.priority ? ` | ${this._escHtml(this._strategyLabel(vehicle.priority))}` : ''}${Object.hasOwn(vehicle, 'max_grid_price_cents') ? ` | Grid up to ${this._escHtml(this._priceText(vehicle.max_grid_price_cents))}` : ''}</div>
             <div class="smart-meta">Usable capacity ${this._escHtml(effectiveCapacity ?? 60)} kWh | ${this._escHtml(sharedVehicle ? 'Selected vehicle' : sourceLabel)}</div>
+            ${this._smartSimpleHtml(vehicleId, vehicle)}
+          </div>
+          <button class="command smart-toggle" data-smart-toggle="${this._escAttr(vehicleId)}" data-enabled="${enabled ? 'false' : 'true'}" aria-pressed="${enabled ? 'true' : 'false'}" aria-label="Smart Schedule for ${this._escAttr(name)}: ${enabled ? 'on. Turn off' : 'off. Turn on'}" ${this._savingKey ? 'disabled' : ''}>
+            <ha-icon icon="${enabled ? 'mdi:toggle-switch' : 'mdi:toggle-switch-off-outline'}"></ha-icon><span>Smart Schedule ${enabled ? 'On' : 'Off'}</span>
+          </button>
+          <details class="smart-advanced"><summary>Advanced</summary>
             <div class="capacity-editor">
               <label>Target SOC (%)<input type="number" min="1" max="100" step="1" data-target-input="${this._escAttr(vehicleId)}" value="${this._escAttr(vehicle.target_soc ?? 80)}"></label>
               <button class="command" data-target-save="${this._escAttr(vehicleId)}" ${this._savingKey ? 'disabled' : ''}>Save target</button>
@@ -6963,10 +7024,6 @@ class PowerSyncEVPanel extends HTMLElement {
               <button class="command" data-capacity-save="${this._escAttr(vehicleId)}" ${this._savingKey ? 'disabled' : ''}>Save</button>
               <button class="command" data-capacity-clear="${this._escAttr(vehicleId)}" ${this._savingKey || manualCapacity === '' ? 'disabled' : ''}>Clear</button>
             </div>`}
-          </div>
-          <button class="command smart-toggle" data-smart-toggle="${this._escAttr(vehicleId)}" data-enabled="${enabled ? 'false' : 'true'}" aria-pressed="${enabled ? 'true' : 'false'}" aria-label="Smart Schedule for ${this._escAttr(name)}: ${enabled ? 'on. Turn off' : 'off. Turn on'}" ${this._savingKey ? 'disabled' : ''}>
-            <ha-icon icon="${enabled ? 'mdi:toggle-switch' : 'mdi:toggle-switch-off-outline'}"></ha-icon><span>Smart Schedule ${enabled ? 'On' : 'Off'}</span>
-          </button>
           <div class="departure-editor">
             <div class="departure-title">Departure times (HA local time)</div>
             <div class="departure-grid">
@@ -6982,6 +7039,7 @@ class PowerSyncEVPanel extends HTMLElement {
             </div>
           </div>
           ${this._smartPolicyHtml(vehicleId, vehicle, name)}
+          </details>
         </div>
       `;
     }).join('') : '<div class="notice">No smart schedule vehicles configured.</div>';
@@ -7301,12 +7359,37 @@ class PowerSyncEVPanel extends HTMLElement {
           { vehicle_id: vehicleId, accept: 'all' }, 'Suggested Smart Schedule settings applied');
       });
     });
+    this.shadowRoot.querySelectorAll('[data-charge-source]').forEach((select) => {
+      select.addEventListener('change', () => {
+        const label = this.shadowRoot.querySelector(`[data-home-floor-label="${CSS.escape(select.dataset.chargeSource)}"]`);
+        if (label) label.hidden = select.value !== 'solar_battery';
+      });
+    });
+    this.shadowRoot.querySelectorAll('[data-charge-source-save]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const vehicleId = button.dataset.chargeSourceSave;
+        const select = this.shadowRoot.querySelector(`[data-charge-source="${CSS.escape(vehicleId)}"]`);
+        const source = select?.value;
+        if (!source || source === 'custom') return;
+        const changes = { charge_source: source };
+        if (source === 'solar_battery') {
+          const floor = Number(this.shadowRoot.querySelector(`[data-home-floor="${CSS.escape(vehicleId)}"]`)?.value);
+          if (!Number.isInteger(floor) || floor < 1 || floor > 100) {
+            this._notice = { type: 'error', message: 'Home battery floor must be a whole number between 1 and 100%' };
+            this._scheduleRender();
+            return;
+          }
+          changes.home_battery_floor = floor;
+        }
+        this._writeSmartSettings(vehicleId, this._smartSettings(vehicleId), changes, { message: 'Charging source saved' });
+      });
+    });
     this.shadowRoot.querySelectorAll('[data-suggestion-auto]').forEach((input) => {
       input.addEventListener('change', () => {
         const vehicleId = input.dataset.suggestionAuto;
-        this._runCommand(`suggestions:${vehicleId}`, EV_PANEL_PATHS.autoSettings,
-          { vehicle_id: vehicleId, auto_apply_suggestions: !!input.checked },
-          input.checked ? 'Learned settings will be applied automatically' : 'Auto-apply turned off');
+        this._writeSmartSettings(vehicleId, this._smartSettings(vehicleId),
+          { auto_apply_suggestions: !!input.checked },
+          { message: input.checked ? 'This car will learn from its trips' : 'Learning from trips turned off' });
       });
     });
     this.shadowRoot.querySelectorAll('[data-suggestion-option]').forEach((button) => {
@@ -7665,10 +7748,11 @@ class PowerSyncEVPanel extends HTMLElement {
       return ['solar_only', 'solar_preferred', 'cost_optimized', 'time_critical'].includes(value);
     }
     if (field === 'max_grid_price_cents') return Number.isFinite(value);
-    if (['target_soc', 'min_battery_to_start', 'consume_battery_level'].includes(field)) {
+    if (['target_soc', 'min_battery_to_start', 'consume_battery_level', 'home_battery_floor'].includes(field)) {
       return Number.isInteger(value) && value >= (field === 'target_soc' ? 1 : 0) && value <= 100;
     }
-    return ['enabled', 'stop_at_battery_floor', 'limit_grid_import', 'preserve_home_battery'].includes(field) && typeof value === 'boolean';
+    if (field === 'charge_source') return ['cheapest', 'solar_battery', 'solar_only'].includes(value);
+    return ['enabled', 'stop_at_battery_floor', 'limit_grid_import', 'preserve_home_battery', 'auto_apply_suggestions'].includes(field) && typeof value === 'boolean';
   }
 
   async _writeSmartSettings(vehicleId, opened, changes, options = {}) {

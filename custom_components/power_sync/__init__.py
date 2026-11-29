@@ -23551,6 +23551,8 @@ class AutoScheduleStatusView(HomeAssistantView):
                     "limit_grid_import": vehicle_settings.limit_grid_import,
                     "preserve_home_battery": vehicle_settings.preserve_home_battery,
                     "auto_apply_suggestions": vehicle_settings.auto_apply_suggestions,
+                    "charge_source": vehicle_settings.to_dict()["charge_source"],
+                    "home_battery_floor": vehicle_settings.consume_battery_level,
                     # Backward compat aliases for older mobile clients
                     "home_battery_minimum": vehicle_settings.min_battery_to_start,
                     "no_grid_import": vehicle_settings.limit_grid_import,
