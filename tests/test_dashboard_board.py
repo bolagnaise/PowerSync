@@ -3290,3 +3290,78 @@ def test_smart_schedule_card_is_simple_first_and_saves_charge_source():
         """
     )
     assert result["ok"] is True
+
+
+def test_plan_history_battery_cells_stay_fixed_as_now_advances():
+    """Ticket 439: past Battery cells repainted on every live update.
+
+    Cells were anchored to now - 12 h, so each render sampled measured battery
+    power at different instants and noise around the 300 W deadband flipped
+    Hold / Power the home. Cells now sit on clock quarter-hours.
+    """
+    out = _run_board(r"""
+  class El {
+    constructor(tag = '') { this.tag = tag; this.children = []; this.attrs = {}; this.style = {}; }
+    appendChild(el) { this.children.push(el); }
+    setAttribute(k, v) { this.attrs[k] = v; }
+    set textContent(v) { this.text = v; this.children = []; }
+    get textContent() { return this.text || ''; }
+  }
+  context.document.createElementNS = (_, tag) => new El(tag);
+  const RealDate = Date;
+  let fake = new RealDate(2026, 10, 30, 8, 24, 0).getTime();
+  class FakeDate extends RealDate {
+    constructor(...a) { if (a.length) super(...a); else super(fake); }
+    static now() { return fake; }
+  }
+  context.Date = FakeDate;
+  // Measured battery power hovers around the 300 W deadband: a deterministic
+  // pseudo-random 0.2 / 0.45 kW reading every 10 s.
+  const base = fake - 13 * 3600000, bat = [];
+  let seed = 439;
+  for (let t = base; t <= fake + 600000; t += 10000) {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    bat.push([t, seed % 7 < 3 ? 0.45 : 0.2]);
+  }
+  const start = fake;
+  const ts = Array.from({length: 8}, (_, i) => new FakeDate(start + i * 1800000).toISOString());
+  const data = {schedule: {timestamps: ts, action: ts.map(() => 'self_consumption')}};
+  const card = new T.PsPlanCard(); card._hass = {config: {currency: 'AUD'}, states: {}};
+  card._config = {entities: {battery: 'sensor.ps_battery_power', grid: 'sensor.ps_grid_power'}};
+  context.getComputedStyle = () => ({getPropertyValue: name => name});
+  card._api = () => data;
+  card._loadHistory = () => {};
+  const en = card.ents;
+  card._hist = {[en.battery]: bat};
+  const svg = new El('svg'); svg.clientWidth = 1200; svg.clientHeight = 320;
+  card.querySelector = s => s === 'svg.dayline' ? svg : null;
+  const pastCells = () => {
+    svg.children = [];
+    card._model = card._buildModel(data);
+    card._draw();
+    const nowX = card._geo.x(card._model.nowH);
+    const cutoff = card._geo.x(card._model.nowH - 0.5);
+    const map = {};
+    for (const e of svg.children) {
+      if (e.tag !== 'rect' || e.attrs.opacity !== 0.45) continue;
+      const cx = Number(e.attrs.x) + Number(e.attrs.width) / 2;
+      if (cx > cutoff || cx >= nowX) continue;
+      // Key by the clock time of the cell's centre.
+      const h = card._model.start + (cx - card._geo.x(card._model.start)) / (card._geo.x(1) - card._geo.x(0));
+      map[Math.floor(h * 4) / 4] = e.attrs.fill;
+    }
+    return map;
+  };
+  const first = pastCells();
+  fake += 37000;
+  const second = pastCells();
+  fake += 83000;
+  const third = pastCells();
+  const keys = Object.keys(first).filter(k => k in second && k in third && Number(k) > card._model.start + 0.25);
+  const changed = keys.filter(k => first[k] !== second[k] || first[k] !== third[k]);
+  console.log(JSON.stringify({n: keys.length, changed: changed.length,
+    fills: [...new Set(Object.values(first))].sort()}));
+""")
+    assert out["n"] >= 40
+    assert out["fills"] == ["--hold", "--purple"]
+    assert out["changed"] == 0

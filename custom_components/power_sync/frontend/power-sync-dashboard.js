@@ -3453,12 +3453,15 @@ class PsPlanCard extends PsCardBase {
       }
     }
 
-    // Action and car bands.
-    for (let t = m.start; t < m.end - 0.001; t += 0.25) {
+    // Action and car bands. Cells sit on clock quarter-hours, like the
+    // scrub readout: anchoring them to the moving "now" re-sampled measured
+    // history on every live update and made past cells change colour.
+    for (let t = Math.floor(m.start * 4) / 4; t < m.end - 0.001; t += 0.25) {
       const a = m.act(t + 0.01);
-      const w = Math.max(0, x(t + 0.25) - x(t) - 0.6), op = t < m.nowH - 0.01 ? 0.45 : 1;
-      if (a) psSvg('rect', { x: x(t) + 0.3, y: actY, width: w, height: bandH, fill: css(PS_ACT[a][1]), opacity: op }, svg);
-      if (m.hasCar && m.car(t + 0.01) > 0) psSvg('rect', { x: x(t) + 0.3, y: carY, width: w, height: bandH, fill: css('--blue'), opacity: op }, svg);
+      const x0 = x(Math.max(t, m.start));
+      const w = Math.max(0, x(t + 0.25) - x0 - 0.6), op = t < m.nowH - 0.01 ? 0.45 : 1;
+      if (a) psSvg('rect', { x: x0 + 0.3, y: actY, width: w, height: bandH, fill: css(PS_ACT[a][1]), opacity: op }, svg);
+      if (m.hasCar && m.car(t + 0.01) > 0) psSvg('rect', { x: x0 + 0.3, y: carY, width: w, height: bandH, fill: css('--blue'), opacity: op }, svg);
     }
     if (m.hasCar) psSvg('rect', { x: L, y: carY, width: W - L - R, height: bandH, fill: 'none', stroke: css('--border-subtle'), rx: 2 }, svg);
     if (!narrow) {
