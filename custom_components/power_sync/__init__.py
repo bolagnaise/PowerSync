@@ -33734,6 +33734,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 else:
                     _LOGGER.debug(f"Already in normal mode (export='{current_export_rule}') - no action needed")
 
+                    # A verified live read shows export is not curtailed. Reconcile
+                    # a stale cached rule (for example 'never' restored from storage
+                    # after a reload) so status sensors stop reporting curtailment
+                    # PowerSync is not holding.
+                    stale_cached_rule = hass.data[DOMAIN][entry.entry_id].get("cached_export_rule")
+                    if (
+                        not using_cached_rule
+                        and current_export_rule
+                        and stale_cached_rule != current_export_rule
+                    ):
+                        _LOGGER.info(
+                            "Reconciling cached export rule '%s' with live rule '%s'",
+                            stale_cached_rule,
+                            current_export_rule,
+                        )
+                        await update_cached_export_rule(current_export_rule)
+
                     # Only restore AC-coupled inverter if it was previously curtailed
                     # This prevents spamming the inverter with restore commands at night when it's off
                     inverter_last_state = hass.data[DOMAIN][entry.entry_id].get("inverter_last_state")
@@ -34164,6 +34181,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         return
                 else:
                     _LOGGER.debug(f"Already in normal mode (export='{current_export_rule}') - no action needed")
+
+                    # A verified live read shows export is not curtailed. Reconcile
+                    # a stale cached rule (for example 'never' restored from storage
+                    # after a reload) so status sensors stop reporting curtailment
+                    # PowerSync is not holding.
+                    stale_cached_rule = hass.data[DOMAIN][entry.entry_id].get("cached_export_rule")
+                    if (
+                        not using_cached_rule
+                        and current_export_rule
+                        and stale_cached_rule != current_export_rule
+                    ):
+                        _LOGGER.info(
+                            "Reconciling cached export rule '%s' with live rule '%s'",
+                            stale_cached_rule,
+                            current_export_rule,
+                        )
+                        await update_cached_export_rule(current_export_rule)
 
                     # Only restore AC-coupled inverter if it was previously curtailed
                     # This prevents spamming the inverter with restore commands at night when it's off
