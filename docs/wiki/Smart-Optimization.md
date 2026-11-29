@@ -657,8 +657,9 @@ show those periods as self-consumption and battery-to-home power.
 When a Powerwall needs to recalibrate its charge level, the gateway raises
 **CalibrationRequested** and later runs its own full discharge and charge at a
 time it picks, which can land in a cheap import window. **Controlled
-Calibration** (off by default, under the optimizer's configuration switches)
-plans that cycle for you instead:
+Calibration** (off by default) plans that cycle for you instead. The switch
+appears only while Smart Optimization is on, in the dashboard's **Optimiser
+settings** card and under **Configuration** on the LP Optimizer device:
 
 1. **Drain.** The plan discharges the battery to 10% before the cheapest refill
    window in the forecast, spending the energy on household load and, where
