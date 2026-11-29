@@ -757,6 +757,34 @@ def test_plan_missing_source_and_value_arrays_keep_legacy_meaning():
     assert out["values"] == [10] * 7
 
 
+def test_plan_strip_labels_slots_by_planned_command():
+    """A full battery under self-consumption moves ~0 W but is not a hold."""
+    out = _run_board(r"""
+  const t = Date.now();
+  const ts = [0, 1, 2, 3, 4, 5, 6].map(i => new Date(t + i * 300000).toISOString());
+  const schedule = {
+    timestamps: ts,
+    action: ['self_consumption', 'self_consumption', 'idle', 'charge', 'charge', 'export', 'discharge'],
+    charge_w: [0, 3000, 0, 5000, 4000, 0, 0],
+    discharge_w: [0, 0, 0, 0, 0, 5000, 5000],
+    battery_consume_w: [0, 0, 0, 0, 0, 0, 0],
+    battery_export_w: [0, 0, 0, 0, 0, 5000, 5000],
+    grid_import_w: [0, 0, 0, 5000, 0, 0, 0],
+  };
+  const withActions = T.psSchedule({ schedule }).rows.map(r => r.act);
+  const { action, ...legacy } = schedule;
+  const withoutActions = T.psSchedule({ schedule: legacy }).rows.map(r => r.act);
+  console.log(JSON.stringify({ withActions, withoutActions }));
+""")
+    assert out["withActions"] == [
+        "self", "solar", "hold", "charge", "solar", "export", "export",
+    ]
+    # Older backends without the action array keep the power-based labels.
+    assert out["withoutActions"] == [
+        "hold", "solar", "hold", "charge", "solar", "export", "export",
+    ]
+
+
 def test_solar_windows_do_not_merge_across_grid_charging():
     out = _run_board(r"""
   const rows = [0, 1, 2].map(i => ({ t: i * 1800000, act: i === 1 ? 'charge' : 'solar' }));

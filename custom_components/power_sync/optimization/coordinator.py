@@ -23337,6 +23337,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Add schedule data if available
         if self._current_schedule:
             api_response = self._current_schedule.to_api_response()
+            # Per-slot command the executor will apply. Charts label slots by
+            # this rather than by planned battery power, so a full battery
+            # under self-consumption is not shown as an idle hold.
+            api_response["action"] = [
+                self._effective_runtime_action(
+                    getattr(a, "action", None),
+                    getattr(a, "timestamp", None),
+                )
+                for a in self._current_schedule.actions
+            ]
             # Add grid import/export from LP result
             if self._last_optimizer_result:
                 grid_import_w, grid_export_w = self._display_grid_arrays_from_schedule(

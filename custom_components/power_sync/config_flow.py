@@ -588,6 +588,9 @@ from .const import (
     CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
     CONF_PROFIT_MAX_ENABLED,
     CONF_COST_NEUTRAL_ENABLED,
+    CONF_BATTERY_GOAL,
+    BATTERY_GOAL_OPTIONS,
+    BATTERY_GOAL_STANDARD,
     CONF_CHARGE_BY_TIME_ENABLED,
     CONF_CHARGE_BY_TIME_TARGET_TIME,
     CONF_CHARGE_BY_TIME_TARGET_SOC,
@@ -678,6 +681,7 @@ from .const import (
     NZ_RETAILERS,
     NZ_DISTRIBUTION_ZONES,
 )
+from .battery_goal import battery_goal_flags, battery_goal_from_flags
 from .battery_backend.profiles import (
     PROFILE_REGISTRY,
     profiles_for_system,
@@ -751,6 +755,14 @@ def _flow_power_custom_export_schema(
             mode=SelectSelectorMode.DROPDOWN,
         ))
     return vol.Schema(fields)
+
+
+def _battery_goal_selector() -> SelectSelector:
+    return SelectSelector(SelectSelectorConfig(
+        options=BATTERY_GOAL_OPTIONS,
+        mode=SelectSelectorMode.LIST,
+        translation_key=CONF_BATTERY_GOAL,
+    ))
 
 
 def _flow_power_custom_export_selection(
@@ -4038,13 +4050,8 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                         battery_efficiency_learning_enabled
                     ),
                     CONF_AMBER_FORECAST_CONFIDENCE_ENABLED: user_input.get(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, False) is True,
-                    CONF_PROFIT_MAX_ENABLED: bool(
-                        user_input.get(CONF_PROFIT_MAX_ENABLED, False)
-                        and not user_input.get(CONF_COST_NEUTRAL_ENABLED, False)
-                    ),
-                    CONF_COST_NEUTRAL_ENABLED: bool(
-                        user_input.get(CONF_COST_NEUTRAL_ENABLED, False)
-                    ),
+                    CONF_PROFIT_MAX_ENABLED: battery_goal_flags(user_input)[0],
+                    CONF_COST_NEUTRAL_ENABLED: battery_goal_flags(user_input)[1],
                     CONF_DAILY_SUPPLY_CHARGE: max(
                         0.0,
                         float(
@@ -4302,13 +4309,9 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
         ] = BooleanSelector()
         schema_fields.update({
             vol.Required(
-                CONF_PROFIT_MAX_ENABLED,
-                default=False,
-            ): BooleanSelector(),
-            vol.Required(
-                CONF_COST_NEUTRAL_ENABLED,
-                default=False,
-            ): BooleanSelector(),
+                CONF_BATTERY_GOAL,
+                default=BATTERY_GOAL_STANDARD,
+            ): _battery_goal_selector(),
             vol.Required(
                 CONF_DAILY_SUPPLY_CHARGE,
                 default=0.0,
@@ -12085,6 +12088,11 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         # value means the user cleared it, so it must still reach persistence
         # and the live coordinator.
         self._optimization_submitted_fields = set(visible_fields)
+        if CONF_BATTERY_GOAL in visible_fields:
+            # The goal select owns both stored goal flags.
+            self._optimization_submitted_fields.update(
+                {CONF_PROFIT_MAX_ENABLED, CONF_COST_NEUTRAL_ENABLED}
+            )
         return await self._async_step_optimization(
             merge_optimization_section_input(
                 getattr(self, "_optimization_form_values", {}),
@@ -12157,6 +12165,15 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         errors: dict[str, str] | None = None,
     ) -> FlowResult:
         """Menu handler: optimization provider and backup reserve settings."""
+        if user_input is not None and CONF_BATTERY_GOAL in user_input:
+            # Expand the goal select into the stored flags so every save and
+            # live-apply path sees both goal settings as submitted.
+            profit_max, cost_neutral = battery_goal_flags(user_input)
+            user_input = {
+                **user_input,
+                CONF_PROFIT_MAX_ENABLED: profit_max,
+                CONF_COST_NEUTRAL_ENABLED: cost_neutral,
+            }
         battery_system = self._effective_battery_system()
         is_tesla = battery_system == BATTERY_SYSTEM_TESLA
         from .powerwall_host import local_battery_dispatch_configured
@@ -12447,14 +12464,9 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
                     self._get_option(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, False),
                 ) is True
-                profit_max_enabled = bool(
-                    user_input.get(CONF_PROFIT_MAX_ENABLED, False)
+                profit_max_enabled, cost_neutral_enabled = battery_goal_flags(
+                    user_input
                 )
-                cost_neutral_enabled = bool(
-                    user_input.get(CONF_COST_NEUTRAL_ENABLED, False)
-                )
-                if cost_neutral_enabled:
-                    profit_max_enabled = False
                 charge_by_time_enabled = bool(
                     user_input.get(CONF_CHARGE_BY_TIME_ENABLED, False)
                 )
@@ -13204,6 +13216,10 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             CONF_AMBER_FORECAST_CONFIDENCE_ENABLED: current_amber_forecast_confidence,
             CONF_PROFIT_MAX_ENABLED: bool(current_profit_max_enabled),
             CONF_COST_NEUTRAL_ENABLED: bool(current_cost_neutral_enabled),
+            CONF_BATTERY_GOAL: battery_goal_from_flags(
+                current_profit_max_enabled,
+                current_cost_neutral_enabled,
+            ),
             CONF_DAILY_SUPPLY_CHARGE: current_daily_supply_charge,
             CONF_CHARGE_BY_TIME_ENABLED: bool(current_charge_by_time_enabled),
             CONF_CHARGE_BY_TIME_TARGET_TIME: current_charge_by_time_target_time,
@@ -13518,13 +13534,12 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         schema_fields.update(
             {
                 vol.Required(
-                    CONF_PROFIT_MAX_ENABLED,
-                    default=bool(current_profit_max_enabled),
-                ): BooleanSelector(),
-                vol.Required(
-                    CONF_COST_NEUTRAL_ENABLED,
-                    default=bool(current_cost_neutral_enabled),
-                ): BooleanSelector(),
+                    CONF_BATTERY_GOAL,
+                    default=battery_goal_from_flags(
+                        current_profit_max_enabled,
+                        current_cost_neutral_enabled,
+                    ),
+                ): _battery_goal_selector(),
                 vol.Required(
                     CONF_DAILY_SUPPLY_CHARGE,
                     default=current_daily_supply_charge,
@@ -13560,8 +13575,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             "core_goals": {
                 CONF_OPTIMIZATION_PROVIDER,
                 CONF_OPTIMIZATION_ENABLED,
-                CONF_PROFIT_MAX_ENABLED,
-                CONF_COST_NEUTRAL_ENABLED,
+                CONF_BATTERY_GOAL,
                 CONF_DAILY_SUPPLY_CHARGE,
                 CONF_CHARGE_BY_TIME_ENABLED,
                 CONF_CHARGE_BY_TIME_TARGET_TIME,

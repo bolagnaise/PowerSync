@@ -74,7 +74,7 @@ def test_supply_charge_is_owned_by_optimizer_not_demand_charge_form():
     schema_source = optimizer_source[
         optimizer_source.index("schema_fields.update("):
     ]
-    assert schema_source.index("CONF_COST_NEUTRAL_ENABLED") < schema_source.index(
+    assert schema_source.index("CONF_BATTERY_GOAL") < schema_source.index(
         "CONF_DAILY_SUPPLY_CHARGE"
     ) < schema_source.index("CONF_CHARGE_BY_TIME_ENABLED")
     assert "CONF_DAILY_SUPPLY_CHARGE" not in demand_source

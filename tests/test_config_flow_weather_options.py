@@ -2037,7 +2037,8 @@ def test_initial_smart_optimization_configuration_exposes_enabled_toggle():
     assert "user_input.get(CONF_OPTIMIZATION_DISABLE_IDLE, False)" in method_source
     assert "supports_no_idle_mode_provider" not in method_source
     assert "CONF_PROFIT_MAX_ENABLED" in method_source
-    assert "user_input.get(CONF_PROFIT_MAX_ENABLED, False)" in method_source
+    assert "battery_goal_flags(user_input)" in method_source
+    assert "CONF_BATTERY_GOAL" in method_source
     assert "CONF_CHARGE_BY_TIME_ENABLED" in method_source
     assert "user_input.get(CONF_CHARGE_BY_TIME_ENABLED, False)" in method_source
     assert (
@@ -2122,7 +2123,7 @@ def test_powerwall_smart_optimization_hides_spread_options():
     ):
         spread_block_start = method_source.index(gate)
         profit_block_start = method_source.index(
-            "CONF_PROFIT_MAX_ENABLED",
+            "CONF_BATTERY_GOAL",
             spread_block_start,
         )
         spread_schema_block = method_source[spread_block_start:profit_block_start]

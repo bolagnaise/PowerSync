@@ -545,6 +545,7 @@
           "optimization_disable_idle": "Disable idle mode",
           "optimization_battery_efficiency_learning": "Learn battery efficiency",
           "amber_forecast_confidence_enabled": "Amber Forecast Confidence",
+          "battery_goal": "Battery goal",
           "profit_max_enabled": "Enable Profit Max",
           "cost_neutral_enabled": "Enable Cost Neutral",
           "daily_supply_charge": "Daily supply charge",
@@ -582,6 +583,7 @@
           "optimization_disable_idle": "Replace every Smart Optimization idle hold action with self-consumption for any electricity provider. This takes precedence over Charge By Time.",
           "optimization_battery_efficiency_learning": "Learn effective AC round-trip efficiency from completed battery cycles and apply it to physical SOC planning. Economic export decisions remain capped at the conservative legacy efficiency.",
           "amber_forecast_confidence_enabled": "Reduce reliance on uncertain future Amber export spikes. Opt-in; may export earlier and miss a later higher price. This changes optimizer valuation only, not tariff prices or safety limits.",
+          "battery_goal": "Standard plans for the lowest overall cost and values charge kept for later. Profit Max exports whenever it earns more than it costs. Cost Neutral exports only until today's supply and import costs are covered, then keeps the battery for the home.",
           "profit_max_enabled": "Let Smart Optimization prioritise profitable export opportunities instead of holding battery charge for later by default. Mutually exclusive with Cost Neutral.",
           "cost_neutral_enabled": "Allow discretionary battery export only until today's projected supply and import costs are offset, then preserve the battery for self-consumption. Natural solar export is not capped. Mutually exclusive with Profit Max.",
           "daily_supply_charge": "Fixed daily electricity supply charge per day in your tariff currency, not cents (for example 1.67 for 166.67 c/day). Included in the Cost Neutral target, Amber metered totals and the dashboard net cost. Enter 0 when your plan has no fixed daily charge.",
@@ -1838,6 +1840,7 @@
             "data": {
               "optimization_provider": "Optimization mode",
               "optimization_enabled": "Enable Smart Optimization",
+              "battery_goal": "Battery goal",
               "profit_max_enabled": "Enable Profit Max",
               "cost_neutral_enabled": "Enable Cost Neutral",
               "daily_supply_charge": "Daily supply charge",
@@ -1848,6 +1851,7 @@
             "data_description": {
               "optimization_provider": "Smart Optimization uses an LP solver to minimise costs. Native mode uses your battery's built-in TOU scheduler.",
               "optimization_enabled": "Turn the LP optimizer on or off without changing the saved Smart Optimization settings.",
+              "battery_goal": "Standard plans for the lowest overall cost and values charge kept for later. Profit Max exports whenever it earns more than it costs. Cost Neutral exports only until today's supply and import costs are covered, then keeps the battery for the home.",
               "profit_max_enabled": "Let Smart Optimization prioritise profitable export opportunities instead of holding battery charge for later by default. Mutually exclusive with Cost Neutral.",
               "cost_neutral_enabled": "Allow discretionary battery export only until today's projected supply and import costs are offset, then preserve the battery for self-consumption. Natural solar export is not capped. Mutually exclusive with Profit Max.",
               "daily_supply_charge": "Fixed daily electricity supply charge per day in your tariff currency, not cents (for example 1.67 for 166.67 c/day). Included in the Cost Neutral target, Amber metered totals and the dashboard net cost. Enter 0 when your plan has no fixed daily charge.",
@@ -2007,6 +2011,7 @@
           "optimization_disable_idle": "Disable idle mode",
           "optimization_battery_efficiency_learning": "Learn battery efficiency",
           "amber_forecast_confidence_enabled": "Amber Forecast Confidence",
+          "battery_goal": "Battery goal",
           "profit_max_enabled": "Enable Profit Max",
           "cost_neutral_enabled": "Enable Cost Neutral",
           "daily_supply_charge": "Daily supply charge",
@@ -2044,6 +2049,7 @@
           "optimization_disable_idle": "Replace every Smart Optimization idle hold action with self-consumption for any electricity provider. This takes precedence over Charge By Time.",
           "optimization_battery_efficiency_learning": "Learn effective AC round-trip efficiency from completed battery cycles and apply it to physical SOC planning. Economic export decisions remain capped at the conservative legacy efficiency.",
           "amber_forecast_confidence_enabled": "Reduce reliance on uncertain future Amber export spikes. Opt-in; may export earlier and miss a later higher price. This changes optimizer valuation only, not tariff prices or safety limits.",
+          "battery_goal": "Standard plans for the lowest overall cost and values charge kept for later. Profit Max exports whenever it earns more than it costs. Cost Neutral exports only until today's supply and import costs are covered, then keeps the battery for the home.",
           "profit_max_enabled": "Let Smart Optimization prioritise profitable export opportunities instead of holding battery charge for later by default. Mutually exclusive with Cost Neutral.",
           "cost_neutral_enabled": "Allow discretionary battery export only until today's projected supply and import costs are offset, then preserve the battery for self-consumption. Natural solar export is not capped. Mutually exclusive with Profit Max.",
           "daily_supply_charge": "Fixed daily electricity supply charge per day in your tariff currency, not cents (for example 1.67 for 166.67 c/day). Included in the Cost Neutral target, Amber metered totals and the dashboard net cost. Enter 0 when your plan has no fixed daily charge.",
@@ -3158,6 +3164,15 @@
     "set_teslemetry_charge_on_solar": {
       "name": "Set native Tesla Charge on Solar",
       "description": "Manage Tesla native solar charging and read back settings. Requires eligible Powerwall setup and a BLE bridge with the Charge on Solar package, PowerSync Fleet or Teslemetry. Cloud requests may cost credits; the car may wake."
+    }
+  },
+  "selector": {
+    "battery_goal": {
+      "options": {
+        "standard": "Standard: lowest overall cost, keeps charge for later",
+        "profit_max": "Profit Max: export whenever it earns more than it costs",
+        "cost_neutral": "Cost Neutral: export until today's costs are covered"
+      }
     }
   }
 }

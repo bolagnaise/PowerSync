@@ -830,6 +830,9 @@ function psSchedule(data) {
   const consume = arr('battery_consume_w'), exportW = arr('battery_export_w'), ev = arr('ev_charging_w');
   const imp = arr('import_price'), exp = arr('export_price'), gridImport = arr('grid_import_w');
   const exportValue = arr('export_value_price');
+  // Planned command per slot. Older backends omit it; fall back to power.
+  const actions = arr('action');
+  const hasActions = actions.length === ts.length;
   const numeric = v => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : NaN;
   const detailed = consume.length === ts.length && exportW.length === ts.length;
   const rows = [];
@@ -844,8 +847,15 @@ function psSchedule(data) {
     // source data must keep the generic label rather than imply free solar.
     const gi = numeric(gridImport[i]);
     const gridChargeKw = Number.isFinite(gi) ? Math.min(c, Math.max(0, gi)) / 1000 : NaN;
+    const chargeAct = gridChargeKw <= 1e-9 ? 'solar' : 'charge';
     let act = 'hold';
-    if (c > 50) act = gridChargeKw <= 1e-9 ? 'solar' : 'charge';
+    if (hasActions && actions[i]) {
+      // Label by the command, not by battery power: a full battery under
+      // self-consumption moves ~0 W but is not an idle hold.
+      act = /discharge/i.test(actions[i]) ? 'export' : psActionKey(actions[i]);
+      if (act === 'charge') act = c > 50 ? chargeAct : 'charge';
+      else if (act === 'self' && c > 50) act = 'solar';
+    } else if (c > 50) act = chargeAct;
     else if (ex > 50) act = 'export';
     else if (co > 50 || d > 50) act = 'self';
     rows.push({
@@ -1834,7 +1844,7 @@ function psMonitoringLock(state) {
 // Battery goals are one choice: the backend keeps Profit Max and Cost Neutral
 // mutually exclusive, and Standard is neither.
 const PS_OPT_GOALS = [
-  { id: 'standard', title: 'Standard', desc: 'Charges and exports when prices make it worthwhile, keeping charge for later.' },
+  { id: 'standard', title: 'Standard', desc: 'Plans for the lowest overall cost, charging and exporting when prices make it worthwhile and keeping charge for later.' },
   { id: 'profit', title: 'Profit Max', desc: 'Exports whenever it earns more than it costs.' },
   { id: 'neutral', title: 'Cost Neutral', desc: 'Exports only until today’s costs are covered, then keeps the battery for the home.' },
 ];
