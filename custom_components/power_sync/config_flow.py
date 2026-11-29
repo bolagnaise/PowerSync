@@ -8900,15 +8900,18 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         battery_system = self._effective_battery_system()
 
         # Build menu options based on current config
-        menu_options = [
-            "display_currency",
-            "pricing",
-            "battery_system",
-            "battery_connection_profile",
-        ]
+        # Everyday settings first; hardware and access settings follow.
+        menu_options = ["pricing"]
         current_provider = self._get_option(CONF_ELECTRICITY_PROVIDER, "amber")
         if current_provider == "globird":
             menu_options.append("provider_portal")
+        menu_options.extend([
+            "optimization",
+            "ev_charging",
+            "ev_load_management",
+            "battery_system",
+            "battery_connection_profile",
+        ])
 
         if battery_system == "amber_smartshift":
             menu_options.append("amber_smartshift")
@@ -8943,15 +8946,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         elif battery_system == BATTERY_SYSTEM_CUSTOM:
             menu_options.append("custom_battery")
 
-        menu_options.extend(
-            [
-                "optimization",
-                "optimizer_access",
-                "ev_charging",
-                "ev_load_management",
-                "advanced",
-            ]
-        )
+        menu_options.extend(["optimizer_access", "advanced"])
 
         return self.async_show_menu(
             step_id="init",
@@ -9008,6 +9003,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         """Show optional and specialist settings outside the main path."""
         menu_options = [
             "back",
+            "display_currency",
             "network_export",
             "inverter",
             "solar_accounting",
