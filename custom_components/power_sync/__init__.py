@@ -50973,15 +50973,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             # Existing generic profiles may predate the power
                             # field. Fill absent entities at runtime as well as
                             # for profiles whose charger type was just resolved.
+                            # The synthetic generic_ev profile follows the
+                            # current options, so a replaced switch wins over
+                            # a stale app-profile entity (ticket 477).
                             if vc_charger_type == "generic" and _opts.get(CONF_GENERIC_CHARGER_ENABLED):
-                                if not vc.get("charger_switch_entity"):
-                                    vc["charger_switch_entity"] = _opts.get(CONF_GENERIC_CHARGER_SWITCH_ENTITY, "")
-                                if not vc.get("charger_amps_entity"):
-                                    vc["charger_amps_entity"] = _opts.get(CONF_GENERIC_CHARGER_AMPS_ENTITY, "")
-                                if not vc.get("charger_status_entity"):
-                                    vc["charger_status_entity"] = _opts.get(CONF_GENERIC_CHARGER_STATUS_ENTITY, "")
-                                if not vc.get("charger_power_entity"):
-                                    vc["charger_power_entity"] = _opts.get(CONF_GENERIC_CHARGER_POWER_ENTITY, "")
+                                _synthetic_generic = (
+                                    str(vc.get("vehicle_id") or "").strip().lower() == "generic_ev"
+                                )
+                                for _key, _option_key in (
+                                    ("charger_switch_entity", CONF_GENERIC_CHARGER_SWITCH_ENTITY),
+                                    ("charger_amps_entity", CONF_GENERIC_CHARGER_AMPS_ENTITY),
+                                    ("charger_status_entity", CONF_GENERIC_CHARGER_STATUS_ENTITY),
+                                    ("charger_power_entity", CONF_GENERIC_CHARGER_POWER_ENTITY),
+                                ):
+                                    if _synthetic_generic and _opts.get(_option_key):
+                                        vc[_key] = _opts.get(_option_key)
+                                    elif not vc.get(_key):
+                                        vc[_key] = _opts.get(_option_key, "")
 
                             params = {
                                 "dynamic_mode": "solar_surplus",

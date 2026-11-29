@@ -10449,6 +10449,11 @@ def _build_dynamic_charging_params(
         params["no_grid_import"] = True
     if allow_ownership_takeover:
         params["allow_ownership_takeover"] = True
+    if charger_type == "generic" and (vehicle_vin or configured_vehicle_id):
+        # Keep the stored profile id while attaching entities: the synthetic
+        # generic_ev charger takes its switch from the entry options, not a
+        # stale app-profile entity that may since have been deleted.
+        params["vehicle_id"] = vehicle_vin or configured_vehicle_id
     params = _with_configured_charger_entities(hass, params, opts, charger_type)
     loadpoint_id = _resolve_dynamic_loadpoint_id(
         charger_type,
@@ -10499,6 +10504,11 @@ def _build_dynamic_stop_params(
         params["stop_untracked"] = True
     if reason:
         params["stop_reason"] = reason
+    if charger_type == "generic" and (vehicle_vin or configured_vehicle_id):
+        # Keep the stored profile id while attaching entities: the synthetic
+        # generic_ev charger takes its switch from the entry options, not a
+        # stale app-profile entity that may since have been deleted.
+        params["vehicle_id"] = vehicle_vin or configured_vehicle_id
     params = _with_configured_charger_entities(hass, params, opts, charger_type)
     loadpoint_id = _resolve_dynamic_loadpoint_id(
         charger_type,

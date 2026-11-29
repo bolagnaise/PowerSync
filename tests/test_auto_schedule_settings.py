@@ -920,6 +920,78 @@ def test_generic_options_override_stale_app_profile_entities():
     }
 
 
+def test_coordinated_generic_start_uses_replaced_switch_over_stale_app_profile(monkeypatch):
+    """Ticket 477: Scheduled starts must not use a deleted switch from the app profile."""
+    opts = {
+        "generic_charger_enabled": True,
+        "generic_charger_switch_entity": "switch.garo_charging_enable_disable",
+        "generic_charger_status_entity": "sensor.garo_status_powersync",
+    }
+    store = types.SimpleNamespace(_data={"vehicle_charging_configs": [{
+        "vehicle_id": "generic_ev",
+        "charger_type": "generic",
+        "charger_switch_entity": "input_boolean.garo_on_off",
+        "charger_status_entity": "sensor.garo_status_powersync",
+        "max_amps": 16,
+        "phases": 3,
+    }]})
+    hass = types.SimpleNamespace(data={ev_planner.DOMAIN: {"entry-1": {"automation_store": store}}})
+    entry = types.SimpleNamespace(entry_id="entry-1", data={}, options=opts)
+    monkeypatch.setattr(ev_planner, "_get_optimizer_battery_params", lambda *_: {})
+
+    for builder in (ev_planner._build_dynamic_charging_params, ev_planner._build_dynamic_stop_params):
+        kwargs = {"owner_mode": "scheduled"} if builder is ev_planner._build_dynamic_charging_params else {}
+        params = builder(hass, ev_planner.DOMAIN, entry, opts, **kwargs)
+        assert params["vehicle_id"] == "generic_ev"
+        assert params["charger_switch_entity"] == "switch.garo_charging_enable_disable"
+        assert params["max_charge_amps"] == 16
+
+
+def test_solar_surplus_generic_fill_uses_replaced_switch_over_stale_app_profile():
+    """Ticket 477 variant: the solar-surplus start path follows the same option rule."""
+    source = (Path(__file__).resolve().parents[1] / "custom_components/power_sync/__init__.py").read_text()
+    tree = ast.parse(source)
+    function = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "auto_evaluate_automations"
+    )
+    block = next(
+        node for node in ast.walk(function)
+        if isinstance(node, ast.If)
+        and "vc_charger_type" in ast.unparse(node.test)
+        and "CONF_GENERIC_CHARGER_ENABLED" in ast.unparse(node.test)
+    )
+    opts = {
+        "generic_charger_enabled": True,
+        "generic_charger_switch_entity": "switch.garo_charging_enable_disable",
+        "generic_charger_status_entity": "sensor.garo_status_powersync",
+    }
+    code = compile(ast.Module(body=[block], type_ignores=[]), "<solar_surplus_generic_fill>", "exec")
+
+    def run(vc):
+        namespace = {
+            "__name__": "power_sync._t477", "__package__": "power_sync",
+            "vc": vc, "vc_charger_type": "generic", "_opts": opts,
+            "CONF_GENERIC_CHARGER_ENABLED": "generic_charger_enabled",
+            "CONF_GENERIC_CHARGER_SWITCH_ENTITY": "generic_charger_switch_entity",
+            "CONF_GENERIC_CHARGER_AMPS_ENTITY": "generic_charger_amps_entity",
+            "CONF_GENERIC_CHARGER_STATUS_ENTITY": "generic_charger_status_entity",
+            "CONF_GENERIC_CHARGER_POWER_ENTITY": "generic_charger_power_entity",
+        }
+        exec(code, namespace)
+        return vc
+
+    stale = run({"vehicle_id": "generic_ev", "charger_switch_entity": "input_boolean.garo_on_off"})
+    assert stale["charger_switch_entity"] == "switch.garo_charging_enable_disable"
+    assert stale["charger_status_entity"] == "sensor.garo_status_powersync"
+    # Profiles without the synthetic id keep their own entity (existing rule).
+    assert run({"charger_switch_entity": "switch.unnamed"})["charger_switch_entity"] == "switch.unnamed"
+    # A distinct per-vehicle generic profile keeps its own loadpoint entity.
+    own = run({"vehicle_id": "car_b", "charger_switch_entity": "switch.car_b"})
+    assert own["charger_switch_entity"] == "switch.car_b"
+    assert own["charger_status_entity"] == "sensor.garo_status_powersync"
+
+
 def test_auto_schedule_sync_matches_ble_prefix_alias():
     automation_store = types.SimpleNamespace(
         _data={
