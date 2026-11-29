@@ -9,7 +9,7 @@
   [![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/eaWDWxEWE3)
   [![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/custom-components/hacs)
 
-  <a href="https://testflight.apple.com/join/FhnUtSFy"><img src="https://img.shields.io/badge/iOS-TestFlight-blue?logo=apple&logoColor=white" alt="iOS TestFlight"></a>
+  <a href="https://apps.apple.com/app/id6757113313"><img src="https://img.shields.io/badge/iOS-App_Store-blue?logo=apple&logoColor=white" alt="iOS App Store"></a>
   <a href="https://play.google.com/store/apps/details?id=com.powersync.mobile"><img src="https://img.shields.io/badge/Android-Google%20Play-3DDC84?logo=android&logoColor=white" alt="Android Google Play"></a>
 
 </div>
@@ -194,7 +194,7 @@ tariffs without either value keep their existing no-amount daily-charge row.
 
 Remote monitoring and control via iOS and Android.
 
-**iOS:** [Join TestFlight](https://testflight.apple.com/join/FhnUtSFy) | **Android:** [Google Play](https://play.google.com/store/apps/details?id=com.powersync.mobile)
+**iOS:** [App Store](https://apps.apple.com/app/id6757113313) | **Android:** [Google Play](https://play.google.com/store/apps/details?id=com.powersync.mobile)
 
 ### Setup
 
