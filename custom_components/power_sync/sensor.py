@@ -147,6 +147,7 @@ from .const import (
     SENSOR_TYPE_AMBER_USAGE_MONTH_SAVINGS,
     SENSOR_TYPE_EV_POWER,
     SENSOR_TYPE_EV_BATTERY_LEVEL,
+    SENSOR_TYPE_EV_ENERGY_TODAY,
     SENSOR_TYPE_PV_DC_POWER,
     SENSOR_TYPE_PV_AC_POWER,
     CONF_EV_CHARGING_ENABLED,
@@ -2275,6 +2276,7 @@ async def async_setup_entry(
                     description=description,
                 )
             )
+        entities.append(EVEnergyTodaySensor(entry))
         _LOGGER.info("EV sensors added (power and battery level)")
 
     # Add demand charge sensors if enabled and coordinator exists
@@ -7624,6 +7626,97 @@ class EVStatusSensor(SensorEntity):
     def available(self) -> bool:
         """Return True if sensor data is available."""
         return self._ev_data is not None
+
+
+class EVEnergyTodaySensor(SensorEntity):
+    """EV charging energy since local midnight from PowerSync charging sessions.
+
+    Counts completed and active sessions, including externally started Tesla
+    sessions PowerSync observes, and only the part charged after midnight.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "EV Charged Today"
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_device_class = SensorDeviceClass.ENERGY
+    # A session crossing midnight is prorated once its segment closes, so the
+    # value may move slightly; TOTAL with a daily last_reset tolerates that.
+    _attr_state_class = SensorStateClass.TOTAL
+    _attr_suggested_display_precision = 2
+    _attr_icon = "mdi:car-electric"
+
+    def __init__(self, entry: ConfigEntry) -> None:
+        """Initialize the sensor."""
+        self._entry = entry
+        self._attr_unique_id = f"{entry.entry_id}_{SENSOR_TYPE_EV_ENERGY_TODAY}"
+        self._attr_suggested_object_id = f"power_sync_{SENSOR_TYPE_EV_ENERGY_TODAY}"
+        self._summary: dict[str, Any] | None = None
+        self._unsub_timer = None
+
+    @property
+    def device_info(self):
+        return family_device_info(self._entry.entry_id, SENSOR_FAMILY_EV_CHARGING)
+
+    async def async_added_to_hass(self) -> None:
+        """Refresh every minute so active sessions count as they charge."""
+        await super().async_added_to_hass()
+        self._unsub_timer = async_track_time_interval(
+            self.hass, self._async_refresh, timedelta(seconds=60)
+        )
+        await self._async_refresh()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Stop the refresh timer."""
+        if self._unsub_timer:
+            self._unsub_timer()
+            self._unsub_timer = None
+
+    async def _async_refresh(self, _now=None) -> None:
+        from .automations.ev_charging_session import get_session_manager
+
+        manager = get_session_manager()
+        if manager is None:
+            self._summary = None
+        else:
+            try:
+                self._summary = await manager.get_energy_today()
+            except Exception:
+                _LOGGER.debug("Error summarising today's EV charging", exc_info=True)
+                self._summary = None
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        """Unavailable until the charging session store has been read."""
+        return self._summary is not None
+
+    @property
+    def native_value(self) -> float | None:
+        if self._summary is None:
+            return None
+        return round(float(self._summary.get("energy_kwh") or 0.0), 2)
+
+    @property
+    def last_reset(self) -> datetime | None:
+        since = (self._summary or {}).get("since")
+        if not since:
+            return None
+        try:
+            return datetime.fromisoformat(since)
+        except (TypeError, ValueError):
+            return None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        if self._summary is None:
+            return {}
+        return {
+            "solar_energy_kwh": round(float(self._summary.get("solar_energy_kwh") or 0.0), 2),
+            "grid_energy_kwh": round(float(self._summary.get("grid_energy_kwh") or 0.0), 2),
+            "sessions": int(self._summary.get("sessions") or 0),
+            "since": self._summary.get("since"),
+            "source": "power_sync_charging_sessions",
+        }
 
 
 class BatteryModeSensor(SensorEntity):

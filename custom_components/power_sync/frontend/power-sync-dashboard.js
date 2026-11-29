@@ -3716,7 +3716,7 @@ class PsTodayCard extends PsCardBase {
     }
     const savings = Number(data?.predicted_savings);
     const kvRows = [
-      ['Home used', en.load], ['Battery charged', en.batteryCharge], ['Battery discharged', en.batteryDischarge],
+      ['Home used', en.load], ['EV charged', en.evCharge], ['Battery charged', en.batteryCharge], ['Battery discharged', en.batteryDischarge],
       ['Grid imported', en.gridImport], ['Grid exported', en.gridExport], ['Solar generated', en.solar],
     ].filter(([, id]) => psState(hass, id));
     const extra = (this._config.extraRows || []).filter(r => psState(hass, r.entity));

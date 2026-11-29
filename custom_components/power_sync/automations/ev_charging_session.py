@@ -817,6 +817,24 @@ class ChargingSessionManager:
             },
         }
 
+    async def get_energy_today(self) -> Dict[str, Any]:
+        """Return EV charging energy since local midnight, including active sessions."""
+        await self._load_sessions()
+        now = dt_util.now()
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        midnight_str = midnight.isoformat()
+        # Loose string prefilter only; legacy timestamps may use another
+        # offset, so energy_in_window applies the exact boundary.
+        earliest_day = (midnight - timedelta(days=2)).date().isoformat()
+        candidates = [
+            s for s in self._sessions_cache
+            if s.completed and (s.end_time or s.start_time) >= earliest_day
+        ]
+        candidates.extend(self.active_sessions.values())
+        result = energy_in_window(candidates, midnight, now)
+        result["since"] = midnight_str
+        return result
+
     def _vehicle_display_names(self) -> Dict[str, str]:
         """Return configured vehicle names from the automation store."""
         names: Dict[str, str] = {}
@@ -873,6 +891,87 @@ class ChargingSessionManager:
         ev_km = energy_kwh * 6
         petrol_litres = ev_km / 12
         return petrol_litres * 2.0
+
+
+def _overlap_fraction(
+    span_start: Optional[str],
+    span_end: Optional[str],
+    window_start: datetime,
+    window_end: datetime,
+) -> float:
+    """Return the share of ``[span_start, span_end]`` inside the window."""
+    try:
+        begin = _parse_aware(span_start) if span_start else None
+        finish = _parse_aware(span_end) if span_end else window_end
+    except (ValueError, TypeError):
+        return 0.0
+    if begin is None:
+        return 0.0
+    if finish <= begin:
+        # A zero-length span counts wholly on whichever side it sits.
+        return 1.0 if window_start <= begin <= window_end else 0.0
+    inside = (min(finish, window_end) - max(begin, window_start)).total_seconds()
+    if inside <= 0:
+        return 0.0
+    return min(1.0, inside / (finish - begin).total_seconds())
+
+
+def energy_in_window(
+    sessions: List[ChargingSession],
+    window_start: datetime,
+    window_end: datetime,
+) -> Dict[str, Any]:
+    """Sum EV charging energy delivered between two instants.
+
+    Active readings count by their own timestamp; completed segments, and any
+    energy not represented by a segment, are prorated over their span so a
+    session crossing midnight only contributes what was charged today.
+    """
+    total = solar = grid = 0.0
+    contributing = 0
+    for session in sessions:
+        if _is_metered_elsewhere(session):
+            continue
+        s_total = s_solar = s_grid = 0.0
+        covered = 0.0
+        for seg in session.segments:
+            seg_energy = float(seg.energy_kwh or 0.0)
+            covered += seg_energy
+            share = _overlap_fraction(seg.start_time, seg.end_time, window_start, window_end)
+            s_total += seg_energy * share
+            s_solar += float(seg.solar_power_kwh or 0.0) * share
+            s_grid += float(seg.grid_power_kwh or 0.0) * share
+        for reading in session._current_segment_readings:
+            energy = float(reading.get("energy_kwh") or 0.0)
+            covered += energy
+            try:
+                at = _parse_aware(reading.get("timestamp") or "")
+            except (ValueError, TypeError):
+                continue
+            if window_start < at <= window_end:
+                s_total += energy
+                s_solar += float(reading.get("solar_kwh") or 0.0)
+                s_grid += float(reading.get("grid_kwh") or 0.0)
+        residual = float(session.total_energy_kwh or 0.0) - covered
+        if residual > 1e-6:
+            share = _overlap_fraction(
+                session.start_time,
+                session.end_time or session.last_reading_time,
+                window_start,
+                window_end,
+            )
+            s_total += residual * share
+        if s_total > 1e-6:
+            contributing += 1
+            total += s_total
+            solar += s_solar
+            grid += s_grid
+    return {
+        "energy_kwh": round(total, 3),
+        "solar_energy_kwh": round(solar, 3),
+        "grid_energy_kwh": round(grid, 3),
+        "sessions": contributing,
+    }
 
 
 def _is_metered_elsewhere(session: ChargingSession) -> bool:

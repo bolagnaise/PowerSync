@@ -10,7 +10,7 @@
   "source_state": {
     "components": {
       "config_flow.py": "e514ea863ddf68482bee1c2869a809646e451543843bc5188bcb39f01ac0e6e1",
-      "const.py": "8b469abb82ad3b6c9b41bc19dbd2c7d20c66e3f18e3078656af009e15fb0ab85",
+      "const.py": "5fcf41ccc0a6a17f95f2fbe0d5172ebbc7f0776cddacaa040da1b435301a863a",
       "battery_backend/profiles.py": "d308ecc78740d8dfc9cd895e4b9750a02859d46e5f0863dd5c098b8aaab2bcc2",
       "battery_backend/discovery.py": "3a8c88c00d6c57f6101d55056968524d7971d1ac3b8e16365923bca978f9489b",
       "settings_metadata.py": "913295806df38f52982803891aae03a9c5493545011d98c2d6ad0631eb24d0a8",
@@ -20,7 +20,7 @@
       "switch.py": "dee9670f1eadfbdfedfb1b3a0301c4b3d4d38ac6142a110e45325614f47e6f20",
       "select.py": "8d5d7dbd06e0919d3ba84b52660f342dde1583bf9d8d57c2bb5bcbd2ca655d99",
       "number.py": "40580ccd7a21f43aa78d46c101c83f1da6a6eaf2f178d2ea8e2ecd299da14263",
-      "sensor.py": "4e6ba2b14a4a07e1e36f2ce43bda1ac48ab0aed56ee09ee6205208a77c4cea5c",
+      "sensor.py": "6d556d1b8372a92255d0557bd6ea1e40dc1284a6bd2508ef7e4cf8fa0b344e3f",
       "binary_sensor.py": "08472fc1dd127d022062789c2d28f7410ff54cb422802b20f20404478ec6f741",
       "button.py": "69368d0dc0f8a1a9e336fed0da117103676670003db81d3360fc24bc0e6123b0",
       "automations/actions.py": "23044292268aa2b7475a2ffcc308b4da10e327149a4a6f57431702836f0d18f9",

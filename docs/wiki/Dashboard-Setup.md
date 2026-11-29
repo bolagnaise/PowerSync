@@ -93,7 +93,7 @@ Cards appear only when the matching feature or entities exist.
 | Tariff today | TOU tariff synced |
 | Prices today | Price sensors exist |
 | Amber forecast accuracy | Amber is your price provider |
-| Today so far | Daily energy and cost sensors |
+| Today so far | Daily energy and cost sensors; adds EV charged today when EV charging is configured |
 | Car charging | EV smart charging configured |
 | Powerwall settings | Tesla Powerwall |
 | Powerwalls | Powerwall local pairing configured |

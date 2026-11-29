@@ -2375,6 +2375,7 @@ SENSOR_TYPE_EV_CHARGING_STATUS = "ev_charging_status"
 SENSOR_TYPE_EV_NEXT_CHARGE_WINDOW = "ev_next_charge_window"
 SENSOR_TYPE_EV_POWER = "ev_power"
 SENSOR_TYPE_EV_BATTERY_LEVEL = "ev_battery_level"
+SENSOR_TYPE_EV_ENERGY_TODAY = "ev_energy_today"
 
 # Sigenergy-specific PV sensor types
 SENSOR_TYPE_PV_DC_POWER = "pv_dc_power"

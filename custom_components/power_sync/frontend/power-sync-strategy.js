@@ -9621,6 +9621,7 @@ function _boardCards(ctx) {
         netCost: se('daily_net_cost'), load: se('daily_load'),
         batteryCharge: se('daily_battery_charge'), batteryDischarge: se('daily_battery_discharge'),
         gridImport: se('daily_grid_import'), gridExport: se('daily_grid_export'), solar: se('daily_solar_energy'),
+        evCharge: se('ev_energy_today'),
       },
       extraRows: [
         { entity: se('amber_usage_today_cost'), name: 'Amber metered cost (partial)' },

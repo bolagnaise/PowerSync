@@ -123,6 +123,7 @@ def _strategy_script(board_missing: bool) -> str:
       nowEntities: cards.find(c => c.key === 'now')?.config.entities || null,
       planEntities: cards.find(c => c.key === 'plan')?.config.entities || null,
       tariffEntities: cards.find(c => c.key === 'tariff')?.config.entities || null,
+      todayEntities: cards.find(c => c.key === 'today')?.config.entities || null,
       tariffMeta: cards.find(c => c.key === 'tariff')?.meta || null,
     }));
   }).catch(err => { console.error(err); process.exit(1); });
@@ -2087,6 +2088,39 @@ def test_today_average_uses_sensor_unit_not_value_magnitude():
     assert '7.6<small>c/kWh</small>' in out['minor']
     assert 'Month to date 12.3 c' in out['minor']
     assert '-12.0<small>c/kWh</small>' in out['negative']
+
+
+def test_today_card_shows_ev_charged_today():
+    """Ticket476: Today so far lists EV charging energy when PowerSync tracks it."""
+    out = _run_board(r"""
+  const render = (entities, states) => {
+    const card = new T.PsTodayCard();
+    card.config = { entities };
+    card.hass = { states, config: { currency: 'AUD' }, locale: {}, callApi: async () => null };
+    card._render();
+    return card.innerHTML;
+  };
+  const state = (value, attributes = {}) => ({ state: String(value), attributes });
+  console.log(JSON.stringify({
+    ev: render({ load: 'sensor.load', evCharge: 'sensor.ev' }, {
+      'sensor.load': state(24.1, { unit_of_measurement: 'kWh' }),
+      'sensor.ev': state(41.26, { unit_of_measurement: 'kWh' }),
+    }),
+    none: render({ load: 'sensor.load', evCharge: null }, {
+      'sensor.load': state(24.1, { unit_of_measurement: 'kWh' }),
+    }),
+  }));
+""")
+    assert "<dt>EV charged</dt><dd>41.3 kWh</dd>" in out["ev"]
+    assert out["ev"].index("Home used") < out["ev"].index("EV charged")
+    assert "EV charged" not in out["none"]
+
+    with_ev = _run_strategy(
+        board_missing=False,
+        extra_setup="states['sensor.power_sync_ev_energy_today'] = s(3.2, { unit_of_measurement: 'kWh' });",
+    )
+    assert with_ev["todayEntities"]["evCharge"] == "sensor.power_sync_ev_energy_today"
+    assert _run_strategy(board_missing=False)["todayEntities"]["evCharge"] is None
 
 
 @pytest.mark.parametrize("board_missing", [False, True])
