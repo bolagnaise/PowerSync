@@ -96,6 +96,20 @@ reset_ev_recovery_store:
       selector:
         text:
 
+get_powerwall_command_journal:
+  name: Read Powerwall command journal
+  description: >-
+    Read the running site's operations, effects, submitted tasks and restoration
+    obligations. An administrator can copy the response before reloading PowerSync
+    or restarting Home Assistant. This uses local memory and sends no commands.
+  fields:
+    entry_id:
+      name: PowerSync integration
+      required: true
+      selector:
+        config_entry:
+          integration: power_sync
+
 get_ev_recovery_status:
   name: Inspect Tesla EV recovery status
   description: Inspect retained command attempts for one exact vehicle. Uses existing HA data without refreshing or waking the car, sending controls, or clearing recovery holds.
