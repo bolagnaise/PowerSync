@@ -448,6 +448,9 @@ async def refresh_managed_records(hass, budget, *, vins=None, site=None, native_
             _LOGGER.debug("EV headroom reservation kept for %s: EV command recovery is holding it",
                           vin_label(vin))
             continue
+        if await _settle_from_local_ble(hass, budget, entry, runtime, registry, vin, record,
+                                        is_current):
+            continue
         native_entity_id = _managed_native_entity(hass, entry, runtime, vin, record, registration)
         native_producer = getattr(registration, "platform", None) in {"tesla_fleet", "teslemetry"}
         setting_identity = None
@@ -531,6 +534,47 @@ async def refresh_managed_records(hass, budget, *, vins=None, site=None, native_
             "charging": not settled, "owner_active": owner is not None,
             "source_identity": native["source"] if native is not None else setting_identity},
             is_current=current_scope)
+
+
+async def _settle_from_local_ble(hass, budget, entry, runtime, registry, vin, record, is_current):
+    """Retire demand from the paired bridge's fresh, receipted stop or unplug.
+
+    A stopped or unplugged Tesla's cloud report can stay many minutes old, so
+    the native proof cannot pair it with a Powerwall reading. The VIN-mapped
+    BLE bridge reports the same car locally with per-field receipts. Two
+    distinct receipts newer than PowerSync's last command showing it unplugged,
+    or stopped with zero draw, prove the car draws nothing. Anything else keeps
+    the native proof.
+    """
+    if entry is None:
+        return False
+    from .native_rate_telemetry import ble_stop_report
+    from .tesla_ev_recovery import get_headroom_recovery_route
+    if not _managed_reconcile_allowed(hass, budget, vin, record):
+        return False
+    report = ble_stop_report(hass, entry, vin)
+    if report is None:
+        return False
+
+    def current_scope():
+        latest = ble_stop_report(hass, entry, vin)
+        return (
+            (is_current is None or is_current())
+            and hass.data.get("power_sync", {}).get(record.get("entry_id")) is runtime
+            and budget.managed.get(vin) is record
+            and _identity(registry.async_get(record["entity_id"])) == record["identity"]
+            and _managed_reconcile_allowed(hass, budget, vin, record)
+            and runtime.get("_tesla_ev_recovery_sidecar_hold") is None
+            and (get_headroom_recovery_route(hass, entry, vin) or {}).get("kind") != "blocked"
+            and latest is not None and latest["prefix"] == report["prefix"]
+            and latest["timestamp"] >= report["timestamp"]
+        )
+
+    return await budget.release_managed_local_stop(vin, {
+        "identity": record["identity"], "vehicle_at": report["timestamp"],
+        "amps": 0, "charging": False, "owner_active": False,
+        "state": report["charging_state"], "source": ("tesla_ble", report["prefix"]),
+    }, is_current=current_scope)
 
 
 def _managed_reconcile_allowed(hass, budget, vin, record):

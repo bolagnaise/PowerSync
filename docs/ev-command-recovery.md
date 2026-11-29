@@ -412,7 +412,14 @@ also includes this projection under `preflight`; send that response if refused.
 
 After a PowerSync Stop, the reservation releases on its own once two fresh,
 aligned vehicle and local Powerwall readings show the car stopped and no
-charging owner holds the loadpoint. Until then, cloud tariff force charge
+charging owner holds the loadpoint. With a VIN-mapped Tesla BLE bridge (EV
+provider **Tesla BLE** or **Both**) that publishes the
+[charging freshness](tesla-ble.md#tesla-ble-power-freshness) receipts, two
+fresh bridge receipts after the Stop showing the car Stopped, Complete or
+Disconnected at 0 A also release it. That proof needs no new Teslemetry or Fleet
+API report and no Powerwall reading aligned with it, and logs `fresh Tesla BLE
+readings confirm the car stopped` (or `is unplugged`). Until then, cloud tariff
+force charge
 refusals log `Cloud tariff force charge refused to protect shared EV headroom:`
 followed by the check that refused it. The release itself logs
 `EV headroom reservation released for ...XXXX` at info level, where `XXXX` is the

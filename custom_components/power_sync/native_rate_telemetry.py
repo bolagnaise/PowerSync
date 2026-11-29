@@ -298,6 +298,65 @@ def _ble_vehicle_report(hass, entry, vin):
         return None
 
 
+def ble_stop_report(hass, entry, vin):
+    """Return a receipted stop or unplug from the exact VIN-mapped BLE bridge.
+
+    Only receipt-backed readings count, so a reconnect replay or an old held
+    value cannot renew them. Disconnected needs only its charging-state
+    receipt, because an unplugged car cannot draw. Stopped and Complete also
+    need a receipted 0 A or 0 W reading. Any receipted nonzero draw refuses.
+    """
+    config = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
+    if config.get(CONF_EV_PROVIDER) not in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
+        return None
+    try:
+        from .tesla_ble_mapping import configured_ble_prefixes, parse_tesla_ble_vehicle_mapping
+        prefix = parse_tesla_ble_vehicle_mapping(
+            config.get(CONF_TESLA_BLE_VEHICLE_MAPPING)
+        ).get(str(vin).upper())
+        if prefix is None or prefix not in configured_ble_prefixes(config):
+            return None
+        from .tesla_ble import (
+            get_tesla_ble_charge_current_state,
+            get_tesla_ble_charge_power_state,
+            get_tesla_ble_charging_state,
+            get_tesla_ble_companion_state,
+            get_tesla_ble_observed_at,
+        )
+
+        def receipted_at(state):
+            entity_id = getattr(state, "entity_id", None)
+            if not entity_id or not any(
+                    get_tesla_ble_companion_state(hass, entity_id, suffix) is not None
+                    for suffix in ("_sample", "_received")):
+                return None
+            observed = get_tesla_ble_observed_at(hass, state)
+            return observed.timestamp() if observed is not None else None
+
+        charging = get_tesla_ble_charging_state(hass, prefix)
+        state = str(getattr(charging, "state", "") or "").strip().lower().replace(" ", "_")
+        at = receipted_at(charging)
+        if at is None or state not in {"stopped", "complete", "disconnected", "nopower", "no_power"}:
+            return None
+        draw_at = None
+        for reading in (get_tesla_ble_charge_current_state(hass, prefix),
+                        get_tesla_ble_charge_power_state(hass, prefix)):
+            reading_at = receipted_at(reading)
+            if reading_at is None:
+                continue
+            value = float(reading.state)
+            if not math.isfinite(value) or value != 0:
+                return None
+            draw_at = reading_at if draw_at is None else max(draw_at, reading_at)
+        if state != "disconnected":
+            if draw_at is None:
+                return None
+            at = min(at, draw_at)
+        return {"prefix": prefix, "timestamp": at, "charging_state": state}
+    except Exception:
+        return None
+
+
 def vehicle_report_for_entry(hass, entry, vin):
     """Return the newest cloud or exact local report for this VIN."""
     reports = vehicle_reports(hass, vin)

@@ -60,6 +60,7 @@ class SharedRateBudget:
         self.provider_tasks = {}
         self.managed_tasks = {}
         self.managed_settle = {}
+        self.managed_local_settle = {}
 
     async def drain_storage(self):
         while self.storage_tasks:
@@ -444,6 +445,7 @@ class SharedRateBudget:
             await self.store.async_save({"entries": self.entries, "managed": managed})
             self.managed = managed
             self.managed_settle.pop(vin, None)
+            self.managed_local_settle.pop(vin, None)
             self.revision += 1
             return {"revision": self.revision, "vin": vin, "record": deepcopy(record),
                     "previous": deepcopy(old), "previous_task": self.managed_tasks.get(vin),
@@ -478,6 +480,7 @@ class SharedRateBudget:
                 return None
             self.managed = managed
             self.managed_settle.pop(vin, None)
+            self.managed_local_settle.pop(vin, None)
             self.revision += 1
             return managed[vin]
 
@@ -502,6 +505,7 @@ class SharedRateBudget:
             await self.store.async_save({"entries": self.entries, "managed": managed})
             self.managed = managed
             self.managed_settle.pop(vin, None)
+            self.managed_local_settle.pop(vin, None)
             self.managed_tasks.pop(vin, None)
             if ticket.get("previous_task") is not None:
                 self.managed_tasks[vin] = ticket["previous_task"]
@@ -585,6 +589,58 @@ class SharedRateBudget:
                 _LOGGER.info(
                     "EV headroom reservation released for %s: fresh vehicle and Powerwall "
                     "readings confirm the car stopped", vin_label(vin))
+
+    async def release_managed_local_stop(self, vin, sample, *, is_current=None):
+        """Retire demand after two fresh local receipts show the car is not charging."""
+        task = asyncio.create_task(self._release_managed_local_stop(
+            vin, deepcopy(sample), is_current=is_current))
+        self.storage_tasks.add(task)
+        task.add_done_callback(self.storage_tasks.discard)
+        return await asyncio.shield(task)
+
+    async def _release_managed_local_stop(self, vin, sample, *, is_current=None):
+        async with self.lock:
+            record = self.managed.get(vin)
+            task = self.managed_tasks.get(vin)
+            if record is None or (task is not None and not task.done()):
+                return False
+            if is_current is not None and is_current() is not True:
+                return False
+            now = self.clock()
+            at = sample.get("vehicle_at")
+            if (sample.get("identity") != record["identity"]
+                    or not isinstance(at, (int, float)) or isinstance(at, bool)
+                    or not math.isfinite(at) or not 0 <= now-at <= 15
+                    or at <= record.get("submitted_at", 0)
+                    or sample.get("amps") != 0 or sample.get("charging") is not False
+                    or sample.get("owner_active") is not False):
+                self.managed_local_settle.pop(vin, None)
+                return False
+            # A stopped or unplugged car draws nothing, so no meter alignment
+            # is needed. Two distinct receipts of the same stop guard against
+            # a single transient report.
+            key = (sample.get("source"), sample.get("state"))
+            first = self.managed_local_settle.get(vin)
+            if first is None or first[1] != key or at < first[0]:
+                self.managed_local_settle[vin] = (at, key)
+                return False
+            if at-first[0] < 3:
+                return False
+            managed = deepcopy(self.managed)
+            managed.pop(vin)
+            await self.store.async_save({"entries": self.entries, "managed": managed})
+            if self.managed.get(vin) is not record or (is_current is not None and is_current() is not True):
+                await self.store.async_save({"entries": self.entries, "managed": self.managed})
+                return False
+            self.managed = managed
+            self.managed_settle.pop(vin, None)
+            self.managed_local_settle.pop(vin, None)
+            self.revision += 1
+            _LOGGER.info(
+                "EV headroom reservation released for %s: fresh Tesla BLE readings confirm "
+                "the car %s", vin_label(vin),
+                "is unplugged" if sample.get("state") == "disconnected" else "stopped")
+            return True
 
 
 class EntryRateJournal:

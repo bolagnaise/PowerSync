@@ -1333,3 +1333,170 @@ async def test_plain_refusal_names_its_reason_and_success_clears_it(admission):
 
     assert await a.m.prepare_ev_submission(a.hass, a.state.entity_id, operation='rate', amps=5)
     assert a.m.last_ev_submission_refusal() is None
+
+
+def _paired_ble(a, monkeypatch, provider='both'):
+    """Install an exact VIN-mapped bridge whose receipts the test advances.
+
+    Like the shipped charging-freshness packages, the bridge receipts its
+    charging state and charge power, but not its measured current.
+    """
+    a.entry.data.update(ev_provider=provider, tesla_ble_entity_prefix='car_a',
+                        tesla_ble_vehicle_mapping=f'{VIN}=car_a')
+    bridge = SimpleNamespace(at=NOW, draw_at=NOW, state='Disconnected', amps='0', power='0',
+                             receipts={'charging_state', 'charge_power'})
+    ble = ModuleType('managed_admission_probe.tesla_ble')
+    entities = {name: SimpleNamespace(entity_id=f'sensor.car_a_{name}')
+                for name in ('charging_state', 'charge_current', 'charge_power')}
+    def reading(name, value):
+        def get(_hass, prefix):
+            if prefix != 'car_a':
+                return None
+            entities[name].state = getattr(bridge, value)
+            return entities[name]
+        return get
+    ble.get_tesla_ble_charging_state = reading('charging_state', 'state')
+    ble.get_tesla_ble_charge_current_state = reading('charge_current', 'amps')
+    ble.get_tesla_ble_charge_power_state = reading('charge_power', 'power')
+    def observed(_hass, state):
+        if state is None:
+            return None
+        at = bridge.at if state is entities['charging_state'] else bridge.draw_at
+        return datetime.fromtimestamp(at, timezone.utc)
+    ble.get_tesla_ble_observed_at = observed
+    def companion(_hass, entity_id, suffix):
+        name = entity_id.removeprefix('sensor.car_a_')
+        if suffix != '_received' or name not in bridge.receipts:
+            return None
+        return SimpleNamespace(state=datetime.fromtimestamp(
+            bridge.at if name == 'charging_state' else bridge.draw_at, timezone.utc).isoformat())
+    ble.get_tesla_ble_companion_state = companion
+    monkeypatch.setitem(sys.modules, ble.__name__, ble)
+    return bridge
+
+
+async def _stale_cloud_reservation(a, monkeypatch, now, platform='teslemetry'):
+    monkeypatch.setattr(a.m.time, 'time', lambda: now[0])
+    a.budget.clock = lambda: now[0]
+    registry = sys.modules['homeassistant.helpers.entity_registry'].async_get(a.hass)
+    for registration in registry.entities.values():
+        registration.platform = platform
+    a.provider.runtime_data.vehicles[0].device.identifiers = {(platform, VIN)}
+    a.hass.config_entries.async_entries = lambda domain: [a.provider] if domain == platform else []
+    a.budget.armed_sites.clear()
+    assert await a.budget.admit_managed(VIN, {
+        'entry_id': 'one', 'site': 'site', 'identity': f'{platform}:provider:car:amps',
+        'entity_id': a.state.entity_id, 'setting_entity_id': a.state.entity_id,
+        'target_amps': 32, 'target_w': 7360, 'reserved_w': 7360,
+        'submitted_at': NOW - 100, 'operation': 'rate', 'uncertain': True,
+    }, {}, lambda: True)
+    # The stopped/unplugged car's cloud document stays minutes old.
+    a.charge.update(charger_actual_current=0, charger_power=0, charging_state='Complete',
+                    timestamp=NOW - 600)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('platform', ['teslemetry', 'tesla_fleet', 'esphome'])
+@pytest.mark.parametrize('state', ['Disconnected', 'Complete', 'Stopped'])
+async def test_paired_ble_stop_releases_reservation_without_fresh_cloud_report(
+    admission, monkeypatch, platform, state,
+):
+    a = admission
+    now = [NOW]
+    bridge = _paired_ble(a, monkeypatch)
+    await _stale_cloud_reservation(a, monkeypatch, now, platform)
+    bridge.state = state
+    # A Powerwall reading well apart from the bridge receipt is not required.
+    a.local.last_success_ts = now[0] + 1
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    assert VIN in a.budget.managed
+    now[0] += 9
+    bridge.at = bridge.draw_at = now[0] - 4
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    assert VIN not in a.budget.managed
+    assert VIN not in a.store.data['managed']
+
+
+@pytest.mark.asyncio
+async def test_paired_ble_unplug_releases_without_any_draw_receipt(admission, monkeypatch):
+    a = admission
+    now = [NOW]
+    bridge = _paired_ble(a, monkeypatch)
+    await _stale_cloud_reservation(a, monkeypatch, now)
+    bridge.receipts = {'charging_state'}
+    bridge.power = 'None'
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    assert VIN in a.budget.managed
+    now[0] += 5
+    bridge.at = now[0]
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    assert VIN not in a.budget.managed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'charging', 'drawing_current', 'drawing_power', 'complete_without_draw_receipt',
+    'unreceipted_state', 'same_receipt', 'stale_receipt', 'before_command',
+    'cloud_only_provider', 'missing_receipt', 'unmapped_vin', 'active_owner',
+    'recovered_lease', 'blocked_route', 'sidecar_hold', 'active_task',
+    'bridge_changed_during_save', 'state_changed_between_receipts',
+])
+async def test_paired_ble_stop_keeps_reservation_without_exact_fresh_proof(
+    admission, monkeypatch, case,
+):
+    a = admission
+    now = [NOW]
+    bridge = _paired_ble(a, monkeypatch,
+                         provider='fleet_api' if case == 'cloud_only_provider' else 'both')
+    await _stale_cloud_reservation(a, monkeypatch, now)
+    recovery = importlib.import_module(a.m.__package__ + '.tesla_ev_recovery')
+    if case == 'charging':
+        bridge.state = 'Charging'
+    elif case == 'drawing_current':
+        bridge.receipts.add('charge_current')
+        bridge.amps = '6'
+    elif case == 'drawing_power':
+        bridge.power = '1.2'
+    elif case == 'complete_without_draw_receipt':
+        bridge.state = 'Complete'
+        bridge.receipts = {'charging_state'}
+    elif case == 'unreceipted_state':
+        bridge.receipts = {'charge_power'}
+    elif case == 'before_command':
+        bridge.at = bridge.draw_at = NOW - 200
+    elif case == 'missing_receipt':
+        bridge.receipts = set()
+    elif case == 'unmapped_vin':
+        a.entry.data['tesla_ble_vehicle_mapping'] = '5YJ3E1EA7KF000002=car_a'
+    elif case == 'active_owner':
+        a.runtime['ev_ownership'] = {VIN: {'owner': 'powersync'}}
+    elif case == 'recovered_lease':
+        a.runtime['ev_recovered_ownership'] = {VIN: {'owner': 'scheduled'}}
+    elif case == 'blocked_route':
+        monkeypatch.setattr(recovery, 'get_vehicle_route', lambda *_: {'kind': 'blocked'})
+    elif case == 'sidecar_hold':
+        a.runtime['_tesla_ev_recovery_sidecar_hold'] = object()
+    pending = None
+    if case == 'active_task':
+        pending = asyncio.create_task(asyncio.Event().wait())
+        a.budget.managed_tasks[VIN] = pending
+    try:
+        for index in range(3):
+            if index:
+                now[0] += 5
+                if case not in {'same_receipt', 'before_command'}:
+                    bridge.at = bridge.draw_at = now[0] - (20 if case == 'stale_receipt' else 0)
+            if index == 1 and case == 'state_changed_between_receipts':
+                bridge.state = 'Complete'
+            if index == 2 and case == 'state_changed_between_receipts':
+                bridge.state = 'Charging'
+            if index == 1 and case == 'bridge_changed_during_save':
+                a.store.hook = lambda: setattr(bridge, 'state', 'Charging')
+            a.local.last_success_ts = now[0]
+            await a.m.refresh_managed_records(a.hass, a.budget)
+        assert VIN in a.budget.managed
+        assert VIN in a.store.data['managed']
+    finally:
+        if pending is not None:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
