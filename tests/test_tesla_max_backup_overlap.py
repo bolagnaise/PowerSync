@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from conftest import load_power_sync_function
+from conftest import load_source_node, load_power_sync_function
 from test_native_rate_admission import admission
 from test_powerwall_battery_dispatch import call, load_routing
 from test_service_calls import CurrentServiceCall
@@ -40,9 +40,7 @@ def overlap(admission, request):
                    self_consumption_state=ns["self_consumption_state"])
     ns["make_service_call"] = load_power_sync_function("make_service_call",
         {"signature": signature, "ServiceCall": CurrentServiceCall}, path=ROOT / "service_calls.py")
-    tree = ast.parse((ROOT / "__init__.py").read_text())
-    functions = [deepcopy(next(node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                     and node.name == name)) for name in
+    functions = [load_source_node(ROOT / "__init__.py", name) for name in
                  ("_max_backup_site_current", "_max_backup_restore", "_restore_max_backup_window", "handle_schedule_max_backup",
                   "_resume_max_backup_if_persisted", "_reconcile_backup_preparation")]
     class StripImports(ast.NodeTransformer):

@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from conftest import load_power_sync_function
+from conftest import load_source_node, load_power_sync_function
 from test_tesla_max_backup_overlap import ROOT, overlap, elapse
 from test_native_rate_admission import admission
 from test_powerwall_battery_dispatch import call
@@ -36,9 +36,7 @@ def recovery(overlap):
         max_backup_recovery_status=p.core.max_backup_recovery_status,
         foreign_site_owner=p.core.foreign_site_owner,
         persistent_notification=NS(async_create=Mock(), async_dismiss=Mock()))
-    tree = ast.parse((ROOT / "__init__.py").read_text())
-    nodes = [deepcopy(next(node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                          and node.name == name)) for name in ("_notify_max_backup_recovery", "handle_recover_max_backup")]
+    nodes = [load_source_node(ROOT / "__init__.py", name) for name in ("_notify_max_backup_recovery", "handle_recover_max_backup")]
     class StripImports(ast.NodeTransformer):
         def visit_ImportFrom(self, node):
             return ast.copy_location(ast.Pass(), node)

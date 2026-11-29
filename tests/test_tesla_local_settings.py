@@ -1702,10 +1702,10 @@ def restore_context(*, mode="backup", direction="discharge", envelope="off"):
     from datetime import datetime, timedelta, timezone
     from unittest.mock import Mock
     ns, runtime = settings_context(paired=False)
-    tree = ast.parse((ROOT / "__init__.py").read_text())
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id.startswith(("CONF_", "BATTERY_SYSTEM_", "SERVICE_")):
-            ns[node.id] = node.id
+    from conftest import source_name_ids
+    for name in source_name_ids(ROOT / "__init__.py"):
+        if name.startswith(("CONF_", "BATTERY_SYSTEM_", "SERVICE_")):
+            ns[name] = name
     baseline = dict(expires_at=None, saved_tariff={"name": "root"}, saved_operation_mode=mode,
                     saved_backup_reserve=None, saved_grid_charging_enabled=None)
     charge = dict(baseline, active=direction == "charge")

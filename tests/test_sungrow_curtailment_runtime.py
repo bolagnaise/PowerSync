@@ -45,23 +45,23 @@ def _load_with_hysteresis():
 
 
 def _function_source(name: str) -> str:
+    from conftest import load_source_nodes
+
     source = INIT_PATH.read_text()
-    module = ast.parse(source)
-    for node in module.body:
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_setup_entry":
-            for child in node.body:
-                if isinstance(child, (ast.AsyncFunctionDef, ast.FunctionDef)) and child.name == name:
-                    segment = ast.get_source_segment(source, child)
-                    assert segment is not None
-                    return segment
+    for child in load_source_nodes(INIT_PATH, (name,), parent="async_setup_entry"):
+        if isinstance(child, (ast.AsyncFunctionDef, ast.FunctionDef)):
+            segment = ast.get_source_segment(source, child)
+            assert segment is not None
+            return segment
     raise AssertionError(f"{name} not found")
 
 
 def _top_level_function_source(name: str) -> str:
+    from conftest import load_source_nodes
+
     source = INIT_PATH.read_text()
-    module = ast.parse(source)
-    for node in module.body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
+    for node in load_source_nodes(INIT_PATH, (name,)):
+        if isinstance(node, ast.FunctionDef) and node.col_offset == 0:
             segment = ast.get_source_segment(source, node)
             assert segment is not None
             return segment
