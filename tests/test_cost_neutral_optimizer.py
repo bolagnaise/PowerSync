@@ -1474,6 +1474,81 @@ def test_cost_neutral_battery_only_ev_keeps_house_on_grid_import(
         assert sources is None
 
 
+@pytest.mark.parametrize(
+    "max_discharge_kw,battery_allowed,accepted",
+    [(10.0, True, True), (6.575, True, False), (10.0, False, False), (None, True, False)],
+    ids=["headroom", "at-max-discharge", "battery-not-allowed", "rate-unknown"],
+)
+def test_cost_neutral_self_consumption_battery_covers_slot_solar_dip(
+    optimizer_module, max_discharge_kw, battery_allowed, accepted,
+):
+    """Live 2026-11-29 slot 143: per-slot solar sat 2 W under the LP period mean.
+
+    The emitted self-consumption slot showed 3 W of import the grid-limited car
+    may not use. Native self-consumption follows load, so the battery covers
+    that shortfall while it has discharge headroom.
+    """
+    module = optimizer_module
+    schedule = module.OptimizationSchedule(
+        actions=[module.ScheduleAction(
+            timestamp=_timestamps(1)[0], action="self_consumption", power_w=6575.0,
+            soc=0.34, battery_discharge_w=6575.0, ev_charge_w=7360.0,
+        )],
+        predicted_cost=0.0,
+        predicted_savings=0.0,
+    )
+    sources = module._reconcile_ev_sources_to_schedule(
+        {"car": [7.36]}, {"car": {"grid": [0.0], "solar": [0.785], "battery": [0.0]}},
+        schedule, [1.783], [1.0], [0.003],
+        grid_reallocation_allowed={"car": [False]},
+        solar_reallocation_allowed={"car": [True]},
+        battery_reallocation_allowed={"car": [battery_allowed]},
+        battery_floor_soc={"car": [0.30]},
+        battery_max_discharge_kw=max_discharge_kw,
+    )
+    if accepted:
+        assert sources is not None
+        assert sources["car"]["grid"] == pytest.approx([0.0])
+        assert sum(part[0] for part in sources["car"].values()) == pytest.approx(7.36)
+    else:
+        assert sources is None
+
+
+@pytest.mark.parametrize("tolerance_kw,accepted", [(0.005, True), (0.0, False), (0.001, False)])
+def test_cost_neutral_ev_split_tolerates_lp_period_averaging(
+    optimizer_module, tolerance_kw, accepted,
+):
+    """Live 2026-11-29 slot 139: the LP's period-average solar gave the car 2 W
+    more solar than the per-slot schedule holds while the battery grid-charged.
+    The split may differ by the averaging gap, and by no more than that.
+    """
+    module = optimizer_module
+    schedule = module.OptimizationSchedule(
+        actions=[module.ScheduleAction(
+            timestamp=_timestamps(1)[0], action="charge", power_w=14_500.0,
+            soc=0.6, battery_charge_w=14_500.0, ev_charge_w=785.0,
+        )],
+        predicted_cost=0.0,
+        predicted_savings=0.0,
+    )
+    sources = module._reconcile_ev_sources_to_schedule(
+        {"car": [0.785]}, {"car": {"grid": [0.0], "solar": [0.785], "battery": [0.0]}},
+        # Emitted import sits 3 W over the 14.5 kW site limit: the same gap.
+        schedule, [1.764], [0.981], [14.503],
+        grid_reallocation_allowed={"car": [False]},
+        solar_reallocation_allowed={"car": [True]},
+        battery_grid_charge_allowed=[True],
+        max_grid_import_kw=14.5,
+        aggregation_tolerance_kw=[tolerance_kw],
+    )
+    if accepted:
+        assert sources is not None
+        assert sources["car"]["solar"] == pytest.approx([0.785])
+        assert sources["car"]["grid"] == pytest.approx([0.0])
+    else:
+        assert sources is None
+
+
 def test_cost_neutral_keeps_grid_enabled_ev_plan_during_free_battery_charge(
     optimizer_module,
 ):

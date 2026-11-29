@@ -363,6 +363,43 @@ def test_limit_grid_import_uses_battery_then_grid_after_its_floor(
     )
 
 
+def test_no_grid_fallback_car_takes_only_battery_energy_above_its_floor(
+    optimizer_module,
+):
+    """Live 2026-11-29: Limit grid import + stop at 30% floor, 70% target.
+
+    The LP grid-charged the home battery overnight and emptied it into the car
+    past the floor to meet the target. With no grid fallback the car may take
+    only the home battery's energy above its floor; the rest stays unmet.
+    """
+    kwargs = _kwargs()
+    kwargs["current_soc"] = 0.50
+    plan = _ev_plan(
+        optimizer_module,
+        energy_needed_kwh=14.0,
+        allow_grid=(True,) * 8,
+        allow_battery=(True,) * 8,
+        battery_floor_soc=(0.30,) * 8,
+        stop_at_battery_floor=(True,) * 8,
+        limit_grid_import=(True,) * 8,
+    )
+    result = _optimizer(optimizer_module).optimize(**kwargs, ev_plan=plan)
+
+    assert result.feasible
+    sources = result.ev_source_by_vehicle_w["car"]
+    battery_kwh = sum(sources["battery"]) / 1000.0
+    above_floor_kwh = (0.50 - 0.30) * 40.0
+    assert sum(sources["grid"]) < 1.0
+    assert 0.0 < battery_kwh <= above_floor_kwh + 0.05
+    # Cheap-window battery charging for the house is still allowed, but it
+    # cannot raise the car's allowance above the opening energy over its floor.
+    ev_slots = [
+        index for index, action in enumerate(result.schedule.actions)
+        if action.ev_charge_w > 1.0
+    ]
+    assert min(result.schedule.actions[i].soc for i in ev_slots) >= 0.30 - 1e-6
+
+
 def test_strict_solar_can_start_below_minimum_only_after_battery_reserve(
     optimizer_module,
 ):

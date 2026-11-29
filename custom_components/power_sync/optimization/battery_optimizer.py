@@ -348,6 +348,8 @@ def _reconcile_ev_sources_to_schedule(
     battery_grid_charge_allowed: list[bool] | None = None,
     battery_reallocation_allowed: dict[str, list[bool]] | None = None,
     battery_floor_soc: dict[str, list[float]] | None = None,
+    battery_max_discharge_kw: float | None = None,
+    aggregation_tolerance_kw: list[float] | None = None,
 ) -> dict[str, dict[str, list[float]]] | None:
     """Reattribute EV draw to sources available in the emitted schedule.
 
@@ -438,9 +440,20 @@ def _reconcile_ev_sources_to_schedule(
             "battery": battery_for_ev,
         }
 
+        # The LP solved this slot on its period's average solar and load, so
+        # emitted flows can differ from its split by that gap.
+        tolerance = 0.0
+        if aggregation_tolerance_kw and slot < len(aggregation_tolerance_kw):
+            try:
+                tolerance = max(0.0, float(aggregation_tolerance_kw[slot]))
+            except (TypeError, ValueError):
+                tolerance = 0.0
+            if not math.isfinite(tolerance):
+                tolerance = 0.0
         within_import_limit = (
             max_grid_import_kw is None
-            or grid_import <= max_grid_import_kw + EV_SOURCE_ROUNDING_TOLERANCE_KW
+            or grid_import
+            <= max_grid_import_kw + EV_SOURCE_ROUNDING_TOLERANCE_KW + tolerance
         )
         if max_grid_import_kw is not None:
             budgets["grid"] = min(
@@ -493,7 +506,8 @@ def _reconcile_ev_sources_to_schedule(
             and solar_to_battery > 0
             and budgets["grid"] > 0
             and discharge == 0
-            and total_ev_kw <= solar_for_ev + budgets["grid"] + EV_SOURCE_ROUNDING_TOLERANCE_KW
+            and total_ev_kw
+            <= solar_for_ev + budgets["grid"] + EV_SOURCE_ROUNDING_TOLERANCE_KW + tolerance
         ):
             # The emitted battery charge can use import already on the meter.
             # Swap one kW of battery solar for one kW of that import when a
@@ -501,6 +515,7 @@ def _reconcile_ev_sources_to_schedule(
             # overlapping grid and solar capacities from being counted twice.
             budgets["solar"] += min(solar_to_battery, budgets["grid"])
             allocated = _allocate_ev_sources_for_slot(target_by_vehicle, prior, limits, budgets)
+        house_first_budgets: dict[str, float] | None = None
         if allocated is None and discharge > 0 and grid_import > 0:
             # Energy is fungible within a slot: the same meter flows can be
             # read as grid serving the house while the battery serves the car.
@@ -535,6 +550,46 @@ def _reconcile_ev_sources_to_schedule(
             )
             if allocated is not None:
                 budgets = house_first_budgets
+        if (
+            allocated is None
+            and action.action == "self_consumption"
+            and battery_max_discharge_kw is not None
+            and any(limit["battery"] > 1e-9 for limit in limits.values())
+        ):
+            # Native self-consumption follows load: the battery covers any
+            # shortfall up to its discharge rate, so import the schedule shows
+            # there (for example where per-slot solar dips below the LP's
+            # period average) is really battery output while headroom remains.
+            # Only cars whose battery limit is already open can take it.
+            headroom = max(0.0, float(battery_max_discharge_kw) - discharge)
+            for candidate in (budgets, house_first_budgets):
+                if not candidate:
+                    continue
+                shift = min(candidate["grid"], headroom)
+                if shift <= 1e-9:
+                    continue
+                shifted = {
+                    **candidate,
+                    "grid": candidate["grid"] - shift,
+                    "battery": candidate["battery"] + shift,
+                }
+                allocated = _allocate_ev_sources_for_slot(
+                    target_by_vehicle, prior, limits, shifted
+                )
+                if allocated is not None:
+                    budgets = shifted
+                    break
+        if allocated is None and tolerance > 1e-9:
+            # Let each car keep its solved sources within the averaging gap;
+            # larger gaps still fail.
+            widened = dict(budgets)
+            for car in target_by_vehicle:
+                for source in widened:
+                    if prior[car][source] > 1e-9:
+                        widened[source] += tolerance
+            allocated = _allocate_ev_sources_for_slot(
+                target_by_vehicle, prior, limits, widened
+            )
         if allocated is None:
             # The caller discards the whole plan; record which slot and source
             # could not be matched so the failure is diagnosable from logs.
@@ -1109,6 +1164,7 @@ class OptimizerResult:
     ev_solar_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
     ev_battery_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
     ev_battery_floor_soc: dict[str, list[float]] = field(default_factory=dict)
+    ev_source_tolerance_kw: list[float] = field(default_factory=list)
     battery_grid_charge_allowed: list[bool] = field(default_factory=list)
 
 
@@ -3430,9 +3486,17 @@ class BatteryOptimizer:
                 modes[idx] = "idle"
             else:
                 modes[idx] = "self_use"
+                # The car's draw is a decision of the next solve, not fixed
+                # load. Requiring its share of natural discharge forces the
+                # car on, so a stop-at-floor car past its floor made every
+                # projection infeasible and the floor-blind fallback was used.
                 required_self_use_kw[idx] = max(
                     0.0,
-                    float(action.battery_discharge_w or 0.0) / 1000.0,
+                    (
+                        float(action.battery_discharge_w or 0.0)
+                        - float(getattr(action, "ev_charge_w", 0.0) or 0.0)
+                    )
+                    / 1000.0,
                 )
         return modes, required_self_use_kw
 
@@ -5600,6 +5664,8 @@ class BatteryOptimizer:
         if ev_charge_active:
             # One soft EV energy-delivery row per cumulative deadline stage.
             A_ub_rows += len(ev_stages)
+            # One grid-free floor row per car-period (no-grid-fallback cars).
+            A_ub_rows += n_ev_vehicles * p_n
             # Five source-conservation rows per period plus seventeen exact
             # charger/policy rows per vehicle-period (on, start, minimum
             # power, minimum start SOC, consume floor and preserve mode).
@@ -6597,6 +6663,40 @@ class BatteryOptimizer:
         }
 
         if ev_charge_active:
+            # A car limited to solar/battery that also stops at its battery
+            # floor has no grid fallback, so it may only run on home-battery
+            # energy that did not come from the grid. Otherwise the floor row
+            # lets the LP refill the battery from the grid to keep it above
+            # the floor and deliver grid energy to the car through it.
+            # While the car is on, the battery's grid-free energy
+            #   E(t+1) - sum_{tau<=t} eff * dt * grid_charge(tau)
+            # must stay at or above the car's floor. One row per car-period
+            # (empty where the rule does not apply keeps the count exact).
+            for vehicle in range(n_ev_vehicles):
+                grid_charge_energy_bound = 0.0
+                for t in range(p_n):
+                    grid_charge_energy_bound += (
+                        eff * p_dt[t] * max(0.0, self.max_charge_kw)
+                    )
+                    if not (
+                        p_ev_limit_grid_import[vehicle][t]
+                        and p_ev_stop_at_floor[vehicle][t]
+                        and p_ev_allow_battery[vehicle][t]
+                    ):
+                        b_ub.append(0.0)
+                        continue
+                    floor_energy = (
+                        max(0.0, float(p_ev_battery_floor_soc[vehicle][t])) * cap
+                    )
+                    big_m = cap + grid_charge_energy_bound
+                    row = len(b_ub)
+                    A_ub[row, energy_var(t + 1)] = -1.0
+                    for tau in range(t + 1):
+                        A_ub[row, grid_charge_var(tau)] = eff * p_dt[tau]
+                    A_ub[row, ev_on_var(vehicle, t)] = big_m
+                    b_ub.append(big_m - floor_energy)
+
+        if ev_charge_active:
             # Deliver the requested EV energy by the end of its window.
             # Deliberately soft: a hard row would make the whole solve
             # infeasible whenever the car cannot physically finish in time,
@@ -7536,10 +7636,20 @@ class BatteryOptimizer:
             schedule, n, solar, load
         )
         battery_grid_charge_allowed = []
+        ev_source_tolerance_kw: list[float] = []
         if ev_charge_active and cost_neutral_active:
             battery_grid_charge_allowed = [
                 allow_grid_charge and permitted and not blocked
                 for permitted, blocked in zip(grid_charge_allowed, block_battery_charge)
+            ]
+            # The LP solved on period averages; the schedule is per slot. Its
+            # source split can be no more exact than that aggregation.
+            period_solar = self._expand_period_values(periods, p_solar, n)
+            period_load = self._expand_period_values(periods, p_load, n)
+            ev_source_tolerance_kw = [
+                abs(float(solar[t]) - float(period_solar[t]))
+                + abs(float(load[t]) - float(period_load[t]))
+                for t in range(n)
             ]
             reconciled_sources = _reconcile_ev_sources_to_schedule(
                 ev_charge_kw_by_vehicle,
@@ -7554,6 +7664,8 @@ class BatteryOptimizer:
                 battery_grid_charge_allowed=battery_grid_charge_allowed,
                 battery_reallocation_allowed=ev_battery_reallocation_allowed,
                 battery_floor_soc=ev_battery_floor_soc,
+                battery_max_discharge_kw=self.max_discharge_kw,
+                aggregation_tolerance_kw=ev_source_tolerance_kw,
             )
             if reconciled_sources is None:
                 raise ValueError(
@@ -7695,6 +7807,7 @@ class BatteryOptimizer:
             ev_solar_reallocation_allowed=ev_solar_reallocation_allowed,
             ev_battery_reallocation_allowed=ev_battery_reallocation_allowed,
             ev_battery_floor_soc=ev_battery_floor_soc,
+            ev_source_tolerance_kw=ev_source_tolerance_kw,
             battery_grid_charge_allowed=battery_grid_charge_allowed,
         )
 
@@ -11843,6 +11956,8 @@ class BatteryOptimizer:
                     result, "ev_battery_reallocation_allowed", None
                 ),
                 battery_floor_soc=getattr(result, "ev_battery_floor_soc", None),
+                battery_max_discharge_kw=self.max_discharge_kw,
+                aggregation_tolerance_kw=getattr(result, "ev_source_tolerance_kw", None),
             )
             if reconciled_sources is None:
                 _LOGGER.warning(
