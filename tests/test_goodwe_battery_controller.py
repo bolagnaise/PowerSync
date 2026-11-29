@@ -312,3 +312,114 @@ def test_restart_snapshot_prevents_recapturing_zero_export_as_user_baseline():
         assert inverter.settings == {"grid_export": 0, "grid_export_limit": 5000}
     finally:
         restore_module()
+
+
+class _LibraryLikeModeInverter:
+    """Mimics goodwe 0.4.10 ET settings handling for ``work_mode``.
+
+    The library pops a setting from ``_settings`` when a read is rejected
+    with ILLEGAL DATA ADDRESS; later writes of that id then raise
+    ``Unknown setting``.
+    """
+
+    def __init__(self) -> None:
+        self._settings: dict[str, object] = {"work_mode": object()}
+        self.work_mode = 1
+        self.reject_next_reads = 0
+        self.mode_writes: list[int] = []
+
+    async def read_setting(self, setting_id: str) -> int:
+        if setting_id not in self._settings:
+            raise ValueError(f'Unknown setting "{setting_id}"')
+        if self.reject_next_reads:
+            self.reject_next_reads -= 1
+            self._settings.pop(setting_id, None)
+            raise ValueError(f'Unknown sensor/setting "{setting_id}"')
+        return self.work_mode
+
+    async def write_setting(self, setting_id: str, value: int) -> None:
+        if setting_id not in self._settings:
+            raise ValueError(f'Unknown setting "{setting_id}"')
+        self.mode_writes.append(int(value))
+        self.work_mode = int(value)
+
+    async def set_operation_mode(self, mode, **_kwargs) -> None:
+        await self.write_setting("work_mode", int(mode))
+
+
+def test_transient_work_mode_readback_rejection_does_not_disable_mode_writes():
+    """Ticket 477: one rejected verification read must not break later writes."""
+    import enum
+
+    module, restore_module = _load_goodwe_controller_module()
+    saved_goodwe = sys.modules.get("goodwe")
+    goodwe_stub = types.ModuleType("goodwe")
+
+    class OperationMode(enum.IntEnum):
+        GENERAL = 0
+        ECO_CHARGE = 98
+        ECO_DISCHARGE = 99
+
+    goodwe_stub.OperationMode = OperationMode
+    sys.modules["goodwe"] = goodwe_stub
+    try:
+        controller = module.GoodWeBatteryController("192.0.2.10", port=8899)
+        inverter = _LibraryLikeModeInverter()
+        controller._inverter = inverter
+
+        # Startup: the write lands but the read-back is rejected once.
+        inverter.reject_next_reads = 1
+        assert asyncio.run(controller.restore_normal()) is True
+        assert "work_mode" in inverter._settings
+
+        # Later restores still reach the inverter and verify.
+        inverter.work_mode = 3
+        assert asyncio.run(controller.restore_normal()) is True
+        assert inverter.mode_writes == [0, 0]
+        assert inverter.work_mode == 0
+    finally:
+        if saved_goodwe is None:
+            sys.modules.pop("goodwe", None)
+        else:
+            sys.modules["goodwe"] = saved_goodwe
+        restore_module()
+
+
+def test_definition_preserving_read_keeps_ems_setting_after_rejection():
+    module, restore_module = _load_goodwe_controller_module()
+    try:
+        inverter = _LibraryLikeModeInverter()
+        inverter._settings["ems_mode"] = object()
+        inverter.reject_next_reads = 1
+        controller = module.GoodWeBatteryController("192.0.2.10", port=8899)
+        controller._inverter = inverter
+
+        assert asyncio.run(controller._read_ems_setting("ems_mode")) is None
+        assert "ems_mode" in inverter._settings
+    finally:
+        restore_module()
+
+
+def test_rejected_eco_mode_read_inside_mode_write_keeps_definition():
+    """The library's ECO path reads eco_mode_1 itself; keep it on rejection."""
+    module, restore_module = _load_goodwe_controller_module()
+    try:
+        inverter = _LibraryLikeModeInverter()
+        inverter._settings["eco_mode_1"] = object()
+
+        async def eco_write(mode, **_kwargs):
+            # Library behaviour: rejected internal read pops the definition.
+            inverter._settings.pop("eco_mode_1", None)
+            raise ValueError('Unknown setting "eco_mode_1"')
+
+        inverter.set_operation_mode = eco_write
+        try:
+            asyncio.run(
+                module._set_operation_mode_keeping_definitions(inverter, 98)
+            )
+        except ValueError:
+            pass
+        assert "eco_mode_1" in inverter._settings
+        assert "work_mode" in inverter._settings
+    finally:
+        restore_module()

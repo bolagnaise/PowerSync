@@ -48,6 +48,44 @@ _EMS_DOCUMENTED_MODES = frozenset(range(0x0001, 0x000D)) | {_EMS_MODE_STOPPED}
 _EMS_FALLBACK_KEEP_LAST_MODE = 10
 
 
+async def _read_setting_keeping_definition(inverter, setting_id: str) -> Any:
+    """Read a named GoodWe setting without losing its definition.
+
+    The goodwe library removes a setting from the inverter's settings table
+    the first time a read of it is rejected with ILLEGAL DATA ADDRESS. That
+    rejection can be transient (for example while the inverter is busy at
+    Home Assistant startup), but afterwards every write of the same setting
+    fails with ``Unknown setting`` until the integration reloads. Restore the
+    library's own definition so a failed verification read cannot disable
+    later control writes. Genuinely unsupported settings still fail when the
+    inverter rejects the write itself.
+    """
+    settings = getattr(inverter, "_settings", None)
+    definition = settings.get(setting_id) if isinstance(settings, dict) else None
+    try:
+        return await inverter.read_setting(setting_id)
+    finally:
+        if definition is not None and setting_id not in settings:
+            settings[setting_id] = definition
+
+
+async def _set_operation_mode_keeping_definitions(inverter, mode, **kwargs) -> None:
+    """Write a GoodWe operation mode without losing setting definitions.
+
+    For ECO charge/discharge the library reads ``eco_mode_1`` internally
+    before writing it, and a rejected read removes that definition the same
+    way. Restore any definition the call removed so a transient rejection
+    cannot disable later mode commands until reload.
+    """
+    settings = getattr(inverter, "_settings", None)
+    snapshot = dict(settings) if isinstance(settings, dict) else {}
+    try:
+        await inverter.set_operation_mode(mode, **kwargs)
+    finally:
+        for setting_id, definition in snapshot.items():
+            settings.setdefault(setting_id, definition)
+
+
 class GoodWeBatteryController:
     """Battery controller for GoodWe hybrid inverters."""
 
@@ -110,7 +148,7 @@ class GoodWeBatteryController:
 
         if self.port == _GOODWE_UDP_PORT:
             # Already UDP — write and verify on the same connection.
-            await self._inverter.set_operation_mode(mode, **kwargs)
+            await _set_operation_mode_keeping_definitions(self._inverter, mode, **kwargs)
             return await self._verify_mode(self._inverter, mode)
 
         # TCP/Modbus data connection — open a fresh UDP connection for the write.
@@ -126,7 +164,7 @@ class GoodWeBatteryController:
                 "entity mode for LAN/Kit-20 Modbus TCP setups.",
                 _GOODWE_UDP_PORT, remaining, _GOODWE_UDP_PORT, self.host,
             )
-            await self._inverter.set_operation_mode(mode, **kwargs)
+            await _set_operation_mode_keeping_definitions(self._inverter, mode, **kwargs)
             return await self._verify_mode(self._inverter, mode)
 
         try:
@@ -153,11 +191,11 @@ class GoodWeBatteryController:
                 self.host, _GOODWE_UDP_PORT, exc, _GOODWE_UDP_PORT,
             )
             # Fall back: write via TCP and verify via TCP.
-            await self._inverter.set_operation_mode(mode, **kwargs)
+            await _set_operation_mode_keeping_definitions(self._inverter, mode, **kwargs)
             return await self._verify_mode(self._inverter, mode)
 
         try:
-            await udp_inv.set_operation_mode(mode, **kwargs)
+            await _set_operation_mode_keeping_definitions(udp_inv, mode, **kwargs)
             _LOGGER.debug(
                 "GoodWe control: mode %s written via UDP to %s:%d",
                 mode, self.host, _GOODWE_UDP_PORT,
@@ -187,7 +225,7 @@ class GoodWeBatteryController:
             expected = int(mode)
 
         try:
-            actual = await inverter.read_setting("work_mode")
+            actual = await _read_setting_keeping_definition(inverter, "work_mode")
             if actual != expected:
                 _LOGGER.error(
                     "GoodWe mode write did not take effect: expected work_mode=%d "
@@ -331,7 +369,7 @@ class GoodWeBatteryController:
     async def _read_grid_export_setting(self, setting_id: str) -> int | None:
         """Read a GoodWe export setting if the model exposes it."""
         try:
-            value = await self._inverter.read_setting(setting_id)
+            value = await _read_setting_keeping_definition(self._inverter, setting_id)
             return int(value)
         except Exception as exc:
             _LOGGER.debug("GoodWe %s read unavailable: %s", setting_id, exc)
@@ -444,7 +482,7 @@ class GoodWeBatteryController:
 
     async def _read_ems_setting(self, setting_id: str) -> int | None:
         try:
-            value = await self._inverter.read_setting(setting_id)
+            value = await _read_setting_keeping_definition(self._inverter, setting_id)
         except Exception as exc:
             _LOGGER.debug("GoodWe %s read unavailable: %s", setting_id, exc)
             return None

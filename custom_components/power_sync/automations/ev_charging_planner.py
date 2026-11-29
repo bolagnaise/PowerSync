@@ -3285,6 +3285,19 @@ class ChargingPlanner:
                 settings.get("max_grid_import_amps") or 0
             )
             if math.isfinite(max_grid_import_amps) and max_grid_import_amps > 0:
+                # Phase-aware load management limits live EV current to the
+                # mains limit minus its safety margin. Plan with the same
+                # per-phase budget so overlapping battery charging cannot make
+                # the plan count energy the runtime will never allow.
+                if settings.get("phase_load_management_enabled"):
+                    margin_amps = float(
+                        settings.get("phase_current_safety_margin_amps") or 0
+                    )
+                    if (
+                        math.isfinite(margin_amps)
+                        and 0 < margin_amps < max_grid_import_amps
+                    ):
+                        max_grid_import_amps -= margin_amps
                 phases = 3 if settings.get("phase_type") == "three" else 1
                 voltage = float(settings.get("default_voltage") or 240)
                 if math.isfinite(voltage) and voltage > 0:

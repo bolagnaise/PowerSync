@@ -12400,3 +12400,28 @@ def test_multiple_tracked_zaptec_profiles_release_hold_for_idle_charger(monkeypa
 
     assert stop.await_count >= 1
     assert not any(holds)
+
+
+def test_plan_capacity_uses_phase_load_management_margin_during_battery_overlap():
+    """Ticket 477: 20 A mains with a 4 A margin must plan with 16 A per phase."""
+    hass = _FakeHass()
+    store = hass.data["power_sync"]["entry-1"]["automation_store"]._data
+    store["home_power_settings"] = {
+        "phase_type": "three",
+        "max_grid_import_amps": 20,
+        "default_voltage": 230,
+        "phase_load_management_enabled": True,
+        "phase_current_safety_margin_amps": 4,
+    }
+    planner = ev_planner.ChargingPlanner(hass, _FakeConfigEntry())
+    hour = "2026-11-30T02:00:00"
+
+    assert planner._get_grid_capacity_kw() == pytest.approx(16 * 230 * 3 / 1000)
+    # 11.04 kW charger while the home battery charges at 5 kW from the grid.
+    assert planner._get_available_ev_power(
+        hour, 11.04, {hour: 5.0}
+    ) == pytest.approx(16 * 230 * 3 / 1000 - 5.0)
+
+    # Without phase load management the Home Power limit is unchanged.
+    store["home_power_settings"]["phase_load_management_enabled"] = False
+    assert planner._get_grid_capacity_kw() == pytest.approx(20 * 230 * 3 / 1000)
