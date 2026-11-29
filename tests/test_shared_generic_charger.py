@@ -34,9 +34,17 @@ def env(monkeypatch):
     monkeypatch.setitem(sys.modules, const.__name__, const)
     shared = importlib.import_module("power_sync.automations.shared_generic_charger")
     tree = ast.parse((ROOT / "automations/ev_charging_planner.py").read_text())
+    # Seed the real Smart Schedule settings plus the helpers and constants its
+    # serialization uses ("Charge from" presets), never hand-written stubs.
     nodes = [
-        n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))
-        and n.name in ("_departure_grid_prices", "ChargingPriority", "AutoScheduleSettings")
+        n for n in tree.body
+        if (isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in (
+            "_departure_grid_prices", "_safe_int", "ChargingPriority",
+            "charge_source_updates", "derive_charge_source", "AutoScheduleSettings",
+        )) or (isinstance(n, ast.Assign) and any(
+            isinstance(t, ast.Name) and (t.id.startswith("CHARGE_SOURCE")
+                                         or t.id in ("DEFAULT_SOLAR_BATTERY_FLOOR", "_CHARGE_SOURCE_DAY_OVERRIDES"))
+            for t in n.targets))
     ]
     planner = types.ModuleType("power_sync.automations.ev_charging_planner")
     planner.__dict__.update(dataclass=dataclass, field=field, Enum=Enum,

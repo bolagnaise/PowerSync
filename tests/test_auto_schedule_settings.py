@@ -1965,7 +1965,9 @@ async def test_suggestions_api_lists_and_applies_through_the_saved_settings(
     code, status_body = await status.get(types.SimpleNamespace(query={}))
     assert code == 200
     assert status_body["states"]["car"]["setting_suggestions"]["status"] == "ready"
-    assert status_body["settings"]["car"]["auto_apply_suggestions"] is False
+    # A car new to Smart Schedule learns from its trips by default.
+    assert status_body["settings"]["car"]["auto_apply_suggestions"] is True
+    assert status_body["settings"]["car"]["charge_source"] == "solar_battery"
 
     code, bad = await view.post(types.SimpleNamespace(
         json=AsyncMock(return_value={"vehicle_id": "car", "accept": ["stop_at_battery_floor"]})))
@@ -1981,3 +1983,85 @@ async def test_suggestions_api_lists_and_applies_through_the_saved_settings(
     durable = saved["auto_schedule_settings"]["car"]
     assert set(durable["departure_times"]) == {str(d) for d in range(5)}
     assert durable["limit_grid_import"] is True and durable["stop_at_battery_floor"] is True
+
+
+# --- "Charge from" presets ---------------------------------------------------
+
+def _apply(settings, updates):
+    executor = object.__new__(ev_planner.AutoScheduleExecutor)
+    executor.hass = None
+    executor.config_entry = None
+    return executor._apply_settings_update(settings.vehicle_id, settings, updates)
+
+
+def test_new_cars_learn_from_trips_but_saved_cars_keep_their_settings():
+    assert ev_planner.AutoScheduleSettings(vehicle_id="new").auto_apply_suggestions is True
+    assert ev_planner.AutoScheduleSettings.from_dict({"vehicle_id": "old"}).auto_apply_suggestions is False
+
+
+@pytest.mark.parametrize("source,expected", [
+    ("cheapest", {"priority": "cost_optimized", "limit_grid_import": False,
+                  "consume_battery_level": 0, "preserve_home_battery": False}),
+    ("solar_battery", {"limit_grid_import": True, "stop_at_battery_floor": True,
+                       "consume_battery_level": 30, "preserve_home_battery": False}),
+    ("solar_only", {"priority": "solar_only", "limit_grid_import": False,
+                    "consume_battery_level": 0, "preserve_home_battery": True}),
+])
+def test_charge_source_preset_writes_fields_and_reads_back(source, expected):
+    settings = ev_planner.AutoScheduleSettings.from_dict({
+        "vehicle_id": "car", "priority": "time_critical",
+        "departure_limit_grid_import": {"2": True},
+        "departure_consume_battery_level": {"3": 50},
+    })
+    assert settings.to_dict()["charge_source"] == "custom"
+    updated = _apply(settings, {"charge_source": source})
+    data = updated.to_dict()
+    for key, value in expected.items():
+        assert data[key] == value, key
+    assert data["departure_limit_grid_import"] == {}
+    assert data["departure_consume_battery_level"] == {}
+    assert data["charge_source"] == source
+    assert "charge_source" not in vars(updated)
+
+
+def test_solar_battery_floor_is_one_setting():
+    settings = ev_planner.AutoScheduleSettings.from_dict({"vehicle_id": "car"})
+    updated = _apply(settings, {"charge_source": "solar_battery", "home_battery_floor": 40})
+    assert updated.consume_battery_level == 40
+    assert updated.to_dict()["home_battery_floor"] == 40
+    moved = _apply(updated, {"charge_source": "solar_battery", "home_battery_floor": 25})
+    assert moved.consume_battery_level == 25
+
+
+def test_w3rt1e_settings_read_as_solar_and_battery():
+    settings = ev_planner.AutoScheduleSettings.from_dict({
+        "vehicle_id": "VIN8420", "priority": "time_critical", "target_soc": 70,
+        "limit_grid_import": True, "stop_at_battery_floor": True,
+        "consume_battery_level": 30,
+    })
+    assert settings.to_dict()["charge_source"] == "solar_battery"
+
+
+def test_echoing_the_whole_settings_dict_changes_nothing():
+    settings = ev_planner.AutoScheduleSettings.from_dict({
+        "vehicle_id": "car", "priority": "time_critical",
+        "departure_limit_grid_import": {"2": True}, "consume_battery_level": 20,
+    })
+    before = settings.to_dict()
+    assert before["charge_source"] == "custom"
+    after = _apply(copy_settings := ev_planner.AutoScheduleSettings.from_dict(before), dict(before))
+    assert after.to_dict() == before
+    assert copy_settings is after
+
+
+@pytest.mark.parametrize("bad", [
+    {"charge_source": "grid_only"},
+    {"charge_source": "solar_battery", "home_battery_floor": 0},
+    {"charge_source": "solar_battery", "home_battery_floor": "x"},
+])
+def test_invalid_charge_source_is_rejected_without_partial_update(bad):
+    settings = ev_planner.AutoScheduleSettings.from_dict({"vehicle_id": "car", "target_soc": 60})
+    before = settings.to_dict()
+    with pytest.raises(ValueError):
+        _apply(settings, {**bad, "target_soc": 90})
+    assert settings.to_dict() == before

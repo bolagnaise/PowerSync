@@ -4597,6 +4597,100 @@ def set_charging_planner(planner: ChargingPlanner) -> None:
 
 
 # =============================================================================
+# Smart Schedule "Charge from" presets
+# =============================================================================
+#
+# One user-facing choice that writes the detailed battery/grid fields the
+# optimizer and runtime already use. Reading derives the label back from those
+# fields, so a preset can never drift from what actually runs; any other mix
+# (including per-day overrides of these fields) reads as "custom".
+
+CHARGE_SOURCE_CHEAPEST = "cheapest"
+CHARGE_SOURCE_SOLAR_BATTERY = "solar_battery"
+CHARGE_SOURCE_SOLAR_ONLY = "solar_only"
+CHARGE_SOURCE_CUSTOM = "custom"
+CHARGE_SOURCES = (
+    CHARGE_SOURCE_CHEAPEST,
+    CHARGE_SOURCE_SOLAR_BATTERY,
+    CHARGE_SOURCE_SOLAR_ONLY,
+)
+DEFAULT_SOLAR_BATTERY_FLOOR = 30
+_CHARGE_SOURCE_DAY_OVERRIDES = (
+    "departure_limit_grid_import",
+    "departure_consume_battery_level",
+    "departure_stop_at_battery_floor",
+    "departure_preserve_home_battery",
+    "departure_priorities",
+)
+
+
+def charge_source_updates(
+    source: str, settings: Any, home_battery_floor: Any = None,
+) -> dict:
+    """Return the detailed field updates for a "Charge from" preset."""
+    if source not in CHARGE_SOURCES:
+        raise ValueError(f"charge_source must be one of {', '.join(CHARGE_SOURCES)}")
+    cleared = {name: {} for name in _CHARGE_SOURCE_DAY_OVERRIDES}
+    if source == CHARGE_SOURCE_CHEAPEST:
+        return {
+            **cleared,
+            "priority": ChargingPriority.COST_OPTIMIZED.value,
+            "limit_grid_import": False,
+            "stop_at_battery_floor": True,
+            "consume_battery_level": 0,
+            "preserve_home_battery": False,
+        }
+    if source == CHARGE_SOURCE_SOLAR_ONLY:
+        return {
+            **cleared,
+            "priority": ChargingPriority.SOLAR_ONLY.value,
+            "limit_grid_import": False,
+            "stop_at_battery_floor": True,
+            "consume_battery_level": 0,
+            "preserve_home_battery": True,
+        }
+    if home_battery_floor is None:
+        floor = int(getattr(settings, "consume_battery_level", 0) or 0) or DEFAULT_SOLAR_BATTERY_FLOOR
+    else:
+        floor = _safe_int(home_battery_floor, -1)
+        if not 1 <= floor <= 100:
+            raise ValueError("home_battery_floor must be between 1 and 100")
+    update = {
+        **cleared,
+        "limit_grid_import": True,
+        "stop_at_battery_floor": True,
+        "consume_battery_level": floor,
+        "preserve_home_battery": False,
+    }
+    if getattr(getattr(settings, "priority", None), "value", None) == ChargingPriority.SOLAR_ONLY.value:
+        update["priority"] = ChargingPriority.COST_OPTIMIZED.value
+    return update
+
+
+def derive_charge_source(settings: Any) -> str:
+    """Return which "Charge from" preset the detailed fields match, if any."""
+    if any(getattr(settings, name, None) for name in _CHARGE_SOURCE_DAY_OVERRIDES):
+        return CHARGE_SOURCE_CUSTOM
+    priority = getattr(getattr(settings, "priority", None), "value", None)
+    limit_grid = bool(getattr(settings, "limit_grid_import", False))
+    stop_floor = bool(getattr(settings, "stop_at_battery_floor", True))
+    consume = _safe_int(getattr(settings, "consume_battery_level", 0), 0)
+    preserve = bool(getattr(settings, "preserve_home_battery", False))
+    if priority == ChargingPriority.SOLAR_ONLY.value:
+        if not limit_grid and consume == 0 and preserve:
+            return CHARGE_SOURCE_SOLAR_ONLY
+        return CHARGE_SOURCE_CUSTOM
+    if limit_grid and stop_floor and consume > 0 and not preserve:
+        return CHARGE_SOURCE_SOLAR_BATTERY
+    if (
+        not limit_grid and consume == 0 and not preserve
+        and priority == ChargingPriority.COST_OPTIMIZED.value
+    ):
+        return CHARGE_SOURCE_CHEAPEST
+    return CHARGE_SOURCE_CUSTOM
+
+
+# =============================================================================
 # Auto-Schedule Executor
 # =============================================================================
 
@@ -4635,9 +4729,11 @@ class AutoScheduleSettings:
     stop_at_battery_floor: bool = True  # When battery hits consume level, stop EV (no grid fallback)
     limit_grid_import: bool = False  # Dynamically adjust EV charge amps to match inverter capacity
     preserve_home_battery: bool = False  # Request no-discharge mode while Smart Schedule is charging
-    # Opt-in: apply history-derived departure/target suggestions daily.
-    # Off by default; policy conflicts are never applied automatically.
-    auto_apply_suggestions: bool = False
+    # "Learn from my trips": apply history-derived departure/target daily.
+    # On for cars new to Smart Schedule; saved settings without the key load
+    # as off so an upgrade never changes an existing car. Battery/grid policy
+    # conflicts are never applied automatically.
+    auto_apply_suggestions: bool = True
     max_grid_price_cents: float = DEFAULT_MAX_GRID_PRICE_CENTS
     departure_max_grid_price_cents: Dict[int, float] = field(default_factory=dict)
 
@@ -4819,6 +4915,9 @@ class AutoScheduleSettings:
             "limit_grid_import": self.limit_grid_import,
             "preserve_home_battery": self.preserve_home_battery,
             "auto_apply_suggestions": self.auto_apply_suggestions,
+            # Derived, never stored: the simple "Charge from" view.
+            "charge_source": derive_charge_source(self),
+            "home_battery_floor": self.consume_battery_level,
             "max_grid_price_cents": self.max_grid_price_cents,
             # Backward compat aliases for older mobile clients
             "home_battery_minimum": self.min_battery_to_start,
@@ -5889,6 +5988,25 @@ class AutoScheduleExecutor:
         # The canonical key above owns identity, including BLE aliases.
         updates.pop("vehicle_id", None)
         updates.pop("shared_charger_profile_id", None)
+        # "Charge from" expands into the detailed fields; any detailed field
+        # sent in the same patch still wins. charge_source is never stored.
+        # Clients that echo the whole settings dict send the derived value
+        # back: "custom", or the preset already in force, changes nothing.
+        home_battery_floor = updates.pop("home_battery_floor", None)
+        requested_source = updates.pop("charge_source", None)
+        current_source = derive_charge_source(settings)
+        if requested_source not in (None, CHARGE_SOURCE_CUSTOM) and (
+            requested_source != current_source
+            or (
+                requested_source == CHARGE_SOURCE_SOLAR_BATTERY
+                and home_battery_floor is not None
+                and _safe_int(home_battery_floor, -1) != settings.consume_battery_level
+            )
+        ):
+            preset = charge_source_updates(requested_source, settings, home_battery_floor)
+            updates = {**preset, **updates}
+        elif home_battery_floor is not None and current_source == CHARGE_SOURCE_SOLAR_BATTERY:
+            updates.setdefault("consume_battery_level", home_battery_floor)
 
         battery_policy_edit = bool(updates.keys() & {
             "preserve_home_battery", "consume_battery_level",

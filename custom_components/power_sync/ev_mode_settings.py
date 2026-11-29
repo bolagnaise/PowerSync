@@ -120,11 +120,16 @@ def _valid_guarded_value(key: str, value: Any) -> bool:
         return value in ("solar_only", "solar_preferred", "cost_optimized", "time_critical")
     if key == "time":
         return isinstance(value, str) and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value) is not None
-    if key in ("target_soc", "consume_battery_level", "min_battery_to_start"):
+    if key in ("target_soc", "consume_battery_level", "min_battery_to_start", "home_battery_floor"):
         minimum = 1 if key == "target_soc" else 0
         return type(value) in (int, float) and minimum <= value <= 100 and value == int(value)
-    if key in ("enabled", "preserve_home_battery", "limit_grid_import", "stop_at_battery_floor"):
+    if key in (
+        "enabled", "preserve_home_battery", "limit_grid_import", "stop_at_battery_floor",
+        "auto_apply_suggestions",
+    ):
         return type(value) is bool
+    if key == "charge_source":
+        return value in ("cheapest", "solar_battery", "solar_only", "custom")
     return False
 
 

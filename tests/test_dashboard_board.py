@@ -3219,3 +3219,74 @@ def test_plan_chip_explains_blocked_optimizer_command():
     assert "EV reservation held" in out["ev"]
     assert "Export blocked" in out["export"] and "Command refused" in out["export"]
     assert out["none"] == ""
+
+
+def test_smart_schedule_card_is_simple_first_and_saves_charge_source():
+    result = _run(
+        "const fs = require('node:fs'); const vm = require('node:vm');"
+        + BROWSER_STUBS
+        + f"const strategy = {json.dumps(str(STRATEGY_PATH))};"
+        + r"""
+        context.CSS = {escape: x => x};
+        vm.createContext(context);
+        vm.runInContext(fs.readFileSync(strategy, 'utf8'), context);
+        const Panel = vm.runInContext('PowerSyncEVPanel', context);
+        const assert = require('node:assert/strict');
+        const copy = x => JSON.parse(JSON.stringify(x));
+        const tick = () => new Promise(resolve => setImmediate(resolve));
+        const api = vm.runInContext('EV_PANEL_PATHS', context);
+        const panel = new Panel();
+        let car = {vehicle_id:'VIN8420', enabled:true, target_soc:70, priority:'time_critical',
+          departure_times:{'0':'07:30'}, limit_grid_import:true, stop_at_battery_floor:true,
+          consume_battery_level:30, preserve_home_battery:false, auto_apply_suggestions:true,
+          charge_source:'solar_battery', home_battery_floor:30, max_grid_price_cents:0};
+        const advice = {status:'ready', history_days:20, typical_plug_in_soc:33.2,
+          suggestions:[{kind:'target_soc', suggested:55, current:70, typical_daily_use_soc:35}],
+          conflicts:[{kind:'target_unreachable_without_grid', message:'70% is not reachable without grid',
+            options:[{action:'set_target_soc', target_soc:65},{action:'allow_grid_after_floor', stop_at_battery_floor:false}]}]};
+        panel._data = {autoSettings:{VIN8420:copy(car)}, autoStatus:{settings:{VIN8420:copy(car)},
+          states:{VIN8420:{vehicle_id:'VIN8420', setting_suggestions:advice}}}, vehicleConfigs:[]};
+        panel._loadpoints = () => [];
+        panel._scheduleRender = () => {};
+        panel._loadData = async () => {};
+        const html = panel._smartScheduleCard();
+        const simple = html.indexOf('Charge from');
+        const advanced = html.indexOf('<details class="smart-advanced">');
+        assert.ok(simple > 0 && advanced > simple, 'Charge from comes before Advanced');
+        assert.ok(html.indexOf('Target SOC (%)') > advanced, 'target editor is under Advanced');
+        assert.ok(html.indexOf('Departure times') > advanced, 'departure editor is under Advanced');
+        assert.match(html, /<option value="solar_battery" selected>Solar \+ home battery only<\/option>/);
+        assert.match(html, /Learning departure times and target from 20 days of trips; usually plugs in around 33%/);
+        assert.match(html, /data-suggestion-auto="VIN8420" checked/);
+        assert.doesNotMatch(html, /Custom \(see Advanced\)/);
+
+        const writes = [];
+        panel._hass = {callApi: async (verb, path, payload) => {
+          if (verb === 'GET') return {success:true, settings:{VIN8420:copy(car)}};
+          writes.push([path, copy(payload)]);
+          const {vehicle_id, expected_settings, ...update} = payload;
+          if (update.charge_source === 'cheapest') {
+            car = {...car, charge_source:'cheapest', limit_grid_import:false, consume_battery_level:0,
+              home_battery_floor:0, priority:'cost_optimized'};
+          } else car = {...car, ...update};
+          return {success:true, settings:copy(car)};
+        }};
+        const listeners = {};
+        const select = {dataset:{chargeSource:'VIN8420'}, value:'cheapest', addEventListener(n, f) { listeners.select = f; }};
+        const save = {dataset:{chargeSourceSave:'VIN8420'}, addEventListener(n, f) { listeners.save = f; }};
+        const learn = {dataset:{suggestionAuto:'VIN8420'}, checked:false, addEventListener(n, f) { listeners.learn = f; }};
+        panel.shadowRoot.querySelectorAll = selector => ({
+          '[data-charge-source]': [select], '[data-charge-source-save]': [save], '[data-suggestion-auto]': [learn],
+        })[selector] || [];
+        panel.shadowRoot.querySelector = selector => selector.startsWith('[data-charge-source=') ? select : null;
+        panel._attachEvents();
+        (async () => {
+          listeners.save(); await tick(); await tick();
+          assert.deepEqual(writes[0], [api.autoSettings, {vehicle_id:'VIN8420', charge_source:'cheapest'}]);
+          listeners.learn(); await tick(); await tick();
+          assert.deepEqual(writes[1], [api.autoSettings, {vehicle_id:'VIN8420', auto_apply_suggestions:false}]);
+          console.log(JSON.stringify({ok:true, notice: panel._notice?.message || null}));
+        })().catch(error => { console.error(error); process.exit(1); });
+        """
+    )
+    assert result["ok"] is True
