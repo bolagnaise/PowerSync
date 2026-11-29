@@ -9,13 +9,13 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "b520b092437de6ebb1c1f25cb930951f2ce24b8ca1739f743b46d9345ffeb064",
+      "config_flow.py": "e514ea863ddf68482bee1c2869a809646e451543843bc5188bcb39f01ac0e6e1",
       "const.py": "3364c60a030cf6e5b0856048cd3ccc0970785f48ada4b7a8e794dbc05849e368",
       "battery_backend/profiles.py": "d308ecc78740d8dfc9cd895e4b9750a02859d46e5f0863dd5c098b8aaab2bcc2",
       "battery_backend/discovery.py": "3a8c88c00d6c57f6101d55056968524d7971d1ac3b8e16365923bca978f9489b",
       "settings_metadata.py": "913295806df38f52982803891aae03a9c5493545011d98c2d6ad0631eb24d0a8",
-      "strings.json": "405c10709d8fc309ea3c23fdab61bae4d2a0d6e7fa760fbfdffe1a73dc4c19ef",
-      "translations/en.json": "c2e77fe1a8df1028c3d66ed7951d265c89afc7e3b6757de6cf799a85657c57a4",
+      "strings.json": "0c8afdf41b4152b2a6dd54915fff2fc78f70163bf47d4f3e660281d11453a979",
+      "translations/en.json": "0c8afdf41b4152b2a6dd54915fff2fc78f70163bf47d4f3e660281d11453a979",
       "services.yaml": "6ac7579f60979fb74f33b033249d71f21ce29e53b67907197665111f2efc75ad",
       "switch.py": "dee9670f1eadfbdfedfb1b3a0301c4b3d4d38ac6142a110e45325614f47e6f20",
       "select.py": "8d5d7dbd06e0919d3ba84b52660f342dde1583bf9d8d57c2bb5bcbd2ca655d99",
@@ -343,12 +343,8 @@
       "config.flow_power_setup.flow_power_state": "NEM region",
       "config.flow_power_setup.flow_power_tiered_export": "Configure custom export tiers (Account-specific only)",
       "config.flow_power_setup.flowpower_api_key": "Flow Power API key",
-      "config.flow_power_setup.network_tariff_combined": "Network tariff",
       "config.flow_power_site.flowpower_nmi": "NMI",
-      "config.flow_power_tariff.fp_network": "Network distributor (DNSP)",
       "config.flow_power_tariff.fp_network_tariff_combined": "Network & tariff code",
-      "config.flow_power_tariff.fp_tariff_code": "Tariff code",
-      "config.flow_power_tariff.skip_tariff": "Skip (use legacy formula)",
       "config.foxess_cloud.foxess_cloud_api_key": "FoxESS Cloud API key",
       "config.foxess_cloud.foxess_cloud_device_sn": "Device serial number",
       "config.foxess_connection.foxess_connection_type": "Connection type",
@@ -689,7 +685,7 @@
       "options.ev_charging.generic_charger_status_entity": "Connector status sensor",
       "options.ev_charging.generic_charger_switch_entity": "Charger switch entity",
       "options.ev_charging.ocpp_enabled": "Enable OCPP charger integration",
-      "options.ev_charging.ocpp_port": "Legacy OCPP WebSocket port",
+      "options.ev_charging.ocpp_port": "OCPP WebSocket port (old setting)",
       "options.ev_charging.sigenergy_charger_charge_power_limit_entity": "EVDC charge power limit entity",
       "options.ev_charging.sigenergy_charger_discharge_power_limit_entity": "EVDC discharge power limit entity",
       "options.ev_charging.sigenergy_charger_enabled": "Enable Sigenergy EV charger",
@@ -702,34 +698,6 @@
       "options.ev_charging.zaptec_charger_entity": "Zaptec charger entity (HA)",
       "options.ev_charging.zaptec_installation_id": "Zaptec installation ID",
       "options.ev_charging.zaptec_standalone_enabled": "Enable Zaptec Cloud API",
-      "options.ev_charging_setup.ev_charging_enabled": "Enable Tesla EV charging",
-      "options.ev_charging_setup.ev_provider": "Tesla control method",
-      "options.ev_charging_setup.generic_charger_amps_entity": "Charger amps entity",
-      "options.ev_charging_setup.generic_charger_battery_capacity_kwh": "Usable EV battery capacity",
-      "options.ev_charging_setup.generic_charger_enabled": "Enable generic charger",
-      "options.ev_charging_setup.generic_charger_power_entity": "EV charging power sensor",
-      "options.ev_charging_setup.generic_charger_soc_entity": "EV battery SoC sensor",
-      "options.ev_charging_setup.generic_charger_soc_entity_2": "Fallback EV battery SoC sensor",
-      "options.ev_charging_setup.generic_charger_start_confirmation_timeout_seconds": "Generic charger start confirmation timeout",
-      "options.ev_charging_setup.generic_charger_status_entity": "Connector status sensor",
-      "options.ev_charging_setup.generic_charger_switch_entity": "Charger switch entity",
-      "options.ev_charging_setup.ocpp_enabled": "Enable OCPP charger integration",
-      "options.ev_charging_setup.ocpp_port": "Legacy OCPP WebSocket port",
-      "options.ev_charging_setup.optimization_ev_integration": "Include PowerSync EV plans in battery optimization",
-      "options.ev_charging_setup.optimization_planned_ev_load_entity": "External planned EV load forecast sensor",
-      "options.ev_charging_setup.optimization_use_historical_ev_data": "Use historical EV data",
-      "options.ev_charging_setup.sigenergy_charger_charge_power_limit_entity": "EVDC charge power limit entity",
-      "options.ev_charging_setup.sigenergy_charger_discharge_power_limit_entity": "EVDC discharge power limit entity",
-      "options.ev_charging_setup.sigenergy_charger_enabled": "Enable Sigenergy EV charger",
-      "options.ev_charging_setup.sigenergy_charger_host": "Sigenergy charger Modbus host",
-      "options.ev_charging_setup.sigenergy_charger_port": "Sigenergy charger Modbus port",
-      "options.ev_charging_setup.sigenergy_charger_slave_id": "Sigenergy charger slave ID",
-      "options.ev_charging_setup.sigenergy_charger_type": "Sigenergy charger type",
-      "options.ev_charging_setup.tesla_ble_entity_prefix": "Tesla BLE entity prefix",
-      "options.ev_charging_setup.tesla_ble_vehicle_mapping": "Tesla VIN to BLE bridge mapping",
-      "options.ev_charging_setup.zaptec_charger_entity": "Zaptec charger entity (HA)",
-      "options.ev_charging_setup.zaptec_installation_id": "Zaptec installation ID",
-      "options.ev_charging_setup.zaptec_standalone_enabled": "Enable Zaptec Cloud API",
       "options.ev_load_management.max_grid_import_amps": "Mains limit per phase",
       "options.ev_load_management.phase_current_entity_l1": "L1 grid current sensor",
       "options.ev_load_management.phase_current_entity_l2": "L2 grid current sensor",
@@ -772,11 +740,6 @@
       "options.flow_power_options.flow_power_price_source": "Price source",
       "options.flow_power_options.flow_power_state": "NEM region",
       "options.flow_power_options.flow_power_tiered_export": "Configure custom export tiers (Account-specific only)",
-      "options.flow_power_options.fp_amber_markup": "Amber comparison markup",
-      "options.flow_power_options.fp_network": "Network distributor (DNSP)",
-      "options.flow_power_options.fp_tariff_code": "Tariff code",
-      "options.flow_power_options.fp_twap_override": "TWAP override",
-      "options.flow_power_options.network_tariff_combined": "Network tariff",
       "options.flow_power_options.pea_enabled": "Enable PEA pricing (recommended)",
       "options.flow_power_options.update_flow_power_api_key": "Enter or replace Flow Power API key",
       "options.flow_power_site_options.flowpower_nmi": "NMI",
@@ -988,6 +951,12 @@
       "options.solar_accounting.additional_solar_enabled": "Include additional solar generation",
       "options.solar_accounting.additional_solar_load_basis": "Home Load source",
       "options.solar_accounting.additional_solar_power_entity": "Additional solar power sensor",
+      "options.solaredge_connection.solaredge_dc_curtailment_enabled": "Enable SolarEdge export curtailment",
+      "options.solaredge_connection.solaredge_entity_prefix": "HA entity prefix fallback",
+      "options.solaredge_connection.solaredge_host": "Inverter IP address",
+      "options.solaredge_connection.solaredge_port": "Modbus port",
+      "options.solaredge_connection.solaredge_rated_power_w": "Rated AC power",
+      "options.solaredge_connection.solaredge_slave_id": "Modbus slave ID",
       "options.solax_battery_options.solax_battery_capacity_kwh": "Battery capacity",
       "options.solax_battery_options.solax_battery_nominal_v": "Battery nominal voltage",
       "options.solax_battery_options.solax_config_entry_id": "Solax integration",
@@ -6816,10 +6785,10 @@
       "scope": "options",
       "form": "ev_charging",
       "field": "ocpp_port",
-      "label": "Legacy OCPP WebSocket port",
+      "label": "OCPP WebSocket port (old setting)",
       "page": "EV-Smart-Charging.md",
       "source_line": 15868,
-      "group": null,
+      "group": "ocpp_charger",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -9081,7 +9050,7 @@
   ],
   "menus": [
     {
-      "menu": "init",
+      "menu": "advanced",
       "entry": "display_currency",
       "label": "Display currency"
     },
@@ -9163,8 +9132,7 @@
     {
       "menu": "init",
       "entry": "solaredge_connection",
-      "label": null,
-      "waiver": "v2.12.1408 SolarEdge English menu label missing; described in Known-Limitations"
+      "label": "SolarEdge connection"
     },
     {
       "menu": "init",
@@ -9712,7 +9680,6 @@
     "Tesla token continuation can enter legacy provider path",
     "fresh Amber picker guard depends on preselected battery state",
     "brand selection persists before new connection validation",
-    "SolarEdge menu label missing",
     "network envelope active mode unreleased"
   ],
   "ui_field_dispositions": {
@@ -10248,29 +10215,13 @@
       "page": "Provider-Flow-Power",
       "status": "documented"
     },
-    "config.flow_power_setup.network_tariff_combined": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
     "config.flow_power_site.flowpower_nmi": {
       "page": "Provider-Flow-Power",
       "status": "documented"
     },
-    "config.flow_power_tariff.fp_network": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
     "config.flow_power_tariff.fp_network_tariff_combined": {
       "page": "Provider-Flow-Power",
       "status": "documented"
-    },
-    "config.flow_power_tariff.fp_tariff_code": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "config.flow_power_tariff.skip_tariff": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
     },
     "config.foxess_cloud.foxess_cloud_api_key": {
       "status": "source_text_only",
@@ -10492,6 +10443,10 @@
       "page": "Optimization-Settings",
       "status": "documented"
     },
+    "config.ml_options.battery_goal": {
+      "page": "Optimization-Settings",
+      "status": "documented"
+    },
     "config.ml_options.charge_by_time_enabled": {
       "page": "Optimization-Settings",
       "status": "documented"
@@ -10620,11 +10575,11 @@
       "page": "Optimization-Settings",
       "status": "documented"
     },
-    "config.ml_options.profit_max_enabled": {
+    "config.ml_options.optimization_use_historical_ev_data": {
       "page": "Optimization-Settings",
       "status": "documented"
     },
-    "config.ml_options.battery_goal": {
+    "config.ml_options.profit_max_enabled": {
       "page": "Optimization-Settings",
       "status": "documented"
     },
@@ -11680,114 +11635,6 @@
       "page": "EV-Smart-Charging",
       "status": "documented"
     },
-    "options.ev_charging_setup.ev_charging_enabled": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.ev_provider": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.generic_charger_amps_entity": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.generic_charger_battery_capacity_kwh": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.generic_charger_enabled": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.generic_charger_power_entity": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.generic_charger_soc_entity": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.generic_charger_soc_entity_2": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.generic_charger_start_confirmation_timeout_seconds": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.generic_charger_status_entity": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.generic_charger_switch_entity": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.ocpp_enabled": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.ocpp_port": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.optimization_ev_integration": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.optimization_planned_ev_load_entity": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.sigenergy_charger_charge_power_limit_entity": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.sigenergy_charger_discharge_power_limit_entity": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.sigenergy_charger_enabled": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.sigenergy_charger_host": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.sigenergy_charger_port": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.sigenergy_charger_slave_id": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.sigenergy_charger_type": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.tesla_ble_entity_prefix": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.tesla_ble_vehicle_mapping": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.zaptec_charger_entity": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.zaptec_installation_id": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.ev_charging_setup.zaptec_standalone_enabled": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
     "options.ev_load_management.max_grid_import_amps": {
       "page": "EV-Load-Management",
       "status": "documented"
@@ -11955,26 +11802,6 @@
     "options.flow_power_options.flow_power_tiered_export": {
       "page": "Provider-Flow-Power",
       "status": "documented"
-    },
-    "options.flow_power_options.fp_amber_markup": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.flow_power_options.fp_network": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.flow_power_options.fp_tariff_code": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.flow_power_options.fp_twap_override": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
-    },
-    "options.flow_power_options.network_tariff_combined": {
-      "status": "source_text_only",
-      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
     },
     "options.flow_power_options.pea_enabled": {
       "page": "Provider-Flow-Power",
@@ -12544,6 +12371,10 @@
       "page": "Optimization-Settings",
       "status": "documented"
     },
+    "options.optimization.battery_goal": {
+      "page": "Optimization-Settings",
+      "status": "documented"
+    },
     "options.optimization.charge_by_time_enabled": {
       "page": "Optimization-Settings",
       "status": "documented"
@@ -12716,11 +12547,19 @@
       "page": "Optimization-Settings",
       "status": "documented"
     },
+    "options.optimization.optimization_use_historical_ev_data": {
+      "page": "Optimization-Settings",
+      "status": "documented"
+    },
     "options.optimization.profit_max_enabled": {
       "page": "Optimization-Settings",
       "status": "documented"
     },
-    "options.optimization.battery_goal": {
+    "options.optimization.tesla_force_discharge_buy_price": {
+      "page": "Optimization-Settings",
+      "status": "documented"
+    },
+    "options.optimization.tesla_force_discharge_sell_price": {
       "page": "Optimization-Settings",
       "status": "documented"
     },
@@ -12794,6 +12633,42 @@
     },
     "options.sigenergy_connection.sigenergy_username": {
       "page": "Battery-Sigenergy",
+      "status": "documented"
+    },
+    "options.solar_accounting.additional_solar_enabled": {
+      "page": "Additional-Solar-Accounting",
+      "status": "documented"
+    },
+    "options.solar_accounting.additional_solar_load_basis": {
+      "page": "Additional-Solar-Accounting",
+      "status": "documented"
+    },
+    "options.solar_accounting.additional_solar_power_entity": {
+      "page": "Additional-Solar-Accounting",
+      "status": "documented"
+    },
+    "options.solaredge_connection.solaredge_dc_curtailment_enabled": {
+      "page": "Battery-SolarEdge",
+      "status": "documented"
+    },
+    "options.solaredge_connection.solaredge_entity_prefix": {
+      "page": "Battery-SolarEdge",
+      "status": "documented"
+    },
+    "options.solaredge_connection.solaredge_host": {
+      "page": "Battery-SolarEdge",
+      "status": "documented"
+    },
+    "options.solaredge_connection.solaredge_port": {
+      "page": "Battery-SolarEdge",
+      "status": "documented"
+    },
+    "options.solaredge_connection.solaredge_rated_power_w": {
+      "page": "Battery-SolarEdge",
+      "status": "documented"
+    },
+    "options.solaredge_connection.solaredge_slave_id": {
+      "page": "Battery-SolarEdge",
       "status": "documented"
     },
     "options.solax_battery_options.solax_battery_capacity_kwh": {
@@ -12982,38 +12857,6 @@
     },
     "options.zaptec_cloud_options.zaptec_username": {
       "page": "EV-Smart-Charging",
-      "status": "documented"
-    },
-    "options.optimization.tesla_force_discharge_buy_price": {
-      "page": "Optimization-Settings",
-      "status": "documented"
-    },
-    "options.optimization.tesla_force_discharge_sell_price": {
-      "page": "Optimization-Settings",
-      "status": "documented"
-    },
-    "options.solar_accounting.additional_solar_enabled": {
-      "page": "Additional-Solar-Accounting",
-      "status": "documented"
-    },
-    "options.solar_accounting.additional_solar_load_basis": {
-      "page": "Additional-Solar-Accounting",
-      "status": "documented"
-    },
-    "options.solar_accounting.additional_solar_power_entity": {
-      "page": "Additional-Solar-Accounting",
-      "status": "documented"
-    },
-    "options.ev_charging_setup.optimization_use_historical_ev_data": {
-      "status": "source_text_only",
-      "reason": "The optimiser control is documented under Optimization. This legacy EV setup text is not an active schema control."
-    },
-    "options.optimization.optimization_use_historical_ev_data": {
-      "page": "Optimization-Settings",
-      "status": "documented"
-    },
-    "config.ml_options.optimization_use_historical_ev_data": {
-      "page": "Optimization-Settings",
       "status": "documented"
     }
   }
