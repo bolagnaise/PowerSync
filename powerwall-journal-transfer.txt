@@ -79,7 +79,8 @@
 
             if not site_id or not current_token:
                 return web.json_response(
-                    {"success": False, "error": "Missing Tesla site ID or token"},
+                    {"success": False, "error": "Missing Tesla site ID or token",
+                     "journal_action": "power_sync.get_powerwall_command_journal"},
                     status=503
                 )
 
@@ -97,11 +98,15 @@
                 timeout=aiohttp.ClientTimeout(total=30),
             ) as response:
                 if response.status != 200:
-                    text = await response.text()
-                    _LOGGER.error(f"Failed to get site info: {response.status} - {text}")
+                    _LOGGER.warning("Tesla site_info returned HTTP %s", response.status)
                     return web.json_response(
-                        {"success": False, "error": f"Failed to get site info: {response.status}"},
-                        status=500
+                        {
+                            "success": False,
+                            "error": f"Tesla site_info returned HTTP {response.status}",
+                            "upstream_status": response.status,
+                            "journal_action": "power_sync.get_powerwall_command_journal",
+                        },
+                        status=502,
                     )
                 data = await response.json()
                 site_info = data.get("response", {})
@@ -232,10 +237,39 @@
         _LOGGER.warning("Could not auto-create PowerSync dashboard", exc_info=True)
 
 
+def _register_powerwall_journal_action(hass: HomeAssistant) -> None:
+    """Expose the running site's command journal to a local HA administrator."""
+    import voluptuous as vol
+
+    async def read_journal(call: ServiceCall) -> dict:
+        from .powerwall_control import diagnostic_snapshot
+
+        user_id = call.context.user_id
+        user = await hass.auth.async_get_user(user_id) if user_id else None
+        if user is None or not user.is_admin:
+            raise HomeAssistantError("A Home Assistant administrator must read the Powerwall journal")
+
+        entry_id = call.data["entry_id"]
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is None or entry.domain != DOMAIN:
+            raise HomeAssistantError("Powerwall command journal unavailable for the selected entry")
+        site = hass.data.get(DOMAIN, {}).get(entry_id, {}).get("powerwall_site_control")
+        if site is None:
+            raise HomeAssistantError("Powerwall command journal unavailable for the selected entry")
+        return diagnostic_snapshot(hass, site)
+
+    hass.services.async_register(
+        DOMAIN, "get_powerwall_command_journal", read_journal,
+        schema=vol.Schema({vol.Required("entry_id"): str}),
+        supports_response=SupportsResponse.ONLY,
+    )
+
+
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Set up the PowerSync integration (global, runs once)."""
     from .notification_preferences import NotificationSettingsView, async_get_notification_preferences
 
+    _register_powerwall_journal_action(hass)
     await async_get_notification_preferences(hass)
     hass.http.register_view(NotificationSettingsView(hass))
 
