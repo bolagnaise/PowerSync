@@ -3003,6 +3003,31 @@ class AmberUsageCoordinator:
         }
 
 
+def _tesla_live_status_measured_at(
+    live_status: Any, received_at: datetime
+) -> datetime:
+    """Return when Tesla measured a live_status sample, never after receipt.
+
+    Tesla's cloud live_status is cached and can arrive a minute after its own
+    ``timestamp``. Dating its Wall Connector power by receipt time made a
+    pre-start standby reading look newer than the car's own fresh charging
+    power, so Home Load briefly counted the car's draw as household load.
+    """
+    raw = live_status.get("timestamp") if isinstance(live_status, dict) else None
+    if not isinstance(raw, str) or not raw:
+        return received_at
+    try:
+        measured = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return received_at
+    if measured.tzinfo is None:
+        return received_at
+    try:
+        return min(measured, received_at)
+    except TypeError:
+        return received_at
+
+
 def _fresh_site_ev_load(
     hass: HomeAssistant,
     entry_id: str,
@@ -3727,6 +3752,9 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
                 raise UpdateFailed("Tesla returned empty live_status response")
 
             sample_observed_at = stream_created_at or dt_util.utcnow()
+            wall_connector_observed_at = _tesla_live_status_measured_at(
+                live_status, sample_observed_at
+            )
 
             # Extract EV charging power from Tesla Wall Connectors
             ev_power_kw = 0.0
@@ -3844,7 +3872,7 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
                 self._entry_id,
                 ev_power_kw,
                 fallback_by_physical_key=wall_connector_power_by_load_key,
-                fallback_observed_at=sample_observed_at,
+                fallback_observed_at=wall_connector_observed_at,
             )
 
             # A partial non-empty Tesla response is not a valid battery sample.
@@ -4064,6 +4092,7 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
                 "ev_power_fallback_by_physical_key": dict(
                     wall_connector_power_by_load_key
                 ),
+                "ev_power_fallback_observed_at": wall_connector_observed_at,
                 "wall_connectors_raw": wall_connectors_raw,
                 "last_update": sample_observed_at,
                 "telemetry_observed_at": {

@@ -1571,7 +1571,9 @@ def _kw_from_power_state(state: Any) -> float:
 
 
 def _kw_from_wall_connector_power(value: Any) -> float:
-    return _kw_from_ev_power(value)
+    # Tesla live_status reports Wall Connector power in watts. The unit-less
+    # heuristic read a 2 W standby sample as 2 kW of charging.
+    return _kw_from_ev_power(value, "W")
 
 
 def _load_following_site_load_w(
@@ -22434,7 +22436,10 @@ def _get_ev_display_coordinator(hass, entry):
                 at=observed_at,
                 fallback_power_kw=tesla_data.get("ev_power", 0.0),
                 fallback_by_physical_key=physical_fallbacks,
-                fallback_observed_at=tesla_data.get("last_update"),
+                fallback_observed_at=tesla_data.get(
+                    "ev_power_fallback_observed_at",
+                    tesla_data.get("last_update"),
+                ),
             )
         entry_data["observed_ev_load_snapshot"] = observed_load
         site = payload.setdefault("site", {})

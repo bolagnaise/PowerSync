@@ -207,3 +207,36 @@ def test_missing_direct_timestamp_does_not_override_current_snapshot():
     assert result.power_kw == 0.0
     assert result.quality == EvLoadQuality.COMPLETE
     assert result.components == snapshot.components
+
+
+@pytest.mark.parametrize(
+    ("wall_connector_measured_seconds_ago", "expected_kw"),
+    [
+        # Start edge (live 2026-11-29): Tesla's cached live_status still held
+        # the 2 W pre-contactor standby sample, measured before the car's own
+        # fresh 6 kW reading. The car's reading must win.
+        (60, 6.0),
+        # Stop edge: a Wall Connector zero measured after the car's last
+        # reading still replaces the car's stale charging power.
+        (0, 0.002011),
+    ],
+)
+def test_wall_connector_fallback_uses_measurement_time_not_receipt(
+    wall_connector_measured_seconds_ago, expected_kw
+):
+    snapshot = ObservedEvLoadSnapshot(
+        power_kw=6.0,
+        components=(obs("vehicle:w3rt1e", "fleet", 6.0, seconds=20),),
+        observed_at=NOW,
+        quality=EvLoadQuality.COMPLETE,
+    )
+
+    result = reconcile_ev_load_snapshot(
+        snapshot,
+        at=NOW,
+        fallback_by_physical_key={"vehicle:w3rt1e": 0.002011},
+        fallback_observed_at=NOW - timedelta(seconds=wall_connector_measured_seconds_ago),
+    )
+
+    assert result.power_kw == pytest.approx(expected_kw)
+    assert result.quality == EvLoadQuality.COMPLETE
