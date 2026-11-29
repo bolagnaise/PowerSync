@@ -901,6 +901,60 @@ class EnphaseController(InverterController):
 
         return None
 
+    @staticmethod
+    def _dpel_status(raw, capacity_w=None) -> dict:
+        """Summarise a GET /ivp/ss/dpel response for status reporting.
+
+        The gateway wraps its settings in ``dynamic_pel_settings`` and names
+        them ``enable``/``export_limit``/``limit_value_W`` (relay-table mode
+        may report only ``relay_config``). A production limit below the
+        array size is PowerSync's load-following curtailment; export limits
+        (an installer's network limit or PowerSync's restore value) are
+        reported without being treated as curtailment.
+        """
+        data = raw.get("dynamic_pel_settings", raw) if isinstance(raw, dict) else None
+        if not isinstance(data, dict):
+            return {}
+
+        def number(value):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            value = float(value)
+            return value if value == value and value not in (float("inf"), float("-inf")) else None
+
+        enabled = data.get("enable", data.get("enabled"))
+        enabled = enabled if isinstance(enabled, bool) else None
+        export_limit = data.get("export_limit")
+        limit_type = (
+            ("export" if export_limit else "production")
+            if isinstance(export_limit, bool)
+            else None
+        )
+        limit_w = number(data.get("limit_value_W", data.get("limit")))
+        relay = data.get("relay_config")
+        relay_pct = number(relay.get("default_pct_limit")) if isinstance(relay, dict) else None
+
+        # Only the production-limit signature counts as curtailment: an
+        # export limit (even zero) is indistinguishable from an installer's
+        # network setting, so it is reported but never triggers a restore.
+        curtailed = False
+        if enabled is True and limit_type == "production":
+            if limit_w is not None:
+                capacity = number(capacity_w)
+                ceiling = capacity if capacity and capacity > 0 else 50000.0
+                curtailed = limit_w < ceiling
+            elif relay_pct is not None:
+                curtailed = relay_pct < 100
+
+        status = {"dpel_enabled": enabled is True, "dpel_curtailed": curtailed}
+        if limit_w is not None:
+            status["dpel_limit_w"] = limit_w
+        if limit_type is not None:
+            status["dpel_limit_type"] = limit_type
+        if relay_pct is not None:
+            status["dpel_relay_pct_limit"] = relay_pct
+        return status
+
     async def _get_dpel_settings(self) -> Optional[dict]:
         """Get DPEL (Device Power Export Limit) settings."""
         return await self._get(self.ENDPOINT_DPEL)
@@ -1932,8 +1986,9 @@ class EnphaseController(InverterController):
             # Get DPEL settings
             dpel = await self._get_dpel_settings()
             if dpel:
-                attrs["dpel_enabled"] = dpel.get("enabled", False)
-                attrs["dpel_limit_w"] = dpel.get("limit", 0)
+                attrs.update(
+                    self._dpel_status(dpel, attrs.get("system_capacity_w"))
+                )
                 self._dpel_supported = True
             else:
                 self._dpel_supported = False
@@ -1993,9 +2048,9 @@ class EnphaseController(InverterController):
                 attrs["running_state"] = "producing"
 
             # Check if DPEL is active (curtailed)
-            if attrs.get("dpel_enabled") and attrs.get("dpel_limit_w", 10000) == 0:
+            if attrs.get("dpel_curtailed") is True:
                 is_curtailed = True
-                attrs["running_state"] = "export_limited"
+                attrs["running_state"] = "production_limited"
                 status = InverterStatus.CURTAILED
 
             # Add device info

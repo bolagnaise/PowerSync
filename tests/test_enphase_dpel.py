@@ -358,3 +358,108 @@ def test_production_counters_stay_on_the_inverter_measurement_boundary():
         assert 0 <= attrs["daily_production_wh"] <= attrs["lifetime_production_wh"]
     finally:
         restore_module()
+
+
+def _status_with_dpel(module, dpel_response, inverter_watts=(400.0,) * 20):
+    controller = module.EnphaseController("192.0.2.10")
+
+    async def connect() -> bool:
+        return True
+
+    async def get_production() -> dict:
+        return {"production": [{"type": "inverters", "activeCount": 20, "wNow": 1200}]}
+
+    async def get(endpoint: str):
+        if endpoint == controller.ENDPOINT_INVERTERS:
+            return [{"maxReportWatts": watts} for watts in inverter_watts]
+        return None
+
+    async def get_dpel_settings():
+        return dpel_response
+
+    controller.connect = connect
+    controller._get_production = get_production
+    controller._get = get
+    controller._get_dpel_settings = get_dpel_settings
+    return asyncio.run(controller.get_status())
+
+
+def test_status_reports_gateway_dpel_production_limit_as_curtailed():
+    """#205: a held load-following DPEL must be visible after a restart.
+
+    The gateway wraps its settings in ``dynamic_pel_settings`` with
+    ``enable``/``limit_value_W``. Reading ``enabled``/``limit`` made every
+    DPEL read look unlimited, so the status entity said "running" and the
+    positive-price/disable restore paths never released the held limit.
+    """
+    module, restore_module = _load_enphase_controller_module()
+    try:
+        state = _status_with_dpel(module, {
+            "dynamic_pel_settings": {
+                "enable": True,
+                "export_limit": False,
+                "limit_value_W": 1500.0,
+                "slew_rate": 100.0,
+                "enable_dynamic_limiting": True,
+                "relay_config": module.EnphaseController._dpel_relay_config(18.75),
+            }
+        })
+
+        assert state.is_curtailed is True
+        assert state.status == module.InverterStatus.CURTAILED
+        assert state.attributes["dpel_enabled"] is True
+        assert state.attributes["dpel_limit_w"] == 1500.0
+        assert state.attributes["dpel_limit_type"] == "production"
+        assert state.attributes["running_state"] == "production_limited"
+    finally:
+        restore_module()
+
+
+def test_status_reports_relay_only_production_limit_as_curtailed():
+    module, restore_module = _load_enphase_controller_module()
+    try:
+        state = _status_with_dpel(module, {
+            "dynamic_pel_settings": {
+                "enable": True,
+                "export_limit": False,
+                "enable_dynamic_limiting": True,
+                "slew_rate": 100.0,
+                "relay_config": module.EnphaseController._dpel_relay_config(25.0),
+            }
+        })
+
+        assert state.is_curtailed is True
+        assert state.attributes["dpel_relay_pct_limit"] == 25.0
+    finally:
+        restore_module()
+
+
+def test_status_does_not_treat_export_limits_as_powersync_curtailment():
+    """Restore values and installer export limits must never trigger restores."""
+    module, restore_module = _load_enphase_controller_module()
+    try:
+        for limit in (50000.0, 5000.0, 0.0):
+            state = _status_with_dpel(module, {
+                "dynamic_pel_settings": {
+                    "enable": True,
+                    "export_limit": True,
+                    "limit_value_W": limit,
+                    "slew_rate": 100.0,
+                    "enable_dynamic_limiting": True,
+                }
+            })
+            assert state.is_curtailed is False
+            assert state.status == module.InverterStatus.ONLINE
+            assert state.attributes["dpel_limit_w"] == limit
+            assert state.attributes["dpel_limit_type"] == "export"
+
+        # A production limit at or above the array size is not limiting,
+        # and a disabled DPEL is never curtailment.
+        for settings in (
+            {"enable": True, "export_limit": False, "limit_value_W": 8000.0},
+            {"enable": False, "export_limit": False, "limit_value_W": 0.0},
+        ):
+            state = _status_with_dpel(module, {"dynamic_pel_settings": settings})
+            assert state.is_curtailed is False
+    finally:
+        restore_module()
