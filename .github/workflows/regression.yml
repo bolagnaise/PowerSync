@@ -69,5 +69,9 @@ jobs:
       - name: Run complete parallel regression suite
         if: steps.evidence.outputs.reuse != 'true'
         run: |
-          python scripts/release/run_regression.py --workers 2 --output-dir "$RUNNER_TEMP/powersync-regression"
+          python scripts/release/run_regression.py --workers 4 --output-dir "$RUNNER_TEMP/powersync-regression"
           python scripts/release/check_regression_results.py "$RUNNER_TEMP/powersync-regression/results.xml"
+      - name: Report regression time profile
+        if: always() && steps.evidence.outputs.reuse != 'true'
+        continue-on-error: true
+        run: python scripts/release/regression_durations.py "$RUNNER_TEMP/powersync-regression/results.xml" --workers 4

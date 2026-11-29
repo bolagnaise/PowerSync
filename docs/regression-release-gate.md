@@ -49,7 +49,7 @@ release evidence. Reuse still requires trusted GitHub workflow/job/step records.
 The gate now requires the `Run complete parallel regression suite` step; older
 serial workflow results cannot authorize this runner/configuration revision.
 
-CI uses two workers. The MacBook and Tower may use four, bounded at four rather
+CI and the MacBook and Tower use four workers, bounded at four rather
 than CPU-count auto mode. Each worker collects the entire suite and retains its
 own Python/module state, so memory grows with worker count. HiGHS solver settings
 are unchanged; choose fewer workers on a busy host rather than oversubscribing
