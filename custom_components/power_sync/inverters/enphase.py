@@ -940,7 +940,11 @@ class EnphaseController(InverterController):
         curtailed = False
         if enabled is True and limit_type == "production":
             if limit_w is not None:
-                capacity = number(capacity_w)
+                # Prefer the gateway's own installed capacity: summed
+                # microinverter maxReportWatts can understate the array.
+                capacity = number(data.get("installed_capacity"))
+                if not capacity or capacity <= 0:
+                    capacity = number(capacity_w)
                 ceiling = capacity if capacity and capacity > 0 else 50000.0
                 curtailed = limit_w < ceiling
             elif relay_pct is not None:

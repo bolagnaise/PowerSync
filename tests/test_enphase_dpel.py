@@ -463,3 +463,52 @@ def test_status_does_not_treat_export_limits_as_powersync_curtailment():
             assert state.is_curtailed is False
     finally:
         restore_module()
+
+
+def test_status_reads_relay_table_export_gateway_payload_as_not_curtailed():
+    """#205: the reporter's real relay-table DPEL read was not a limit.
+
+    Every relay level at 100% in export mode, without a watt limit, must be
+    reported as an unlimited export setting rather than as curtailment.
+    """
+    module, restore_module = _load_enphase_controller_module()
+    try:
+        state = _status_with_dpel(module, {
+            "date": "2026-05-20 05:30:13",
+            "dynamic_pel_settings": {
+                "enable": True,
+                "export_limit": True,
+                "slew_rate": 100.0,
+                "installed_capacity": 13896.0,
+                "enable_dynamic_limiting": True,
+                "relay_config": module.EnphaseController._dpel_relay_config(100.0),
+            },
+            "filename": "site_settings",
+        }, inverter_watts=(114.4,) * 58)
+
+        assert state.is_curtailed is False
+        assert state.attributes["dpel_enabled"] is True
+        assert state.attributes["dpel_limit_type"] == "export"
+        assert state.attributes["dpel_relay_pct_limit"] == 100.0
+        assert "dpel_limit_w" not in state.attributes
+    finally:
+        restore_module()
+
+
+def test_production_limit_ceiling_uses_gateway_installed_capacity():
+    """A depressed maxReportWatts sum must not hide a production limit."""
+    module, restore_module = _load_enphase_controller_module()
+    try:
+        state = _status_with_dpel(module, {
+            "dynamic_pel_settings": {
+                "enable": True,
+                "export_limit": False,
+                "limit_value_W": 8000.0,
+                "installed_capacity": 13896.0,
+                "enable_dynamic_limiting": True,
+            }
+        }, inverter_watts=(114.4,) * 58)
+
+        assert state.is_curtailed is True
+    finally:
+        restore_module()
