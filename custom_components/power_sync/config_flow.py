@@ -8226,6 +8226,65 @@ def _group_optimization_schema(schema_fields: dict[Any, Any]) -> dict[Any, Any]:
     return grouped
 
 
+# Collapsible groups on the Amber options screen (stored keys unchanged).
+AMBER_OPTIONS_SECTIONS: dict[str, frozenset[str]] = {
+    "export_boost": frozenset({
+        CONF_EXPORT_BOOST_ENABLED,
+        CONF_EXPORT_PRICE_OFFSET,
+        CONF_EXPORT_MIN_PRICE,
+        CONF_EXPORT_BOOST_START,
+        CONF_EXPORT_BOOST_END,
+        CONF_EXPORT_BOOST_THRESHOLD,
+    }),
+    "chip_mode": frozenset({
+        CONF_CHIP_MODE_ENABLED,
+        CONF_CHIP_MODE_START,
+        CONF_CHIP_MODE_END,
+        CONF_CHIP_MODE_THRESHOLD,
+    }),
+}
+
+
+def _flatten_form_sections(
+    user_input: dict[str, Any], sections: dict[str, frozenset[str]]
+) -> dict[str, Any]:
+    """Return form input with the given sections' values lifted to the top level."""
+    flat: dict[str, Any] = {}
+    for key, value in user_input.items():
+        if key in sections and isinstance(value, dict):
+            flat.update(value)
+        else:
+            flat[key] = value
+    return flat
+
+
+def _group_form_sections(
+    schema_fields: dict[Any, Any],
+    sections: dict[str, frozenset[str]],
+    expanded: set[str],
+) -> dict[Any, Any]:
+    """Move fields into collapsible sections; other fields stay at the top."""
+    placed = set().union(*sections.values())
+    grouped: dict[Any, Any] = {
+        marker: value for marker, value in schema_fields.items()
+        if marker.schema not in placed
+    }
+    for section_name, fields in sections.items():
+        section_schema = dict(sorted(
+            (
+                (marker, value) for marker, value in schema_fields.items()
+                if marker.schema in fields
+            ),
+            key=lambda item: not item[0].schema.endswith("_enabled"),
+        ))
+        if section_schema:
+            grouped[vol.Required(section_name)] = section(
+                vol.Schema(section_schema),
+                {"collapsed": section_name not in expanded},
+            )
+    return grouped
+
+
 _EV_CHARGING_TOP_LEVEL_FIELDS = frozenset({CONF_EV_CHARGING_ENABLED, CONF_EV_PROVIDER})
 
 # Collapsible groups on the options EV charging screen. Stored option keys are
@@ -15298,6 +15357,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            user_input = _flatten_form_sections(user_input, AMBER_OPTIONS_SECTIONS)
             new_amber_token = (user_input.get("update_amber_token") or "").strip()
             # Validate a replacement token before saving any provider options.
             if new_amber_token:
@@ -15539,9 +15599,18 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             }
         )
 
+        expanded = {
+            name for name, toggle in (
+                ("export_boost", CONF_EXPORT_BOOST_ENABLED),
+                ("chip_mode", CONF_CHIP_MODE_ENABLED),
+            )
+            if self._get_option(toggle, False)
+        }
         return self.async_show_form(
             step_id="amber_options",
-            data_schema=vol.Schema(schema_dict),
+            data_schema=vol.Schema(
+                _group_form_sections(schema_dict, AMBER_OPTIONS_SECTIONS, expanded)
+            ),
             errors=errors,
         )
 

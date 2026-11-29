@@ -91,3 +91,15 @@ def test_setup_sections_match_the_options_screen_map():
         for name, body in re.findall(r'"(\w+)": frozenset\(\{(.*?)\}\)', module, re.S)
     }
     assert setup_map == options_map
+
+
+def test_amber_options_sections_have_text_for_every_field():
+    module = SOURCE[SOURCE.index("AMBER_OPTIONS_SECTIONS: dict"):]
+    module = module[:module.index("\ndef _flatten_form_sections")]
+    consts = _const_values()
+    sections = EN["options"]["step"]["amber_options"]["sections"]
+    found = re.findall(r'"(\w+)": frozenset\(\{(.*?)\}\)', module, re.S)
+    assert {name for name, _ in found} == set(sections)
+    for name, body in found:
+        fields = {consts[c] for c in re.findall(r"CONF_\w+", body)}
+        assert fields == set(sections[name]["data"]) == set(sections[name]["data_description"])

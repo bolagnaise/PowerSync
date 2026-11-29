@@ -2484,6 +2484,44 @@
           "inverter_port": "502 for Modbus (Sungrow, Fronius, GoodWe, Huawei), 443 for Enphase.",
           "inverter_slave_id": "Usually 1. GoodWe uses 247 by default."
         },
+        "sections": {
+          "export_boost": {
+            "name": "Export price boost",
+            "description": "Raise the export price the battery sees during set hours, to encourage exporting at high-value times.",
+            "data": {
+              "export_boost_enabled": "Enable export price boost",
+              "export_price_offset": "Offset to add",
+              "export_min_price": "Minimum floor",
+              "export_boost_start": "Boost start time (HH:MM)",
+              "export_boost_end": "Boost end time (HH:MM)",
+              "export_boost_threshold": "Only boost above"
+            },
+            "data_description": {
+              "export_boost_enabled": "Artificially increase sell prices during configured hours to encourage battery export during high-value periods.",
+              "export_price_offset": "Amount added to the actual Amber export price. Example: Amber 18c + Offset 5c = battery sees 23c.",
+              "export_min_price": "Floor price after offset. Example: Amber 12c + Offset 5c = 17c, bumped to Floor 20c.",
+              "export_boost_start": "Start time for the export boost window (24-hour format).",
+              "export_boost_end": "End time for the export boost window (24-hour format).",
+              "export_boost_threshold": "Only apply boost when the actual Amber price (before boost) is at or above this value. Use 0 to always boost."
+            }
+          },
+          "chip_mode": {
+            "name": "Chip mode",
+            "description": "Hold back exports during set hours unless the price is high enough. The opposite of export boost.",
+            "data": {
+              "chip_mode_enabled": "Enable chip mode",
+              "chip_mode_start": "Chip mode start (HH:MM)",
+              "chip_mode_end": "Chip mode end (HH:MM)",
+              "chip_mode_threshold": "Price threshold"
+            },
+            "data_description": {
+              "chip_mode_enabled": "Suppress exports during configured hours unless price exceeds threshold. The inverse of export boost.",
+              "chip_mode_start": "Start time for the chip mode window (24-hour format).",
+              "chip_mode_end": "End time for the chip mode window (24-hour format).",
+              "chip_mode_threshold": "Allow exports only when the price is at or above this value during chip mode hours."
+            }
+          }
+        },
         "submit": "Save"
       },
       "flow_power_options": {
