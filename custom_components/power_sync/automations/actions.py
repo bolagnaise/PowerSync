@@ -4228,7 +4228,7 @@ async def _wake_tesla_ble(
                 or _tesla_ble_has_fresh_charge_snapshot(
                     hass,
                     ble_prefix,
-                    since=wake_started_at,
+                    since=_tesla_ble_probe_cutoff(wake_started_at),
                     target_entity=charge_target,
                     charge_binding=charge_binding,
                     stock_token=stock_token,
@@ -4445,6 +4445,19 @@ def _tesla_ble_has_fresh_charge_snapshot(
     if _tesla_ble_native_power_sample_after(hass, ble_prefix, cutoff) is not None:
         return True
     return False
+
+
+def _tesla_ble_probe_cutoff(started_at: datetime) -> datetime:
+    """Return the freshness cutoff for a vehicle reply to a BLE probe.
+
+    Bridge receipts (``_sample``/``_received`` packets) carry whole-second
+    timestamps.  A reply to a Wake or force-data-update request issued at
+    ``12:00:08.7`` is stamped ``12:00:08`` and must still count as a reply,
+    otherwise admission waits for the next periodic poll and can time out
+    with the vehicle answering normally.  Session-health probes only, never
+    command readback.
+    """
+    return started_at.replace(microsecond=0)
 
 
 def _tesla_ble_native_power_sample_after(
@@ -4723,7 +4736,7 @@ async def _tesla_ble_prepare_mutation(
         if _tesla_ble_has_fresh_charge_snapshot(
             hass,
             ble_prefix,
-            since=refresh_started_at,
+            since=_tesla_ble_probe_cutoff(refresh_started_at),
             target_entity=target_entity,
             charge_binding=charge_binding,
             stock_token=stock_token,
@@ -5209,6 +5222,12 @@ def _tesla_ble_recovery_start_state(
     return None
 
 
+def _tesla_ble_start_withheld(hass: HomeAssistant, ble_prefix: str, reason: str) -> None:
+    """Report why a BLE Start was not sent; a silent False hid real blocks."""
+    if _ble_block_report_due(hass, ble_prefix, f"start_withheld:{reason}"):
+        _LOGGER.warning("Tesla BLE %s: start not sent - %s", ble_prefix, reason)
+
+
 async def _start_ev_charging_ble(
     hass: HomeAssistant,
     ble_prefix: str,
@@ -5240,10 +5259,12 @@ async def _start_ev_charging_ble(
             charge_binding_holder=charge_binding_holder,
             stock_token=stock_token,
         ):
+            _tesla_ble_start_withheld(hass, ble_prefix, "no confirmed vehicle session")
             return False
         if not await _tesla_ble_scope_current(
             hass, charger_entity, expected_identity, authorize, stock_token
         ):
+            _tesla_ble_start_withheld(hass, ble_prefix, "command authority or bridge binding changed after the session check")
             return False
         charge_binding = (
             None
@@ -5256,6 +5277,7 @@ async def _start_ev_charging_ble(
             )
         )
         if charge_binding is None:
+            _tesla_ble_start_withheld(hass, ble_prefix, "charge telemetry is not bound to this bridge")
             return False
         # Pedro's optimistic Charger switch accepts turn_on but deliberately
         # sends no vehicle command while charging is Complete. Refuse before
@@ -5279,15 +5301,23 @@ async def _start_ev_charging_ble(
                 _LOGGER.info("Tesla BLE %s: vehicle charge complete; start not sent", ble_prefix)
                 return False
         if not await prepare_ev_submission(hass, charger_entity, operation="start"):
+            _tesla_ble_start_withheld(
+                hass,
+                ble_prefix,
+                "site charging admission refused: "
+                f"{last_ev_submission_refusal() or 'no reason given'}",
+            )
             return False
         if not await _tesla_ble_scope_current(
             hass, charger_entity, expected_identity, authorize, stock_token
         ):
+            _tesla_ble_start_withheld(hass, ble_prefix, "command authority or bridge binding changed during admission")
             return False
         charge_binding = _tesla_ble_charge_data_binding(
             hass, ble_prefix, charger_entity, previous=charge_binding
         )
         if charge_binding is None:
+            _tesla_ble_start_withheld(hass, ble_prefix, "charge telemetry binding changed during admission")
             return False
         command_started_at = datetime.now(dt_timezone.utc)
         confirmation_deadline = (asyncio.get_running_loop().time()
