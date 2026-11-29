@@ -14305,6 +14305,103 @@ def test_solar_start_with_future_smart_schedule(
         assert set_calls == [expected_amps]
 
 
+@pytest.mark.parametrize(
+    ("owner_mode", "window", "expected_amps"),
+    [
+        # Live W3RT1E case: Smart Schedule's only window is tomorrow 10:00,
+        # the battery is full and solar is exporting.
+        ("smart_schedule_solar_surplus", "tomorrow", 16),
+        ("solar_surplus", "tomorrow", 16),
+        # A zero inside a planned window stays an explicit LP pause.
+        ("smart_schedule_solar_surplus", "now", None),
+        # An away/unplugged gate is a described slot, not an absent plan.
+        ("smart_schedule_solar_surplus", "unavailable_now", None),
+    ],
+)
+def test_solar_surplus_ignores_optimizer_zero_outside_planned_windows(
+    monkeypatch, owner_mode, window, expected_amps
+):
+    vehicle_id = "ble_snowflake"
+    now = datetime.now(timezone.utc)
+    hass = _Hass([
+        _State("sensor.snowflake_charging_state", "Stopped", last_updated=now),
+        _State("sensor.snowflake_charge_current", "0", {"unit_of_measurement": "A"}, last_updated=now),
+        _State("binary_sensor.snowflake_charger", "on"),
+    ])
+    entry = _Entry()
+    current_slot = SimpleNamespace()
+    future_slot = SimpleNamespace(timestamp=now + timedelta(days=1))
+    if window == "tomorrow":
+        segments = [{
+            "start": (now + timedelta(hours=20)).isoformat(),
+            "end": (now + timedelta(hours=24)).isoformat(),
+            "window_source": "grid_offpeak", "max_power_kw": 7.36,
+        }]
+    else:
+        segments = [{
+            "start": (now - timedelta(minutes=5)).isoformat(),
+            "end": (now + timedelta(minutes=30)).isoformat(),
+            "window_source": "solar_surplus" if window == "now" else "unavailable_now",
+            "max_power_kw": 3.0 if window == "now" else 0.0,
+        }]
+    hass.data["power_sync"][entry.entry_id].update(
+        auto_schedule_executor=SimpleNamespace(
+            _settings={vehicle_id: SimpleNamespace(enabled=True)},
+            enabled_target_soc=lambda _vid: None,
+        ),
+        optimization_coordinator=SimpleNamespace(
+            _get_current_action=lambda: current_slot,
+            _current_schedule=SimpleNamespace(
+                actions=[current_slot, future_slot], last_updated=now,
+            ),
+            _last_ev_charge_schedule_updated=now,
+            _last_ev_charge_by_vehicle_w={vehicle_id: [0, 3840]},
+            _last_ev_optimizer_policy={vehicle_id: {"segments": segments}},
+        ),
+    )
+    monkeypatch.setattr(actions.dt_util, "now", lambda: now)
+    assert actions._optimizer_planned_ev_charge_kw(hass, entry, vehicle_id) == 0.0
+    assert actions._optimizer_ev_slot_outside_planned_window(
+        hass, entry, vehicle_id
+    ) is (window == "tomorrow")
+
+    state = _solar_surplus_state(current_amps=0)
+    state["charging_started"] = False
+    state["params"].update(
+        vehicle_vin=vehicle_id, owner_mode=owner_mode, household_buffer_kw=0,
+    )
+    state["high_surplus_start"] = datetime.now() - timedelta(minutes=4)
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {entry.entry_id: {vehicle_id: state}})
+    set_calls = _install_solar_surplus_runtime_stubs(monkeypatch, {
+        "battery_soc": 100, "grid_power": -3840, "battery_power": 0,
+        "solar_power": 3840 + 660, "load_power": 660,
+    })
+    start = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_action_start_ev_charging", start)
+
+    asyncio.run(actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, vehicle_id))
+
+    if expected_amps is None:
+        start.assert_not_awaited()
+        assert set_calls == []
+    else:
+        start.assert_awaited_once()
+        assert start.await_args.args[2]["amps"] == expected_amps
+        assert set_calls == [expected_amps]
+
+
+def test_optimizer_window_policy_fails_closed_when_missing_or_malformed():
+    entry = _Entry()
+    hass = _Hass([])
+    assert actions._optimizer_ev_slot_outside_planned_window(hass, entry, "v") is False
+    for policy in (None, {}, {"v": {}}, {"v": {"segments": "x"}},
+                   {"v": {"segments": [{"start": "bad", "end": "bad"}]}}):
+        hass.data["power_sync"][entry.entry_id]["optimization_coordinator"] = (
+            SimpleNamespace(_last_ev_optimizer_policy=policy)
+        )
+        assert actions._optimizer_ev_slot_outside_planned_window(hass, entry, "v") is False
+
+
 @pytest.mark.parametrize("block", ["lp_zero", "no_surplus", "start_grace"])
 def test_ble_stopped_recovery_preserves_solar_start_gates(monkeypatch, block):
     now = datetime.now(timezone.utc)

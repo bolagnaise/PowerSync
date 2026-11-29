@@ -14754,6 +14754,47 @@ def _optimizer_planned_ev_charge_kw(
         return None
 
 
+def _optimizer_ev_slot_outside_planned_window(
+    hass, config_entry, vehicle_id: Optional[str]
+) -> bool:
+    """Return whether the optimizer planned no EV window for this car now.
+
+    The joint LP only models a car inside its Smart Schedule windows, so a
+    zero outside every window is the absence of a plan, not an explicit pause.
+    Live Solar Surplus control may then use measured surplus. Any slot the
+    optimizer did describe (a planned window, or an ``unavailable_now`` gate)
+    keeps its ceiling, and missing or unreadable policy keeps it too.
+    """
+    try:
+        from ..const import DOMAIN
+
+        entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+        coordinator = entry_data.get("optimization_coordinator")
+        policies = getattr(coordinator, "_last_ev_optimizer_policy", None)
+        if not vehicle_id or not isinstance(policies, dict):
+            return False
+        policy = policies.get(str(vehicle_id))
+        if not isinstance(policy, dict):
+            return False
+        segments = policy.get("segments")
+        if not isinstance(segments, list):
+            return False
+        now = dt_util.now()
+        for segment in segments:
+            if not isinstance(segment, dict):
+                return False
+            start = datetime.fromisoformat(str(segment.get("start")))
+            end = datetime.fromisoformat(str(segment.get("end")))
+            if start.tzinfo is None or end.tzinfo is None:
+                return False
+            if start <= now < end:
+                return False
+        return True
+    except Exception as err:
+        _LOGGER.debug("Could not read optimizer EV window policy: %s", err)
+        return False
+
+
 def _optimizer_ev_ceiling_amps(
     planned_kw: Optional[float],
     *,
@@ -17146,6 +17187,17 @@ async def _dynamic_ev_update_surplus(
         planned_ev_charge_kw = _optimizer_planned_ev_charge_kw(
             hass, config_entry, vehicle_id
         )
+    if planned_ev_charge_kw == 0 and _optimizer_ev_slot_outside_planned_window(
+        hass, config_entry, vehicle_id
+    ):
+        # Smart Schedule may charge from live surplus outside its planned
+        # windows; the LP's zero there means "not modeled", not "pause".
+        _LOGGER.debug(
+            "Solar surplus EV: ignoring optimizer zero outside any planned "
+            "window for %s",
+            vehicle_id,
+        )
+        planned_ev_charge_kw = None
     optimizer_ceiling_amps = _optimizer_ev_ceiling_amps(
         planned_ev_charge_kw,
         voltage=voltage,
