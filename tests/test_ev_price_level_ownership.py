@@ -3921,6 +3921,40 @@ def test_stop_guard_blocks_other_owner_family():
     assert "manual" in last_command["reason"]
 
 
+def test_stop_blocked_by_smart_schedule_owner_does_not_raise_stop_alert():
+    """Ticket #477: a stop that was deliberately not sent is not a failed stop.
+
+    Smart Schedule owned the generic charger, so another mode's stop was
+    correctly refused. That refusal must stay in diagnostics without raising
+    the "EV stop needs attention" warning or the stop-failed event.
+    """
+    from unittest.mock import Mock
+
+    ev_ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    hass = _FakeHass()
+    hass.bus = types.SimpleNamespace(async_fire=Mock())
+    entry = _FakeConfigEntry()
+    ev_ownership.claim_ev_ownership(hass, entry, VIN, owner_mode="smart_schedule")
+
+    allowed = ev_planner._can_stop_loadpoint_for_mode(
+        hass,
+        entry,
+        VIN,
+        expected_owner_mode="scheduled",
+        command="stop",
+    )
+
+    assert allowed is False
+    last_command = ev_ownership.get_ev_last_commands(hass, entry)[VIN]
+    assert last_command["success"] is False
+    assert last_command["reason"] == "smart_schedule owns this loadpoint"
+    assert hass.data["power_sync"]["entry-1"].get("ev_stop_alerts", {}) == {}
+    events = [c.args for c in hass.bus.async_fire.call_args_list]
+    assert not [e for e in events if e[0] == "power_sync_ev_stop_failed"]
+    published = [e[1] for e in events if e[0] == "power_sync_ev_command"]
+    assert published and published[-1]["record_type"] == "refusal"
+
+
 def test_stop_guard_allows_same_owner_family():
     ev_ownership = importlib.import_module("power_sync.automations.ev_ownership")
     hass = _FakeHass()
