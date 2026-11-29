@@ -1500,3 +1500,104 @@ async def test_paired_ble_stop_keeps_reservation_without_exact_fresh_proof(
         if pending is not None:
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
+
+
+def _away_planner(monkeypatch, admission, location):
+    module = ModuleType(admission.m.__package__ + '.automations.ev_charging_planner')
+    seen = []
+
+    async def get_ev_location(hass, entry, vehicle_vin=None):
+        seen.append(vehicle_vin)
+        return location[0]
+
+    module.get_ev_location = get_ev_location
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(admission.m, '_AWAY_CHECK_INTERVAL_SECONDS', 0)
+    return seen
+
+
+async def _stale_reservation(a):
+    # Live 2026-11-30: a car that completed after an uncertain rate write
+    # kept a 7.6 kW reservation while it was away, starving the other car.
+    a.budget.armed_sites.clear()
+    await a.budget.admit_managed(VIN, {
+        'entry_id': 'one', 'site': 'site', 'identity': 'tesla_fleet:provider:car:amps',
+        'entity_id': a.state.entity_id, 'setting_entity_id': a.state.entity_id,
+        'target_amps': 28, 'target_w': 6132, 'reserved_w': 7584,
+        'submitted_at': NOW - 3600, 'operation': 'rate', 'uncertain': True,
+    }, {}, lambda: True)
+    a.budget.armed_sites.add('site')
+    assert VIN in a.budget.managed
+
+
+@pytest.mark.asyncio
+async def test_away_car_reservation_is_released_after_the_settle_time(admission, monkeypatch):
+    a = admission
+    now = [NOW]
+    a.budget.clock = lambda: now[0]
+    location = ['not_home']
+    seen = _away_planner(monkeypatch, a, location)
+    await _stale_reservation(a)
+    # No fresh vehicle or meter reading is needed for an away car.
+    a.local.last_update_success = False
+
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    assert VIN in a.budget.managed
+    now[0] += a.b.AWAY_SETTLE_SECONDS - 1
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    assert VIN in a.budget.managed
+    now[0] += 1
+    await a.m.refresh_managed_records(a.hass, a.budget)
+
+    assert VIN not in a.budget.managed
+    assert a.store.data['managed'] == {}
+    assert seen and set(seen) == {VIN}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('home_reading', ['home', 'unknown', 'unavailable'])
+async def test_reservation_is_kept_unless_the_car_stays_away(admission, monkeypatch, home_reading):
+    a = admission
+    now = [NOW]
+    a.budget.clock = lambda: now[0]
+    location = ['not_home']
+    _away_planner(monkeypatch, a, location)
+    await _stale_reservation(a)
+    a.local.last_update_success = False
+
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    now[0] += a.b.AWAY_SETTLE_SECONDS // 2
+    location[0] = home_reading
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    location[0] = 'not_home'
+    now[0] += a.b.AWAY_SETTLE_SECONDS // 2 + 1
+    await a.m.refresh_managed_records(a.hass, a.budget)
+
+    # The away timer restarted when the car was not seen away.
+    assert VIN in a.budget.managed
+    now[0] += a.b.AWAY_SETTLE_SECONDS
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    assert VIN not in a.budget.managed
+
+
+@pytest.mark.asyncio
+async def test_away_release_waits_for_an_in_flight_command(admission, monkeypatch):
+    a = admission
+    now = [NOW]
+    a.budget.clock = lambda: now[0]
+    _away_planner(monkeypatch, a, ['not_home'])
+    await _stale_reservation(a)
+    a.local.last_update_success = False
+    pending = asyncio.get_running_loop().create_future()
+    a.budget.managed_tasks[VIN] = pending
+
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    now[0] += a.b.AWAY_SETTLE_SECONDS * 2
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    assert VIN in a.budget.managed
+
+    pending.set_result(None)
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    now[0] += a.b.AWAY_SETTLE_SECONDS
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    assert VIN not in a.budget.managed
