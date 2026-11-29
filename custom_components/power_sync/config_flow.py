@@ -16684,7 +16684,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     if current_generic_switch_entity
                     else None
                 ),
-            ): EntitySelector(EntitySelectorConfig()),
+            ): EntitySelector(EntitySelectorConfig(domain=["switch", "input_boolean"])),
             vol.Optional(
                 CONF_GENERIC_CHARGER_AMPS_ENTITY,
                 description=(

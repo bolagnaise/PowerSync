@@ -3030,7 +3030,7 @@
             },
             "data_description": {
               "generic_charger_enabled": "Control any charger with a switch entity in Home Assistant.",
-              "generic_charger_switch_entity": "The switch that starts/stops charging. Required.",
+              "generic_charger_switch_entity": "The switch or input_boolean helper that starts/stops charging. Required.",
               "generic_charger_amps_entity": "Entity for charge current control in amps. Leave blank if not supported.",
               "generic_charger_prioritise_price_level_ev": "When grid charging is allowed and phase-aware EV load management is off, let the inverter manage battery charging while the switch-only EV charger runs. Dynamic EV still checks grid import headroom and the EV charging plan.",
               "generic_charger_status_entity": "Entity reporting connector status. Leave blank to skip plug detection.",

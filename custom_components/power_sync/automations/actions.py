@@ -441,13 +441,27 @@ def _targets_tesla_ble_connection(hass: HomeAssistant, target: Any) -> bool:
     return False
 
 
+# The Generic Charger form accepts a switch or an input_boolean helper that the
+# operator's own automation maps to the charger; both expose turn_on/turn_off.
+_GENERIC_CHARGER_SWITCH_DOMAINS = ("switch", "input_boolean")
+
+
+def _generic_charger_switch_domain(entity_id: Any) -> str | None:
+    """Return the service domain for a supported Generic Charger on/off entity."""
+    domain, sep, object_id = str(entity_id or "").strip().partition(".")
+    if sep and object_id and domain in _GENERIC_CHARGER_SWITCH_DOMAINS:
+        return domain
+    return None
+
+
 @generic_entity_command
 async def _stop_generic_charger_switch(hass: HomeAssistant, entity_id: str) -> bool:
     """Keep the physical profile fixed until a switch-off call completes."""
-    if _targets_tesla_ble_connection(hass, entity_id):
+    domain = _generic_charger_switch_domain(entity_id)
+    if domain is None or _targets_tesla_ble_connection(hass, entity_id):
         return False
     await hass.services.async_call(
-        "switch", "turn_off", {"entity_id": str(entity_id).strip()}, blocking=True
+        domain, "turn_off", {"entity_id": str(entity_id).strip()}, blocking=True
     )
     return True
 
@@ -462,7 +476,8 @@ async def _start_generic_charger_switch(
 ) -> bool:
     """Start a generic charger switch without duplicating active transactions."""
     entity_id = str(entity_id or "").strip()
-    if not entity_id.startswith("switch.") or _targets_tesla_ble_connection(hass, entity_id):
+    domain = _generic_charger_switch_domain(entity_id)
+    if domain is None or _targets_tesla_ble_connection(hass, entity_id):
         _LOGGER.error("Generic charger start: invalid switch entity %s", entity_id)
         _record_manual_generic_failure(
             manual_failure, "switch_validation", entity_id
@@ -505,7 +520,7 @@ async def _start_generic_charger_switch(
     try:
         if needs_reset and switch_state and str(switch_state.state).lower() == "on":
             await hass.services.async_call(
-                "switch",
+                domain,
                 "turn_off",
                 {"entity_id": entity_id},
                 blocking=True,
@@ -514,7 +529,7 @@ async def _start_generic_charger_switch(
         if before_turn_on is not None and not await before_turn_on():
             return False
         await hass.services.async_call(
-            "switch",
+            domain,
             "turn_on",
             {"entity_id": entity_id},
             blocking=True,
@@ -10889,7 +10904,7 @@ async def _action_start_ev_charging(
         if not switch_entity:
             _LOGGER.error("Generic charger start: no switch entity configured")
             return False
-        if not switch_entity.startswith("switch."):
+        if _generic_charger_switch_domain(switch_entity) is None:
             _LOGGER.error("Generic charger start: invalid switch entity %s", switch_entity)
             return False
         if not await _run_pre_charge_wake_sequence(hass, params, "generic"):
@@ -11343,7 +11358,7 @@ async def _action_stop_ev_charging(
         if not switch_entity:
             _LOGGER.error("Generic charger stop: no switch entity configured")
             return False
-        if not switch_entity.startswith("switch."):
+        if _generic_charger_switch_domain(switch_entity) is None:
             _LOGGER.error("Generic charger stop: invalid switch entity %s", switch_entity)
             return False
         if not hass.states.get(switch_entity):

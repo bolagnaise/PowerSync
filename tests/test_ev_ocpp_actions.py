@@ -5902,6 +5902,53 @@ def test_generic_start_allows_available_status_when_connector_has_car():
     ]
 
 
+def test_generic_charger_input_boolean_switch_starts_and_stops():
+    """Ticket 477: the form accepts an input_boolean helper as the charger switch.
+
+    Start and stop must drive that helper's own domain instead of rejecting it
+    as an invalid switch, while unsupported domains still fail closed.
+    """
+    params = {
+        "charger_type": "generic",
+        "charger_switch_entity": "input_boolean.garo_on_off",
+        "charger_status_entity": "sensor.garo_status",
+    }
+    hass = _Hass([
+        _State("input_boolean.garo_on_off", "off"),
+        _State("sensor.garo_status", "Preparing"),
+    ])
+    assert asyncio.run(
+        actions._action_start_ev_charging(hass, _Entry(), dict(params))
+    ) is True
+    assert hass.services.calls == [
+        ("input_boolean", "turn_on", {"entity_id": "input_boolean.garo_on_off"})
+    ]
+
+    hass = _Hass([
+        _State("input_boolean.garo_on_off", "on"),
+        _State("sensor.garo_status", "Charging"),
+    ])
+    assert asyncio.run(
+        actions._action_stop_ev_charging(hass, _Entry(), dict(params))
+    ) is True
+    assert hass.services.calls == [
+        ("input_boolean", "turn_off", {"entity_id": "input_boolean.garo_on_off"})
+    ]
+
+    hass = _Hass([
+        _State("light.garo_on_off", "off"),
+        _State("sensor.garo_status", "Preparing"),
+    ])
+    rejected = dict(params, charger_switch_entity="light.garo_on_off")
+    assert asyncio.run(
+        actions._action_start_ev_charging(hass, _Entry(), rejected)
+    ) is False
+    assert asyncio.run(
+        actions._action_stop_ev_charging(hass, _Entry(), dict(rejected))
+    ) is False
+    assert hass.services.calls == []
+
+
 def test_generic_dynamic_start_without_physical_readback_stays_unmanaged():
     now = datetime.now(timezone.utc)
     hass = _Hass([
