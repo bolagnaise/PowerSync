@@ -137,6 +137,22 @@ class EVHistoryRecorder:
         self.points = {}
         self.refreshed = {}
         self.status = {}
+        self.vehicle_sources = {}
+
+    def history_points(self, vehicle_id) -> list[EVHistoryPoint]:
+        """Return the retained points for one car (empty until first learned)."""
+        key = self.vehicle_sources.get(str(vehicle_id))
+        rows = self.points.get(key, []) if key else []
+        points = []
+        for row in rows if isinstance(rows, list) else ():
+            if not (isinstance(row, list) and len(row) == 3
+                    and isinstance(row[0], (int, float))):
+                continue
+            points.append(EVHistoryPoint(
+                datetime.fromtimestamp(row[0], timezone.utc), valid_soc(row[1]),
+                row[2] if isinstance(row[2], bool) else None,
+            ))
+        return points
 
     async def forecasts(self, sources_by_vehicle, now):
         if not self.loaded:
@@ -149,6 +165,10 @@ class EVHistoryRecorder:
         self.status = {}
         cutoff = (now - timedelta(days=RETENTION_DAYS)).timestamp()
         active_sources = {source.identity for source in sources_by_vehicle.values()}
+        self.vehicle_sources = {
+            str(vehicle_id): source.identity
+            for vehicle_id, source in sources_by_vehicle.items()
+        }
         # Source reassignment cannot keep another vehicle's learned records.
         self.points = {key: rows for key, rows in self.points.items() if key in active_sources}
         for vehicle_id, source in sources_by_vehicle.items():

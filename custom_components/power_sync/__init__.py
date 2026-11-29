@@ -23550,6 +23550,7 @@ class AutoScheduleStatusView(HomeAssistantView):
                     "stop_at_battery_floor": vehicle_settings.stop_at_battery_floor,
                     "limit_grid_import": vehicle_settings.limit_grid_import,
                     "preserve_home_battery": vehicle_settings.preserve_home_battery,
+                    "auto_apply_suggestions": vehicle_settings.auto_apply_suggestions,
                     # Backward compat aliases for older mobile clients
                     "home_battery_minimum": vehicle_settings.min_battery_to_start,
                     "no_grid_import": vehicle_settings.limit_grid_import,
@@ -23563,6 +23564,13 @@ class AutoScheduleStatusView(HomeAssistantView):
                     sync_status = target_sync.get_status(vehicle_id)
                     if sync_status:
                         states.setdefault(vehicle_id, {})["target_sync_status"] = sync_status
+            suggest = getattr(executor, "setting_suggestions", None)
+            if callable(suggest):
+                for vehicle_id in settings:
+                    try:
+                        states.setdefault(vehicle_id, {})["setting_suggestions"] = suggest(vehicle_id)
+                    except Exception as err:  # advisory only; never fail status
+                        _LOGGER.debug("Setting suggestions unavailable for %s: %s", vehicle_id, err)
 
 
             _LOGGER.debug(
@@ -23582,6 +23590,113 @@ class AutoScheduleStatusView(HomeAssistantView):
                 "success": False,
                 "error": str(e)
             }, status=500)
+
+
+class AutoScheduleSuggestionsView(HomeAssistantView):
+    """History-driven Smart Schedule suggestions.
+
+    GET  /api/power_sync/ev/auto_schedule/suggestions[?vehicle_id=...]
+         Suggested departure times and target SOC learned from the car's own
+         trips, plus policy conflicts (e.g. a target the home battery can
+         never supply without grid). Read-only.
+    POST /api/power_sync/ev/auto_schedule/suggestions
+         {"vehicle_id": ..., "accept": ["departure_time", "remove_departure",
+         "target_soc"] | "all"} applies those suggestions; or
+         {"vehicle_id": ..., "option": <one conflict option from GET>} applies
+         one explicitly chosen conflict resolution. Saved settings change
+         only through this explicit request (or the per-car opt-in
+         ``auto_apply_suggestions`` setting).
+    """
+
+    url = "/api/power_sync/ev/auto_schedule/suggestions"
+    name = "api:power_sync:ev:auto_schedule:suggestions"
+    requires_auth = True
+
+    _KINDS = frozenset({"departure_time", "remove_departure", "target_soc"})
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self._hass = hass
+        self._config_entry = entry
+
+    def _executor(self):
+        runtime = self._hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id, {})
+        return runtime, runtime.get("auto_schedule_executor")
+
+    async def get(self, request):
+        try:
+            _runtime, executor = self._executor()
+            if not executor:
+                return web.json_response(
+                    {"success": False, "error": "Auto-schedule executor not initialized"},
+                    status=503,
+                )
+            query = getattr(request, "query", {}) or {}
+            wanted = query.get("vehicle_id")
+            vehicles = [wanted] if wanted else list(executor._settings)
+            if wanted and wanted not in executor._settings:
+                return web.json_response({"success": False, "error": "Unknown vehicle"}, status=404)
+            return web.json_response({
+                "success": True,
+                "suggestions": {
+                    vehicle_id: executor.setting_suggestions(vehicle_id)
+                    for vehicle_id in vehicles
+                },
+            })
+        except Exception as err:
+            _LOGGER.error("Error getting Smart Schedule suggestions: %s", err, exc_info=True)
+            return web.json_response({"success": False, "error": str(err)}, status=500)
+
+    async def post(self, request):
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                return web.json_response({"success": False, "error": "Request must be an object"}, status=400)
+            runtime, executor = self._executor()
+            if not executor:
+                return web.json_response(
+                    {"success": False, "error": "Auto-schedule executor not initialized"},
+                    status=503,
+                )
+            vehicle_id = data.get("vehicle_id")
+            if vehicle_id not in executor._settings:
+                return web.json_response({"success": False, "error": "Unknown vehicle"}, status=404)
+            store = runtime.get("store")
+            if store is None:
+                return web.json_response({"success": False, "error": "Storage not available"}, status=503)
+            option = data.get("option")
+            kinds = data.get("accept")
+            if option is not None:
+                if not isinstance(option, dict):
+                    return web.json_response({"success": False, "error": "option must be an object"}, status=400)
+                kinds = None
+            elif kinds == "all":
+                kinds = None
+            elif not (isinstance(kinds, list) and kinds and set(kinds) <= self._KINDS):
+                return web.json_response(
+                    {"success": False, "error": "accept must be 'all' or a list of suggestion kinds"},
+                    status=400,
+                )
+            try:
+                outcome = await executor.async_apply_setting_suggestions(
+                    store, vehicle_id, kinds=kinds, option=option,
+                )
+            except ValueError as err:
+                return web.json_response({"success": False, "error": str(err)}, status=409)
+            if outcome.get("applied"):
+                try:
+                    settings = executor.get_settings(vehicle_id)
+                    executor._sync_charger_params_from_vehicle_configs(vehicle_id, settings)
+                    await executor._regenerate_plan(vehicle_id, settings, executor.get_state(vehicle_id))
+                except Exception as err:
+                    _LOGGER.warning("Failed to regenerate plan after applying suggestions: %s", err)
+            return web.json_response({
+                "success": True,
+                "applied": outcome.get("applied", {}),
+                "suggestions": executor.setting_suggestions(vehicle_id),
+            })
+        except Exception as err:
+            _LOGGER.error("Error applying Smart Schedule suggestions: %s", err, exc_info=True)
+            return web.json_response({"success": False, "error": str(err)}, status=500)
 
 
 class AutoScheduleToggleView(HomeAssistantView):
@@ -48981,6 +49096,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.http.register_view(PriceRecommendationView(hass, entry))
     hass.http.register_view(AutoScheduleSettingsView(hass, entry))
     hass.http.register_view(AutoScheduleStatusView(hass, entry))
+    hass.http.register_view(AutoScheduleSuggestionsView(hass, entry))
     hass.http.register_view(AutoScheduleToggleView(hass, entry))
     hass.http.register_view(PriceLevelChargingSettingsView(hass, entry))
     hass.http.register_view(PriceLevelChargingStatusView(hass, entry))

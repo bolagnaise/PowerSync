@@ -4635,6 +4635,9 @@ class AutoScheduleSettings:
     stop_at_battery_floor: bool = True  # When battery hits consume level, stop EV (no grid fallback)
     limit_grid_import: bool = False  # Dynamically adjust EV charge amps to match inverter capacity
     preserve_home_battery: bool = False  # Request no-discharge mode while Smart Schedule is charging
+    # Opt-in: apply history-derived departure/target suggestions daily.
+    # Off by default; policy conflicts are never applied automatically.
+    auto_apply_suggestions: bool = False
     max_grid_price_cents: float = DEFAULT_MAX_GRID_PRICE_CENTS
     departure_max_grid_price_cents: Dict[int, float] = field(default_factory=dict)
 
@@ -4815,6 +4818,7 @@ class AutoScheduleSettings:
             "stop_at_battery_floor": self.stop_at_battery_floor,
             "limit_grid_import": self.limit_grid_import,
             "preserve_home_battery": self.preserve_home_battery,
+            "auto_apply_suggestions": self.auto_apply_suggestions,
             "max_grid_price_cents": self.max_grid_price_cents,
             # Backward compat aliases for older mobile clients
             "home_battery_minimum": self.min_battery_to_start,
@@ -4970,6 +4974,7 @@ class AutoScheduleSettings:
             stop_at_battery_floor=stop_at_battery_floor,
             limit_grid_import=limit_grid_import,
             preserve_home_battery=preserve_home_battery,
+            auto_apply_suggestions=data.get("auto_apply_suggestions") is True,
             max_grid_price_cents=max_grid_price,
             departure_max_grid_price_cents=departure_grid_prices,
             charger_type=data.get("charger_type", "tesla"),
@@ -6484,6 +6489,130 @@ class AutoScheduleExecutor:
 
         return False
 
+    def setting_suggestions(self, vehicle_id: str) -> dict:
+        """Return history-derived suggestions for one car's saved settings.
+
+        Read-only: nothing here changes settings. Uses the trip history the
+        optimizer already records for EV arrival forecasts.
+        """
+        from .ev_settings_advisor import suggest_settings
+
+        settings = self._settings.get(vehicle_id)
+        if settings is None:
+            return {"status": "unknown_vehicle", "suggestions": [], "conflicts": []}
+        empty = {
+            "suggestions": [],
+            "conflicts": [],
+            "auto_apply": bool(settings.auto_apply_suggestions),
+        }
+        entry_data = (
+            self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+            if isinstance(getattr(self.hass, "data", None), dict)
+            else {}
+        )
+        coordinator = (
+            entry_data.get("optimization_coordinator")
+            if isinstance(entry_data, dict)
+            else None
+        )
+        recorder = getattr(coordinator, "_ev_history_recorder", None)
+        history_points = getattr(recorder, "history_points", None)
+        points = history_points(vehicle_id) if callable(history_points) else []
+        if not points:
+            return {
+                **empty,
+                "status": "learning",
+                "reason": "No trip history recorded for this vehicle yet",
+            }
+        home_capacity_kwh = None
+        config = getattr(coordinator, "_config", None)
+        try:
+            capacity_wh = float(getattr(config, "battery_capacity_wh", 0) or 0)
+            if math.isfinite(capacity_wh) and capacity_wh > 0:
+                home_capacity_kwh = capacity_wh / 1000.0
+        except (TypeError, ValueError):
+            home_capacity_kwh = None
+        result = suggest_settings(
+            points,
+            settings.to_dict(),
+            tz=dt_util.now().tzinfo,
+            car_capacity_kwh=settings.effective_battery_capacity_kwh,
+            home_battery_capacity_kwh=home_capacity_kwh,
+        )
+        return {**empty, **result, "status": "ready"}
+
+    async def async_apply_setting_suggestions(
+        self,
+        store,
+        vehicle_id: str,
+        *,
+        kinds: Optional[List[str]] = None,
+        option: Optional[dict] = None,
+    ) -> dict:
+        """Apply accepted suggestions, or one explicitly chosen conflict option.
+
+        Goes through the same guarded save path as the settings API. A
+        conflict option is applied only when it matches one the advisor
+        currently offers for this car.
+        """
+        from .ev_settings_advisor import apply_suggestions
+
+        settings = self.get_settings(vehicle_id)
+        result = self.setting_suggestions(vehicle_id)
+        update: dict = {}
+        if option is not None:
+            offered = [
+                candidate
+                for conflict in result.get("conflicts") or ()
+                for candidate in conflict.get("options") or ()
+            ]
+            if option not in offered:
+                raise ValueError("That option is not currently suggested for this vehicle")
+            if option.get("action") == "set_target_soc":
+                update["target_soc"] = int(option["target_soc"])
+            elif option.get("action") == "allow_grid_after_floor":
+                update["stop_at_battery_floor"] = False
+        else:
+            update = apply_suggestions(settings.to_dict(), result, kinds)
+        if not update:
+            return {"applied": {}}
+        await self.async_save_settings_update(store, vehicle_id, update)
+        return {"applied": update}
+
+    async def _auto_apply_setting_suggestions(self) -> None:
+        """Apply departure/target suggestions once a day for opted-in cars."""
+        entry_data = (
+            self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+            if isinstance(getattr(self.hass, "data", None), dict)
+            else {}
+        )
+        store = entry_data.get("store") if isinstance(entry_data, dict) else None
+        if store is None:
+            return
+        today = dt_util.now().date().isoformat()
+        applied_on = self.__dict__.setdefault("_suggestions_applied_on", {})
+        for vehicle_id, settings in list(self._settings.items()):
+            if not (settings.enabled and settings.auto_apply_suggestions):
+                continue
+            if applied_on.get(vehicle_id) == today:
+                continue
+            applied_on[vehicle_id] = today
+            try:
+                outcome = await self.async_apply_setting_suggestions(store, vehicle_id)
+            except Exception as err:  # noqa: BLE001 - advisory only
+                _LOGGER.warning(
+                    "Smart Schedule: could not auto-apply suggestions for %s: %s",
+                    vehicle_id,
+                    err,
+                )
+                continue
+            if outcome.get("applied"):
+                _LOGGER.info(
+                    "Smart Schedule: auto-applied learned settings for %s: %s",
+                    vehicle_id,
+                    outcome["applied"],
+                )
+
     async def evaluate(self, live_status: dict, current_price_cents: Optional[float] = None) -> None:
         """
         Evaluate all vehicles and start/stop charging as needed.
@@ -6532,6 +6661,13 @@ class AutoScheduleExecutor:
             except Exception as e:
                 _LOGGER.error(f"Auto-schedule evaluation failed for {vehicle_id}: {e}")
 
+        # Advisory and opt-in: never let it block the charging loop.
+        auto_apply = getattr(self, "_auto_apply_setting_suggestions", None)
+        if callable(auto_apply):
+            try:
+                await auto_apply()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Smart Schedule suggestion auto-apply failed: %s", err)
         await self._retry_curtailment_restoration()
         self._sync_inactive_smart_schedule_preserve_intent()
 
