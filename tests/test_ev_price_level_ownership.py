@@ -11469,6 +11469,33 @@ def test_standalone_epex_preserves_interval_bounds_and_selected_sensor(monkeypat
     assert [round(x.import_cents) for x in asyncio.run(forecaster.get_price_forecast(hours=1))] == [31, 17, 20]
 
 
+@pytest.mark.parametrize(("unit", "expected"), [
+    ("SEK/kWh", [258, 260, 251]),
+    ("öre/kWh", [2.58, 2.6, 2.51]),
+    ("SEK/MWh", None),
+])
+def test_epex_sensor_in_non_euro_currency_feeds_ev_prices(monkeypatch, unit, expected):
+    # Ticket 477: the optimizer used a SEK/kWh EPEX sensor while every EV
+    # mode logged "price=unknown" because only EUR/ct units were accepted.
+    now = datetime(2026, 11, 29, 10, 7, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    monkeypatch.setattr(ev_pricing.dt_util, "now", lambda: now)
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    entry.options = {"electricity_provider": "epex", "epex_region": "SE3",
+                     "epex_import_price_entity": "sensor.powersync_import_price_forecast"}
+    a, b, c = [now.replace(minute=n).isoformat() for n in (0, 15, 30)]
+    hass.states._states["sensor.powersync_import_price_forecast"] = SimpleNamespace(
+        state="2.58", attributes={"unit_of_measurement": unit, "currency": "SEK",
+                                  "price_values": {a: 2.58, b: 2.60, c: 2.51}})
+    forecast = asyncio.run(ev_planner.PriceForecaster(hass, entry).get_price_forecast(hours=1))
+    live = ev_pricing.get_ev_control_import_price(hass, entry)
+    if expected is None:
+        assert not forecast and live is None
+        return
+    assert [round(x.import_cents, 2) for x in forecast] == expected
+    assert round(live, 2) == expected[0]
+
+
 @pytest.mark.parametrize("site_key", [
     "esy_sunhome_coordinator", "custom_energy_coordinator", "amber_smartshift_coordinator", None,
 ])

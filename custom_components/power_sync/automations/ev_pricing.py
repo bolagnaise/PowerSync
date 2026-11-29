@@ -153,6 +153,29 @@ def _finite_price(value: Any) -> float | None:
     return price if math.isfinite(price) else None
 
 
+_MINOR_PRICE_UNITS = frozenset({
+    "ct/kwh", "c/kwh", "cent/kwh", "cents/kwh", "€ct/kwh", "eurocent/kwh", "ct", "cent",
+    "öre/kwh", "ore/kwh", "øre/kwh", "p/kwh", "pence/kwh",
+})
+
+
+def _epex_sensor_minor_scale(unit):
+    """Return the factor to minor units (ct, öre) per kWh, or None if unknown.
+
+    The optimizer reads any major-currency per-kWh sensor (EUR/kWh, SEK/kWh)
+    as-is. Use the same currency here, but reject unrecognised labels such as
+    per-MWh rather than guessing their scale.
+    """
+    if unit in _MINOR_PRICE_UNITS:
+        return 1.0
+    currency, _, denominator = unit.partition("/")
+    if denominator == "kwh" and (
+        currency in ("€", "£", "$", "kr") or (len(currency) == 3 and currency.isalpha())
+    ):
+        return 100.0
+    return None
+
+
 def _epex_sensor_intervals(hass, entity_id, region, now):
     """Use the selected retail sensor's real coverage, anchored to its own sample."""
     state = hass.states.get(entity_id)
@@ -161,11 +184,8 @@ def _epex_sensor_intervals(hass, entity_id, region, now):
     attrs = state.attributes
     unit = str(attrs.get("unit_of_measurement") or attrs.get("price_unit")
                or attrs.get("minor_price_unit") or "ct/kWh").lower().replace(" ", "")
-    if unit in ("eur/kwh", "€/kwh"):
-        scale = 100.0
-    elif unit in ("ct/kwh", "c/kwh", "cent/kwh", "cents/kwh", "€ct/kwh", "eurocent/kwh", "ct", "cent"):
-        scale = 1.0
-    else:
+    scale = _epex_sensor_minor_scale(unit)
+    if scale is None:
         return []
 
     values = attrs.get("price_values")
