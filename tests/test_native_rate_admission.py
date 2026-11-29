@@ -1506,11 +1506,17 @@ def _away_planner(monkeypatch, admission, location):
     module = ModuleType(admission.m.__package__ + '.automations.ev_charging_planner')
     seen = []
 
-    async def get_ev_location(hass, entry, vehicle_vin=None):
+    async def get_ev_location(hass, entry, vehicle_vin=None, *, allow_cached=True,
+                              max_report_age_seconds=None):
+        # The release must ask for current evidence only (no cached location).
+        assert allow_cached is False
+        assert max_report_age_seconds == admission.m._AWAY_REPORT_MAX_AGE_SECONDS
         seen.append(vehicle_vin)
         return location[0]
 
     module.get_ev_location = get_ev_location
+    module._configured_ble_prefixes = lambda entry, vin, hass=None: []
+    module._tesla_ble_presence_says_home = lambda hass, prefix: False
     monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(admission.m, '_AWAY_CHECK_INTERVAL_SECONDS', 0)
     return seen

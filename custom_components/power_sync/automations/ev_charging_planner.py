@@ -882,7 +882,10 @@ class ChargingPlan:
 async def get_ev_location(
     hass: "HomeAssistant",
     config_entry: "ConfigEntry",
-    vehicle_vin: Optional[str] = None
+    vehicle_vin: Optional[str] = None,
+    *,
+    allow_cached: bool = True,
+    max_report_age_seconds: Optional[float] = None,
 ) -> str:
     """
     Get EV location from Home Assistant entities.
@@ -898,6 +901,12 @@ async def get_ev_location(
         Location string: "home", "work", "not_home", "unknown", or
         "unavailable" when a VIN-matched tracker exists but has no usable
         state and no cached/local presence can safely resolve it.
+
+    ``allow_cached=False`` never substitutes the remembered last location
+    for a missing reading. ``max_report_age_seconds`` treats a VIN-matched
+    report older than that (or without a timestamp) as unavailable. Together
+    they return only current location evidence, for callers that must not
+    act on where the car used to be.
     """
     from ..const import (
         DOMAIN,
@@ -945,6 +954,13 @@ async def get_ev_location(
                 reported_at = None
         else:
             reported_at = None
+        if max_report_age_seconds is not None and (
+            reported_at is None
+            or (datetime.now(timezone.utc) - reported_at).total_seconds()
+            > max_report_age_seconds
+        ):
+            specific_location_entity_unavailable = True
+            return
         exact_location_reports.append((reported_at, candidate))
 
     # Method 0: Teslemetry Bluetooth - has real device_tracker with location
@@ -1059,7 +1075,7 @@ async def get_ev_location(
     if isinstance(domain_data, dict):
         cache = domain_data.setdefault("_ev_location_cache", {})
         cache_key = vehicle_vin or "_default"
-        if location == "unknown" and cache_key in cache:
+        if location == "unknown" and cache_key in cache and allow_cached:
             location = cache[cache_key]
             _LOGGER.debug(f"Using cached last known EV location for {cache_key}: {location}")
         elif location != "unknown":

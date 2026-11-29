@@ -539,6 +539,8 @@ async def refresh_managed_records(hass, budget, *, vins=None, site=None, native_
 
 
 _AWAY_CHECK_INTERVAL_SECONDS = 30
+# A tracker report older than this is not current evidence that the car is away.
+_AWAY_REPORT_MAX_AGE_SECONDS = 30 * 60
 _NOT_AWAY = {"", "home", "unknown", "unavailable", "none"}
 
 
@@ -560,11 +562,21 @@ async def _release_if_away(hass, budget, runtime, vin, is_current):
         return False
     checked[vin] = now
     try:
-        from .automations.ev_charging_planner import get_ev_location
-        location = str(await get_ev_location(hass, entry, vehicle_vin=vin) or "").strip().lower()
+        from .automations import ev_charging_planner as planner
+        # Only current, VIN-specific evidence: never the remembered last
+        # location, and never a tracker report older than the freshness limit.
+        location = str(await planner.get_ev_location(
+            hass, entry, vehicle_vin=vin, allow_cached=False,
+            max_report_age_seconds=_AWAY_REPORT_MAX_AGE_SECONDS) or "").strip().lower()
+        # A bridge that can currently see the car contradicts an away tracker.
+        if location not in _NOT_AWAY and any(
+                planner._tesla_ble_presence_says_home(hass, prefix)
+                for prefix in planner._configured_ble_prefixes(entry, vin, hass=hass)):
+            location = "home"
     except Exception as err:  # noqa: BLE001 - a failed read keeps the reservation
         _LOGGER.debug("EV headroom reservation kept for %s: location read failed (%s)",
                       vin_label(vin), type(err).__name__)
+        budget.clear_managed_away(vin)
         return False
     if location in _NOT_AWAY:
         budget.clear_managed_away(vin)
