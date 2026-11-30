@@ -21181,6 +21181,31 @@ class SurplusForecastView(HomeAssistantView):
 
 
 def _passive_ev_cleanup_observation(hass, entry, vehicle_id: str, after: str | None = None) -> str | None:
+    observation = _passive_ev_status_observation(hass, entry, vehicle_id, after)
+    if observation is not None:
+        return observation
+    # A car offline to Tesla's servers has no usable status evidence, so an
+    # unconfirmed Boost could never clear (live 2026-12-01: W3RT1E). The car's
+    # own BLE bridge receipts a stopped, zero-draw state; use it.
+    from .ev_load import is_current_ev_power_observation
+    from .native_rate_telemetry import ble_stop_report
+
+    report = ble_stop_report(hass, entry, vehicle_id)
+    if report is None:
+        return None
+    observed_at = datetime.fromtimestamp(report["timestamp"], timezone.utc)
+    if not is_current_ev_power_observation(observed_at, at=dt_util.utcnow()):
+        return None
+    if after:
+        try:
+            if observed_at <= datetime.fromisoformat(after):
+                return None
+        except (TypeError, ValueError):
+            return None
+    return "stopped"
+
+
+def _passive_ev_status_observation(hass, entry, vehicle_id: str, after: str | None = None) -> str | None:
     from .ev_load import is_current_ev_power_observation
 
     observations = [item for item in _get_ev_vehicles_status(

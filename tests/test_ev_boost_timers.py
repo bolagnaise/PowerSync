@@ -201,10 +201,15 @@ class BoostHarness:
                 json_response=lambda body, **kwargs: SimpleNamespace(body=body, **kwargs)
             ),
         }
-        namespace["_passive_ev_cleanup_observation"] = compile_node(
-            StripImports().visit(source_node(INIT, "_passive_ev_cleanup_observation")),
-            namespace,
-        )
+        self.ble_stop = None
+        namespace["ble_stop_report"] = lambda *_args, **_kwargs: self.ble_stop
+        namespace["datetime"] = datetime
+        namespace["timezone"] = timezone
+        for name in ("_passive_ev_status_observation", "_passive_ev_cleanup_observation"):
+            namespace[name] = compile_node(
+                StripImports().visit(source_node(INIT, name)),
+                namespace,
+            )
         for name in (
             "claim_ev_ownership", "get_active_ev_owner_mode", "get_ev_ownership",
             "owner_family", "record_ev_command", "release_ev_ownership",
@@ -950,6 +955,34 @@ async def test_reload_stale_observation_keeps_pending_record_without_claim_or_st
     await restored.due()
     assert restored.calls == [] and restored.owner(VIN_A)["owner_mode"] == "boost"
     assert restored.runtime["ev_boost_timers"][VIN_A]["stops_at"].isoformat() == response["stops_at"]
+
+
+@pytest.mark.asyncio
+async def test_bridge_stop_report_clears_obligation_when_status_has_no_evidence():
+    """Live 2026-12-01: W3RT1E was offline to Tesla's servers.
+
+    Its status entry never had usable charging evidence, so an unconfirmed
+    Boost stayed pending and refused every later Boost, while the car's own
+    BLE bridge receipted Stopped at 0 kW.
+    """
+    h = BoostHarness()
+    await h.start(VIN_A)
+    h.physical[VIN_A] = False
+    h.observation_overrides[VIN_A] = {"_charging_observed_at": h.now - timedelta(minutes=5)}
+    restored = await h.reload(at=h.now + timedelta(seconds=10))
+    assert restored.runtime["ev_boost_sessions"][VIN_A]["status"] == "pending_fresh_observation"
+    restored.ble_stop = {"prefix": "bridge", "timestamp": (restored.now - timedelta(minutes=5)).timestamp(),
+                         "charging_state": "stopped"}
+    restored.now += timedelta(seconds=30)
+    await restored.due()
+    assert VIN_A in restored.runtime["ev_boost_sessions"]  # an old receipt proves nothing
+    restored.ble_stop = {"prefix": "bridge", "timestamp": restored.now.timestamp(),
+                         "charging_state": "stopped"}
+    restored.now += timedelta(seconds=30)
+    restored.ble_stop["timestamp"] = restored.now.timestamp()
+    await restored.due()
+    assert restored.calls == [] and restored.owner(VIN_A) is None
+    assert restored.store.saved["ev_runtime_state"]["boost_sessions"] == {}
 
 
 @pytest.mark.asyncio
