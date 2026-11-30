@@ -3571,7 +3571,14 @@ class ChargingPlanner:
             prices = self._planning_price_intervals(price_forecast, reserved_ev_power_schedule)
             repeated_hours = _repeated_forecast_local_hours([price.hour for price in prices])
             floor_at = None
-            for index, price in enumerate(prices):
+            # With a departure and no grid to follow, use the battery as late
+            # as possible so the car is ready just before it leaves and the
+            # battery stays available until then. Grid after the floor needs
+            # the battery first, and with no departure the car charges now.
+            latest_first = deadline is not None and not (grid_after_floor and not preserve_home_battery)
+            order = reversed(range(len(prices))) if latest_first else range(len(prices))
+            for index in order:
+                price = prices[index]
                 if battery_power <= 0 or remaining <= 1e-9 or battery_left <= 1e-9:
                     break
                 bounds = _bounded_price_interval(prices, index, now, deadline)
@@ -3587,7 +3594,10 @@ class ChargingPlanner:
                 if any(start_utc < s_end and s_start < end_utc for s_start, s_end in solar_spans):
                     continue
                 energy = min(battery_power * hours, remaining, battery_left)
-                end = start + timedelta(hours=energy / battery_power)
+                if latest_first:
+                    start = end - timedelta(hours=energy / battery_power)
+                else:
+                    end = start + timedelta(hours=energy / battery_power)
                 local_hour = _parse_forecast_hour_local_naive(price.hour).replace(
                     minute=0, second=0, microsecond=0,
                 ).isoformat()

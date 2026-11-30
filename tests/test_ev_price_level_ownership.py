@@ -1362,7 +1362,7 @@ def _no_grid_plan(monkeypatch, priority, *, saved_spec=None, **policy):
         vehicle_id=VIN,
         current_soc=50,
         target_soc=80,
-        target_time=datetime(2026, 8, 19, 17, 0, tzinfo=brisbane_tz),
+        target_time=policy.pop("target_time", datetime(2026, 8, 19, 17, 0, tzinfo=brisbane_tz)),
         resolved_capacity=ev_capacity.resolve_ev_battery_capacity(manual_capacity_kwh=60),
         charger_power_kw=7.36,
         priority=priority,
@@ -1391,17 +1391,28 @@ def test_no_grid_plans_home_battery_above_floor_and_never_grid(monkeypatch, prio
     assert {w.source for w in plan.windows} == {"home_battery", "solar_surplus"}
     assert plan.estimated_grid_kwh == 0
     assert plan.estimated_cost_cents == 0
-    # (80% - 30%) of 13.5 kWh, at the 5 kW limit stepped to 0.23 kW, from now.
+    # (80% - 30%) of 13.5 kWh, at the 5 kW limit stepped to 0.23 kW, as late
+    # as possible: the car is ready just before its 17:00 departure (owner
+    # 2026-11-30: charge by the deadline, not from now).
     battery = [w for w in plan.windows if w.source == "home_battery"]
     assert _energy(battery, "home_battery") == pytest.approx(6.75)
-    assert [(w.start_time, w.estimated_power_kw) for w in battery][0] == (
-        "2026-08-19T05:00:00", pytest.approx(4.83),
-    )
+    assert battery[-1].end_time == "2026-08-19T17:00:00"
+    assert battery[0].start_time.startswith("2026-08-19T15:36")
+    assert all(w.estimated_power_kw == pytest.approx(4.83) for w in battery)
     assert all(w.price_cents_kwh == 0 for w in battery)
     assert _energy(plan.windows, "solar_surplus") == pytest.approx(7.82)
     assert plan.can_meet_target is False
     assert plan.warning == "Solar and home battery can provide 14.6 of 20.0 kWh needed without grid"
-    assert plan.to_dict()["planned_windows"][0]["source"] == "home_battery"
+    assert plan.to_dict()["planned_windows"][-1]["source"] == "home_battery"
+
+
+def test_no_grid_without_a_departure_uses_the_home_battery_now(monkeypatch):
+    plan = _no_grid_plan(
+        monkeypatch, ev_planner.ChargingPriority.COST_OPTIMIZED,
+        max_grid_price_cents=0.0, target_time=None,
+    )
+    battery = [w for w in plan.windows if w.source == "home_battery"]
+    assert battery and battery[0].start_time == "2026-08-19T05:00:00"
 
 
 def test_no_grid_grid_after_floor_uses_grid_only_after_battery_energy(monkeypatch):
@@ -12858,3 +12869,4 @@ def test_no_grid_car_takes_no_unplanned_grid_start(monkeypatch, price, time_crit
     assert decide(False)[0] is True  # grid allowed: the cheap price starts it
     should_charge, _reason, source = decide(True)
     assert should_charge is False and not source.startswith("grid")
+
