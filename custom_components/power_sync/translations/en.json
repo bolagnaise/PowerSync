@@ -3121,6 +3121,7 @@
         "data": {
           "inverter_model": "Inverter model",
           "solaredge_ac_power_entities": "SolarEdge AC power sensors (optional)",
+          "inverter_rated_power_w": "Rated AC power",
           "inverter_entity_prefix": "Inverter entity prefix",
           "inverter_host": "IP address / hostname",
           "inverter_port": "Port",
@@ -3139,6 +3140,7 @@
           "inverter_entity_prefix": "Prefix of the inverter entities. For number.envoy_123_dpel_limit, enter envoy_123; for sensor.goodwe_pv_power, enter goodwe.",
           "inverter_host": "Local IP address of your inverter or gateway.",
           "solaredge_ac_power_entities": "For the combined AC Inverter card, select the local AC power sensor for every leader and follower at this site, including the leader once. Use W or kW sensors reporting at least every 2 minutes. Do not select DC, battery, meter or site-total sensors. Leave empty for the configured inverter only. Telemetry only; controls still target the configured inverter.",
+          "inverter_rated_power_w": "SolarEdge rated AC output in watts. Used to convert load-following curtailment into the inverter's 0-100% active power limit.",
           "inverter_port": "502 for Modbus (Sungrow, Fronius, GoodWe, Huawei), 443 for Enphase.",
           "inverter_slave_id": "Usually 1. GoodWe uses 247 by default.",
           "inverter_token": "Optional if using Enlighten credentials. Manual tokens expire in 12 hours for installer accounts.",
