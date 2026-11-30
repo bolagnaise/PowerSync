@@ -760,7 +760,7 @@ Each car's Smart Schedule is one list in **EV Charging → Smart Schedule**, wit
 - **Maximum grid price** and **Must reach target by departure** (which may buy grid above the limit) apply only when the car may use grid.
 - **Learn departure times and target from my trips** is on by default for cars new to Smart Schedule. With learning on, PowerSync updates the target and departure times once a day.
 
-From v2.12.1902, settings saved by earlier versions are converted once to these options. Per-day battery and grid rules, **Minimum battery to start**, **Prefer Solar** and the separate strategy choice no longer exist; anything that changes is listed once in the Home Assistant log. Older app versions keep working, but saving a per-day battery or grid rule from them returns an error asking you to update the app.
+From v2.12.1903, settings saved by earlier versions are converted once to these options. Per-day battery and grid rules, **Minimum battery to start**, **Prefer Solar** and the separate strategy choice no longer exist; anything that changes is listed once in the Home Assistant log. Older app versions keep working, but saving a per-day battery or grid rule from them returns an error asking you to update the app.
 
 PowerSync already records each car's state of charge and home presence for arrival forecasts. It learns from that history as follows, and also shows **Suggested from this car's trips** under the car's plan:
 
