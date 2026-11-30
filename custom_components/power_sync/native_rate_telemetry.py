@@ -270,18 +270,35 @@ def _ble_vehicle_report(hass, entry, vin):
         charging = get_tesla_ble_charging_state(hass, prefix)
         # HA update timestamps can replay an equal BLE value. Only the raw
         # per-field receipt entities establish a new vehicle observation.
-        if (not getattr(current, "entity_id", None)
-                or not getattr(charging, "entity_id", None)
-                or get_tesla_ble_companion_state(hass, current.entity_id, "_received") is None
+        if (not getattr(charging, "entity_id", None)
                 or get_tesla_ble_companion_state(hass, charging.entity_id, "_received") is None):
             return None
+        if (getattr(current, "entity_id", None)
+                and get_tesla_ble_companion_state(hass, current.entity_id, "_received") is not None):
+            try:
+                amps = float(current.state)
+            except (TypeError, ValueError):
+                return None
+        else:
+            # Bridges whose firmware receipts charge power but not current
+            # (live 2026-11-30: both of the owner's bridges) can still prove
+            # zero draw: a receipted 0 kW reading from the car's own bridge
+            # means 0 A. Without it every BLE start needed a cloud read.
+            from .tesla_ble import get_tesla_ble_charge_power_state, tesla_ble_states_share_bridge
+            current = get_tesla_ble_charge_power_state(hass, prefix)
+            if (not getattr(current, "entity_id", None)
+                    or get_tesla_ble_companion_state(hass, current.entity_id, "_received") is None
+                    or not tesla_ble_states_share_bridge(hass, prefix, current, charging)):
+                return None
+            try:
+                if float(current.state) != 0:
+                    return None
+            except (TypeError, ValueError):
+                return None
+            amps = 0.0
         current_at = get_tesla_ble_observed_at(hass, current)
         charging_at = get_tesla_ble_observed_at(hass, charging)
-        if current is None or charging is None or current_at is None or charging_at is None:
-            return None
-        try:
-            amps = float(current.state)
-        except (TypeError, ValueError):
+        if current_at is None or charging_at is None:
             return None
         if not math.isfinite(amps) or amps < 0:
             return None
