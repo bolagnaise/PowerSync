@@ -1,4 +1,4 @@
-<!-- release: v2.12.1914 -->
+<!-- release: v2.12.1915 -->
 
 ## Separate AC-coupled inverter curtailment now works on Sigenergy systems
 
@@ -11,5 +11,9 @@ When an AC-coupled inverter limited itself, for example at its maximum output or
 ## SolarEdge rated power is labelled in options
 
 The SolarEdge **Rated AC power** field in the AC inverter options now has its label and help text. Set it to your inverter's real rating (for example 10000 W for a 10 kW inverter) so curtailment can match your home load accurately.
+
+## The first Tesla Bluetooth start after the car sleeps works
+
+When the car was asleep, the first Boost (or Smart Schedule start) over Bluetooth could be refused with "no fresh charge-current reading", because the car had just woken and hadn't reported its settings yet. Pressing Boost again a few seconds later worked. PowerSync now asks the bridge for fresh data, waits up to 20 seconds for the car's first reading, and then starts charging.
 
 Update through HACS and restart Home Assistant.
