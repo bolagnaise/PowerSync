@@ -4505,9 +4505,13 @@ class ChargingPlanner:
         is_time_critical: bool = False,
         priority: ChargingPriority = ChargingPriority.COST_OPTIMIZED,
         solar_session_active: bool = False,
+        no_grid: bool = False,
     ) -> Tuple[bool, str, str]:
         """
         Real-time decision: should we charge right now?
+
+        ``no_grid`` (the car may not import grid now) disables every
+        unplanned grid start: free, cheap, better-than-planned and negative.
 
         Strategy:
         1. If grid energy is currently free, charge under site/battery control
@@ -4595,7 +4599,8 @@ class ChargingPlanner:
                 target_time_local is not None and now < target_time_local
             )
         if (
-            current_price_cents is not None
+            not no_grid
+            and current_price_cents is not None
             and current_price_cents <= FREE_GRID_PRICE_EPSILON_CENTS
             and free_grid_deadline_pending
         ):
@@ -4677,7 +4682,7 @@ class ChargingPlanner:
 
         # Opportunistic: if current price is better than our best planned window, charge now
         # This handles the case where prices dropped since we made the plan
-        if current_price_cents <= min_planned_price and current_price_cents < 20:
+        if not no_grid and current_price_cents <= min_planned_price and current_price_cents < 20:
             if plan.windows:
                 _LOGGER.info(
                     f"Opportunistic charging: current {current_price_cents:.1f}c <= "
@@ -4691,11 +4696,11 @@ class ChargingPlanner:
             return True, f"Better than planned ({current_price_cents:.0f}c ≤ {min_planned_price:.0f}c)", "grid_opportunistic"
 
         # Opportunistic: very cheap power (< 10c) - always charge
-        if current_price_cents < 10:
+        if not no_grid and current_price_cents < 10:
             return True, f"Very cheap power ({current_price_cents:.0f}c/kWh)", "grid_offpeak"
 
         # Opportunistic: negative pricing (getting paid to use power)
-        if current_price_cents < 0:
+        if not no_grid and current_price_cents < 0:
             return True, f"Negative pricing ({current_price_cents:.0f}c/kWh) - getting paid!", "grid_negative"
 
         # Check how far away the next planned window is
@@ -7597,6 +7602,7 @@ class AutoScheduleExecutor:
             is_time_critical=is_time_critical,
             priority=effective_priority,
             solar_session_active=solar_session_active,
+            no_grid=effective_limit_grid,
         )
         if state.is_charging:
             # Phase 2: the planner itself refuses on a missing retail or

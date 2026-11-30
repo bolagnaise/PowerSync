@@ -12806,3 +12806,30 @@ def test_recent_receipted_vehicle_reply_overrides_an_away_tracker(monkeypatch):
     site.clock[0] += site.settle
     asyncio.run(site.refresh())
     assert _AWAY_VIN in site.budget.managed
+
+
+@pytest.mark.parametrize(("price", "time_critical"), [
+    (-5.0, True), (0.0, True),    # free / paid-to-use grid before a deadline
+    (5.0, False), (15.0, False),  # very cheap / better than planned
+])
+def test_no_grid_car_takes_no_unplanned_grid_start(monkeypatch, price, time_critical):
+    """'Solar + home battery': free, cheap, better-than-planned and negative grid
+    prices must not start the car outside its plan."""
+    monkeypatch.setattr(
+        ev_planner.dt_util,
+        "now",
+        lambda: datetime(2026, 8, 16, 1, 0, tzinfo=timezone(timedelta(hours=10))),
+    )
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry())
+    plan = SimpleNamespace(windows=[], target_time="2026-08-16T07:00:00", can_meet_target=True)
+
+    def decide(no_grid):
+        return asyncio.run(planner.should_charge_now(
+            vehicle_id=VIN, plan=plan, current_surplus_kw=0.0,
+            current_price_cents=price, battery_soc=82.0, is_time_critical=time_critical,
+            no_grid=no_grid,
+        ))
+
+    assert decide(False)[0] is True  # grid allowed: the cheap price starts it
+    should_charge, _reason, source = decide(True)
+    assert should_charge is False and not source.startswith("grid")
