@@ -19698,6 +19698,10 @@ async def _dynamic_ev_update(
         )
         new_amps = min(new_amps, max(0, site_ceiling_amps))
 
+    switch_only_charger = (
+        params.get("charger_type") == "generic"
+        and not params.get("charger_amps_entity")
+    )
     if no_grid_import:
         # A home battery only discharges to cover load it sees, so a car the
         # no-grid ceiling paused would never get battery power back. While
@@ -19723,6 +19727,11 @@ async def _dynamic_ev_update(
                 retry_now - last_retry
             ).total_seconds() >= _NO_GRID_BATTERY_RETRY_SECONDS:
                 new_amps = min_amps
+                if switch_only_charger:
+                    # A switch runs only at its full rate: restart it only
+                    # when the inverter can carry that rate.
+                    full_rate_kw = max_amps * voltage * phases / 1000
+                    new_amps = max_amps if full_rate_kw <= inverter_headroom_kw else 0
                 state["no_grid_battery_retry_at"] = retry_now
 
     optimizer_ceiling_amps = _optimizer_ev_ceiling_amps(
@@ -19735,7 +19744,7 @@ async def _dynamic_ev_update(
     if optimizer_ceiling_amps is not None:
         new_amps = min(new_amps, optimizer_ceiling_amps)
 
-    if params.get("charger_type") == "generic" and not params.get("charger_amps_entity"):
+    if switch_only_charger:
         # A switch cannot enforce a reduced positive current. Pause when the
         # available budget cannot accommodate the configured full charge rate.
         full_rate_fits = new_amps >= max_amps
