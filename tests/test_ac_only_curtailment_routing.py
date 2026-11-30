@@ -178,3 +178,151 @@ def test_rest_and_websocket_handlers_reach_ac_curtail_and_restore():
         (True, 25.0, -5.0),
         (False, 25.0, 5.0),
     ]
+
+
+# Ticket #479: a Sigenergy battery with a separately configured AC-coupled
+# inverter (SolarEdge) and battery-export or Sigenergy DC curtailment also
+# enabled is not "AC-only", so the dispatchers take the Sigenergy branch.  That
+# branch must still give the separate AC inverter its own curtail and restore
+# decision; previously it only ever evaluated the Sigenergy export limit.
+
+
+def _build_sigenergy_dispatch(entry, hass, sigenergy_calls, ac_handler):
+    async def handle_sigenergy_curtailment(feedin_price=None, import_price=None):
+        # The native handler returns early in several states (DC curtailment
+        # disabled, no controller, EV headroom); none may starve the AC path.
+        sigenergy_calls.append((feedin_price, import_price))
+
+    namespace = {
+        "ServiceCall": object,
+        "entry": entry,
+        "hass": hass,
+        "DOMAIN": "power_sync",
+        "CONF_AC_INVERTER_CURTAILMENT_ENABLED": "ac_inverter_curtailment_enabled",
+        "CONF_INVERTER_BRAND": "inverter_brand",
+        "CONF_SIGENERGY_DC_CURTAILMENT_ENABLED": "sigenergy_dc_curtailment_enabled",
+        "_effective_solar_curtailment_enabled": lambda: True,
+        "_monitoring_mode_allows_curtailment": lambda enabled: True,
+        "_ac_only_solar_curtailment_enabled": lambda: False,
+        "ac_inverter_is_same_hybrid": lambda: False,
+        "is_foxess": False,
+        "is_sigenergy": True,
+        "handle_sigenergy_curtailment": handle_sigenergy_curtailment,
+        "handle_ac_inverter_curtailment_only": ac_handler,
+        "_LOGGER": SimpleNamespace(
+            debug=lambda *args, **kwargs: None,
+            info=lambda *args, **kwargs: None,
+        ),
+    }
+    try:
+        composed = _nested_function_source(
+            "handle_sigenergy_and_ac_inverter_curtailment"
+        )
+    except AssertionError:
+        composed = None
+    if composed is not None:
+        exec(composed, namespace)
+    for name in (
+        "handle_solar_curtailment_check",
+        "handle_solar_curtailment_with_websocket_data",
+    ):
+        exec(_nested_function_source(name), namespace)
+    return (
+        namespace["handle_solar_curtailment_check"],
+        namespace["handle_solar_curtailment_with_websocket_data"],
+    )
+
+
+def _sigenergy_entry(**options):
+    base = {
+        "battery_system": "sigenergy",
+        "ac_inverter_curtailment_enabled": True,
+        "inverter_brand": "solaredge",
+    }
+    base.update(options)
+    return SimpleNamespace(entry_id="entry1", options=base, data={})
+
+
+def _run_sigenergy_dispatch(entry):
+    hass = SimpleNamespace(data={"power_sync": {"entry1": {}}})
+    ac_calls = []
+    sigenergy_calls = []
+    prices = {"current": (2.8, 6.4, "synthetic")}
+    ac_handler = _build_ac_handler(entry, hass, ac_calls, prices)
+    rest, websocket = _build_sigenergy_dispatch(
+        entry, hass, sigenergy_calls, ac_handler
+    )
+
+    async def run():
+        # Amber feed-in perKwh is positive when exporting costs money.
+        await rest()
+        prices["current"] = (-8.3, 11.2, "synthetic")
+        await rest()
+        await websocket({"feedIn": {"perKwh": 2.8}, "general": {"perKwh": 6.4}})
+        await websocket({"feedIn": {"perKwh": -8.3}, "general": {"perKwh": 11.2}})
+
+    asyncio.run(run())
+    return sigenergy_calls, ac_calls
+
+
+def test_sigenergy_mixed_config_runs_separate_ac_inverter_curtail_and_restore():
+    for options in (
+        {"battery_curtailment_enabled": True},
+        {"sigenergy_dc_curtailment_enabled": True},
+        {
+            "battery_curtailment_enabled": True,
+            "sigenergy_dc_curtailment_enabled": True,
+        },
+    ):
+        sigenergy_calls, ac_calls = _run_sigenergy_dispatch(
+            _sigenergy_entry(**options)
+        )
+
+        # The native Sigenergy route is unchanged.
+        assert sigenergy_calls == [
+            (None, None),
+            (None, None),
+            (2.8, 6.4),
+            (-8.3, 11.2),
+        ], options
+        # The separate AC inverter now gets its own decision on both paths.
+        assert ac_calls == [
+            (True, 6.4, -2.8),
+            (False, 11.2, 8.3),
+            (True, 6.4, -2.8),
+            (False, 11.2, 8.3),
+        ], options
+
+
+def test_sigenergy_route_does_not_double_drive_its_own_export_register():
+    # An AC inverter entry that targets Sigenergy writes the same export-limit
+    # register the enabled DC route already owns; keep a single owner.
+    sigenergy_calls, ac_calls = _run_sigenergy_dispatch(
+        _sigenergy_entry(
+            inverter_brand="sigenergy",
+            sigenergy_dc_curtailment_enabled=True,
+        )
+    )
+    assert len(sigenergy_calls) == 4
+    assert ac_calls == []
+
+    # Without the DC route the AC Sigenergy entry keeps today's AC-only result.
+    sigenergy_calls, ac_calls = _run_sigenergy_dispatch(
+        _sigenergy_entry(
+            inverter_brand="sigenergy",
+            battery_curtailment_enabled=True,
+        )
+    )
+    assert len(sigenergy_calls) == 4
+    assert [call[0] for call in ac_calls] == [True, False, True, False]
+
+
+def test_sigenergy_route_without_ac_opt_in_leaves_ac_path_untouched():
+    sigenergy_calls, ac_calls = _run_sigenergy_dispatch(
+        _sigenergy_entry(
+            ac_inverter_curtailment_enabled=False,
+            sigenergy_dc_curtailment_enabled=True,
+        )
+    )
+    assert len(sigenergy_calls) == 4
+    assert ac_calls == []

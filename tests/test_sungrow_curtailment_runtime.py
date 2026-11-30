@@ -523,6 +523,8 @@ def _run_fast_load_following_case(
     applied_device_limit_w: int | None = None,
     monitoring_mode: bool = False,
     allow_monitoring_curtailment: bool = False,
+    control_mode: str | None = "load_following",
+    last_state: str = "curtailed",
 ):
     """Run the extracted timer callback against one generation lifecycle."""
     entry_id = "entry-id"
@@ -546,8 +548,8 @@ def _run_fast_load_following_case(
     )
     live_entry_data = {
         "aemo_dispatch_generation": old_generation,
-        "inverter_control_mode": "load_following",
-        "inverter_last_state": "curtailed",
+        "inverter_control_mode": control_mode,
+        "inverter_last_state": last_state,
         "inverter_controller": controller,
         "inverter_power_limit_w": current_limit,
     }
@@ -674,6 +676,59 @@ def test_load_following_uses_gross_site_load_for_initial_and_refresh():
 
     assert controller_calls == [2_857]
 
+
+
+@pytest.mark.parametrize("brand", ["solaredge", "sungrow", "goodwe"])
+@pytest.mark.parametrize("control_mode", ["curtailed", None])
+def test_device_reported_curtailment_is_not_refreshed_as_powersync_limit(
+    brand, control_mode
+):
+    """Ticket #479: inverter throttling seen by the status poll is not ours.
+
+    The poll records "curtailed" (or leaves no mode) when the inverter limits
+    itself, e.g. clipping or another controller's export limit.  The fast
+    timer must not turn that into a PowerSync load-following write.
+    """
+    _result, status_calls, controller_calls, state_calls, _replacement = (
+        _run_fast_load_following_case(
+            "live",
+            brand=brand,
+            load_power=2_361,
+            control_mode=control_mode,
+        )
+    )
+
+    assert controller_calls == []
+    assert status_calls == []
+    assert state_calls == []
+
+
+@pytest.mark.parametrize("control_mode", ["load_following", "shutdown"])
+def test_powersync_owned_modes_still_reach_fast_refresh_gate(control_mode):
+    _result, _status_calls, controller_calls, _state_calls, _replacement = (
+        _run_fast_load_following_case(
+            "live",
+            brand="solaredge",
+            load_power=2_361,
+            control_mode=control_mode,
+        )
+    )
+
+    # Load following refreshes; non-Enphase shutdown keeps its existing no-op.
+    assert controller_calls == ([2_361] if control_mode == "load_following" else [])
+
+
+def test_fronius_simple_mode_curtailed_command_is_still_refreshed():
+    _result, _status_calls, controller_calls, _state_calls, _replacement = (
+        _run_fast_load_following_case(
+            "live",
+            brand="fronius",
+            load_power=2_361,
+            control_mode="curtailed",
+        )
+    )
+
+    assert controller_calls == [2_361]
 
 def test_load_following_preserves_legacy_load_and_battery_charge_addition():
     _result, _status_calls, controller_calls, _state_calls, _replacement = (

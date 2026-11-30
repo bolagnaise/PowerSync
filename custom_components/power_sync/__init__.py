@@ -33326,6 +33326,53 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 refresh_prices=refresh_prices,
             )
 
+    async def handle_sigenergy_and_ac_inverter_curtailment(
+        feedin_price=None,
+        import_price=None,
+        price_source: str | None = None,
+        refresh_prices: bool = False,
+    ) -> None:
+        """Run Sigenergy and a separately configured AC inverter independently.
+
+        The Sigenergy export-limit route and a separately configured AC
+        inverter are separate command surfaces.  A disabled Sigenergy DC
+        option or an unavailable Sigenergy controller must not prevent the AC
+        inverter from receiving its own curtail or restore decision.
+        """
+        await handle_sigenergy_curtailment(
+            feedin_price=feedin_price,
+            import_price=import_price,
+        )
+
+        ac_enabled = entry.options.get(
+            CONF_AC_INVERTER_CURTAILMENT_ENABLED,
+            entry.data.get(CONF_AC_INVERTER_CURTAILMENT_ENABLED, False),
+        )
+        if not ac_enabled or ac_inverter_is_same_hybrid():
+            return
+        inverter_brand = entry.options.get(
+            CONF_INVERTER_BRAND,
+            entry.data.get(CONF_INVERTER_BRAND),
+        )
+        dc_enabled = entry.options.get(
+            CONF_SIGENERGY_DC_CURTAILMENT_ENABLED,
+            entry.data.get(CONF_SIGENERGY_DC_CURTAILMENT_ENABLED, False),
+        )
+        if inverter_brand == "sigenergy" and dc_enabled:
+            # Both routes would write the same Sigenergy export-limit
+            # register; the enabled DC route remains its only owner.
+            _LOGGER.debug(
+                "Separate AC curtailment skipped: Sigenergy DC curtailment "
+                "already owns the Sigenergy export limit"
+            )
+            return
+        await handle_ac_inverter_curtailment_only(
+            feedin_price=feedin_price,
+            import_price=import_price,
+            price_source=price_source,
+            refresh_prices=refresh_prices,
+        )
+
     async def handle_solar_curtailment_check(call: ServiceCall = None) -> None:
         """
         Check export prices and curtail solar export when earnings are negative.
@@ -33375,7 +33422,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         # Sigenergy uses Modbus-based curtailment, not Tesla API
         if is_sigenergy:
-            await handle_sigenergy_curtailment()
+            await handle_sigenergy_and_ac_inverter_curtailment(refresh_prices=True)
             return
 
         # AlphaESS uses Modbus-based curtailment, not Tesla API
@@ -33813,7 +33860,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if is_sigenergy:
             feedin_price = websocket_data.get('feedIn', {}).get('perKwh') if websocket_data else None
             import_price = websocket_data.get('general', {}).get('perKwh') if websocket_data else None
-            await handle_sigenergy_curtailment(feedin_price=feedin_price, import_price=import_price)
+            await handle_sigenergy_and_ac_inverter_curtailment(
+                feedin_price=feedin_price,
+                import_price=import_price,
+                price_source="websocket",
+            )
             return
 
         # AlphaESS uses Modbus-based curtailment, not Tesla API
@@ -50264,6 +50315,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             control_mode = entry_data.get("inverter_control_mode")
             inverter_last_state = entry_data.get("inverter_last_state")
+            if inverter_brand != "fronius" and control_mode not in (
+                INVERTER_CONTROL_MODE_LOAD_FOLLOWING,
+                INVERTER_CONTROL_MODE_SHUTDOWN,
+            ):
+                # Only Fronius simple mode records a PowerSync "curtailed"
+                # command.  For other brands that mode, or a missing one, comes
+                # from the status poll seeing the inverter's own throttling or
+                # another controller's limit: there is no PowerSync limit here
+                # to refresh, so never start writing one from this timer.
+                return
             if control_mode not in INVERTER_CONTROL_MODES:
                 control_mode = (
                     INVERTER_CONTROL_MODE_LOAD_FOLLOWING
