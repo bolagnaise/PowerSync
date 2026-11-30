@@ -236,6 +236,31 @@ def _fresh_at(state):
     return stamp.timestamp() if stamp else 0.0
 
 
+def _setting_fresh_at(hass, registry, state):
+    """When a charge-current setting was last read from the car.
+
+    ESPHome does not republish an unchanged number, so a Tesla BLE bridge's
+    charging-amps setting looked stale however recently the car reported it,
+    and every BLE start needed a cloud read (live 2026-11-30: TESSY could not
+    start while Teslemetry was out of credits). The bridge's paired
+    ``current_limit`` sample is the car's own report of the same setting; it
+    counts when it shows the same value.
+    """
+    at = _fresh_at(state)
+    entity_id = str(getattr(state, "entity_id", ""))
+    match = re.fullmatch(r"number\.(.+)_charging_amps", entity_id)
+    registration = registry.async_get(entity_id) if match else None
+    if getattr(registration, "platform", None) != "esphome":
+        return at
+    from .tesla_ble import get_tesla_ble_native_sample_time
+    reported = hass.states.get(f"sensor.{match.group(1)}_current_limit")
+    value = _number(getattr(reported, "state", None))
+    if not math.isfinite(value) or value != _number(getattr(state, "state", None)):
+        return at
+    sampled = get_tesla_ble_native_sample_time(hass, reported)
+    return max(at, sampled.timestamp()) if sampled is not None else at
+
+
 def _number(value):
     if isinstance(value, bool):
         return math.nan
@@ -272,7 +297,7 @@ def _current_setting(hass, registry, registration, entity_id, operation, *, max_
                     and re.search(r"^number\..*(charging_amps|charge_current)(?:_\d+)?$", candidate.entity_id)):
                 state = hass.states.get(candidate.entity_id)
                 value = _number(getattr(state, "state", None))
-                if math.isfinite(value) and 0 <= value <= 80 and (max_age is None or 0 <= time.time()-_fresh_at(state) <= max_age):
+                if math.isfinite(value) and 0 <= value <= 80 and (max_age is None or 0 <= time.time()-_setting_fresh_at(hass, registry, state) <= max_age):
                     candidates.append(state)
     # Duplicate provider entities must never make a start reserve less than
     # any of their current settings. Missing setting blocks an armed start.
@@ -917,7 +942,7 @@ async def _prepare_ev_submission(hass, entity_id, *, operation, amps, committed)
     native_producer = getattr(registration, "platform", None) in {"tesla_fleet", "teslemetry"}
     state = _current_setting(hass, registry, registration, entity_id, operation)
     current = _number(getattr(state, "state", None))
-    known_setting = math.isfinite(current) and current.is_integer() and 0 <= current <= 80 and 0 <= time.time()-_fresh_at(state) <= 90
+    known_setting = math.isfinite(current) and current.is_integer() and 0 <= current <= 80 and 0 <= time.time()-_setting_fresh_at(hass, registry, state) <= 90
     known_draw = False
     if not native_producer and known_setting and (budget.site_armed(site) or budget.native_max_claim(site)):
         # The projected setting can be recent while the independent actual
