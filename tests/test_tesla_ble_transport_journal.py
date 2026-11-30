@@ -865,3 +865,12 @@ async def test_boost_start_refused_before_any_write_is_not_submitted(monkeypatch
         recovery.get_vehicle_route(hass, _Entry(), VIN).get("kind") != "blocked"
     assert "submitted" not in start_result
     assert start_result["not_submitted"]
+
+
+def test_a_later_start_writer_clears_an_earlier_ble_refusal():
+    """Codex review on #253: Both mode can fall back to another writer."""
+    result = {}
+    params = {"_boost_start_result": result}
+    actions._unmark_boost_start_submitted(params, "start", "refused")
+    actions._mark_boost_start_submitted(params, "start", object())
+    assert result == {"submitted": True}

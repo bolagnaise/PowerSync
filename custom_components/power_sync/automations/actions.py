@@ -4854,6 +4854,9 @@ def _mark_boost_start_submitted(params: Dict[str, Any], operation: str, ticket: 
     result = params.get("_boost_start_result")
     if isinstance(result, dict) and operation == "start" and ticket is not None:
         result["submitted"] = True
+        # A later writer (Both mode falls back to the cloud) supersedes an
+        # earlier BLE refusal.
+        result.pop("not_submitted", None)
 
 
 def _unmark_boost_start_submitted(params: Dict[str, Any], operation: str, reason: str) -> None:
