@@ -44,6 +44,35 @@ def load_source_node(path, name, *, parent=None):
     return copy.deepcopy(node)
 
 
+def load_source_nodes(path, names, *, parent=None):
+    """Return independent copies of each named node present, in source order.
+
+    Like ``load_source_node`` but for several names at once; names that are not
+    present are skipped. ``parent`` restricts selection to that function or
+    class's direct body, otherwise top-level and nested definitions are both
+    searched in ``ast.walk`` order (first match per name).
+    """
+    path = Path(path).resolve()
+    nodes = _source_node_index(str(path), path.read_text())
+    wanted = set(names)
+    if parent is not None:
+        return [copy.deepcopy(node) for node in nodes[parent].body
+                if getattr(node, "name", None) in wanted]
+    return [copy.deepcopy(nodes[name]) for name in names if name in nodes]
+
+
+@lru_cache(maxsize=16)
+def _source_name_ids(path, source):
+    return frozenset(node.id for node in ast.walk(ast.parse(source, filename=path))
+                     if isinstance(node, ast.Name))
+
+
+def source_name_ids(path):
+    """Return every ``ast.Name`` identifier used in a source file (cached by content)."""
+    path = Path(path).resolve()
+    return _source_name_ids(str(path), path.read_text())
+
+
 @contextlib.contextmanager
 def pin_power_sync_clock(*modules, **clock):
     """Pin dt helpers on every live ``power_sync`` ``dt_util`` binding.
