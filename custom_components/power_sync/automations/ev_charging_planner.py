@@ -4755,10 +4755,13 @@ def _charge_from_legacy(values: Mapping[str, Any]) -> dict:
     """Map the older detailed policy keys onto "Charge from" and its options."""
     priority = values.get("priority")
     no_grid = bool(values.get("limit_grid_import", values.get("no_grid_import", False)))
-    if no_grid and not values.get("preserve_home_battery"):
-        charge_from = CHARGE_FROM_SOLAR_BATTERY
-    elif no_grid or priority == ChargingPriority.SOLAR_ONLY.value:
+    # A Solar Only strategy never used the home battery, even with no grid.
+    if priority == ChargingPriority.SOLAR_ONLY.value or (
+        no_grid and values.get("preserve_home_battery")
+    ):
         charge_from = CHARGE_FROM_SOLAR_ONLY
+    elif no_grid:
+        charge_from = CHARGE_FROM_SOLAR_BATTERY
     else:
         charge_from = CHARGE_FROM_CHEAPEST
     result = {

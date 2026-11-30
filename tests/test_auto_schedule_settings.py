@@ -486,6 +486,11 @@ _W3RT1E_STORED = {
      {"charge_from": "solar_only", "must_reach_by_departure": True}, None),
     ({"display_name": "Leaf", "priority": "solar_only", "preserve_home_battery": True},
      {"charge_from": "solar_only", "must_reach_by_departure": False}, None),
+    # Codex review on #244: Solar Only with no grid never used the home battery,
+    # so it must not become Solar + home battery.
+    ({"display_name": "Model3", "priority": "solar_only", "limit_grid_import": True,
+      "preserve_home_battery": False, "consume_battery_level": 30, "stop_at_battery_floor": True},
+     {"charge_from": "solar_only", "must_reach_by_departure": False}, None),
     ({"display_name": "Ioniq", "no_grid_import": True, "consume_battery_level": 40,
       "stop_at_battery_floor": False, "priority": "time_critical"},
      {"charge_from": "solar_battery", "home_battery_floor": 40, "grid_after_floor": True,
