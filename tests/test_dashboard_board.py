@@ -227,7 +227,7 @@ def _board_script(body: str) -> str:
         + r"""
   vm.createContext(context);
   const src = fs.readFileSync(process.argv[1], 'utf8').replace(/^export \{[^}]*\};?\s*$/m, '');
-  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, PsSettingsCard, PsTodayCard, PsNowCard, PsTariffCard, psExportOffer, PsPlanCard, PsControlsCard, PsInverterControlsCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsLoadForecastCard, PsSolarLoadCard, PsBatteryPlanCard, psApiCache, psPlannedRunEnd, psBatteryControl, PsOptimizerCard, psOptimizerStatus, psOptimizerAccess, psCommandFailureChip };', context);
+  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, PsSettingsCard, PsTodayCard, PsNowCard, PsTariffCard, psExportOffer, PsPlanCard, PsControlsCard, PsInverterControlsCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsLoadForecastCard, PsSolarLoadCard, PsBatteryPlanCard, psApiCache, psPlannedRunEnd, psBatteryControl, PsOptimizerCard, psOptimizerStatus, psOptimizerAccess, psCommandFailureChip, psForecastSeries, psShownCars, PsDetailDialog, psRollingRange, psShiftDate };', context);
   const T = context.__t;
 """
         + body
@@ -3449,3 +3449,128 @@ def test_plan_history_battery_cells_stay_fixed_as_now_advances():
     assert out["n"] >= 40
     assert out["fills"] == ["--hold", "--purple"]
     assert out["changed"] == 0
+
+
+def test_solar_forecast_adds_planned_curtailment_back():
+    """Owner report 2026-11-30: the Solar and load forecast dipped to the
+    home load in a 0c import window because the plan's zero-value export ties
+    with curtailment. The chart must show what the panels can produce."""
+    out = _run_board(r"""
+  const ts = ['2026-12-01T00:00:00Z', '2026-12-01T00:05:00Z', '2026-12-01T00:10:00Z'];
+  const curtailed = T.psForecastSeries({ forecast_series: { timestamps: ts, interval_minutes: 5,
+    raw_forecast_values_kw: [11.67, 12.07, 12.43], planned_forecast_values_kw: [11.67, 4.35, 4.03],
+    curtailment_values_kw: [0, 7.72, 8.4], load_forecast_values_kw: [4, 4, 4] } });
+  const plannedOnly = T.psForecastSeries({ forecast_series: { timestamps: ts,
+    planned_forecast_values_kw: [1, 2, 3], load_forecast_values_kw: [1, 1, 1] } });
+  const greedy = T.psForecastSeries({ forecast_series: { timestamps: ts,
+    solar_forecast_values_kw: [5, 6, 7], load_forecast_values_kw: [1, 1, 1] } });
+  console.log(JSON.stringify({ curtailed: curtailed.solar.map(v => Math.round(v * 100) / 100),
+    plannedOnly: plannedOnly.solar, greedy: greedy.solar }));
+""")
+    assert out["curtailed"] == [11.67, 12.07, 12.43]
+    assert out["plannedOnly"] == [1, 2, 3]
+    assert out["greedy"] == [5, 6, 7]
+
+
+def test_right_now_tiles_open_details_and_cars_link_to_car_charging():
+    out = _run_board(r"""
+  const s = (state, unit) => ({ state: String(state), attributes: unit ? { unit_of_measurement: unit } : {} });
+  const card = new T.PsNowCard();
+  card._hass = { states: { solar: s(0, 'kW'), home: s(1.4, 'kW'), battery: s(1.4, 'kW'), grid: s(0, 'kW') }, config: {} };
+  card._config = { entities: { solar: 'solar', home: 'home', battery: 'battery', grid: 'grid' }, weather: false };
+  const lp = { loadpoints: [
+    { vin: 'a', vehicle_name: 'W3RT1E', connected: true, site_presence: 'home', current_power_kw: 0, soc: 45, confidence: 'measured' },
+    { vin: 'b', vehicle_name: 'TESSY', connected: true, site_presence: 'home', current_power_kw: 7.2, soc: 60, confidence: 'measured' },
+    { vin: 'b', loadpoint_id: 'z', vehicle_name: 'TESSY', connected: true, current_power_kw: 7.2, soc: 60 },
+    { vin: 'c', vehicle_name: 'Away', connected: false, site_presence: 'away', current_power_kw: 0, soc: 70 },
+    { vin: 'd', vehicle_name: 'Unknown power', connected: true, current_power_kw: 3, confidence: 'commanded' } ] };
+  card._api = path => (path === 'power_sync/ev/loadpoints/status' ? lp : null);
+  card._render();
+  const html = card.innerHTML;
+  const signals = [];
+  card._signal = (name, detail) => signals.push([name, detail.metric || detail.key]);
+  const click = attrs => card._onTileClick({ target: { closest: () => ({ dataset: attrs }) } });
+  click({ detail: 'battery' }); click({ goto: 'ev' });
+  console.log(JSON.stringify({ html, signals, cars: T.psShownCars(lp).map(c => [c.name, c.sub]) }));
+""")
+    html = out["html"]
+    for metric in ("solar", "home", "battery", "grid"):
+        assert f'<button type="button" class="read' in html and f'data-detail="{metric}"' in html
+    assert html.count('data-goto="ev"') == 2
+    assert "Show battery history" in html and "Show car charging" in html
+    assert out["cars"] == [["W3RT1E", "Plugged in · 45%"], ["TESSY", "Charging · 60%"]]
+    assert "Away" not in html
+    # The To bar includes car charging.
+    assert "--blue);flex:7.20" in html
+    assert out["signals"] == [["ps-detail-open", "battery"], ["ps-goto", "ev"]]
+
+
+def test_shown_cars_reports_unknown_power_without_inventing_a_reading():
+    out = _run_board(r"""
+  const cars = T.psShownCars({ loadpoints: [
+    { vin: 'd', vehicle_name: 'Car', connected: true, current_power_kw: 3, confidence: 'commanded', soc: 50 },
+    { vin: 'e', vehicle_name: 'Parked', connected: false, current_power_kw: 0 } ] });
+  console.log(JSON.stringify(cars.map(c => [c.name, Number.isFinite(c.kw), c.sub])));
+""")
+    assert out == [["Car", False, "Plugged in · power not reported · 50%"]]
+
+
+def test_detail_rolling_ranges_match_the_mobile_history_screen():
+    out = _run_board(r"""
+  console.log(JSON.stringify({
+    monday: T.psRollingRange('2026-11-30', 'week'),
+    sunday: T.psRollingRange('2026-11-29', 'week'),
+    month: T.psRollingRange('2026-11-30', 'month'),
+    monthStart: T.psRollingRange('2026-12-02', 'month'),
+    year: T.psRollingRange('2026-11-30', 'year'),
+    clamp: T.psShiftDate('2026-03-31', 'month', -1),
+  }));
+""")
+    assert out["monday"] == {"ends": ["2026-11-29", "2026-11-30"], "from": "2026-11-24"}
+    assert out["sunday"] == {"ends": ["2026-11-29"], "from": "2026-11-23"}
+    assert out["month"] == {"ends": ["2026-10-31", "2026-11-30"], "from": "2026-10-31"}
+    assert out["monthStart"] == {"ends": ["2026-11-30", "2026-12-02"], "from": "2026-11-03"}
+    assert out["year"] == {"ends": ["2026-11-30"], "from": "2026-01-01"}
+    assert out["clamp"] == "2026-02-28"
+
+
+def test_detail_loads_day_power_and_rolling_week_energy():
+    out = _run_board(r"""
+  const calls = [];
+  const d = new T.PsDetailDialog();
+  d._metric = 'grid';
+  d._config = { entities: { grid: 'sensor.grid' } };
+  const day0 = new Date(2026, 10, 30).getTime();
+  const rows = [];
+  for (let m = 0; m < 120; m++) rows.push({ state: m < 60 ? '2000' : '-3000', last_changed: new Date(day0 + m * 60000).toISOString() });
+  rows[0].entity_id = 'sensor.grid';
+  const cal = (end, n) => Array.from({ length: n }, (_, i) => ({ timestamp: new Date(new Date(end + 'T00:00:00').getTime() - i * 86400000).toISOString(),
+    grid_import: 2000, grid_export: 5000, solar_generation: 0, home_consumption: 0, battery_charge: 0, battery_discharge: 0 }));
+  d._hass = { states: { 'sensor.grid': { state: '0', attributes: { unit_of_measurement: 'W' } } }, callApi: async (method, path) => {
+    calls.push(path);
+    if (path.startsWith('history/period/')) return [rows];
+    if (path.includes('period=day')) return { success: true, time_series: [] };
+    if (path.includes('end_date=2026-11-29')) return { success: true, time_series: cal('2026-11-29', 7) };
+    if (path.includes('end_date=2026-11-30')) return { success: true, time_series: cal('2026-11-30', 1) };
+    return null;
+  } };
+  (async () => {
+    const day = await d._fetch('day', '2026-11-30');
+    const week = await d._fetch('week', '2026-11-30');
+    console.log(JSON.stringify({
+      day: { up: day.up.length, first: day.up[0], lastDown: day.down.at(-1), totals: day.totals },
+      week: { bars: week.buckets.length, imp: Math.round(week.totals.gridImport * 10) / 10, exp: Math.round(week.totals.gridExport * 10) / 10 },
+      calls: calls.map(c => c.replace(/history\/period\/[^?]+/, 'history/period/T').replace(/end_time=[^&]+/, 'end_time=T')),
+    }));
+  })();
+""")
+    # Watts become kW, averaged into 5-minute points; export sits below the line.
+    assert out["day"]["up"] == 24 and out["day"]["first"] == [0, 2]
+    assert out["day"]["lastDown"][1] == -3
+    # No calendar rows for the day: totals integrate the power history.
+    assert abs(out["day"]["totals"]["gridImport"] - 2) < 1e-9
+    assert abs(out["day"]["totals"]["gridExport"] - 3) < 1e-9
+    # A rolling week ending on a Monday needs last week too: 7 days, Wh to kWh.
+    assert out["week"] == {"bars": 7, "imp": 14.0, "exp": 35.0}
+    assert "history/period/T?end_time=T&filter_entity_id=sensor.grid&minimal_response&no_attributes" in out["calls"]
+    assert "power_sync/calendar_history?period=week&end_date=2026-11-29" in out["calls"]

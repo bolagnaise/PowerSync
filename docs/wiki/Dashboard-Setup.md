@@ -6,6 +6,8 @@ PowerSync includes an **auto-generated Lovelace dashboard** that adapts to your 
 
 In the **Right now** tile, active Solar, Home, Battery, and Grid state labels use the same bright colour as their power readings. Idle and unavailable flow states stay muted.
 
+The Solar, Home, Battery and Grid readings in **Right now** are buttons, as in the mobile app. Select one to see its live value, a day of power or a rolling week, month or year of energy (use the arrows to go back in time), the totals for that period, and links to related cards such as **Battery health** or **Tariff today**. Grid shows import above the line and export below; Battery shows discharge above and charge below. Day power comes from the Home Assistant recorder and energy totals from PowerSync's calendar history. Up to two cars that are plugged in at home (or drawing power) also appear as tiles; select one to jump to **Car charging**.
+
 In monitoring mode PowerSync plans but does not control the battery, so the **Right now** headline describes what the battery is measured doing (charging, powering the home, or idle). The plan's intended action is shown separately, for example "The plan would charge now.", and upcoming changes read "Next it would…" rather than "will".
 
 The weather chip at the top of **Right now** shows the current temperature and today's high and low. Tap it for today's summary: high and low, average cloud cover between dawn and dusk (with an hourly bar), and total daylight from dawn to dusk, with sunrise and sunset marked on the sun's path. Temperatures and cloud cover come from the Home Assistant weather entity chosen in PowerSync's weather settings (or the first available one) through `weather.get_forecasts`; dawn, sunrise, sunset and dusk come from your Home Assistant location. Without a weather entity the chip shows daylight only. If PowerSync started after dawn, the cloud average covers the forecast from that hour and says so.
@@ -59,6 +61,8 @@ Two full-width cards sit at the top:
 The other cards sit in one to three columns, depending on screen width.
 
 Hover over or tap the **Prices today**, **Energy since midnight**, **Load forecast**, **Planned battery power**, and **Solar and load forecast** graphs to see the time and values. You can also focus a graph and use the left and right arrow keys; press Escape to dismiss the tooltip. Power values use kW, prices use your tariff’s minor currency unit per kWh, and battery power above zero means charging.
+
+The **Solar and load forecast** shows the solar your panels are forecast to produce. It includes solar the plan may leave curtailed when exporting pays nothing (for example during a free import window with a full battery), so the line doesn't dip at midday.
 
 The **Planned battery power** graph leaves out time labels that would overlap, including midnight close to the start of the plan. Labels adapt to the card width; hover, tap, or use the arrow keys to see the exact time for any bar.
 
