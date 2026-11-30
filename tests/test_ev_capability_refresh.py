@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parent.parent / "custom_components" / "power_sync"
 VIN = "5YJTEST00000000A1"
@@ -347,6 +349,54 @@ def test_failed_probe_start_never_sends_compensating_stop(monkeypatch):
         assert record["phase"] == "failed"
         assert record["start_confirmed"] is False
         assert record["stop_required"] is False
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["amps", "start", "unconfirmed"])
+def test_failed_probe_releases_the_loadpoint(monkeypatch, failure):
+    """Live 2026-11-30: a probe whose 5 A write never landed kept its lease.
+
+    Smart Schedule then refused every start ("capability_probe already owns
+    this loadpoint") until Home Assistant restarted.
+    """
+    async def scenario():
+        hass = _Hass()
+        resolver = AsyncMock(
+            side_effect=[_capability(stale=True), _capability(stale=True)]
+        )
+        actions, _owners, ownership = _install_runtime(
+            monkeypatch, resolver=resolver
+        )
+        if failure == "amps":
+            actions._set_vehicle_amps.return_value = False
+        elif failure == "start":
+            actions._action_start_ev_charging.return_value = False
+        else:
+            actions._wait_for_tesla_physical_start = AsyncMock(
+                return_value=(False, "no current")
+            )
+        coordinator = refresh.TeslaCapabilityRefreshCoordinator(
+            hass,
+            _Entry(),
+            resolve_capability=resolver,
+            is_eligible=AsyncMock(return_value=True),
+            invalidate_plan=lambda _vehicle: None,
+        )
+        assert await coordinator.request(
+            vehicle_id="1",
+            vehicle_vin=VIN,
+            capability=_capability(stale=True),
+            configured_max_amps=32,
+            min_charge_amps=5,
+            voltage=240,
+            phases=1,
+        )
+        await asyncio.gather(*hass.tasks)
+
+        assert VIN not in ownership
+        actions._action_stop_ev_charging.assert_not_awaited()
+        assert next(iter(coordinator._records.values()))["phase"] == "failed"
 
     asyncio.run(scenario())
 
