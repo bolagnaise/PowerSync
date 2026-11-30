@@ -2911,7 +2911,8 @@ class PsDetailDialog extends PsCardBase {
     else {
       const legend = m === 'grid' ? (period === 'day' ? 'Import above the line, export below.' : 'Imported above the line, exported below.')
         : m === 'battery' ? (period === 'day' ? 'Discharge above the line, charge below.' : 'Discharged above the line, charged below.') : '';
-      const partial = hist.partial ? '<div class="callout amber"><b>Some of this period is missing</b><span>Part of the history couldn’t be loaded, so these totals are incomplete. PowerSync will try again shortly.</span></div>' : '';
+      const partial = hist.partial ? '<div class="callout amber"><b>Some of this period is missing</b><span>Part of the history couldn’t be loaded, so these totals are incomplete. PowerSync will try again shortly.</span></div>'
+        : hist.limited ? `<div class="callout amber"><b>History is limited</b><span>${psEsc(hist.limited)} These totals may be incomplete.</span></div>` : '';
       chart = `<svg class="chart" role="img" aria-label="${psEsc(`${cfg.title} ${period === 'day' ? 'power' : 'energy'}, ${label}`)}"></svg>${legend ? `<p class="hint">${legend}</p>` : ''}${partial}`;
       const t = hist.totals;
       if (t) {
@@ -2920,7 +2921,7 @@ class PsDetailDialog extends PsCardBase {
           : m === 'grid' ? [['Imported', k(t.gridImport)], ['Exported', k(t.gridExport), 'ok'], ['Net', k(t.gridImport - t.gridExport)]]
             : [['Charged', k(t.batteryCharge)], ['Discharged', k(t.batteryDischarge)]];
         if (period === 'day' && (m === 'solar' || m === 'home') && Number.isFinite(hist.peak)) rows.push(['Peak', `${psFix(hist.peak)} kW`]);
-        totals = `<section><h3><span>Totals${hist.partial ? ' (incomplete)' : ''}</span><span class="meta">${psEsc(label)}</span></h3><dl class="kv">${rows.map(([a, b, c]) => `<dt>${psEsc(a)}</dt><dd${c ? ` class="${c}"` : ''}>${psEsc(b)}</dd>`).join('')}</dl></section>`;
+        totals = `<section><h3><span>Totals${hist.partial || hist.limited ? ' (incomplete)' : ''}</span><span class="meta">${psEsc(label)}</span></h3><dl class="kv">${rows.map(([a, b, c]) => `<dt>${psEsc(a)}</dt><dd${c ? ` class="${c}"` : ''}>${psEsc(b)}</dd>`).join('')}</dl></section>`;
       }
     }
     return `${seg}${dates}<section><h3><span>${period === 'day' ? 'Power' : 'Energy'}</span><span class="meta">${period === 'day' ? 'kW' : 'kWh'}</span></h3>${chart}</section>${totals}`;
@@ -2941,7 +2942,14 @@ class PsDetailDialog extends PsCardBase {
     const retry = !!(result.error || result.partial);
     const refreshAt = retry ? now + PS_DETAIL_RETRY_MS : date >= this._today() ? now + PS_HISTORY_TTL_MS : 0;
     this._hist = { key, rev: ++this._rev, retry, refreshAt, ...result };
+    clearTimeout(this._refreshTimer);
+    if (refreshAt) this._refreshTimer = setTimeout(() => this._invalidate(), refreshAt - now + 50);
     this._invalidate();
+  }
+
+  disconnectedCallback() {
+    super.disconnectedCallback();
+    clearTimeout(this._refreshTimer);
   }
 
   async _calendar(period, end, ttl, force) {
@@ -2952,7 +2960,9 @@ class PsDetailDialog extends PsCardBase {
       await new Promise(resolve => setTimeout(resolve, 2500));
       r = await psApi(this._hass, path, ttl, true);
     }
-    return r && r.success !== false && Array.isArray(r.time_series) ? r.time_series.map(psEnergyBucket).filter(Boolean) : null;
+    if (!r || r.success === false || !Array.isArray(r.time_series)) return null;
+    // Without long-term statistics the API can answer with today's row only.
+    return { rows: r.time_series.map(psEnergyBucket).filter(Boolean), limited: r.history_limited === true, message: r.history_message || '' };
   }
 
   async _fetch(period, date, force = false) {
@@ -2960,19 +2970,24 @@ class PsDetailDialog extends PsCardBase {
     const ttl = date >= this._today() ? PS_HISTORY_TTL_MS : 3_600_000;
     if (period === 'day') {
       const [power, day] = await Promise.all([this._dayPower(date, ttl, force), this._calendar('day', date, ttl, force)]);
-      const totals = day?.length ? psSumBuckets(day) : power.totals;
+      // Limited calendar history may hold only part of the day; the recorder covers it all.
+      const calendar = day && !(day.limited && power.totals) ? psSumBuckets(day.rows) : null;
+      const totals = calendar || power.totals;
       if (!power.up.length && !totals) return { error: power.failed || !day ? 'History is unavailable right now.' : 'No history for this day.' };
       // Totals without the chart (or the reverse) still show; retry the missing half.
-      return { ...power, totals, partial: !!power.failed };
+      const limited = calendar && day.limited ? (day.message || 'Home Assistant has no long-term statistics for this day.') : '';
+      return { ...power, totals, partial: !!power.failed, limited };
     }
     const { ends, from } = psRollingRange(date, period);
     const parts = await Promise.all(ends.map(end => this._calendar(period, end, ttl, force)));
     const failed = parts.filter(p => !p).length;
     if (failed === parts.length) return { error: 'History is unavailable right now.' };
-    const rows = parts.flatMap(p => p || []).filter(b => { const day = psZoneDate(b.t, tz); return day >= from && day <= date; });
+    const limited = parts.find(p => p?.limited);
+    const limitedText = limited ? (limited.message || 'Home Assistant has no long-term statistics for part of this period.') : '';
+    const rows = parts.flatMap(p => p?.rows || []).filter(b => { const day = psZoneDate(b.t, tz); return day >= from && day <= date; });
     const buckets = psGroupBuckets(rows, period, tz);
-    if (!buckets.length) return failed ? { error: 'History is unavailable right now.' } : { error: 'No history for this period.' };
-    return { buckets, totals: psSumBuckets(buckets), partial: failed > 0 };
+    if (!buckets.length) return failed ? { error: 'History is unavailable right now.' } : { error: limitedText || 'No history for this period.' };
+    return { buckets, totals: psSumBuckets(buckets), partial: failed > 0, limited: limitedText };
   }
 
   // A day of the metric's power in Home Assistant's day, as 5-minute points.

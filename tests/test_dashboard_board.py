@@ -3622,10 +3622,42 @@ def test_detail_refreshes_today_and_retries_failed_history():
     d._render(); // due: retries
     await new Promise(r => setTimeout(r, 20));
     const retried = { requests: fetched.length - before, error: !!d._hist.error, rev: d._hist.rev, wait: d._hist.refreshAt - context.__now };
-    console.log(JSON.stringify({ failed, retried }));
+    const timer = !!d._refreshTimer;
+    d.disconnectedCallback();
+    console.log(JSON.stringify({ failed, retried, timer }));
   })();
 """)
     assert out["failed"] == {"retry": True, "wait": 60000, "error": True}
     # Today's successful history refreshes when its 5-minute cache expires.
     assert out["retried"]["requests"] >= 2 and out["retried"]["error"] is False
     assert out["retried"]["rev"] == 2 and out["retried"]["wait"] == 300000
+    # A timer wakes the dialog for the refresh even without Home Assistant updates.
+    assert out["timer"] is True
+
+
+def test_detail_marks_limited_calendar_history_incomplete():
+    """Codex review on #245: without long-term statistics the calendar API
+    answers a month or year with today's row and history_limited."""
+    out = _run_board(r"""
+  process.env.TZ = 'UTC';
+  vm.runInContext(`Date.now = () => ${Date.parse('2026-11-30T03:00:00Z')}`, context);
+  const d = new T.PsDetailDialog();
+  d._metric = 'home'; d._config = { entities: { home: 'sensor.home' } };
+  const message = 'No Home Assistant long-term statistics are available for this period.';
+  d._hass = { config: { time_zone: 'UTC' }, states: {}, callApi: async (method, path) => {
+    if (path.startsWith('history/period/')) return [];
+    return { success: true, history_limited: true, history_message: message,
+      time_series: [{ timestamp: '2026-11-30T00:00:00Z', home_consumption: 12000 }] };
+  } };
+  (async () => {
+    const year = await d._fetch('year', '2026-11-30');
+    const day = await d._fetch('day', '2026-11-30');
+    d._period = 'year'; d._date = '2026-11-30';
+    const html = d._histHtml({ key: 'year|2026-11-30', rev: 1, ...year });
+    console.log(JSON.stringify({ limited: year.limited, bars: year.buckets.length, home: year.totals.home, dayLimited: day.limited, html }));
+  })();
+""")
+    assert out["limited"].startswith("No Home Assistant long-term statistics")
+    assert out["bars"] == 1 and out["home"] == 12
+    assert out["dayLimited"]
+    assert "History is limited" in out["html"] and "Totals (incomplete)" in out["html"]
