@@ -7595,6 +7595,19 @@ def _tesla_native_verified_range_rejection(
         return False
 
 
+def _tesla_vehicle_offline(error: BaseException) -> bool:
+    """Whether tesla-fleet-api reported the car offline (HTTP 408)."""
+    cause, seen = error, set()
+    while isinstance(cause, BaseException) and id(cause) not in seen:
+        seen.add(id(cause))
+        cls = type(cause)
+        if (str(getattr(cls, "__module__", "")).startswith("tesla_fleet_api")
+                and cls.__name__ == "VehicleOffline"):
+            return True
+        cause = cause.__cause__
+    return False
+
+
 async def _run_native_tesla_service_command(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -7889,6 +7902,12 @@ async def _run_native_tesla_service_command(
         ):
             await asyncio.shield(async_finish_attempt(ticket, "not_sent"))
             return _TeslaNativeMutationResult("not_sent", err, retryable_range=True)
+        if _tesla_vehicle_offline(err):
+            # Tesla refused the command because the car is not connected, so
+            # nothing reached it. Treating this as unknown held the car's
+            # charging until Fleet data arrived (live 2026-11-30).
+            await asyncio.shield(async_finish_attempt(ticket, "not_sent"))
+            return _TeslaNativeMutationResult("not_sent", err)
         _mark_tesla_native_unknown(params, operation)
         await asyncio.shield(async_finish_attempt(ticket, "sent_unknown"))
         _record_tesla_manual_key_failure(params, err)

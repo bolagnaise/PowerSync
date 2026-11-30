@@ -2398,3 +2398,41 @@ async def test_recovered_request_captures_new_generation_before_real_native_disp
     assert finished == ["accepted_unconfirmed"]
     assert len(hass.services.calls) == 1
     assert hass.services.calls[0][2]["entity_id"] == entity
+
+
+@pytest.mark.asyncio
+async def test_fleet_vehicle_offline_rejection_is_not_sent(monkeypatch):
+    """Live 2026-11-30: "The vehicle is not 'online'" held W3RT1E's charging.
+
+    Tesla refuses a command to an offline car (HTTP 408), so nothing reached
+    it. Only that exact tesla-fleet-api exception, not its text, is not sent.
+    """
+    hass = _native_hass(monkeypatch, "tesla_fleet", AMPS_ENTITY)
+    finished = _journal_mocks(monkeypatch)
+    VehicleOffline = type("VehicleOffline", (Exception,), {"__module__": "tesla_fleet_api.exceptions"})
+
+    async def offline(*_args, **_kwargs):
+        try:
+            raise VehicleOffline("The vehicle is not 'online'.")
+        except VehicleOffline as err:
+            raise RuntimeError("Command failed: The vehicle is not 'online'.") from err
+
+    hass.services.async_call = offline
+    result = await actions._run_native_tesla_service_command(
+        hass, _Entry(), {"vehicle_vin": VIN}, "rate", AMPS_ENTITY, "number", "set_value",
+        {"entity_id": AMPS_ENTITY, "value": 16}, lambda: True,
+    )
+
+    assert result.outcome == "not_sent"
+    assert finished == ["not_sent"]
+
+    async def same_text(*_args, **_kwargs):
+        raise RuntimeError("Command failed: The vehicle is not 'online'.")
+
+    hass.services.async_call = same_text
+    finished.clear()
+    result = await actions._run_native_tesla_service_command(
+        hass, _Entry(), {"vehicle_vin": VIN}, "rate", AMPS_ENTITY, "number", "set_value",
+        {"entity_id": AMPS_ENTITY, "value": 16}, lambda: True,
+    )
+    assert result.outcome == "sent_unknown"

@@ -4596,6 +4596,113 @@ async def async_expire_settled_ble_attempts(
         return True, f"retired {len(pending)} settled BLE attempt(s){released}"
 
 
+# A cloud Stop that came back unconfirmed can only have stopped the car. Once
+# the car's own BLE bridge receipts a not-charging state after the Stop had
+# time to land, the car's charging state is known and the Stop no longer
+# matters. Live 2026-11-30: two Fleet Stops sent while the car was offline held
+# all charging for the car, because recovery waited for Fleet data that an
+# offline car never sends.
+_BLE_STOPPED_STATES = frozenset({"stopped", "complete", "disconnected", "nopower"})
+
+
+def _bridge_stopped_reading(
+    hass: Any, entry: Any, vid: str, settle_at: float,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Return (None, evidence) when the car's bridge read it not charging."""
+    from .tesla_ble import get_tesla_ble_charging_state, get_tesla_ble_native_sample_time
+    from .tesla_ble_mapping import vehicle_ble_prefix
+
+    prefix = vehicle_ble_prefix({**entry.data, **entry.options}, vid)
+    if not prefix:
+        return "the car has no paired BLE bridge", None
+    charging = get_tesla_ble_charging_state(hass, prefix)
+    state = str(getattr(charging, "state", "") or "").strip().lower()
+    sampled = get_tesla_ble_native_sample_time(hass, charging)
+    if sampled is None or sampled.timestamp() <= settle_at:
+        return "no receipted bridge charging state since the stop settled", None
+    if state not in _BLE_STOPPED_STATES:
+        return f"the bridge reads the car as {state or 'unknown'}", None
+    return None, {"prefix": prefix, "charging_state": state,
+                  "receipt_entity": charging.entity_id, "received_at": sampled.timestamp()}
+
+
+async def async_expire_native_stops_from_bridge(
+    hass: Any, entry: Any, vehicle_id: Any, *, authorize: Any = None,
+) -> tuple[bool, str]:
+    """Retire unconfirmed cloud Stops once the car's bridge reads it stopped.
+
+    Only applies when every unresolved liability for the car is a native
+    ("ha") Stop attempt with a submission time and no recovery incident or
+    quarantine is open. Anything else stays held.
+    """
+    vid = str(vehicle_id or "")
+    runtime = _runtime(hass, entry)
+    if runtime is None or runtime.get(_RECOVERY_STOPPING_KEY) is True:
+        return False, "recovery runtime unavailable"
+    async with _journal_lock(runtime):
+        if authorize is not None and not authorize():
+            return False, "recovery authority changed"
+        if _journal_malformed(runtime, vid) or not _sidecar_ready(runtime):
+            return False, "the durable recovery journal is not usable"
+        ledger = _ledger(runtime, vid, migrate=False)
+        if not isinstance(ledger, dict):
+            return False, "no retained attempts"
+        if any(not hazard.get("recovery_retired") for hazard in _hazards(ledger)):
+            return False, "a recovery hazard is retained"
+        attempts = ledger.get("attempts", {})
+        pending = [
+            (str(key), record)
+            for key, record in (attempts.items() if isinstance(attempts, Mapping) else ())
+            if isinstance(record, Mapping) and not record.get("recovery_retired")
+            and record.get("outcome", "pending") in ("pending", "sent_unknown")
+        ]
+        if not pending or len(_unresolved_routes(ledger)) != len(pending):
+            return False, "no unresolved native stop attempts"
+        state = runtime[_SIDECAR_STATE_KEY]
+        incidents = state.get("incidents", {}) if isinstance(state, Mapping) else {}
+        if any(isinstance(incident, Mapping) and incident.get("phase") != "released"
+               and _incident_covers_vehicle(incident, vid)
+               for incident in (incidents.values() if isinstance(incidents, Mapping) else ())):
+            return False, "a recovery incident is open"
+        settle_at = 0.0
+        for key, record in pending:
+            route = record.get("route")
+            submitted = _epoch(record.get("submitted_epoch"))
+            if (not isinstance(route, Mapping) or route.get("kind") != "ha"
+                    or str(record.get("operation") or "").strip().lower() != "stop"
+                    or record.get("outcome") != "sent_unknown" or submitted is None):
+                return False, f"attempt {key} is not a settled native stop"
+            settle_at = max(settle_at, submitted + BLE_ATTEMPT_SETTLE_SECONDS)
+        if time.time() < settle_at:
+            return False, "waiting for the stop to settle"
+        reason, reading = _bridge_stopped_reading(hass, entry, vid, settle_at)
+        if reason:
+            return False, reason
+        before = _snapshot_recovery(runtime)
+        state_before = deepcopy(state)
+        evidence = {"kind": "native_stop_bridge_reading", "vehicle_id": vid,
+                    "attempts": [key for key, _ in pending], "bridge_reading": reading}
+        _retire_recovery_liabilities(
+            runtime,
+            [{"vehicle_id": vid, "attempt_id": key} for key, _ in pending],
+            f"settled:{vid}:{uuid4().hex}",
+            evidence,
+        )
+        # Nothing is left unresolved: return to the configured route choice.
+        ledger["route"] = None
+        try:
+            saved = await _persist_recovery_sidecar(hass, entry, runtime)
+        except BaseException:
+            _restore_recovery(runtime, before)
+            _restore_sidecar_state(state, state_before)
+            raise
+        if not saved:
+            _restore_recovery(runtime, before)
+            _restore_sidecar_state(state, state_before)
+            return False, "the recovery journal could not be saved"
+        return True, f"retired {len(pending)} unconfirmed cloud stop(s); the car's BLE bridge reads it {reading['charging_state']}"
+
+
 def get_vehicle_route(
     hass: Any, entry: Any, vehicle_id: Any, *, include_in_flight: bool = True,
 ) -> dict[str, Any] | None:
