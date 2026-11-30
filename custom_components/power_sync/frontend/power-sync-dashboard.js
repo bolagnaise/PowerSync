@@ -370,6 +370,7 @@ details.res .kv { margin-top: 10px; font-size: 13px; }
 .detail-dialog h3 { margin: 0; display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 15px; font-weight: 600; color: var(--fg); }
 .detail-dialog h3 .meta { font-size: 12.5px; font-weight: 400; color: var(--muted); }
 .detail-dialog .stat-grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
+.detail-dialog .stat .v small { display: inline; font-size: 13px; }
 .detail-dialog .date-row { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; align-items: center; gap: 12px; text-align: center; font-weight: 500; }
 .detail-dialog .date-row button { height: 36px; border: 1px solid var(--border); border-radius: 9px; background: var(--card); color: var(--fg-2); font-size: 20px; line-height: 1; cursor: pointer; }
 .detail-dialog .date-row button:disabled { opacity: .35; cursor: default; }
