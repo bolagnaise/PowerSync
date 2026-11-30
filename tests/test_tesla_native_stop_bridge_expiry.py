@@ -85,3 +85,20 @@ async def test_unproven_or_other_attempts_stay_held(harness, seed, bridge, expec
 
     assert not retired and expected in reason
     assert runtime[recovery.RECOVERY_KEY] == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [
+    {"ev_provider": "fleet_api"},
+    {"tesla_ble_vehicle_mapping": ""},
+])
+async def test_bridge_must_be_paired_with_this_car(harness, options):
+    """Fleet-only, or Both without a pairing for this VIN, never reads a bridge."""
+    hass, entry = harness
+    entry.data = {**entry.data, **options}
+    _seed(hass, entry)
+    _bridge_reads(hass)
+
+    retired, reason = await recovery.async_expire_native_stops_from_bridge(hass, entry, VIN_A)
+
+    assert not retired and "no paired BLE bridge" in reason

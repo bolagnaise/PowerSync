@@ -4609,10 +4609,17 @@ def _bridge_stopped_reading(
     hass: Any, entry: Any, vid: str, settle_at: float,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Return (None, evidence) when the car's bridge read it not charging."""
+    from .const import CONF_EV_PROVIDER, EV_PROVIDER_BOTH
     from .tesla_ble import get_tesla_ble_charging_state, get_tesla_ble_native_sample_time
-    from .tesla_ble_mapping import vehicle_ble_prefix
+    from .tesla_ble_mapping import resolve_ble_prefixes, vehicle_ble_prefix
 
-    prefix = vehicle_ble_prefix({**entry.data, **entry.options}, vid)
+    # Only Fleet + BLE pairs a cloud producer with a bridge for the same car,
+    # and only an explicit VIN mapping identifies that bridge (as for the stock
+    # bridge recovery); anything else stays held.
+    config = {**entry.data, **entry.options}
+    if config.get(CONF_EV_PROVIDER) != EV_PROVIDER_BOTH:
+        return "the car has no paired BLE bridge", None
+    prefix = vehicle_ble_prefix(config, vid, resolved_prefixes=resolve_ble_prefixes(hass, config))
     if not prefix:
         return "the car has no paired BLE bridge", None
     charging = get_tesla_ble_charging_state(hass, prefix)
