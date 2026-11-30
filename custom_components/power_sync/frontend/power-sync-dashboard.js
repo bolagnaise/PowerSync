@@ -2380,12 +2380,18 @@ class PsNowCard extends PsCardBase {
       : battery > 0.1 && gridExporting ? 'The battery is discharging and the site is exporting.'
       : battery > 0.1 ? 'The battery is powering the home.'
       : solarHome ? 'Solar is powering the home.' : 'The battery is idle.';
+    // A planned charge without an active battery command is only intent: the
+    // Powerwall can discharge or rest instead, as during a Tesla calibration
+    // (observed 2026-11-30). Describe the measured flow and flag the plan.
+    const chargeNotFollowed = actKey === 'charge' && !restoring && !starting && !PS_MODE_TEXT[mode]
+      && Number.isFinite(battery) && battery >= -0.1;
     let headline;
     if (restoring) headline = 'Restoring normal operation…';
     else if (starting) headline = mode === 'force_charge' ? 'Starting charge…' : 'Starting discharge…';
     else if (mode === 'force_charge' || mode === 'force_discharge') headline = control.message;
     else if (mode === 'hold_soc') headline = `Holding the battery at ${psFix(soc, 0)}%.`;
     else if (mode === 'self_consumption') headline = selfHeadline;
+    else if (chargeNotFollowed) headline = selfHeadline;
     else if (actKey === 'charge') headline = `Charging${imp <= 0.05 ? ' on free power' : solar > Math.max(0.2, -battery) ? ' from solar' : ''}.`;
     else if (actKey === 'export') headline = 'Exporting to the grid.';
     else if (actKey === 'hold') headline = `Holding the battery at ${psFix(soc, 0)}%.`;
@@ -2395,7 +2401,8 @@ class PsNowCard extends PsCardBase {
     // Lead: next step and the plan's low point in the next 24 hours.
     const parts = [];
     const planDriven = !restoring && !starting && !PS_MODE_TEXT[mode];
-    if (planDriven && runEnd && runEnd - now >= 20 * 60_000) {
+    if (chargeNotFollowed) parts.push('The plan is to charge now, but the battery is not charging.');
+    else if (planDriven && runEnd && runEnd - now >= 20 * 60_000) {
       parts.push(`The plan keeps ${actKey === 'self' ? 'self-consumption' : 'this going'} until <span class="num">${psEsc(psWhen(hass, runEnd))}</span>.`);
     }
     if (planDriven && monitoring && plannedKey) parts.push(`The plan would ${PS_ACT[plannedKey][0].toLowerCase()} now.`);

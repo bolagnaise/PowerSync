@@ -1447,6 +1447,66 @@ def test_self_consumption_heading_follows_measured_battery_flow():
         assert sample["headline"] == expected, sample
 
 
+def test_planned_charge_heading_follows_measured_battery_flow():
+    """A planned charge with no active battery command is only intent.
+    Observed 2026-11-30 during a Tesla calibration: with the optimiser on and
+    no command active, the board said "Charging from solar." while the battery
+    discharged 2.5 kW and the site exported 5.2 kW. The headline must follow
+    battery power and the lead must say the battery is not following the plan.
+    An actual charge, and an active charge command, keep their wording."""
+    out = _run_board(r"""
+  const now = Date.now();
+  const step = 5 * 60000;
+  const t0 = Math.floor(now / step) * step;
+  const ts = Array.from({ length: 12 }, (_, i) => new Date(t0 + i * step).toISOString());
+  const data = {
+    enabled: true, monitoring_mode: false,
+    current_action: 'charge', effective_current_action: 'charge', planned_current_action: 'charge',
+    schedule: {
+      timestamps: ts, soc: Array(12).fill(86), battery_charge_w: Array(12).fill(5000),
+      battery_discharge_w: Array(12).fill(0), grid_import_w: Array(12).fill(0), grid_export_w: Array(12).fill(0),
+      battery_export_w: Array(12).fill(0), ev_charging_w: Array(12).fill(0),
+      import_price: Array(12).fill(0.3), export_price: Array(12).fill(-0.012),
+    },
+  };
+  const st = (state, attributes = {unit_of_measurement: 'kW'}) => ({state: String(state), attributes});
+  const res = [];
+  for (const [mode, battery, grid, solar, home] of [
+    ['normal', 2.5, -5.2, 4.6, 1.9],
+    ['normal', 0, -5.8, 7.8, 2.0],
+    ['normal', 'unavailable', -5.8, 7.8, 2.0],
+    ['normal', -3.0, 0, 5.0, 2.0],
+    ['force_charge', 0, -5.8, 7.8, 2.0],
+  ]) {
+    const card = new T.PsNowCard();
+    card._config = {weather: false, entities: {battery: 'b', solar: 's', home: 'h', grid: 'g', mode: 'm'}};
+    card._hass = {config: {}, locale: {}, states: {
+      b: st(battery), s: st(solar), h: st(home), g: st(grid),
+      m: st(mode, mode === 'force_charge' ? {remaining_minutes: 3} : {}),
+    }};
+    card._api = () => data;
+    card._render();
+    res.push({mode, battery, html: card.innerHTML, headline: card.innerHTML.split('<h1>')[1].split('</h1>')[0]});
+  }
+  console.log(JSON.stringify(res));
+""")
+    flag = "The plan is to charge now, but the battery is not charging."
+    discharging, idle, unknown, charging, commanded = out
+    assert discharging["headline"] == "The battery is discharging and the site is exporting."
+    assert flag in discharging["html"]
+    assert "Charging" not in discharging["headline"]
+    assert idle["headline"] == "The battery is idle."
+    assert flag in idle["html"]
+    # Without battery power the plan wording is the only information.
+    assert unknown["headline"] == "Charging."
+    assert flag not in unknown["html"]
+    assert charging["headline"] == "Charging from solar."
+    assert flag not in charging["html"]
+    # An active charge command keeps its own request wording.
+    assert commanded["headline"] == "Charge requested."
+    assert flag not in commanded["html"]
+
+
 def test_right_now_in_monitoring_describes_battery_and_planned_action():
     """In monitoring mode nothing executes, so effective_current_action is the
     safe default (self_consumption). Observed 2026-11-01: the board said "The
