@@ -5250,24 +5250,30 @@ const EV_MANUAL_SOURCE_HELP = {
 const EV_WEEKDAYS = [['0', 'Mon', 'Monday'], ['1', 'Tue', 'Tuesday'], ['2', 'Wed', 'Wednesday'],
   ['3', 'Thu', 'Thursday'], ['4', 'Fri', 'Friday'], ['5', 'Sat', 'Saturday'], ['6', 'Sun', 'Sunday']];
 
-const EV_SMART_STRATEGIES = [
-  ['solar_only', 'Solar Only', 'mdi:solar-power', 'Charges from spare solar. Grid energy is only used when it is free.'],
-  ['solar_preferred', 'Prefer Solar', 'mdi:weather-sunny', 'Starts on spare solar and tops up in grid periods at or below the price limit.'],
-  ['cost_optimized', 'Cheapest', 'mdi:cash-multiple', 'Compares planned solar and grid costs, buying grid energy only at or below the price limit.'],
-  ['time_critical', 'Meet Deadline', 'mdi:clock-alert-outline', 'Reaches the target by departure from any source. May buy grid energy above the price limit.'],
+// Smart Schedule "Charge from" choices (HA charge_from) with their help text.
+const EV_CHARGE_FROM = [
+  ['cheapest', 'Cheapest', 'Uses spare solar first and buys grid at or below your price limit.'],
+  ['solar_battery', 'Solar + home battery', 'Never uses the grid. Uses spare solar, then the home battery down to your floor.'],
+  ['solar_only', 'Solar only', 'Spare solar only. Never uses the grid or the home battery.'],
 ];
 
-// Policy fields edited by the Smart Schedule policy form. Scalars are the
-// vehicle default; each departure_* map overrides one weekday when present.
-const EV_SMART_POLICY_FIELDS = {
-  priority: { map: 'departure_priorities', type: 'strategy', label: 'Strategy' },
-  max_grid_price_cents: { map: 'departure_max_grid_price_cents', type: 'price', label: 'Maximum grid price' },
-  min_battery_to_start: { map: 'departure_min_battery_to_start', type: 'percent', label: 'Start only above home battery' },
-  preserve_home_battery: { map: 'departure_preserve_home_battery', type: 'bool', label: 'Keep home battery for the house' },
-  consume_battery_level: { map: 'departure_consume_battery_level', type: 'percent', label: 'Car may use home battery down to' },
-  stop_at_battery_floor: { map: 'departure_stop_at_battery_floor', type: 'bool', label: 'Stop the car at that level' },
-  limit_grid_import: { map: 'departure_limit_grid_import', type: 'bool', label: 'Limit grid import' },
+// Canonical Smart Schedule settings the editor writes, labelled for save
+// confirmations. The on/off toggle has its own endpoint.
+const EV_SMART_FIELDS = {
+  charge_from: 'Charge from',
+  home_battery_floor: 'Keep home battery above',
+  grid_after_floor: 'Use grid after the floor',
+  target_soc: 'Target',
+  departure_times: 'Departure times',
+  max_grid_price_cents: 'Maximum grid price',
+  must_reach_by_departure: 'Must reach target by departure',
+  auto_apply_suggestions: 'Learn from my trips',
 };
+
+// Grid may be used by Cheapest, or by Solar + home battery after the floor.
+function evSmartUsesGrid(chargeFrom, gridAfterFloor) {
+  return chargeFrom === 'cheapest' || (chargeFrom === 'solar_battery' && gridAfterFloor === true);
+}
 
 class PowerSyncEVPanel extends HTMLElement {
   constructor() {
@@ -6106,19 +6112,33 @@ class PowerSyncEVPanel extends HTMLElement {
           padding-top: 8px;
           border-top: 1px solid var(--divider-color);
         }
-        .smart-advanced {
+        .smart-editor {
           grid-column: 1 / -1;
-          padding-top: 6px;
+          display: grid;
+          gap: 8px;
+          padding-top: 8px;
           border-top: 1px solid var(--divider-color);
         }
-        .smart-advanced > summary {
-          cursor: pointer;
-          color: var(--secondary-text-color);
-          font-size: 12px;
-          font-weight: 700;
+        .smart-editor [hidden] {
+          display: none !important;
         }
-        .smart-simple { margin-top: 6px; }
-        .smart-simple label.state-line { display: flex; gap: 6px; align-items: center; }
+        .smart-part {
+          display: grid;
+          gap: 4px;
+        }
+        .smart-pair {
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          align-items: end;
+          gap: 8px;
+        }
+        .smart-actions {
+          display: flex;
+          flex-wrap: wrap;
+          justify-content: flex-end;
+          align-items: center;
+          gap: 8px;
+        }
         .departure-title {
           margin-bottom: 6px;
           color: var(--secondary-text-color);
@@ -6164,8 +6184,7 @@ class PowerSyncEVPanel extends HTMLElement {
           grid-column: 1 / -1;
         }
         .field-help,
-        .source-help,
-        .policy-help {
+        .source-help {
           margin-top: 4px;
           color: var(--secondary-text-color);
           font-size: 11px;
@@ -6196,121 +6215,12 @@ class PowerSyncEVPanel extends HTMLElement {
           color: var(--success-color, #2e7d32);
           border-color: rgba(76, 175, 80, 0.45);
         }
-        .policy {
-          grid-column: 1 / -1;
-          display: grid;
-          gap: 10px;
-          padding-top: 8px;
-          border-top: 1px solid var(--divider-color);
-        }
-        .policy fieldset {
-          margin: 0;
-          padding: 8px;
-          min-width: 0;
-          border: 1px solid var(--divider-color);
-          border-radius: 8px;
-        }
-        .policy legend {
-          padding: 0 4px;
-          color: var(--primary-text-color);
-          font-size: 12px;
-          font-weight: 800;
-        }
-        .policy-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-          gap: 8px;
-        }
-        .policy-now {
-          padding: 7px 9px;
-          border-radius: 6px;
-          background: rgba(3, 169, 244, 0.08);
-          border-left: 3px solid var(--primary-color, #03a9f4);
-          color: var(--primary-text-color);
-          font-size: 12px;
-          font-weight: 700;
-          line-height: 1.4;
-        }
-        .day-table {
-          display: grid;
-          gap: 6px;
-        }
-        .day-row {
-          display: grid;
-          grid-template-columns: 52px repeat(2, minmax(0, 1fr));
-          gap: 6px;
-          align-items: start;
-        }
-        .day-name {
-          padding-top: 9px;
-          color: var(--primary-text-color);
-          font-size: 12px;
-          font-weight: 800;
-        }
-        .day-row.head {
-          color: var(--secondary-text-color);
-          font-size: 10px;
-          font-weight: 800;
-          text-transform: uppercase;
-        }
-        .day-row details {
-          grid-column: 2 / -1;
-        }
-        .day-row summary {
-          cursor: pointer;
-          color: var(--secondary-text-color);
-          font-size: 11px;
-          font-weight: 700;
-        }
-        .day-row summary:focus-visible,
         .command:focus-visible,
         .segment button:focus-visible,
         select:focus-visible,
         input:focus-visible {
           outline: 2px solid var(--primary-color, #03a9f4);
           outline-offset: 1px;
-        }
-        .override {
-          border-color: var(--primary-color, #03a9f4);
-        }
-        .policy-actions {
-          display: flex;
-          flex-wrap: wrap;
-          align-items: center;
-          gap: 8px;
-        }
-        @media (max-width: 560px) {
-          .day-row,
-          .day-row.head {
-            grid-template-columns: 1fr;
-          }
-          .day-row.head {
-            display: none;
-          }
-          .day-row {
-            padding: 6px;
-            border: 1px solid var(--divider-color);
-            border-radius: 8px;
-          }
-          .day-row details {
-            grid-column: 1;
-          }
-          .day-name {
-            padding-top: 0;
-          }
-          .day-row .sr-mobile {
-            position: static;
-            width: auto;
-            height: auto;
-            clip: auto;
-          }
-        }
-        .sr-mobile {
-          position: absolute;
-          width: 1px;
-          height: 1px;
-          overflow: hidden;
-          clip: rect(0 0 0 0);
         }
         @media (max-width: 560px) {
           .status,
@@ -6327,6 +6237,9 @@ class PowerSyncEVPanel extends HTMLElement {
           }
           .departure-grid {
             grid-template-columns: repeat(2, minmax(0, 1fr));
+          }
+          .smart-pair {
+            grid-template-columns: 1fr;
           }
         }
       </style>
@@ -6432,48 +6345,6 @@ class PowerSyncEVPanel extends HTMLElement {
         });
   }
 
-  _smartSimpleHtml(vehicleId, vehicle) {
-    const disabled = this._savingKey ? 'disabled' : '';
-    const advice = this._data?.autoStatus?.states?.[vehicleId]?.setting_suggestions;
-    const learning = vehicle.auto_apply_suggestions !== false;
-    let learned = '';
-    if (learning) {
-      if (advice?.status === 'ready') {
-        const days = advice.history_days ? ` from ${advice.history_days} days of trips` : '';
-        const plugIn = advice.typical_plug_in_soc != null ? `; usually plugs in around ${Math.round(advice.typical_plug_in_soc)}%` : '';
-        learned = `Learning departure times and target${days}${plugIn}.`;
-      } else {
-        learned = 'Learning this car\'s routine. Your saved times and target apply until there are a few trips to learn from.';
-      }
-    }
-    const source = vehicle.charge_source || 'custom';
-    const options = [
-      ['cheapest', 'Cheapest (grid when cheap)'],
-      ['solar_battery', 'Solar + home battery only'],
-      ['solar_only', 'Solar only'],
-    ];
-    const floor = vehicle.home_battery_floor || 30;
-    return `
-      <div class="smart-simple">
-        <label class="state-line"><input type="checkbox" data-suggestion-auto="${this._escAttr(vehicleId)}" ${learning ? 'checked' : ''} ${disabled}>
-          Learn departure times and target from my trips</label>
-        ${learned ? `<div class="state-line">${this._escHtml(learned)}</div>` : ''}
-        <div class="capacity-editor">
-          <label>Charge from
-            <select data-charge-source="${this._escAttr(vehicleId)}" ${disabled}>
-              ${source === 'custom' ? '<option value="custom" selected>Custom (see Advanced)</option>' : ''}
-              ${options.map(([value, label]) => `<option value="${value}" ${value === source ? 'selected' : ''}>${this._escHtml(label)}</option>`).join('')}
-            </select>
-          </label>
-          <label ${source === 'solar_battery' ? '' : 'hidden'} data-home-floor-label="${this._escAttr(vehicleId)}">Keep home battery above (%)
-            <input type="number" min="1" max="100" step="1" data-home-floor="${this._escAttr(vehicleId)}" value="${this._escAttr(floor)}">
-          </label>
-          <button class="command" data-charge-source-save="${this._escAttr(vehicleId)}" ${disabled}>Save</button>
-        </div>
-      </div>
-    `;
-  }
-
   _smartScheduleSuggestionsHtml(loadpoint) {
     const state = this._smartScheduleStateFor(loadpoint);
     const advice = state?.setting_suggestions;
@@ -6510,9 +6381,7 @@ class PowerSyncEVPanel extends HTMLElement {
         <div class="departure-actions">
           <button class="command" data-suggestion-accept="${this._escAttr(vehicleId)}" ${disabled}>Apply suggestions</button>
         </div>
-        <label class="state-line"><input type="checkbox" data-suggestion-auto="${this._escAttr(vehicleId)}" ${advice.auto_apply ? 'checked' : ''} ${disabled}>
-          Learn departure times and target from my trips</label>
-        <div class="state-line">${advice.auto_apply ? 'Auto-apply is on for this car. Battery and grid policy changes always need your choice.' : 'Nothing changes until you apply.'}</div>
+        <div class="state-line">${advice.auto_apply ? 'Learning from trips is on for this car. Battery and grid changes always need your choice.' : 'Nothing changes until you apply.'}</div>
       </details>` : '';
     return `${conflictHtml}${listHtml}`;
   }
@@ -6985,7 +6854,6 @@ class PowerSyncEVPanel extends HTMLElement {
     const settings = this._data?.autoSettings ?? this._data?.autoStatus?.settings ?? {};
     const vehicleConfigs = this._data?.vehicleConfigs || [];
     const entries = Object.entries(settings);
-    const dayLabels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
     const rows = entries.length ? entries.map(([vehicleId, vehicle]) => {
       const enabled = !!vehicle.enabled;
       const loadpoint = this._loadpoints().find((lp) => lp.loadpoint_id === vehicleId);
@@ -6993,8 +6861,15 @@ class PowerSyncEVPanel extends HTMLElement {
       const name = sharedVehicle ? (vehicle.display_name || 'Shared charger') : loadpoint
         ? this._loadpointLabel(loadpoint)
         : (vehicle.display_name || vehicleId);
-      const departure = vehicle.departure_time || Object.values(vehicle.departure_times || {})[0] || 'Not set';
-      const departureTimes = vehicle.departure_times || {};
+      const next = this._nextDeparture(vehicle);
+      const chargeFrom = EV_CHARGE_FROM.find(([key]) => key === vehicle.charge_from)?.[1];
+      const floor = Number(vehicle.home_battery_floor) > 0 ? `${vehicle.home_battery_floor}%` : 'its backup reserve';
+      const summary = [
+        `Target ${vehicle.target_soc ?? '--'}%`,
+        next ? `Next departure ${EV_WEEKDAYS[Number(next.day)][1]} ${next.time}` : 'No departure set',
+        vehicle.charge_from === 'solar_battery' ? `${chargeFrom} (above ${floor})` : chargeFrom,
+        evSmartUsesGrid(vehicle.charge_from, vehicle.grid_after_floor) ? `Grid up to ${this._priceText(vehicle.max_grid_price_cents)}` : '',
+      ].filter(Boolean).join(' | ');
       const config = vehicleConfigs.find((item) => item.vehicle_id === vehicleId) || {};
       const effectiveCapacity = sharedVehicle ? vehicle.effective_battery_capacity_kwh
         : (config.effective_battery_capacity_kwh ?? vehicle.effective_battery_capacity_kwh);
@@ -7005,41 +6880,20 @@ class PowerSyncEVPanel extends HTMLElement {
         <div class="smart-row">
           <div class="smart-details">
             <div class="smart-name">${this._escHtml(name)}</div>
-            <div class="smart-meta">Target ${this._escHtml(vehicle.target_soc ?? '--')}% | Departure ${this._escHtml(departure)}${vehicle.priority ? ` | ${this._escHtml(this._strategyLabel(vehicle.priority))}` : ''}${Object.hasOwn(vehicle, 'max_grid_price_cents') ? ` | Grid up to ${this._escHtml(this._priceText(vehicle.max_grid_price_cents))}` : ''}</div>
+            <div class="smart-meta">${this._escHtml(summary)}</div>
             <div class="smart-meta">Usable capacity ${this._escHtml(effectiveCapacity ?? 60)} kWh | ${this._escHtml(sharedVehicle ? 'Selected vehicle' : sourceLabel)}</div>
-            ${this._smartSimpleHtml(vehicleId, vehicle)}
           </div>
           <button class="command smart-toggle" data-smart-toggle="${this._escAttr(vehicleId)}" data-enabled="${enabled ? 'false' : 'true'}" aria-pressed="${enabled ? 'true' : 'false'}" aria-label="Smart Schedule for ${this._escAttr(name)}: ${enabled ? 'on. Turn off' : 'off. Turn on'}" ${this._savingKey ? 'disabled' : ''}>
             <ha-icon icon="${enabled ? 'mdi:toggle-switch' : 'mdi:toggle-switch-off-outline'}"></ha-icon><span>Smart Schedule ${enabled ? 'On' : 'Off'}</span>
           </button>
-          <details class="smart-advanced"><summary>Advanced</summary>
-            <div class="capacity-editor">
-              <label>Target SOC (%)<input type="number" min="1" max="100" step="1" data-target-input="${this._escAttr(vehicleId)}" value="${this._escAttr(vehicle.target_soc ?? 80)}"></label>
-              <button class="command" data-target-save="${this._escAttr(vehicleId)}" ${this._savingKey ? 'disabled' : ''}>Save target</button>
-            </div>
-            ${sharedVehicle ? '' : `<div class="capacity-editor">
-              <label>Capacity override (kWh)
-                <input type="number" min="1" max="250" step="any" inputmode="decimal" data-capacity-input="${this._escAttr(vehicleId)}" value="${this._escAttr(manualCapacity)}" placeholder="Automatic">
-              </label>
-              <button class="command" data-capacity-save="${this._escAttr(vehicleId)}" ${this._savingKey ? 'disabled' : ''}>Save</button>
-              <button class="command" data-capacity-clear="${this._escAttr(vehicleId)}" ${this._savingKey || manualCapacity === '' ? 'disabled' : ''}>Clear</button>
-            </div>`}
-          <div class="departure-editor">
-            <div class="departure-title">Departure times (HA local time)</div>
-            <div class="departure-grid">
-              ${dayLabels.map((day, dayIndex) => `
-                <label>${day}
-                  <input type="time" data-departure-time="${this._escAttr(vehicleId)}" data-departure-day="${dayIndex}" value="${this._escAttr(departureTimes[String(dayIndex)] || '')}">
-                </label>
-              `).join('')}
-            </div>
-            <div class="departure-actions">
-              <button class="command" data-departure-save="${this._escAttr(vehicleId)}" ${this._savingKey ? 'disabled' : ''}>Save times</button>
-              <button class="command" data-departure-clear="${this._escAttr(vehicleId)}" ${this._savingKey || !Object.keys(departureTimes).length ? 'disabled' : ''}>Clear all</button>
-            </div>
-          </div>
-          ${this._smartPolicyHtml(vehicleId, vehicle, name)}
-          </details>
+          ${this._smartEditorHtml(vehicleId, vehicle, name)}
+          ${sharedVehicle ? '' : `<div class="capacity-editor">
+            <label>Capacity override (kWh)
+              <input type="number" min="1" max="250" step="any" inputmode="decimal" data-capacity-input="${this._escAttr(vehicleId)}" value="${this._escAttr(manualCapacity)}" placeholder="Automatic">
+            </label>
+            <button class="command" data-capacity-save="${this._escAttr(vehicleId)}" ${this._savingKey ? 'disabled' : ''}>Save</button>
+            <button class="command" data-capacity-clear="${this._escAttr(vehicleId)}" ${this._savingKey || manualCapacity === '' ? 'disabled' : ''}>Clear</button>
+          </div>`}
         </div>
       `;
     }).join('') : '<div class="notice">No smart schedule vehicles configured.</div>';
@@ -7057,8 +6911,89 @@ class PowerSyncEVPanel extends HTMLElement {
     `;
   }
 
-  _strategyLabel(value) {
-    return EV_SMART_STRATEGIES.find(([key]) => key === value)?.[1] || this._title(value);
+  // One Save writes every edited setting. The battery and grid parts are
+  // shown only for the Charge from choices that use them.
+  _smartEditorHtml(vehicleId, vehicle, name) {
+    const vid = this._escAttr(vehicleId);
+    const chargeFrom = EV_CHARGE_FROM.some(([key]) => key === vehicle.charge_from) ? vehicle.charge_from : 'cheapest';
+    const notice = this._notice?.smartVehicle === vehicleId ? this._notice : null;
+    const id = key => `smart-${vehicleId}-${key}`.replace(/[^A-Za-z0-9_-]/g, '_');
+    const attrs = (field, day) => `id="${this._escAttr(id(day == null ? field : `${field}-${day}`))}" data-smart-input="${vid}" data-smart-field="${field}"${day == null ? '' : ` data-departure-day="${day}"`}`;
+    const label = (field, text) => `<label for="${this._escAttr(id(field))}">${this._escHtml(text)}</label>`;
+    const check = (field, text) => `<div class="field check"><input type="checkbox" ${attrs(field)} ${vehicle[field] ? 'checked' : ''}>${label(field, text)}</div>`;
+    const number = (field, text, unit, bounds) => `
+      <div class="field">${label(field, `${text} (${unit})`)}
+        <div class="unit-input"><input type="number" ${bounds} ${attrs(field)} value="${this._escAttr(vehicle[field] ?? '')}"><span class="unit" aria-hidden="true">${this._escHtml(unit)}</span></div>
+      </div>`;
+    const times = vehicle.departure_times || {};
+    const advice = this._data?.autoStatus?.states?.[vehicleId]?.setting_suggestions;
+    let learned = '';
+    if (vehicle.auto_apply_suggestions) {
+      if (advice?.status === 'ready') {
+        const days = advice.history_days ? ` from ${advice.history_days} days of trips` : '';
+        const plugIn = advice.typical_plug_in_soc != null ? `; usually plugs in around ${Math.round(advice.typical_plug_in_soc)}%` : '';
+        learned = `Learning departure times and target${days}${plugIn}.`;
+      } else {
+        learned = 'Learning this car\'s routine. Your saved times and target apply until there are a few trips to learn from.';
+      }
+    }
+    return `
+      <div class="smart-editor" data-smart-form="${vid}">
+        <div class="smart-pair">
+          <div class="field">${label('charge_from', 'Charge from')}
+            <select ${attrs('charge_from')} aria-describedby="${this._escAttr(id('charge_from-help'))}">
+              ${EV_CHARGE_FROM.map(([key, text]) => `<option value="${key}" ${key === chargeFrom ? 'selected' : ''}>${this._escHtml(text)}</option>`).join('')}
+            </select>
+            <div class="field-help" id="${this._escAttr(id('charge_from-help'))}" data-charge-from-help>${this._escHtml(EV_CHARGE_FROM.find(([key]) => key === chargeFrom)[2])}</div>
+          </div>
+        </div>
+        <div class="smart-part" data-smart-part="battery" ${chargeFrom === 'solar_battery' ? '' : 'hidden'}>
+          <div class="smart-pair">
+            ${number('home_battery_floor', 'Keep home battery above', '%', 'min="0" max="100" step="1"')}
+            ${check('grid_after_floor', 'Use grid after the floor to be ready by departure')}
+          </div>
+          <div class="field-help">0% keeps it above its backup reserve.</div>
+        </div>
+        <div class="smart-pair">${number('target_soc', 'Target', '%', 'min="1" max="100" step="1"')}</div>
+        <div class="departure-editor">
+          <div class="departure-title">Departure times (HA local time)</div>
+          <div class="departure-grid">
+            ${EV_WEEKDAYS.map(([day, short, long]) => `
+              <label>${short}
+                <input type="time" ${attrs('departure_times', day)} aria-label="${long} departure" value="${this._escAttr(times[day] || '')}">
+              </label>`).join('')}
+          </div>
+          <div class="field-help">Clear a day to have no departure that day.</div>
+        </div>
+        <div class="smart-part" data-smart-part="grid" ${evSmartUsesGrid(chargeFrom, vehicle.grid_after_floor) ? '' : 'hidden'}>
+          <div class="smart-pair">
+            ${number('max_grid_price_cents', 'Maximum grid price', this._priceUnit(), 'step="any"')}
+            ${check('must_reach_by_departure', 'Must reach target by departure (may buy grid above the limit)')}
+          </div>
+          <div class="field-help">The highest grid import price Smart Schedule pays. 0 allows only free or negative prices.</div>
+        </div>
+        <div class="smart-part">
+          ${check('auto_apply_suggestions', 'Learn departure times and target from my trips')}
+          <div class="field-help">Updates the target and departure times daily.${learned ? ` ${this._escHtml(learned)}` : ''}</div>
+        </div>
+        ${notice ? `<div class="notice ${this._escAttr(notice.type)}" role="${notice.type === 'error' || notice.type === 'warn' ? 'alert' : 'status'}" aria-atomic="true" data-smart-feedback>${this._escHtml(notice.message)}</div>` : ''}
+        <div class="smart-actions">
+          ${notice?.conflicts?.length ? '<button class="command" data-smart-discard>Discard conflicting edits and refresh</button>' : ''}
+          <button class="command primary" data-smart-save="${vid}" data-vehicle-name="${this._escAttr(name)}" ${this._savingKey ? 'disabled' : ''}><ha-icon icon="mdi:content-save"></ha-icon><span>Save Smart Schedule for ${this._escHtml(name)}</span></button>
+        </div>
+      </div>`;
+  }
+
+  // Follow unsaved choices: help text and which parts apply.
+  _syncSmartForm(form) {
+    const input = field => form.querySelector(`[data-smart-field="${field}"]`);
+    const chargeFrom = input('charge_from')?.value;
+    const help = form.querySelector('[data-charge-from-help]');
+    if (help) help.textContent = EV_CHARGE_FROM.find(([key]) => key === chargeFrom)?.[2] || '';
+    const battery = form.querySelector('[data-smart-part="battery"]');
+    if (battery) battery.hidden = chargeFrom !== 'solar_battery';
+    const grid = form.querySelector('[data-smart-part="grid"]');
+    if (grid) grid.hidden = !evSmartUsesGrid(chargeFrom, input('grid_after_floor')?.checked === true);
   }
 
   _haClock() {
@@ -7074,10 +7009,9 @@ class PowerSyncEVPanel extends HTMLElement {
     return { day: Math.max(0, day), minutes: (Number(part('hour')) % 24) * 60 + Number(part('minute')) };
   }
 
-  // Price and strategy follow the upcoming departure's HA-local weekday,
-  // including an overnight charge before midnight. Without a departure the
-  // current HA-local weekday applies.
-  _policyDay(vehicle) {
+  // The next departure in HA local time: later today, else the next day with
+  // a time (up to the same weekday next week). Null without departures.
+  _nextDeparture(vehicle) {
     const clock = this._haClock();
     const times = vehicle?.departure_times || {};
     for (let offset = 0; offset <= 7; offset += 1) {
@@ -7088,217 +7022,79 @@ class PowerSyncEVPanel extends HTMLElement {
       if (offset === 0 && hour * 60 + minute <= clock.minutes) continue;
       return { day: String(day), time };
     }
-    return { day: String(clock.day), time: null };
+    return null;
   }
 
-  _policyNowHtml(vehicle) {
-    const { day, time } = this._policyDay(vehicle);
-    const dayName = EV_WEEKDAYS[Number(day)][2];
-    const priority = vehicle.departure_priorities?.[day] ?? vehicle.priority;
-    const hasPrice = Object.hasOwn(vehicle, 'max_grid_price_cents');
-    const price = vehicle.departure_max_grid_price_cents?.[day] ?? vehicle.max_grid_price_cents;
-    const lead = time
-      ? `Next departure ${dayName} ${time}: planning uses ${dayName}'s settings`
-      : `No departure set: planning uses today's (${dayName}) settings`;
-    const rules = [priority ? this._strategyLabel(priority) : '', hasPrice ? `grid up to ${this._priceText(price)}` : ''].filter(Boolean).join(', ');
-    const bypass = priority === 'time_critical' ? ' Meet Deadline may buy grid energy above this limit.' : '';
-    return `<div class="policy-now" role="status">${this._escHtml(`${lead}${rules ? ` (${rules})` : ''}.${bypass}`)}</div>`;
-  }
-
-  _policyInput(vehicleId, field, value, { day = null, inherited, label } = {}) {
-    const meta = EV_SMART_POLICY_FIELDS[field];
-    const id = `smart-${vehicleId}-${field}${day == null ? '' : '-' + day}`.replace(/[^A-Za-z0-9_-]/g, '_');
-    const attrs = `id="${this._escAttr(id)}" data-smart-policy="${this._escAttr(vehicleId)}" data-policy-field="${field}"${day == null ? '' : ` data-policy-day="${day}"`} data-label="${this._escAttr(label)}"`;
-    const set = value !== undefined && value !== null && value !== '';
-    const cls = day != null && set ? ' class="override"' : '';
-    const labelHtml = day == null
-      ? `<label for="${this._escAttr(id)}">${this._escHtml(label)}${meta.type === 'price' ? ` (${this._escHtml(this._priceUnit())})` : meta.type === 'percent' ? ' (%)' : ''}</label>`
-      : `<label for="${this._escAttr(id)}" class="sr-mobile">${this._escHtml(label)}</label>`;
-    if (meta.type === 'strategy') {
-      const options = EV_SMART_STRATEGIES.map(([key, text]) => `<option value="${key}" ${value === key ? 'selected' : ''}>${this._escHtml(text)}</option>`).join('');
-      const inherit = day == null ? '' : `<option value="" ${set ? '' : 'selected'}>Default (${this._escHtml(this._strategyLabel(inherited))})</option>`;
-      return `<div class="field">${labelHtml}<select ${attrs}${cls}>${inherit}${options}</select></div>`;
-    }
-    if (meta.type === 'bool' && day == null) {
-      return `<div class="field check"><input type="checkbox" ${attrs} ${value ? 'checked' : ''}><label for="${this._escAttr(id)}">${this._escHtml(label)}</label></div>`;
-    }
-    if (meta.type === 'bool') {
-      return `<div class="field">${labelHtml}<select ${attrs}${cls}>
-        <option value="" ${set ? '' : 'selected'}>Default (${inherited ? 'On' : 'Off'})</option>
-        <option value="true" ${value === true ? 'selected' : ''}>On</option>
-        <option value="false" ${value === false ? 'selected' : ''}>Off</option></select></div>`;
-    }
-    const unit = meta.type === 'price' ? this._priceUnit() : '%';
-    const bounds = meta.type === 'percent' ? ' min="0" max="100" step="1"' : ' step="any"';
-    const placeholder = day == null ? '' : ` placeholder="Default ${this._escAttr(inherited ?? '--')}"`;
-    return `<div class="field">${labelHtml}<div class="unit-input"><input type="number"${bounds} ${attrs}${cls} value="${this._escAttr(set ? value : '')}"${placeholder}><span class="unit" aria-hidden="true">${this._escHtml(unit)}</span></div></div>`;
-  }
-
-  _smartPolicyHtml(vehicleId, vehicle, name) {
-    const supported = field => Object.hasOwn(vehicle, field);
-    const scalars = Object.keys(EV_SMART_POLICY_FIELDS).filter(supported);
-    const maps = Object.keys(EV_SMART_POLICY_FIELDS).filter(field => supported(EV_SMART_POLICY_FIELDS[field].map));
-    if (!scalars.length && !maps.length) return '';
-    const unit = this._priceUnit();
-    const notice = this._notice?.policyVehicle === vehicleId ? this._notice : null;
-    const labelOf = field => EV_SMART_POLICY_FIELDS[field].label;
-    const scalar = field => supported(field) ? this._policyInput(vehicleId, field, vehicle[field], { label: labelOf(field) }) : '';
-    const strategyHelp = EV_SMART_STRATEGIES.map(([, label, , help]) => `${label}: ${help}`).join(' ');
-    const batteryFields = ['min_battery_to_start', 'preserve_home_battery', 'consume_battery_level', 'stop_at_battery_floor', 'limit_grid_import'];
-    const dayBattery = batteryFields.filter(field => maps.includes(field));
-    const dayRows = EV_WEEKDAYS.map(([day, short, long]) => {
-      const cell = field => maps.includes(field)
-        ? this._policyInput(vehicleId, field, vehicle[EV_SMART_POLICY_FIELDS[field].map]?.[day], { day, inherited: vehicle[field], label: `${long} ${labelOf(field).toLowerCase()}` })
-        : '<div></div>';
-      const overridden = dayBattery.filter(field => Object.hasOwn(vehicle[EV_SMART_POLICY_FIELDS[field].map] || {}, day)).length;
-      return `
-        <div class="day-row" role="group" aria-label="${this._escAttr(long)} overrides">
-          <div class="day-name">${short}</div>
-          ${cell('priority')}
-          ${cell('max_grid_price_cents')}
-          ${dayBattery.length ? `<details><summary>Home battery and grid on ${long}${overridden ? ` (${overridden} custom)` : ' (default)'}</summary>
-            <div class="policy-grid">${dayBattery.map(field => this._policyInput(vehicleId, field, vehicle[EV_SMART_POLICY_FIELDS[field].map]?.[day], { day, inherited: vehicle[field], label: `${long}: ${labelOf(field)}` }).replace('class="sr-mobile"', '')).join('')}</div>
-          </details>` : ''}
-        </div>`;
-    }).join('');
-    const showPriceColumn = maps.includes('max_grid_price_cents');
-    return `
-      <div class="policy" data-smart-policy-form="${this._escAttr(vehicleId)}">
-        ${this._policyNowHtml(vehicle)}
-        <fieldset>
-          <legend>Default strategy</legend>
-          <div class="policy-grid">${scalar('priority')}${scalar('max_grid_price_cents')}</div>
-          <div class="policy-help">${this._escHtml(strategyHelp)}</div>
-          ${supported('max_grid_price_cents') ? `<div class="policy-help">Maximum grid price is the highest grid import price (${this._escHtml(unit)}) Smart Schedule will pay. The exact limit qualifies. 0 allows only free or negative prices; a negative limit requires being paid at least that much. It is separate from export credit and from Price Level triggers.</div>` : ''}
-        </fieldset>
-        ${batteryFields.some(supported) ? `<fieldset>
-          <legend>Home battery and grid import</legend>
-          <div class="policy-grid">${batteryFields.map(scalar).join('')}</div>
-          <div class="policy-help">Car may use home battery: 0% means the car does not draw on the home battery. Keeping the home battery for the house turns that off. Limit grid import keeps the car within what solar and the home battery can supply.</div>
-        </fieldset>` : ''}
-        ${maps.length ? `<fieldset>
-          <legend>Weekday overrides</legend>
-          <div class="policy-help">Leave a day on Default to use the settings above. Strategy and price follow the departure day, so an overnight charge for Tuesday morning uses Tuesday even before midnight. Home battery and grid rules follow the day each charging period actually runs.${showPriceColumn ? '' : ' Per-day price limits need a newer PowerSync version.'}</div>
-          <div class="day-table">
-            <div class="day-row head" aria-hidden="true"><div>Day</div><div>${maps.includes('priority') ? 'Strategy' : ''}</div><div>${showPriceColumn ? `Max grid price (${this._escHtml(unit)})` : ''}</div></div>
-            ${dayRows}
-          </div>
-        </fieldset>` : ''}
-        ${notice ? `<div class="notice ${this._escAttr(notice.type)}" role="${notice.type === 'error' || notice.type === 'warn' ? 'alert' : 'status'}" aria-atomic="true" data-policy-feedback>${this._escHtml(notice.message)}</div>` : ''}
-        <div class="policy-actions">
-          ${notice?.conflicts?.length ? '<button class="command" data-policy-discard>Discard conflicting edits and refresh</button>' : ''}
-          <button class="command primary" data-policy-save="${this._escAttr(vehicleId)}" data-vehicle-name="${this._escAttr(name)}" ${this._savingKey ? 'disabled' : ''}><ha-icon icon="mdi:content-save"></ha-icon><span>Save charging rules for ${this._escHtml(name)}</span></button>
-        </div>
-      </div>`;
-  }
-
-  _parsePolicyValue(input, field, day) {
-    const meta = EV_SMART_POLICY_FIELDS[field];
-    const label = input.dataset.label || meta.label;
-    if (meta.type === 'strategy') {
-      if (day != null && input.value === '') return undefined;
-      if (!EV_SMART_STRATEGIES.some(([key]) => key === input.value)) throw new Error(`Choose a strategy for ${label}.`);
-      return input.value;
-    }
-    if (meta.type === 'bool') {
-      if (day == null) return input.checked;
-      return input.value === '' ? undefined : input.value === 'true';
-    }
-    const raw = input.value.trim();
-    if (input.validity?.badInput) throw new Error(`Enter a valid number for ${label}.`);
-    if (!raw) {
-      if (day != null) return undefined;
-      throw new Error(`Enter a value for ${label}.`);
-    }
-    const value = Number(raw);
-    if (!Number.isFinite(value)) throw new Error(`Enter a valid number for ${label}.`);
-    if (meta.type === 'percent' && (!Number.isInteger(value) || value < 0 || value > 100)) {
-      throw new Error(`${label} must be a whole percentage from 0 to 100.`);
-    }
-    return value;
-  }
-
-  async _saveSmartPolicy(vehicleId, source = this._smartSettings(vehicleId), name = vehicleId) {
-    const inputs = [...this.shadowRoot.querySelectorAll(`[data-smart-policy="${CSS.escape(vehicleId)}"]`)];
+  async _saveSmartSchedule(vehicleId, source = this._smartSettings(vehicleId), name = vehicleId) {
+    const inputs = [...this.shadowRoot.querySelectorAll(`[data-smart-input="${CSS.escape(vehicleId)}"]`)];
     const entries = inputs.map(input => [input, this._settingDrafts.get(input._evFieldKey)]).filter(([, draft]) => draft);
     if (!entries.length) {
-      this._notice = { type: '', policyVehicle: vehicleId, message: `No unsaved charging rule changes for ${name}.` };
+      this._notice = { type: '', smartVehicle: vehicleId, message: `No unsaved Smart Schedule changes for ${name}.` };
       this._scheduleRender();
       return false;
     }
     if (!source) return this._settingError('The vehicle schedule is unavailable. Refresh and try again.', undefined, vehicleId);
+    // Guard each edit against the value shown when that field was first edited.
     const opened = { ...source };
-    const parsed = [];
+    for (const [input, draft] of entries) {
+      const { smartField: field, departureDay: day } = input.dataset;
+      if (day == null) {
+        opened[field] = draft.opened?.[field];
+        continue;
+      }
+      if (opened.departure_times === source.departure_times) opened.departure_times = { ...source.departure_times };
+      if (Object.hasOwn(draft.opened?.departure_times || {}, day)) opened.departure_times[day] = draft.opened.departure_times[day];
+      else delete opened.departure_times[day];
+    }
+    const edited = field => entries.find(([input]) => input.dataset.smartField === field)?.[0];
+    const chargeFrom = edited('charge_from')?.value ?? opened.charge_from;
+    const gridAfterFloor = edited('grid_after_floor')?.checked ?? opened.grid_after_floor;
+    // Edits to parts the chosen Charge from hides are not sent; Save discards them.
+    const applies = field => {
+      if (field === 'home_battery_floor' || field === 'grid_after_floor') return chargeFrom === 'solar_battery';
+      if (field === 'max_grid_price_cents' || field === 'must_reach_by_departure') return evSmartUsesGrid(chargeFrom, gridAfterFloor);
+      return true;
+    };
+    const value = (input, field) => {
+      if (input.type === 'checkbox') return input.checked;
+      if (field === 'charge_from') {
+        if (!EV_CHARGE_FROM.some(([key]) => key === input.value)) throw new Error('Choose where the car charges from.');
+        return input.value;
+      }
+      const raw = String(input.value ?? '').trim();
+      const number = Number(raw);
+      if (!raw || input.validity?.badInput || !Number.isFinite(number)) throw new Error(`Enter a valid number for ${EV_SMART_FIELDS[field]}.`);
+      const min = { target_soc: 1, home_battery_floor: 0 }[field];
+      if (min != null && (!Number.isInteger(number) || number < min || number > 100)) {
+        throw new Error(`${EV_SMART_FIELDS[field]} must be a whole percentage from ${min} to 100.`);
+      }
+      return number;
+    };
+    const changes = {};
     try {
-      for (const [input, draft] of entries) {
-        const field = input.dataset.policyField;
-        const day = input.dataset.policyDay ?? null;
-        const key = day == null ? field : EV_SMART_POLICY_FIELDS[field].map;
+      for (const [input] of entries) {
+        const { smartField: field, departureDay: day } = input.dataset;
+        if (!applies(field)) continue;
         if (day == null) {
-          opened[key] = draft.opened?.[key];
-        } else {
-          if (opened[key] === source[key]) opened[key] = { ...(source[key] || {}) };
-          if (Object.hasOwn(draft.opened?.[key] || {}, day)) opened[key][day] = draft.opened[key][day];
-          else delete opened[key][day];
+          changes[field] = value(input, field);
+          continue;
         }
-        parsed.push({ field, day, key, value: this._parsePolicyValue(input, field, day) });
+        if (input.validity?.badInput || (input.value && !/^([01]\d|2[0-3]):[0-5]\d$/.test(input.value))) {
+          throw new Error(`Enter a valid departure time for ${EV_WEEKDAYS[Number(day)][2]}.`);
+        }
+        changes.departure_times = changes.departure_times || { ...opened.departure_times };
+        if (input.value) changes.departure_times[day] = input.value;
+        else delete changes.departure_times[day];
       }
     } catch (err) {
       return this._settingError(err.message, undefined, vehicleId);
     }
-    const changes = {};
-    const changed = new Map();
-    for (const { field, day, key, value } of parsed) {
-      if (day == null) changes[key] = value;
-      else {
-        changes[key] = changes[key] || { ...(opened[key] || {}) };
-        if (value === undefined) delete changes[key][day];
-        else changes[key][day] = value;
-      }
-      const days = changed.get(field) || [];
-      if (day != null) days.push(EV_WEEKDAYS[Number(day)][1]);
-      changed.set(field, days);
-    }
-    if (changed.has('preserve_home_battery') || changed.has('consume_battery_level')) {
-      const proposed = { ...opened, ...changes };
-      const fieldAt = (settings, field, day) => day == null
-        ? settings[field] : settings[EV_SMART_POLICY_FIELDS[field].map]?.[day];
-      const batteryRules = (settings, day, defaults, patch) => {
-        const preserve = fieldAt(settings, 'preserve_home_battery', day) ?? defaults?.preserve;
-        const floor = fieldAt(settings, 'consume_battery_level', day) ?? defaults?.floor;
-        // HA clears the opposite rule at the same scope for a single-setting
-        // edit. A removed weekday entry instead inherits the vehicle default.
-        const edited = field => {
-          const value = fieldAt(patch, field, day);
-          return day == null || value !== fieldAt(opened, field, day) ? value : undefined;
-        };
-        return {
-          preserve: Number(edited('consume_battery_level')) > 0 ? false : preserve,
-          floor: edited('preserve_home_battery') === true ? 0 : floor,
-        };
-      };
-      const oldDefaults = batteryRules(opened, null, null, {});
-      const newDefaults = batteryRules(proposed, null, null, changes);
-      for (const day of [null, ...EV_WEEKDAYS.map(([key]) => key)]) {
-        const previous = day == null ? oldDefaults : batteryRules(opened, day, oldDefaults, {});
-        const next = day == null ? newDefaults : batteryRules(proposed, day, newDefaults, changes);
-        const requestedBoth = parsed.some(e => e.day === day && e.field === 'preserve_home_battery' && e.value === true)
-          && parsed.some(e => e.day === day && e.field === 'consume_battery_level' && e.value > 0);
-        if (requestedBoth || (next.preserve === true && next.floor > 0
-          && (next.preserve !== previous.preserve || next.floor !== previous.floor))) {
-          return this._settingError(`Choose either keeping the home battery for the house or letting the car use it${day == null ? '' : ` on ${EV_WEEKDAYS[Number(day)][2]}`}, not both.`, undefined, vehicleId);
-        }
-      }
-    }
-    const summary = [...changed].map(([field, days]) => {
-      const label = EV_SMART_POLICY_FIELDS[field].label;
-      return days.length ? `${label} (${days.join(', ')})` : `default ${label.toLowerCase()}`;
-    }).join(', ');
-    const strategies = [changes.priority ?? opened.priority, ...Object.values(changes.departure_priorities ?? opened.departure_priorities ?? {})];
-    const bypass = strategies.includes('time_critical') ? ' Meet Deadline days may buy grid energy above the price limit.' : '';
+    const labels = Object.keys(changes).map(field => EV_SMART_FIELDS[field]).join(', ');
     return this._writeSmartSettings(vehicleId, opened, changes, {
-      message: `Saved for ${name} and confirmed by Home Assistant: ${summary}. Applies from the next charging decision.${bypass}`,
-      policyVehicle: vehicleId,
+      message: labels
+        ? `Saved for ${name} and confirmed by Home Assistant: ${labels}. Applies from the next charging decision.`
+        : `Nothing to save for ${name}: the edited settings do not apply to this Charge from choice.`,
+      smartVehicle: vehicleId,
       drafts: entries.map(([input, draft]) => [input._evFieldKey, draft]),
     });
   }
@@ -7344,7 +7140,7 @@ class PowerSyncEVPanel extends HTMLElement {
       this._refresh();
     };
     this.shadowRoot.querySelector('[data-discard-conflict]')?.addEventListener('click', discardConflicts);
-    this.shadowRoot.querySelector('[data-policy-discard]')?.addEventListener('click', discardConflicts);
+    this.shadowRoot.querySelector('[data-smart-discard]')?.addEventListener('click', discardConflicts);
     this.shadowRoot.querySelector('[data-connected-vehicle]')?.addEventListener('change', (event) => {
       this._runCommand('shared:select', EV_PANEL_PATHS.sharedCharger,
         { operation: 'select', vehicle_id: event.target.value || null }, 'Connected vehicle selected', sharedAtRender);
@@ -7357,39 +7153,6 @@ class PowerSyncEVPanel extends HTMLElement {
         const vehicleId = button.dataset.suggestionAccept;
         this._runCommand(`suggestions:${vehicleId}`, EV_PANEL_PATHS.autoSuggestions,
           { vehicle_id: vehicleId, accept: 'all' }, 'Suggested Smart Schedule settings applied');
-      });
-    });
-    this.shadowRoot.querySelectorAll('[data-charge-source]').forEach((select) => {
-      select.addEventListener('change', () => {
-        const label = this.shadowRoot.querySelector(`[data-home-floor-label="${CSS.escape(select.dataset.chargeSource)}"]`);
-        if (label) label.hidden = select.value !== 'solar_battery';
-      });
-    });
-    this.shadowRoot.querySelectorAll('[data-charge-source-save]').forEach((button) => {
-      button.addEventListener('click', () => {
-        const vehicleId = button.dataset.chargeSourceSave;
-        const select = this.shadowRoot.querySelector(`[data-charge-source="${CSS.escape(vehicleId)}"]`);
-        const source = select?.value;
-        if (!source || source === 'custom') return;
-        const changes = { charge_source: source };
-        if (source === 'solar_battery') {
-          const floor = Number(this.shadowRoot.querySelector(`[data-home-floor="${CSS.escape(vehicleId)}"]`)?.value);
-          if (!Number.isInteger(floor) || floor < 1 || floor > 100) {
-            this._notice = { type: 'error', message: 'Home battery floor must be a whole number between 1 and 100%' };
-            this._scheduleRender();
-            return;
-          }
-          changes.home_battery_floor = floor;
-        }
-        this._writeSmartSettings(vehicleId, this._smartSettings(vehicleId), changes, { message: 'Charging source saved' });
-      });
-    });
-    this.shadowRoot.querySelectorAll('[data-suggestion-auto]').forEach((input) => {
-      input.addEventListener('change', () => {
-        const vehicleId = input.dataset.suggestionAuto;
-        this._writeSmartSettings(vehicleId, this._smartSettings(vehicleId),
-          { auto_apply_suggestions: !!input.checked },
-          { message: input.checked ? 'This car will learn from its trips' : 'Learning from trips turned off' });
       });
     });
     this.shadowRoot.querySelectorAll('[data-suggestion-option]').forEach((button) => {
@@ -7405,18 +7168,6 @@ class PowerSyncEVPanel extends HTMLElement {
     this.shadowRoot.querySelector('[data-shared-delete]')?.addEventListener('click', (event) => {
       this._runCommand('shared:delete', EV_PANEL_PATHS.sharedCharger,
         { operation: 'delete', vehicle_id: event.currentTarget.dataset.sharedDelete }, 'Vehicle removed', sharedAtRender);
-    });
-    this.shadowRoot.querySelectorAll('[data-target-save]').forEach((button) => {
-      const vehicleId = button.dataset.targetSave;
-      const opened = this._smartSettings(vehicleId);
-      button.addEventListener('click', () => {
-        const input = this.shadowRoot.querySelector(`[data-target-input="${CSS.escape(vehicleId)}"]`);
-        const draft = this._settingDrafts.get(input?._evFieldKey);
-        const target = Number(input?.value || NaN);
-        if (!Number.isInteger(target) || target < 1 || target > 100) return this._settingError('Charge target must be a whole percentage between 1 and 100.');
-        this._writeSmartSettings(vehicleId, draft?.opened ?? opened, { target_soc: target },
-          { message: 'Charge target updated', drafts: draft ? [[input._evFieldKey, draft]] : [] });
-      });
     });
     this.shadowRoot.querySelector('[data-action="refresh"]')?.addEventListener('click', () => this._refresh());
     this.shadowRoot.querySelector('[data-action="toggle-modes"]')?.addEventListener('click', () => this._toggleModes());
@@ -7453,19 +7204,17 @@ class PowerSyncEVPanel extends HTMLElement {
       const opened = this._data?.vehicleConfigs?.find(item => item.vehicle_id === button.dataset.capacityClear);
       button.addEventListener('click', () => this._saveVehicleCapacity(button.dataset.capacityClear, true, opened));
     });
-    this.shadowRoot.querySelectorAll('[data-departure-save]').forEach((button) => {
-      const opened = this._smartSettings(button.dataset.departureSave);
-      button.addEventListener('click', () => this._saveDepartureTimes(button.dataset.departureSave, false, opened));
+    this.shadowRoot.querySelectorAll('[data-smart-form]').forEach((form) => {
+      const sync = () => this._syncSmartForm(form);
+      form.querySelectorAll('[data-smart-field="charge_from"], [data-smart-field="grid_after_floor"]')
+        .forEach(input => input.addEventListener('change', sync));
+      sync();
     });
-    this.shadowRoot.querySelectorAll('[data-policy-save]').forEach((button) => {
-      const vehicleId = button.dataset.policySave;
+    this.shadowRoot.querySelectorAll('[data-smart-save]').forEach((button) => {
+      const vehicleId = button.dataset.smartSave;
       const opened = this._smartSettings(vehicleId);
       const name = button.dataset.vehicleName || vehicleId;
-      button.addEventListener('click', () => this._saveSmartPolicy(vehicleId, opened, name));
-    });
-    this.shadowRoot.querySelectorAll('[data-departure-clear]').forEach((button) => {
-      const opened = this._smartSettings(button.dataset.departureClear);
-      button.addEventListener('click', () => this._saveDepartureTimes(button.dataset.departureClear, true, opened));
+      button.addEventListener('click', () => this._saveSmartSchedule(vehicleId, opened, name));
     });
   }
 
@@ -7545,17 +7294,10 @@ class PowerSyncEVPanel extends HTMLElement {
       const [kind, field] = d.setting.split(':');
       return { scope: kind, field, opened: this._modeSettings(kind) };
     }
-    if (d.targetInput || d.departureTime) {
-      const id = d.targetInput || d.departureTime;
-      const opened = this._smartSettings(id);
-      return { scope: JSON.stringify(['smart', id, opened?.shared_charger_profile_id ?? null]),
-        field: d.targetInput ? 'target_soc' : 'day:' + d.departureDay, opened };
-    }
-    if (d.smartPolicy) {
-      const opened = this._smartSettings(d.smartPolicy);
-      const day = d.policyDay ?? null;
-      return { scope: JSON.stringify(['smart', d.smartPolicy, opened?.shared_charger_profile_id ?? null]),
-        field: day == null ? d.policyField : `${EV_SMART_POLICY_FIELDS[d.policyField].map}:${day}`, opened };
+    if (d.smartInput) {
+      const opened = this._smartSettings(d.smartInput);
+      return { scope: JSON.stringify(['smart', d.smartInput, opened?.shared_charger_profile_id ?? null]),
+        field: d.departureDay == null ? d.smartField : `${d.smartField}:${d.departureDay}`, opened };
     }
     if (d.capacityInput) {
       return { scope: 'capacity:' + d.capacityInput, field: 'battery_capacity_kwh',
@@ -7570,7 +7312,7 @@ class PowerSyncEVPanel extends HTMLElement {
   }
 
   _bindSettingDrafts(focus) {
-    const inputs = this.shadowRoot.querySelectorAll('[data-setting], [data-target-input], [data-departure-time], [data-smart-policy], [data-capacity-input], [data-shared-name], [data-shared-soc], [data-shared-capacity]');
+    const inputs = this.shadowRoot.querySelectorAll('[data-setting], [data-smart-input], [data-capacity-input], [data-shared-name], [data-shared-soc], [data-shared-capacity]');
     for (const input of inputs) {
       const context = this._fieldContext(input);
       const key = JSON.stringify([context.scope, context.field]);
@@ -7599,17 +7341,17 @@ class PowerSyncEVPanel extends HTMLElement {
     }
   }
 
-  _settingError(message, conflicts, policyVehicle) {
-    this._notice = { type: 'error', message, conflicts, policyVehicle };
+  _settingError(message, conflicts, smartVehicle) {
+    this._notice = { type: 'error', message, conflicts, smartVehicle };
     this._scheduleRender();
     return false;
   }
 
-  async _settingsWrite(savingKey, message, write, drafts = [], policyVehicle) {
+  async _settingsWrite(savingKey, message, write, drafts = [], smartVehicle) {
     if (this._savingKey) return false;
-    if (typeof this._hass?.callApi !== 'function') return this._settingError('Home Assistant is unavailable.', undefined, policyVehicle);
+    if (typeof this._hass?.callApi !== 'function') return this._settingError('Home Assistant is unavailable.', undefined, smartVehicle);
     this._savingKey = savingKey;
-    this._notice = { type: '', message: 'Checking and saving settings…', policyVehicle };
+    this._notice = { type: '', message: 'Checking and saving settings…', smartVehicle };
     this._scheduleRender();
     const hass = this._hass;
     const request = async (method, path, payload) => {
@@ -7635,7 +7377,7 @@ class PowerSyncEVPanel extends HTMLElement {
         if (draft === sent) this._settingDrafts.delete(key);
         else if (draft && confirmed) this._settingDrafts.set(key, { ...draft, opened: confirmed });
       }
-      this._notice = { type: '', message, policyVehicle };
+      this._notice = { type: '', message, smartVehicle };
       EV_PANEL_CACHE.delete(this._cacheKey());
       await this._loadData(this._cacheKey());
       return true;
@@ -7647,16 +7389,15 @@ class PowerSyncEVPanel extends HTMLElement {
         for (const [key, draft] of [...this._settingDrafts]) {
           if (scopes.has(draft.scope)) this._settingDrafts.delete(key);
         }
-        this._notice = { type: 'warn', policyVehicle, message: 'Not saved: a different car was selected on the shared charger before this change reached Home Assistant. The unsaved edit was discarded so it cannot apply to the wrong car, and settings were refreshed. Review the selected car and try again.' };
+        this._notice = { type: 'warn', smartVehicle, message: 'Not saved: a different car was selected on the shared charger before this change reached Home Assistant. The unsaved edit was discarded so it cannot apply to the wrong car, and settings were refreshed. Review the selected car and try again.' };
         EV_PANEL_CACHE.delete(this._cacheKey());
         await this._loadData(this._cacheKey());
         return false;
       }
       const field = err?.field;
-      const matches = draft => draft.field === field || String(draft.field).startsWith(field + ':') ||
-        (field === 'departure_times' && String(draft.field).startsWith('day:'));
+      const matches = draft => draft.field === field || String(draft.field).startsWith(field + ':');
       return this._settingError(err?.message || err?.body?.message || 'Could not confirm the saved settings.',
-        err?.code === 'settings_conflict' ? drafts.filter(([, draft]) => matches(draft)) : undefined, policyVehicle);
+        err?.code === 'settings_conflict' ? drafts.filter(([, draft]) => matches(draft)) : undefined, smartVehicle);
     } finally {
       this._savingKey = null;
       this._scheduleRender();
@@ -7741,18 +7482,18 @@ class PowerSyncEVPanel extends HTMLElement {
     }, drafts);
   }
 
+  // Only canonical settings are written; a departure_times value is one day's time.
   _validSmartValue(key, value) {
-    if (key === 'departure_times') return typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
-    const field = key.replace(/^departure_/, '');
-    if (field === 'priority' || field === 'priorities') {
-      return ['solar_only', 'solar_preferred', 'cost_optimized', 'time_critical'].includes(value);
+    switch (key) {
+      case 'departure_times': return typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+      case 'charge_from': return EV_CHARGE_FROM.some(([choice]) => choice === value);
+      case 'max_grid_price_cents': return Number.isFinite(value);
+      case 'target_soc': return Number.isInteger(value) && value >= 1 && value <= 100;
+      case 'home_battery_floor': return Number.isInteger(value) && value >= 0 && value <= 100;
+      case 'enabled': case 'grid_after_floor': case 'must_reach_by_departure': case 'auto_apply_suggestions':
+        return typeof value === 'boolean';
+      default: return false;
     }
-    if (field === 'max_grid_price_cents') return Number.isFinite(value);
-    if (['target_soc', 'min_battery_to_start', 'consume_battery_level', 'home_battery_floor'].includes(field)) {
-      return Number.isInteger(value) && value >= (field === 'target_soc' ? 1 : 0) && value <= 100;
-    }
-    if (field === 'charge_source') return ['cheapest', 'solar_battery', 'solar_only'].includes(value);
-    return ['enabled', 'stop_at_battery_floor', 'limit_grid_import', 'preserve_home_battery', 'auto_apply_suggestions'].includes(field) && typeof value === 'boolean';
   }
 
   async _writeSmartSettings(vehicleId, opened, changes, options = {}) {
@@ -7777,19 +7518,19 @@ class PowerSyncEVPanel extends HTMLElement {
       }
       const patch = {};
       for (const [key, desired] of Object.entries(changes)) {
-        if (!Object.hasOwn(opened, key) || !Object.hasOwn(current, key) || key === 'vehicle_id' || key === 'shared_charger_profile_id') {
+        if (!Object.hasOwn(opened, key) || !Object.hasOwn(current, key)) {
           throw new Error('This setting is unavailable on the installed integration.');
         }
-        if (key.startsWith('departure_')) {
-          if (!desired || typeof desired !== 'object' || Array.isArray(desired)) throw new Error('Enter weekday settings.');
+        if (key === 'departure_times') {
+          if (!desired || typeof desired !== 'object' || Array.isArray(desired)) throw new Error('Enter departure times.');
           const before = opened[key] || {};
           const merged = { ...current[key] };
           for (const day of new Set([...Object.keys(before), ...Object.keys(desired)])) {
             if (this._equalSetting(before[day], desired[day])) continue;
             if (!/^[0-6]$/.test(day) || (Object.hasOwn(desired, day) && !this._validSmartValue(key, desired[day]))) {
-              throw new Error('Enter a valid weekday setting.');
+              throw new Error('Enter a valid departure time.');
             }
-            this._checkSetting(before[day], current[key]?.[day], desired[day], 'day:' + day);
+            this._checkSetting(before[day], current[key]?.[day], desired[day], `${key}:${day}`);
             if (Object.hasOwn(desired, day)) merged[day] = desired[day];
             else delete merged[day];
           }
@@ -7804,7 +7545,7 @@ class PowerSyncEVPanel extends HTMLElement {
       const payload = { vehicle_id: vehicleId, ...patch };
       if (Object.hasOwn(opened, 'shared_charger_profile_id')) payload.shared_charger_profile_id = profile ?? null;
       const expected = Object.fromEntries(Object.keys(patch).map(key => [key, current[key]]));
-      // Weekday maps are replaced by HA. Guard the complete map used for this merge.
+      // HA replaces departure_times whole. Guard the complete map used for this merge.
       const guarded = current.settings_precondition_supported === true ? { ...payload, expected_settings: expected } : payload;
       const written = await request('POST', toggle ? EV_PANEL_PATHS.autoToggle : path, guarded);
       const ack = toggle ? written : written.settings;
@@ -7812,7 +7553,7 @@ class PowerSyncEVPanel extends HTMLElement {
       const confirmed = await read();
       this._requirePatch(confirmed, patch);
       return confirmed;
-    }, drafts, options.policyVehicle);
+    }, drafts, options.smartVehicle);
   }
 
   async _toggleSmartSchedule(vehicleId, enabled, opened = this._smartSettings(vehicleId)) {
@@ -7842,30 +7583,6 @@ class PowerSyncEVPanel extends HTMLElement {
       }
       return confirmed;
     }, draft ? [[input._evFieldKey, draft]] : []);
-  }
-
-  async _saveDepartureTimes(vehicleId, clear, source = this._smartSettings(vehicleId)) {
-    const inputs = [...this.shadowRoot.querySelectorAll(`[data-departure-time="${CSS.escape(vehicleId)}"]`)];
-    const drafts = inputs.map(input => [input._evFieldKey, this._settingDrafts.get(input._evFieldKey)]).filter(([, draft]) => draft);
-    if (!clear && !drafts.length) return false;
-    if (!source) return this._settingError('The vehicle schedule is unavailable.');
-    const opened = { ...source, departure_times: { ...source.departure_times } };
-    for (const [, draft] of drafts) {
-      const day = draft.field.slice(4);
-      if (Object.hasOwn(draft.opened?.departure_times || {}, day)) opened.departure_times[day] = draft.opened.departure_times[day];
-      else delete opened.departure_times[day];
-    }
-    const departureTimes = clear ? {} : { ...opened?.departure_times };
-    if (!clear) {
-      for (const [, draft] of drafts) {
-        const day = draft.field.slice(4);
-        if (draft.value && !/^([01]\d|2[0-3]):[0-5]\d$/.test(draft.value)) return this._settingError('Enter a valid local departure time.');
-        if (draft.value) departureTimes[day] = draft.value;
-        else delete departureTimes[day];
-      }
-    }
-    return this._writeSmartSettings(vehicleId, opened, { departure_times: departureTimes },
-      { message: clear ? 'Departure times cleared' : 'Departure times updated', drafts });
   }
 
   async _writeShared(savingKey, payload, message, shared = this._data?.sharedCharger) {

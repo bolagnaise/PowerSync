@@ -100,6 +100,12 @@ When Price Level takes over from Solar Surplus, PowerSync can keep your Tesla ch
 
 If the Tessie report becomes unavailable or no longer fits the Price Level plan during the handoff, Solar Surplus keeps control and Price Level can try again at a later evaluation.
 
+## Changing the Tesla BLE setup
+
+After you change the EV provider, BLE prefix or vehicle mapping (for example from BLE only to Both with a VIN mapping), PowerSync releases the car's previous BLE command route on the next charging command. This happens only when the same bridge is still installed and no earlier command is unconfirmed. The next Start then uses the current setup. If an earlier command is still unconfirmed, charging keeps waiting for transport recovery until that is resolved.
+
+The same applies to a Fleet API or Teslemetry route after you change the Tesla control method (for example from Both back to Fleet API only). PowerSync releases the old route on the next Start, current change or Stop when the same vehicle entities are still installed, no earlier command is unconfirmed and no Boost or other timed session is still waiting for its Stop. If one is, switch the control method back until that session has stopped. Without this, Solar Surplus kept waiting for fresh charging-state confirmation and current changes were refused with `route_identity_changed`. Boost and a timed Start from the dashboard or app release the old route before they record their own timed session, so their own session no longer blocks the release; before this, they were refused with "Tesla finite EV producer binding changed before dispatch" or waited for Tesla command recovery and never woke the car.
+
 ## Zaptec Price Level charging
 
 With Price Level enabled and **PowerSync controls charging** selected, PowerSync applies your price limit even when charging begins after authentication in Zaptec. **Allow hands-off external charging** leaves that session under external control until a fresh charger reading confirms it was unplugged. Manual and Boost ownership remain separate.

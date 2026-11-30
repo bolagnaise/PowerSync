@@ -292,6 +292,92 @@ async def test_finite_native_refusal_identifies_admission_failure(monkeypatch, f
         actions._dynamic_ev_state.clear()
 
 
+async def _pin_native_start_then_switch_to_fleet(hass, entry):
+    """Pin a settled Fleet Start under Both, then switch the control method back."""
+    import importlib
+    from power_sync.automations import ev_ownership
+
+    recovery = importlib.import_module("power_sync.tesla_ev_recovery")
+    entry.options = {"ev_provider": "both", "tesla_ble_entity_prefix": "tesla_ble"}
+    # Setup hydrates the recovery sidecar before any EV command can run.
+    assert await recovery.async_load_recovery_state(hass, entry)
+    ev_ownership.claim_ev_ownership(hass, entry, VIN, owner_mode="solar_surplus")
+    ticket = await recovery.async_begin_attempt(
+        hass, entry, VIN, {"kind": "ha"}, "start", ENTITY)
+    assert ticket and await recovery.async_finish_attempt(ticket, "accepted_unconfirmed")
+    ev_ownership.release_ev_ownership(hass, entry, VIN)
+    entry.options = {"ev_provider": "fleet_api", "tesla_ble_entity_prefix": "tesla_ble"}
+    route = recovery.get_vehicle_route(hass, entry, VIN)
+    assert route["kind"] == "blocked" and route["reason"] == "route_identity_changed"
+    return recovery
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", ["none", "obligation", "unresolved", "stale_binding"])
+async def test_finite_start_releases_stale_control_method_pin_before_binding(monkeypatch, blocker):
+    """Ticket 207 follow-up: Start after switching Both back to Fleet API.
+
+    The dashboard Start is a finite (Quick) Start. It captured its producer
+    binding from the blocked route, so it refused with "producer binding
+    changed before dispatch" before route resolution could release the stale
+    pin. Every later Start repeated the refusal and the car was never woken.
+    The pin must be released first, under the release's own guards, so the
+    binding follows the current Fleet API configuration.
+    """
+    from datetime import datetime, timedelta, timezone
+    from power_sync.automations import ev_ownership
+
+    hass = _native_hass(monkeypatch, "tesla_fleet")
+    entry = _Entry()
+    recovery = await _pin_native_start_then_switch_to_fleet(hass, entry)
+    ledger = hass.data["power_sync"][entry.entry_id][recovery.RECOVERY_KEY]["vehicles"][VIN]
+    if blocker == "obligation":
+        # An earlier Boost/finite obligation still fences the release.
+        hass.data["power_sync"][entry.entry_id][recovery._SIDECAR_STATE_KEY].setdefault(
+            "obligations", {}).setdefault("ev_boost_sessions", {})[VIN] = {"phase": "held"}
+    elif blocker == "unresolved":
+        # An unknown native write reports native_recovery, not a dead pin.
+        ledger["attempts"]["u"] = {
+            "attempt_id": "u", "route": {"kind": "ha"}, "outcome": "sent_unknown"}
+    pinned = deepcopy(ledger["route"])
+
+    # Stop right after binding admission: nothing reaches the car either way.
+    async def obligation_not_saved(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(
+        ev_ownership, "async_begin_ev_quick_control_obligation", obligation_not_saved)
+    expiry = datetime.now(timezone.utc) + timedelta(minutes=60)
+    params = {
+        "vehicle_vin": VIN, "vehicle_id": VIN, "charger_type": "tesla",
+        "dynamic_mode": "battery_target", "owner_mode": "manual",
+        "quick_control": True, "duration_minutes": 60,
+        "expires_at": expiry.isoformat(), "_boost_start_deadline": expiry.timestamp(),
+        "_user_initiated": True,
+    }
+    if blocker == "stale_binding":
+        # A binding left from an earlier request must not refuse the release.
+        params["_quick_control_binding"] = {"vehicle_id": VIN, "provider": "both"}
+    actions._dynamic_ev_state.clear()
+    try:
+        assert not await actions._action_start_ev_charging_dynamic(hass, entry, params)
+        reason = ev_ownership.get_ev_last_commands(hass, entry)[VIN]["reason"]
+        if blocker in {"none", "stale_binding"}:
+            assert recovery.get_vehicle_route(hass, entry, VIN) is None
+            assert reason == "finite EV cleanup obligation could not be persisted"
+        else:
+            assert ledger["route"] == pinned
+            assert reason != "finite EV cleanup obligation could not be persisted"
+        if blocker == "obligation":
+            # The refusal names the earlier session instead of a rebind.
+            assert reason == (
+                "Tesla finite EV route from a previous control method or session "
+                "is still held until earlier commands, Boost or timed charging finish")
+        assert not hass.services.calls
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("platform", ["tesla_fleet", "teslemetry", "tessie"])
 async def test_native_ack_is_journaled_without_physical_confirmation(monkeypatch, platform):
@@ -2312,3 +2398,41 @@ async def test_recovered_request_captures_new_generation_before_real_native_disp
     assert finished == ["accepted_unconfirmed"]
     assert len(hass.services.calls) == 1
     assert hass.services.calls[0][2]["entity_id"] == entity
+
+
+@pytest.mark.asyncio
+async def test_fleet_vehicle_offline_rejection_is_not_sent(monkeypatch):
+    """Live 2026-11-30: "The vehicle is not 'online'" held W3RT1E's charging.
+
+    Tesla refuses a command to an offline car (HTTP 408), so nothing reached
+    it. Only that exact tesla-fleet-api exception, not its text, is not sent.
+    """
+    hass = _native_hass(monkeypatch, "tesla_fleet", AMPS_ENTITY)
+    finished = _journal_mocks(monkeypatch)
+    VehicleOffline = type("VehicleOffline", (Exception,), {"__module__": "tesla_fleet_api.exceptions"})
+
+    async def offline(*_args, **_kwargs):
+        try:
+            raise VehicleOffline("The vehicle is not 'online'.")
+        except VehicleOffline as err:
+            raise RuntimeError("Command failed: The vehicle is not 'online'.") from err
+
+    hass.services.async_call = offline
+    result = await actions._run_native_tesla_service_command(
+        hass, _Entry(), {"vehicle_vin": VIN}, "rate", AMPS_ENTITY, "number", "set_value",
+        {"entity_id": AMPS_ENTITY, "value": 16}, lambda: True,
+    )
+
+    assert result.outcome == "not_sent"
+    assert finished == ["not_sent"]
+
+    async def same_text(*_args, **_kwargs):
+        raise RuntimeError("Command failed: The vehicle is not 'online'.")
+
+    hass.services.async_call = same_text
+    finished.clear()
+    result = await actions._run_native_tesla_service_command(
+        hass, _Entry(), {"vehicle_vin": VIN}, "rate", AMPS_ENTITY, "number", "set_value",
+        {"entity_id": AMPS_ENTITY, "value": 16}, lambda: True,
+    )
+    assert result.outcome == "sent_unknown"

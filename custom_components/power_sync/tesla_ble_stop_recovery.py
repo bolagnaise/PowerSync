@@ -95,6 +95,11 @@ def _live_refs(runtime):
     result = []
     root = _retained_root(runtime)
     for ref in manager._unresolved_liabilities({manager.RECOVERY_KEY: root}):
+        route = ref.get("route")
+        if isinstance(route, Mapping) and route.get("kind") in manager.ROUTE_KINDS - {"ble"}:
+            # A Fleet/HA command has its own native recovery. No bridge can
+            # cover it, so it must not refuse or widen a bridge recovery.
+            continue
         ledger = root["vehicles"][ref["vehicle_id"]]
         family, key = ("hazards", ref["hazard_id"]) if "hazard_id" in ref else ("attempts", ref["attempt_id"])
         if not ledger[family][key].get("recovery_retired"):

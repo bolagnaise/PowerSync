@@ -1169,28 +1169,29 @@ def test_dashboard_merges_discovered_byd_vehicles_with_capacity_profiles():
 
 
 def test_dashboard_ev_departure_editor_uses_auto_schedule_settings_api():
-    """Each Smart Schedule row should expose editable per-day departure times."""
+    """Each Smart Schedule row edits per-day departure times in its one editor."""
     source = STRATEGY_PATH.read_text()
 
-    assert "const dayLabels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];" in source
-    assert "data-departure-time" in source
+    assert "EV_WEEKDAYS.map(([day, short, long])" in source
+    assert 'data-smart-field="${field}"' in source
     assert "data-departure-day" in source
-    assert "data-departure-save" in source
-    assert "data-departure-clear" in source
-    assert "departure_times: departureTimes" in source
+    assert "data-smart-save" in source
+    assert "changes.departure_times[day] = input.value;" in source
     assert "EV_PANEL_PATHS.autoSettings" in source
     assert ": (vehicle.display_name || vehicleId);" in source
     assert "`Vehicle ${index + 1}`" not in source
     assert "grid-column: 1 / -1;" in source
     assert "repeat(auto-fit, minmax(145px, 1fr))" in source
     assert 'class="smart-details"' in source
-    # The departure editor lives under the row's collapsed Advanced section,
-    # after the Smart Schedule on/off button.
-    advanced = source.index('<details class="smart-advanced"><summary>Advanced</summary>')
-    toggle = source.rindex('data-smart-toggle=', 0, advanced)
-    editor = source.index('<div class="departure-editor">', advanced)
-    closing = source.index('</details>', editor)
-    assert toggle < advanced < editor < closing
+    # No collapsed Advanced section: the editor follows the row's on/off button.
+    assert "smart-advanced" not in source
+    card = source.index("  _smartScheduleCard() {")
+    toggle = source.index("data-smart-toggle=", card)
+    editor_call = source.index("${this._smartEditorHtml(vehicleId, vehicle, name)}", card)
+    editor = source.index("  _smartEditorHtml(vehicleId, vehicle, name) {")
+    departures = source.index('<div class="departure-editor">', editor)
+    save = source.index("data-smart-save=", editor)
+    assert toggle < editor_call and departures < save
 
 
 def test_ev_panel_hides_zero_amps_while_charging_without_amp_telemetry():

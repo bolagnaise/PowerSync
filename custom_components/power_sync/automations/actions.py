@@ -6503,16 +6503,34 @@ async def _tesla_transport_route(hass, entry, params, operation):
 
         if await async_resume_completed_native_route(hass, entry, vehicle, authorize=can_resume):
             route = get_vehicle_route(hass, entry, vehicle)
-    if (operation != "stop" and route and route.get("reason") == "route_identity_changed"):
+    if route and route.get("reason") == "route_identity_changed":
         # The pinned session ended with nobody owning the car (for example a
         # restart cleared ownership). Release the settled pin instead of
         # refusing every later command for this vehicle.
-        from ..tesla_ev_recovery import async_release_ended_native_route
+        from ..tesla_ev_recovery import (
+            async_release_ended_native_route,
+            async_release_stale_ble_route,
+            async_release_stale_native_route,
+        )
 
         release_authority = _tesla_transport_authority(
             hass, entry, params, operation=operation, ignore_recovery_gate=True)
-        if await async_release_ended_native_route(
-                hass, entry, vehicle, authorize=release_authority):
+        # A settled BLE or native pin from before a provider/prefix/mapping
+        # change has the same dead-end: release it under the same
+        # unresolved-history checks so the next command follows the current
+        # pairing. A stale lease-scoped native pin also refuses the Stop's
+        # journal admission, so a Stop may release that pin too.
+        if operation == "stop":
+            released = await async_release_stale_native_route(
+                hass, entry, vehicle, authorize=release_authority, operation="stop")
+        else:
+            released = (await async_release_ended_native_route(
+                    hass, entry, vehicle, authorize=release_authority)
+                or await async_release_stale_ble_route(
+                    hass, entry, vehicle, authorize=release_authority)
+                or await async_release_stale_native_route(
+                    hass, entry, vehicle, authorize=release_authority))
+        if released:
             route = get_vehicle_route(hass, entry, vehicle)
     if (operation != "stop" and route and route.get("reason") == "native_recovery"):
         await _tesla_reconcile_native_history(hass, entry, params)
@@ -7242,6 +7260,47 @@ def _quick_control_identity_rows(value: Any) -> tuple[tuple[Any, ...], ...] | No
     return tuple(rows)
 
 
+async def _tesla_release_dead_route_before_finite_obligation(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    params: Mapping[str, Any],
+) -> bool:
+    """Release a pin that can no longer match before a finite Start journals.
+
+    Boost and finite (Quick) Starts persist their cleanup obligation before
+    dispatch, and every settled-route release refuses while the vehicle has
+    such an obligation. A pin left by a Tesla control-method change (or by a
+    session that ended unowned) therefore stayed ``route_identity_changed``:
+    the Start's own obligation fenced the release it needed, so it was
+    withheld and nothing reached the car. Run the same releases as Start
+    route resolution first, under their own guards. Sends nothing.
+    """
+    from ..tesla_ev_recovery import (
+        async_release_ended_native_route,
+        async_release_stale_ble_route,
+        async_release_stale_native_route,
+        get_vehicle_route,
+    )
+
+    vehicle = str(params.get("vehicle_vin") or params.get("vehicle_id") or "").strip()
+    if not vehicle:
+        return False
+    route = get_vehicle_route(hass, entry, vehicle)
+    if not isinstance(route, Mapping) or route.get("reason") != "route_identity_changed":
+        return False
+    # The finite binding is captured after this release; an older one must
+    # not make the authority refuse it.
+    request = {key: value for key, value in params.items() if key != "_quick_control_binding"}
+    request["vehicle_vin"] = vehicle
+    authority = _tesla_transport_authority(
+        hass, entry, request, operation="start", ignore_recovery_gate=True)
+    return bool(
+        await async_release_ended_native_route(hass, entry, vehicle, authorize=authority)
+        or await async_release_stale_ble_route(hass, entry, vehicle, authorize=authority)
+        or await async_release_stale_native_route(hass, entry, vehicle, authorize=authority)
+    )
+
+
 async def _tesla_quick_control_binding(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -7414,7 +7473,10 @@ def _tesla_quick_control_binding_refusal(hass, entry, params) -> str:
     if reason == "malformed_recovery":
         return "Tesla finite EV control held by invalid retained recovery history"
     if reason == "route_identity_changed":
-        return changed
+        # The pre-journal release refused: an earlier command, Boost or timed
+        # charge (or another owner) still holds the route.
+        return ("Tesla finite EV route from a previous control method or session "
+                "is still held until earlier commands, Boost or timed charging finish")
     return "Tesla finite EV native command entity unavailable or disabled before dispatch"
 
 
@@ -7531,6 +7593,19 @@ def _tesla_native_verified_range_rejection(
         return float(placeholders.get("value")) == float(service_data["value"])
     except (TypeError, ValueError, OverflowError):
         return False
+
+
+def _tesla_vehicle_offline(error: BaseException) -> bool:
+    """Whether tesla-fleet-api reported the car offline (HTTP 408)."""
+    cause, seen = error, set()
+    while isinstance(cause, BaseException) and id(cause) not in seen:
+        seen.add(id(cause))
+        cls = type(cause)
+        if (str(getattr(cls, "__module__", "")).startswith("tesla_fleet_api")
+                and cls.__name__ == "VehicleOffline"):
+            return True
+        cause = cause.__cause__
+    return False
 
 
 async def _run_native_tesla_service_command(
@@ -7827,6 +7902,12 @@ async def _run_native_tesla_service_command(
         ):
             await asyncio.shield(async_finish_attempt(ticket, "not_sent"))
             return _TeslaNativeMutationResult("not_sent", err, retryable_range=True)
+        if _tesla_vehicle_offline(err):
+            # Tesla refused the command because the car is not connected, so
+            # nothing reached it. Treating this as unknown held the car's
+            # charging until Fleet data arrived (live 2026-11-30).
+            await asyncio.shield(async_finish_attempt(ticket, "not_sent"))
+            return _TeslaNativeMutationResult("not_sent", err)
         _mark_tesla_native_unknown(params, operation)
         await asyncio.shield(async_finish_attempt(ticket, "sent_unknown"))
         _record_tesla_manual_key_failure(params, err)
@@ -12162,6 +12243,8 @@ _BATTERY_ACCEPTANCE_STABLE_SAMPLES = 2
 _BATTERY_ACCEPTANCE_EMA_ALPHA = 0.35
 _ACTIVE_EV_POWER_EPSILON_KW = 0.05
 _BATTERY_FLOOR_STOP_RETRY_SECONDS = 30
+_NO_GRID_BATTERY_RETRY_SECONDS = 300
+_NO_GRID_BATTERY_RETRY_MARGIN_PCT = 2.0
 
 # Lock to prevent duplicate dynamic EV charging sessions from concurrent triggers
 _start_dynamic_lock = asyncio.Lock()
@@ -19463,8 +19546,7 @@ async def _dynamic_ev_update(
         return
 
     # Hard inverter cap: even if reactive logic miscalculates, amps never exceed inverter capacity
-    # Save original max_amps — restored later if battery depletes and grid takes over
-    uncapped_max_amps = max_amps
+    configured_max_amps = max_amps  # a switch-only charger always runs at this rate
     if no_grid_import:
         inverter_max_amps = int((max_inverter_kw * 1000) / (voltage * phases))
         if max_amps > inverter_max_amps:
@@ -19582,11 +19664,10 @@ async def _dynamic_ev_update(
     )
 
     # Available power for EV adjustment:
-    # - In no_grid_import mode: limit to inverter capacity and prevent grid imports
-    #   UNLESS battery has depleted (stopped discharging) — then allow grid import
     # - If battery has surplus (deficit > 0.1), use that surplus
     # - Otherwise, use grid headroom
-    battery_depleted = False  # Track whether we bypassed no_grid_import due to battery depletion
+    # - In no_grid_import mode the no-grid ceiling below caps whichever
+    #   branch computed the budget
     battery_charging_kw = max(0.0, -battery_power_kw)  # positive when battery is charging
     ev_relevant_grid_kw = grid_power_kw - battery_charging_kw
     if prioritise_ev:
@@ -19600,54 +19681,7 @@ async def _dynamic_ev_update(
             acceptance_learned=acceptance_learned,
         )
     elif no_grid_import:
-        # Exclude intentional home battery grid-charging from the grid import figure.
-        # When the LP optimizer force-charges the home battery from grid, battery_power_kw
-        # is negative (charging) and grid_power_kw includes that draw.  The EV should not
-        # be throttled because of intentional battery charging — only because of the EV's
-        # own grid draw and household load.
-
-        # Check if battery has effectively depleted (stopped discharging).
-        # When battery is not providing power (hit backup_reserve or LP set IDLE),
-        # allow grid import — the battery can't supply EV power anymore.
-        if battery_power_kw <= 0.1 and current_amps > 0:
-            battery_depleted = True
-            if not state.get("_battery_depleted_logged"):
-                _LOGGER.info(
-                    f"⚡ No-grid-import: Battery not discharging ({battery_power_kw:.1f}kW), "
-                    f"allowing grid import for EV charging"
-                )
-                state["_battery_depleted_logged"] = True
-            # Battery depleted — use grid headroom directly (ignore inverter cap)
-            max_amps = uncapped_max_amps  # Remove inverter cap, charge at full charger rate
-            available_power_kw = grid_headroom_kw
-        else:
-            # Battery is discharging — clear depleted flag if it was set
-            if state.get("_battery_depleted_logged"):
-                _LOGGER.info(
-                    f"⚡ No-grid-import: Battery discharging again ({battery_power_kw:.1f}kW), "
-                    f"re-engaging inverter capacity limit"
-                )
-                state["_battery_depleted_logged"] = False
-
-            # Max power available from inverter for EV = inverter_capacity - home_load
-            # This is proactive: we know the limit before hitting it
-            inverter_headroom_kw = max_inverter_kw - max(0, home_load_kw)
-
-            # Reactive adjustment based on current grid state (excluding battery charging)
-            # ev_relevant_grid_kw: positive = importing for home+EV (bad), negative = exporting (good)
-            # A home battery regulates grid flow near zero. Treat meter noise
-            # within tolerance as balanced; subtracting the buffer on every
-            # tick otherwise ratchets battery-supplied charging down to zero.
-            grid_reactive_kw = (
-                0.0
-                if abs(ev_relevant_grid_kw) <= grid_import_tolerance_kw
-                else -(ev_relevant_grid_kw + grid_import_tolerance_kw)
-            )
-
-            # Use the more conservative of the two approaches
-            # - inverter_headroom: proactive limit based on known capacity
-            # - grid_reactive: reactive adjustment based on actual grid flow
-            available_power_kw = min(inverter_headroom_kw, grid_reactive_kw + current_ev_power_kw) - current_ev_power_kw
+        available_power_kw = grid_headroom_kw
     elif acceptance_learned:
         available_power_kw = grid_headroom_kw
         if scheduled_floor_active and current_amps > 0:
@@ -19676,6 +19710,24 @@ async def _dynamic_ev_update(
     # battery's own grid-charging draw, which is not spare capacity. The
     # scheduled minimum-rate floor below still overrides this at amp level.
     available_power_kw = min(available_power_kw, grid_headroom_kw)
+    if no_grid_import:
+        # No grid for the car, whichever branch set the budget: it takes only
+        # what solar and the home battery cover, within inverter capacity.
+        # ev_relevant_grid_kw leaves out intentional battery grid-charging.
+        # Flow within tolerance counts as balanced: a battery holds the meter
+        # near zero, and trimming the buffer every tick would ratchet
+        # battery-supplied charging down to zero.
+        inverter_headroom_kw = max_inverter_kw - max(0, home_load_kw)
+        grid_reactive_kw = (
+            0.0
+            if abs(ev_relevant_grid_kw) <= grid_import_tolerance_kw
+            else -(ev_relevant_grid_kw + grid_import_tolerance_kw)
+        )
+        available_power_kw = min(
+            available_power_kw,
+            inverter_headroom_kw - current_ev_power_kw,
+            grid_reactive_kw,
+        )
     site_headroom_kw = grid_headroom_kw
 
     # When the optimizer has co-planned the car against prices and the import
@@ -19727,6 +19779,43 @@ async def _dynamic_ev_update(
             current_amps + site_headroom_kw * 1000 / (voltage * phases) + 1e-9
         )
         new_amps = min(new_amps, max(0, site_ceiling_amps))
+
+    switch_only_charger = (
+        params.get("charger_type") == "generic"
+        and not params.get("charger_amps_entity")
+    )
+    if no_grid_import:
+        # A home battery only discharges to cover load it sees, so a car the
+        # no-grid ceiling paused would never get battery power back. While
+        # the battery may supply it (above its floor, not reserved for
+        # charging, grid balanced), retry at the minimum rate every few
+        # minutes. If the battery does not cover it, the car's grid import
+        # shows next tick and the ceiling cuts it again. The optimizer's EV
+        # ceiling below still applies.
+        battery_floor = params.get("home_battery_floor")
+        if (
+            current_amps > 0
+            or new_amps > 0
+            or battery_floor is None
+            or battery_soc <= battery_floor + _NO_GRID_BATTERY_RETRY_MARGIN_PCT
+            or effective_battery_target_kw > 0
+            or ev_relevant_grid_kw > grid_import_tolerance_kw
+        ):
+            state.pop("no_grid_battery_retry_at", None)
+        else:
+            retry_now = datetime.now().astimezone()
+            last_retry = state.setdefault("no_grid_battery_retry_at", retry_now)
+            if (
+                retry_now - last_retry
+            ).total_seconds() >= _NO_GRID_BATTERY_RETRY_SECONDS:
+                new_amps = min_amps
+                if switch_only_charger:
+                    # A switch runs only at its full rate: restart it only
+                    # when the inverter can carry that rate.
+                    full_rate_kw = configured_max_amps * voltage * phases / 1000
+                    new_amps = max_amps if full_rate_kw <= inverter_headroom_kw else 0
+                state["no_grid_battery_retry_at"] = retry_now
+
     optimizer_ceiling_amps = _optimizer_ev_ceiling_amps(
         planned_ev_charge_kw,
         voltage=voltage,
@@ -19737,7 +19826,7 @@ async def _dynamic_ev_update(
     if optimizer_ceiling_amps is not None:
         new_amps = min(new_amps, optimizer_ceiling_amps)
 
-    if params.get("charger_type") == "generic" and not params.get("charger_amps_entity"):
+    if switch_only_charger:
         # A switch cannot enforce a reduced positive current. Pause when the
         # available budget cannot accommodate the configured full charge rate.
         full_rate_fits = new_amps >= max_amps
@@ -19749,9 +19838,8 @@ async def _dynamic_ev_update(
     # In no_grid_import mode, respond immediately to grid imports (don't wait for 1A threshold)
     # Use ev_relevant_grid_kw (excludes battery charging) to avoid throttling due to
     # intentional home battery grid-charging by the LP optimizer
-    # Skip this check if battery has depleted — grid import is expected in that case
     ev_grid_check = ev_relevant_grid_kw if no_grid_import else grid_power_kw
-    if no_grid_import and not battery_depleted and ev_grid_check > grid_import_tolerance_kw:
+    if no_grid_import and ev_grid_check > grid_import_tolerance_kw:
         # We're importing (beyond battery charging) - reduce aggressively
         if new_amps < current_amps:
             _LOGGER.info(
@@ -19775,7 +19863,6 @@ async def _dynamic_ev_update(
         f"battery_reserve={effective_battery_target_kw:.1f}kW, "
         f"ev_plan={('%.1fkW' % planned_ev_charge_kw) if planned_ev_charge_kw is not None else 'none'}, "
         f"current={current_amps}A, target={new_amps}A, no_grid_import={no_grid_import}"
-        f"{', battery_depleted=True' if battery_depleted else ''}"
         f"{', battery_full=True' if battery_full else ''}"
         f"{', battery_acceptance_learned=True' if acceptance_learned else ''}"
         f"{', prioritise_switch_only_ev=True' if prioritise_ev else ''}"
@@ -21056,6 +21143,9 @@ async def _action_start_ev_charging_dynamic_locked(
             )
             return False
         if charger_type == "tesla":
+            # A dead pin would make the binding below capture no producer.
+            await _tesla_release_dead_route_before_finite_obligation(
+                hass, config_entry, {**params, "vehicle_vin": vehicle_id})
             # The predispatch crash window has no transport journal yet. Pin
             # the configured pairing and every currently selected producer so
             # reload cleanup cannot silently follow a rebounded alias/entity.

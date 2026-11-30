@@ -6,6 +6,7 @@ import asyncio
 import copy
 from collections.abc import Mapping
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -42,7 +43,7 @@ def load(name, path, ns, *, strip_imports=False):
 
 
 def planner_class():
-    ns = dict(asyncio=asyncio, time=time, datetime=datetime, timezone=timezone,
+    ns = dict(asyncio=asyncio, time=time, math=math, datetime=datetime, timezone=timezone,
               dataclass=dataclass, field=field, Mapping=Mapping, DOMAIN="power_sync", _LOGGER=logging.getLogger(__name__),
               aiohttp=HTTP, get_session_manager=lambda: None,
               REGISTRY_KEY="power_sync_tesla_control",
@@ -51,6 +52,7 @@ def planner_class():
     load("foreign_site_owner", ROOT / "powerwall_control.py", ns)
     load("_ev_curtailment_battery_owner_present", PLANNER, ns)
     load("AutoScheduleState", PLANNER, ns)
+    load("known_home_battery_soc", ROOT / "automations/live_status.py", ns)
     for name in METHODS:
         load(name, PLANNER, ns, strip_imports=True)
     return type("Executor", (), {name: ns[name] for name in METHODS}), ns

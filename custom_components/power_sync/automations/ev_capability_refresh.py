@@ -428,6 +428,24 @@ class TeslaCapabilityRefreshCoordinator:
                     # stale probe issue a compensating stop against it.
                     record["stop_required"] = False
                     record["phase"] = "cancelled"
+            elif session_id:
+                # A probe whose amps or start never landed must still give the
+                # loadpoint back; it used to keep its lease until HA restarted,
+                # blocking Smart Schedule (live 2026-11-30).
+                lease_id, lease = get_ev_ownership(
+                    self.hass, self.config_entry, vehicle_vin
+                )
+                if (lease_id == vehicle_vin and lease
+                        and lease.get("owner_mode") == "capability_probe"
+                        and lease.get("session_id") == session_id):
+                    release_ev_ownership(
+                        self.hass,
+                        self.config_entry,
+                        vehicle_vin,
+                        reason="Capability probe did not start",
+                        command="capability_probe_release",
+                        success=True,
+                    )
             record["updated_at"] = datetime.now(timezone.utc).isoformat()
             await self._persist()
             if fresh_capability is not None:

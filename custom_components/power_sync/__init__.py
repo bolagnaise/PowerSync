@@ -20737,30 +20737,16 @@ class ChargingScheduleView(HomeAssistantView):
 
         return configured_power_kw
 
-    def _get_effective_max_grid_price(
-        self,
-        vehicle_id: str,
-        target_time: Optional[datetime],
-    ) -> Optional[float]:
+    def _get_saved_max_grid_price(self, vehicle_id: str) -> Optional[float]:
         """Return the saved Smart Schedule price ceiling for a preview."""
-        from .automations.ev_charging_planner import (
-            _as_ha_local_naive,
-            _ha_local_now_naive,
-            get_auto_schedule_executor,
-        )
+        from .automations.ev_charging_planner import get_auto_schedule_executor
 
         executor = get_auto_schedule_executor()
         if executor is None or getattr(executor, "hass", None) is not self._hass:
             return None
 
         try:
-            settings = executor.get_settings(vehicle_id)
-            policy_time = (
-                _as_ha_local_naive(target_time)
-                if target_time is not None
-                else _ha_local_now_naive()
-            )
-            return settings.get_effective_max_grid_price(policy_time.weekday())
+            return executor.get_settings(vehicle_id).max_grid_price_cents
         except (AttributeError, TypeError, ValueError):
             # A display-only preview must remain available for legacy or
             # partially initialized loadpoints without an executor profile.
@@ -20954,6 +20940,28 @@ class ChargingScheduleView(HomeAssistantView):
                         status=400,
                     )
 
+            # Show what the executor runs: its current plan for this target,
+            # else one built from the same inputs on a detached state.
+            from .automations.ev_charging_planner import (
+                AutoScheduleState,
+                get_auto_schedule_executor,
+            )
+
+            executor = get_auto_schedule_executor()
+            if executor is not None and getattr(executor, "hass", None) is self._hass:
+                settings = executor.get_settings(vehicle_id)
+                if settings.target_soc == target_soc:
+                    plan = executor.get_state(vehicle_id).current_plan
+                    if plan is None or plan.target_soc != target_soc:
+                        executor._sync_charger_params_from_vehicle_configs(vehicle_id, settings)
+                        detached = AutoScheduleState(vehicle_id=vehicle_id)
+                        await executor._regenerate_plan(
+                            vehicle_id, settings, detached, current_soc=current_soc,
+                        )
+                        plan = detached.current_plan
+                    if plan is not None:
+                        return web.json_response({"success": True, "schedule": plan.to_dict()})
+
             # Parse target time
             target_time = None
             if target_time_str:
@@ -20962,10 +20970,7 @@ class ChargingScheduleView(HomeAssistantView):
                 except ValueError:
                     pass
 
-            max_grid_price_cents = self._get_effective_max_grid_price(
-                vehicle_id,
-                target_time,
-            )
+            max_grid_price_cents = self._get_saved_max_grid_price(vehicle_id)
 
             # Parse priority
             from .automations.ev_charging_planner import ChargingPriority
@@ -21176,6 +21181,31 @@ class SurplusForecastView(HomeAssistantView):
 
 
 def _passive_ev_cleanup_observation(hass, entry, vehicle_id: str, after: str | None = None) -> str | None:
+    observation = _passive_ev_status_observation(hass, entry, vehicle_id, after)
+    if observation is not None:
+        return observation
+    # A car offline to Tesla's servers has no usable status evidence, so an
+    # unconfirmed Boost could never clear (live 2026-12-01: W3RT1E). The car's
+    # own BLE bridge receipts a stopped, zero-draw state; use it.
+    from .ev_load import is_current_ev_power_observation
+    from .native_rate_telemetry import ble_stop_report
+
+    report = ble_stop_report(hass, entry, vehicle_id)
+    if report is None:
+        return None
+    observed_at = datetime.fromtimestamp(report["timestamp"], timezone.utc)
+    if not is_current_ev_power_observation(observed_at, at=dt_util.utcnow()):
+        return None
+    if after:
+        try:
+            if observed_at <= datetime.fromisoformat(after):
+                return None
+        except (TypeError, ValueError):
+            return None
+    return "stopped"
+
+
+def _passive_ev_status_observation(hass, entry, vehicle_id: str, after: str | None = None) -> str | None:
     from .ev_load import is_current_ev_power_observation
 
     observations = [item for item in _get_ev_vehicles_status(
@@ -21675,6 +21705,17 @@ class ChargingBoostView(HomeAssistantView):
             from .tesla_ev_recovery import get_vehicle_route
 
             route = get_vehicle_route(self._hass, self._config_entry, vehicle_id)
+            if route and route.get("reason") == "route_identity_changed":
+                # This Boost's own journal below would fence the release of a
+                # pin left by a control-method change. Release it first; the
+                # release sends nothing and keeps its own guards.
+                await ev_actions._tesla_release_dead_route_before_finite_obligation(
+                    self._hass, self._config_entry, dict(action_params))
+                if (self._hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id) is not runtime
+                        or runtime.get("powerwall_local_dispatch_stopping")
+                        or self._boost_pairing_identity() != pairing or dt_util.utcnow() >= deadline):
+                    return {"success": False, "error": "Boost expired or was superseded during recovery"}
+                route = get_vehicle_route(self._hass, self._config_entry, vehicle_id)
             if route and route.get("reason") == "ble_recovery":
                 # Give the existing transport hold its normal recovery attempt
                 # before journaling a Start or applying a charge limit. A fresh
@@ -23521,49 +23562,7 @@ class AutoScheduleStatusView(HomeAssistantView):
                     vehicle_settings,
                 )
                 executor.resolve_vehicle_capacity(vehicle_id, vehicle_settings)
-                # Derive legacy fields from departure_times for backward compat
-                legacy_departure_time = None
-                legacy_departure_days = []
-                if vehicle_settings.departure_times:
-                    legacy_departure_days = sorted(vehicle_settings.departure_times.keys())
-                    legacy_departure_time = next(iter(vehicle_settings.departure_times.values()), None)
-                settings[vehicle_id] = {
-                    "enabled": vehicle_settings.enabled,
-                    "display_name": vehicle_settings.display_name,
-                    "priority": vehicle_settings.priority.value,
-                    "target_soc": vehicle_settings.target_soc,
-                    "battery_capacity_kwh": vehicle_settings.battery_capacity_kwh,
-                    "effective_battery_capacity_kwh": vehicle_settings.effective_battery_capacity_kwh,
-                    "battery_capacity_source": vehicle_settings.battery_capacity_source,
-                    "departure_time": legacy_departure_time,
-                    "departure_days": legacy_departure_days,
-                    "departure_times": {str(k): v for k, v in vehicle_settings.departure_times.items()},
-                    "shared_charger_profile_id": vehicle_settings.shared_charger_profile_id,
-                    "settings_precondition_supported": True,
-                    "max_grid_price_cents": vehicle_settings.max_grid_price_cents,
-                    "departure_max_grid_price_cents": {str(k): v for k, v in vehicle_settings.departure_max_grid_price_cents.items()},
-                    "departure_priorities": {str(k): v for k, v in vehicle_settings.departure_priorities.items()},
-                    # New per-day constraint fields
-                    "departure_min_battery_to_start": {str(k): v for k, v in vehicle_settings.departure_min_battery_to_start.items()},
-                    "departure_consume_battery_level": {str(k): v for k, v in vehicle_settings.departure_consume_battery_level.items()},
-                    "departure_stop_at_battery_floor": {str(k): v for k, v in vehicle_settings.departure_stop_at_battery_floor.items()},
-                    "departure_limit_grid_import": {str(k): v for k, v in vehicle_settings.departure_limit_grid_import.items()},
-                    "departure_preserve_home_battery": {str(k): v for k, v in vehicle_settings.departure_preserve_home_battery.items()},
-                    # New field names
-                    "min_battery_to_start": vehicle_settings.min_battery_to_start,
-                    "consume_battery_level": vehicle_settings.consume_battery_level,
-                    "stop_at_battery_floor": vehicle_settings.stop_at_battery_floor,
-                    "limit_grid_import": vehicle_settings.limit_grid_import,
-                    "preserve_home_battery": vehicle_settings.preserve_home_battery,
-                    "auto_apply_suggestions": vehicle_settings.auto_apply_suggestions,
-                    "charge_source": vehicle_settings.to_dict()["charge_source"],
-                    "home_battery_floor": vehicle_settings.consume_battery_level,
-                    # Backward compat aliases for older mobile clients
-                    "home_battery_minimum": vehicle_settings.min_battery_to_start,
-                    "no_grid_import": vehicle_settings.limit_grid_import,
-                    "departure_no_grid_import": {str(k): v for k, v in vehicle_settings.departure_limit_grid_import.items()},
-                    "departure_home_battery_min": {str(k): v for k, v in vehicle_settings.departure_min_battery_to_start.items()},
-                }
+                settings[vehicle_id] = {**vehicle_settings.to_dict(), "settings_precondition_supported": True}
 
             states = executor.get_all_states()
             if target_sync:
@@ -23727,8 +23726,6 @@ class AutoScheduleToggleView(HomeAssistantView):
             from .ev_mode_settings import SmartScheduleSettingsConflict
 
             data = await request.json()
-            if not isinstance(data, dict):
-                return web.json_response({"success": False, "error": "EV settings must be an object"}, status=400)
             if not isinstance(data, dict):
                 return web.json_response({"success": False, "error": "EV settings must be an object"}, status=400)
             vehicle_id = data.get("vehicle_id", "_default")
@@ -33734,6 +33731,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 else:
                     _LOGGER.debug(f"Already in normal mode (export='{current_export_rule}') - no action needed")
 
+                    # A verified live read shows export is not curtailed. Reconcile
+                    # a stale cached rule (for example 'never' restored from storage
+                    # after a reload) so status sensors stop reporting curtailment
+                    # PowerSync is not holding.
+                    stale_cached_rule = hass.data[DOMAIN][entry.entry_id].get("cached_export_rule")
+                    if (
+                        not using_cached_rule
+                        and current_export_rule
+                        and stale_cached_rule != current_export_rule
+                    ):
+                        _LOGGER.info(
+                            "Reconciling cached export rule '%s' with live rule '%s'",
+                            stale_cached_rule,
+                            current_export_rule,
+                        )
+                        await update_cached_export_rule(current_export_rule)
+
                     # Only restore AC-coupled inverter if it was previously curtailed
                     # This prevents spamming the inverter with restore commands at night when it's off
                     inverter_last_state = hass.data[DOMAIN][entry.entry_id].get("inverter_last_state")
@@ -34164,6 +34178,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         return
                 else:
                     _LOGGER.debug(f"Already in normal mode (export='{current_export_rule}') - no action needed")
+
+                    # A verified live read shows export is not curtailed. Reconcile
+                    # a stale cached rule (for example 'never' restored from storage
+                    # after a reload) so status sensors stop reporting curtailment
+                    # PowerSync is not holding.
+                    stale_cached_rule = hass.data[DOMAIN][entry.entry_id].get("cached_export_rule")
+                    if (
+                        not using_cached_rule
+                        and current_export_rule
+                        and stale_cached_rule != current_export_rule
+                    ):
+                        _LOGGER.info(
+                            "Reconciling cached export rule '%s' with live rule '%s'",
+                            stale_cached_rule,
+                            current_export_rule,
+                        )
+                        await update_cached_export_rule(current_export_rule)
 
                     # Only restore AC-coupled inverter if it was previously curtailed
                     # This prevents spamming the inverter with restore commands at night when it's off

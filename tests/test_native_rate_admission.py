@@ -401,6 +401,46 @@ def test_local_ble_reconciliation_requires_exact_configured_vin_mapping(admissio
     assert telemetry._ble_vehicle_report(a.hass, a.entry, VIN) is None
 
 
+@pytest.mark.parametrize('power,shared,expected', [('0', True, 0), ('0.0', True, 0), ('1.2', True, None), ('0', False, None)])
+def test_ble_report_proves_zero_draw_from_receipted_power(admission, monkeypatch, power, shared, expected):
+    """Live 2026-11-30: the owner's bridges receipt charge power, not current.
+
+    Without a receipted current the local report was always missing, so every
+    BLE start needed a cloud read and failed with Teslemetry out of credits.
+    A receipted 0 kW reading from the car's own bridge proves 0 A.
+    """
+    a = admission
+    a.entry.data.update(
+        ev_provider='both',
+        tesla_ble_entity_prefix='car_a',
+        tesla_ble_vehicle_mapping=f'{VIN}=car_a',
+    )
+    stamp = datetime.fromtimestamp(NOW, timezone.utc)
+    ble = ModuleType('managed_admission_probe.tesla_ble')
+    current = SimpleNamespace(state='0', entity_id='sensor.car_a_charge_current')
+    power_state = SimpleNamespace(state=power, entity_id='sensor.car_a_charge_power')
+    charging = SimpleNamespace(state='Stopped', entity_id='sensor.car_a_charging_state')
+    receipts = {
+        'sensor.car_a_charge_power_received': SimpleNamespace(state=stamp),
+        'sensor.car_a_charging_state_received': SimpleNamespace(state=stamp),
+    }
+    a.hass.states.get = lambda entity: receipts.get(entity)
+    ble.get_tesla_ble_charge_current_state = lambda _hass, prefix: current if prefix == 'car_a' else None
+    ble.get_tesla_ble_charge_power_state = lambda _hass, prefix: power_state if prefix == 'car_a' else None
+    ble.get_tesla_ble_charging_state = lambda _hass, prefix: charging if prefix == 'car_a' else None
+    ble.get_tesla_ble_observed_at = lambda _hass, state: stamp if state is not None else None
+    ble.get_tesla_ble_companion_state = lambda hass, entity_id, suffix: hass.states.get(f'{entity_id}{suffix}')
+    ble.tesla_ble_states_share_bridge = lambda _hass, prefix, *states: shared and prefix == 'car_a'
+    monkeypatch.setitem(sys.modules, ble.__name__, ble)
+    telemetry = importlib.import_module('managed_admission_probe.native_rate_telemetry')
+    report = telemetry._ble_vehicle_report(a.hass, a.entry, VIN)
+    if expected is None:
+        assert report is None
+    else:
+        assert report['charge_state']['charger_actual_current'] == expected
+        assert report['charge_state']['timestamp'] == NOW
+
+
 def test_site_evidence_uses_entry_aware_ble_report(admission, monkeypatch):
     a = admission
     telemetry = importlib.import_module('managed_admission_probe.native_rate_telemetry')
@@ -1506,11 +1546,16 @@ def _away_planner(monkeypatch, admission, location):
     module = ModuleType(admission.m.__package__ + '.automations.ev_charging_planner')
     seen = []
 
-    async def get_ev_location(hass, entry, vehicle_vin=None):
+    async def get_ev_location(hass, entry, vehicle_vin=None, *, allow_cached=True,
+                              max_report_age_seconds=None):
+        # The release must ask for current evidence only (no cached location).
+        assert allow_cached is False
+        assert max_report_age_seconds == admission.m._AWAY_REPORT_MAX_AGE_SECONDS
         seen.append(vehicle_vin)
         return location[0]
 
     module.get_ev_location = get_ev_location
+    module._configured_ble_prefixes = lambda entry, vin, hass=None: []
     monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(admission.m, '_AWAY_CHECK_INTERVAL_SECONDS', 0)
     return seen

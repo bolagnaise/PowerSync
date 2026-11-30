@@ -749,25 +749,28 @@ Automatic requests explain the newest materially changed committed plan after th
 
 ## Smart Schedule: learned from your trips
 
-Smart Schedule needs two choices per car, shown first in **EV Charging → Smart Schedule**. Everything else is under **Advanced**.
+Each car's Smart Schedule is one list in **EV Charging → Smart Schedule**, with no Advanced section:
 
-- **Learn departure times and target from my trips** is on by default for cars new to Smart Schedule. Cars set up before this update keep their saved settings until you turn it on. With learning on, PowerSync applies the learned departure times and target once a day.
 - **Charge from** is one of:
-  - **Cheapest**: PowerSync chooses cheap grid times.
-  - **Solar + home battery only**: no grid for the car. It stops when the home battery reaches **Keep home battery above**.
-  - **Solar only**: only spare solar. The home battery is kept for the house.
+  - **Cheapest**: spare solar first, then grid at or below **Maximum grid price**.
+  - **Solar + home battery**: never uses the grid. Spare solar, then the home battery down to **Keep home battery above** (0% means its own backup reserve), then the car waits. Turn on **Use grid after the floor to be ready by departure** to let it use grid under the price limit once the battery reaches the floor.
+  - **Solar only**: spare solar only. Never the grid or the home battery.
+- With every option, spare solar charges the car whenever it is available (at least 1.5 kW above home use and the export price is within the Solar Surplus limit), even outside the planned windows, so it is used instead of exported.
+- **Target** and a **departure time** for each weekday. Departure is the only per-day setting.
+- **Maximum grid price** and **Must reach target by departure** (which may buy grid above the limit) apply only when the car may use grid.
+- **Learn departure times and target from my trips** is on by default for cars new to Smart Schedule. With learning on, PowerSync updates the target and departure times once a day.
 
-  Detailed battery and grid settings changed under **Advanced** show as **Custom**.
+From v2.12.1903, settings saved by earlier versions are converted once to these options. Per-day battery and grid rules, **Minimum battery to start**, **Prefer Solar** and the separate strategy choice no longer exist; anything that changes is listed once in the Home Assistant log. Older app versions keep working, but saving a per-day battery or grid rule from them returns an error asking you to update the app.
 
 PowerSync already records each car's state of charge and home presence for arrival forecasts. It learns from that history as follows, and also shows **Suggested from this car's trips** under the car's plan:
 
 - **Departure times**: the usual time the car first leaves each weekday, from at least three matching days that are within about an hour of each other. The time is rounded down to the quarter hour so the car is ready slightly early, and only offered when it differs from your saved time by 30 minutes or more.
 - **No regular trip**: a weekday with a saved departure but no trips over at least three observed days is offered for removal.
-- **Target SOC**: your usual daily use (the 80th percentile across at least five trips) plus a 15% reserve, rounded up to 5% and kept between 30% and 100%. Trips that charged while away are ignored.
+- **Target SOC**: your usual daily use (the 80th percentile across at least five trips) plus a 15% reserve, rounded up to 5% and kept between 30% and 100% (50%–100% for a Tesla). Trips that charged while away are ignored.
 
 With learning off, nothing changes until you press **Apply suggestions**.
 
-PowerSync also warns when a car's settings cannot be met. With **Limit grid import** and **Stop at battery floor** both on, the car can only charge from the home battery above its floor and from solar. If even a full home battery cannot lift the car from its usual plug-in level to the target, PowerSync shows the reachable target and offers either **Set target to …%** or **Allow grid after the battery floor**. These battery and grid choices are never applied automatically.
+PowerSync also warns when a car's settings cannot be met. On **Solar + home battery** without grid after the floor, the car can only charge from solar and the home battery above its floor. If even a full home battery cannot lift the car from its usual plug-in level to the target, PowerSync shows the reachable target and offers either **Set target to …%** or **Use grid after the floor**. These choices are never applied automatically.
 
 ## Multiple cars sharing one generic charger
 

@@ -527,3 +527,50 @@ def test_device_info_captured_source_cannot_rebind_after_read(admission, domain,
     elif change == 'runtime': a.provider.runtime_data = NS(vehicles=[vehicle])
     else: vehicle.coordinator = NS(last_update_success=True, data={'charge_state': a.charge})
     assert not telemetry().native_charge_setting_current(a.hass, VIN, a.state.entity_id, native)
+
+
+@pytest.mark.parametrize('platform,sample_value,sensor_device,fresh', [
+    ('esphome', 10, 'bridge', True), ('esphome', 16, 'bridge', False),
+    ('tesla_fleet', 10, 'bridge', False), ('esphome', 10, 'other-bridge', False)])
+def test_bridge_current_limit_sample_counts_as_a_fresh_ble_setting(admission, monkeypatch, platform, sample_value, sensor_device, fresh):
+    """Live 2026-11-30: ESPHome never republishes an unchanged charging amps.
+
+    TESSY's BLE start was refused ("no fresh charge-current reading") because
+    the 16 A setting had not changed for hours, and the cloud read that should
+    have replaced it failed while Teslemetry was out of credits. The bridge's
+    paired current_limit sample is the car's own report of that setting; it
+    counts only for the bridge's own number and only with the same value.
+    """
+    a = admission
+    ble = importlib.import_module(a.m.__package__ + '.tesla_ble')
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(NOW, tz)
+
+    monkeypatch.setattr(ble, 'datetime', _Clock)
+    registry = sys.modules['homeassistant.helpers.entity_registry'].async_get(a.hass)
+    registry.entities['number.bridge_charging_amps'] = NS(
+        entity_id='number.bridge_charging_amps', unique_id='amps', device_id='bridge',
+        platform=platform, config_entry_id='ble', disabled_by=None)
+    for entity_id, device in (('switch.bridge_charger', 'bridge'), ('binary_sensor.bridge_ble_status', 'bridge'),
+                              ('sensor.bridge_current_limit', sensor_device),
+                              ('sensor.bridge_current_limit_sample', sensor_device)):
+        registry.entities[entity_id] = NS(entity_id=entity_id, unique_id=entity_id, device_id=device,
+                                          platform='esphome', config_entry_id='ble', disabled_by=None)
+    setting = NS(entity_id='number.bridge_charging_amps', state='10', attributes={},
+                 last_reported=datetime.fromtimestamp(NOW-300, timezone.utc))
+    stamp = datetime.fromtimestamp(NOW-20, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    states = {
+        'sensor.bridge_current_limit': NS(entity_id='sensor.bridge_current_limit', state=str(sample_value),
+                                          attributes={}, last_reported=None,
+                                          last_updated=datetime.fromtimestamp(NOW-300, timezone.utc)),
+        'sensor.bridge_current_limit_sample': NS(entity_id='sensor.bridge_current_limit_sample',
+                                                 state='{"v":1,"t":"%s","x":%d}' % (stamp, sample_value),
+                                                 attributes={}, last_reported=None,
+                                                 last_updated=datetime.fromtimestamp(NOW-20, timezone.utc)),
+    }
+    monkeypatch.setattr(a.hass.states, 'get', states.get, raising=False)
+
+    assert a.m._setting_fresh_at(a.hass, registry, setting) == (NOW-20 if fresh else NOW-300)

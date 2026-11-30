@@ -9897,11 +9897,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 get_auto_schedule_executor,
                 is_smart_schedule_grid_price_allowed,
             )
-            from ..const import DOMAIN
-            from ..solar_surplus_config import (
-                get_parallel_charge_rate_kw,
-                get_stored_solar_surplus_config,
-            )
             from .ev_load_plan import ev_plan_from_demand, smart_schedule_charger_limits_kw
 
             executor = get_auto_schedule_executor()
@@ -9909,11 +9904,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 executor, "config_entry", None
             ) is not self.config_entry:
                 return None
-            hass_data = getattr(getattr(self, "hass", None), "data", {}) or {}
-            entry_data = hass_data.get(DOMAIN, {}).get(
-                self.config_entry.entry_id, {}
-            )
-            solar_surplus_config = get_stored_solar_surplus_config(entry_data)
 
             now = dt_util.now()
             now_utc = now.astimezone(dt_util.UTC)
@@ -9961,11 +9951,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 charger_power_kw, min_power_kw = smart_schedule_charger_limits_kw(
                     settings, charging_plan
                 )
-                departure_weekday = (
-                    deadline.astimezone(dt_util.DEFAULT_TIME_ZONE).weekday()
-                    if deadline is not None else None
-                )
-
                 # ChargingPlan.energy_needed_kwh is already AC-side energy:
                 # plan_charging() grosses the pack delta up by its 0.90
                 # charging efficiency. Passing the default 0.90 here applied
@@ -9983,26 +9968,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 allow_grid = ()
                 allow_solar = ()
                 allow_battery = ()
-                min_start_soc = ()
                 battery_floor_soc = ()
                 stop_at_floor = ()
                 preserve_home_battery = ()
                 limit_grid_import = ()
-                allow_min_start_solar_exception = ()
-                solar_battery_reserve_kw = ()
                 window_sources = ()
                 if raw_windows is not None:
                     power_values: list[float] = []
                     grid_values: list[bool] = []
                     solar_values: list[bool] = []
                     battery_values: list[bool] = []
-                    start_values: list[float] = []
                     floor_values: list[float] = []
                     stop_values: list[bool] = []
                     preserve_values: list[bool] = []
                     limit_values: list[bool] = []
-                    solar_exception_values: list[bool] = []
-                    solar_reserve_values: list[float] = []
                     source_values: list[str] = []
 
                     parsed_windows = []
@@ -10028,6 +10007,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             )
                         parsed_windows.append((window_start, window_end, window))
 
+                    consume_floor = max(0.0, min(1.0, float(
+                        getattr(settings, "consume_battery_level", 0) or 0
+                    ) / 100.0))
+                    preserve = bool(getattr(settings, "preserve_home_battery", False))
+                    limit_grid = bool(getattr(settings, "limit_grid_import", False))
+                    stop_at_floor_value = bool(getattr(settings, "stop_at_battery_floor", True))
                     for timestamp in schedule_timestamps:
                         comparison = timestamp
                         if comparison.tzinfo is None:
@@ -10052,44 +10037,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             getattr(active_window, "source", "") or ""
                         ).lower()
                         is_solar = source == "solar_surplus"
-                        weekday = comparison.astimezone(
-                            dt_util.DEFAULT_TIME_ZONE
-                        ).weekday()
-
-                        def _effective(method_name: str, attr_name: str, default, policy_day=weekday):
-                            method = getattr(settings, method_name, None)
-                            if callable(method):
-                                return method(policy_day)
-                            return getattr(settings, attr_name, default)
-
-                        price_weekday = weekday if departure_weekday is None else departure_weekday
                         if active_window is not None and not (
                             is_smart_schedule_grid_price_allowed(
                                 source=source,
                                 price_cents=getattr(
                                     active_window, "price_cents_kwh", None
                                 ),
-                                max_grid_price_cents=_effective(
-                                    "get_effective_max_grid_price",
+                                max_grid_price_cents=getattr(
+                                    settings,
                                     "max_grid_price_cents",
-                                    getattr(
-                                        charging_plan,
-                                        "max_grid_price_cents",
-                                        None,
-                                    ),
-                                    price_weekday,
+                                    getattr(charging_plan, "max_grid_price_cents", None),
                                 ),
-                                priority=_effective(
-                                    "get_effective_priority",
+                                priority=getattr(
+                                    settings,
                                     "priority",
                                     getattr(charging_plan, "priority", None),
-                                    price_weekday,
                                 ),
                             )
                         ):
                             # Plans can survive a settings update until their
                             # next regeneration. Fail closed against the
-                            # current per-day price policy here.
+                            # current price policy here.
                             active_window = None
                             source = "price_blocked"
                             is_solar = False
@@ -10106,69 +10074,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             active_window = None
                             source = "demand_blocked"
                             is_solar = False
-
-                        consume_floor = max(
-                            0.0,
-                            min(
-                                1.0,
-                                float(
-                                    _effective(
-                                        "get_effective_consume_battery_level",
-                                        "consume_battery_level",
-                                        0,
-                                    )
-                                    or 0
-                                )
-                                / 100.0,
-                            ),
-                        )
-                        preserve = bool(
-                            _effective(
-                                "get_effective_preserve_home_battery",
-                                "preserve_home_battery",
-                                False,
-                            )
-                        )
-                        minimum_start = max(
-                            0.0,
-                            min(
-                                1.0,
-                                float(
-                                    _effective(
-                                        "get_effective_min_battery_to_start",
-                                        "min_battery_to_start",
-                                        0,
-                                    )
-                                    or 0
-                                )
-                                / 100.0,
-                            ),
-                        )
-                        limit_grid = bool(
-                            _effective(
-                                "get_effective_limit_grid_import",
-                                "limit_grid_import",
-                                False,
-                            )
-                        )
-                        stop_at_floor_value = bool(
-                            _effective(
-                                "get_effective_stop_at_battery_floor",
-                                "stop_at_battery_floor",
-                                True,
-                            )
-                        )
-                        solar_exception = bool(
-                            is_solar
-                            and solar_surplus_config.get(
-                                "allow_parallel_charging", False
-                            )
-                        )
-                        solar_reserve_kw = (
-                            get_parallel_charge_rate_kw(solar_surplus_config)
-                            if solar_exception
-                            else 0.0
-                        )
 
                         window_power_kw = 0.0
                         if active_window is not None:
@@ -10191,35 +10096,33 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 charger_power_kw,
                                 planned_power_kw if is_solar else charger_power_kw,
                             )
+                        # A home battery window draws no grid, whatever the price.
+                        is_battery = source == "home_battery"
                         power_values.append(window_power_kw)
-                        grid_values.append(active_window is not None and not is_solar)
+                        grid_values.append(
+                            active_window is not None and not is_solar and not is_battery
+                        )
                         solar_values.append(active_window is not None)
                         battery_values.append(
                             active_window is not None
                             and not is_solar
-                            and (consume_floor > 0.0 or limit_grid)
+                            and (is_battery or consume_floor > 0.0 or limit_grid)
                             and not preserve
                         )
-                        start_values.append(minimum_start)
                         floor_values.append(consume_floor)
                         stop_values.append(stop_at_floor_value)
                         preserve_values.append(preserve)
                         limit_values.append(limit_grid)
-                        solar_exception_values.append(solar_exception)
-                        solar_reserve_values.append(solar_reserve_kw)
                         source_values.append(source)
 
                     power_by_slot = power_values
                     allow_grid = grid_values
                     allow_solar = solar_values
                     allow_battery = battery_values
-                    min_start_soc = start_values
                     battery_floor_soc = floor_values
                     stop_at_floor = stop_values
                     preserve_home_battery = preserve_values
                     limit_grid_import = limit_values
-                    allow_min_start_solar_exception = solar_exception_values
-                    solar_battery_reserve_kw = solar_reserve_values
                     window_sources = source_values
                     if (
                         power_values
@@ -10245,9 +10148,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             "allow_grid": bool(allow_grid[index]),
                             "allow_solar": bool(allow_solar[index]),
                             "allow_battery": bool(allow_battery[index]),
-                            "min_start_soc_pct": round(
-                                float(min_start_soc[index]) * 100, 1
-                            ),
                             "battery_floor_soc_pct": round(
                                 float(battery_floor_soc[index]) * 100, 1
                             ),
@@ -10323,15 +10223,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         allow_grid=allow_grid,
                         allow_solar=allow_solar,
                         allow_battery=allow_battery,
-                        min_start_soc=min_start_soc,
                         battery_floor_soc=battery_floor_soc,
                         stop_at_battery_floor=stop_at_floor,
                         preserve_home_battery=preserve_home_battery,
                         limit_grid_import=limit_grid_import,
-                        allow_min_start_solar_exception=(
-                            allow_min_start_solar_exception
-                        ),
-                        solar_battery_reserve_kw=solar_battery_reserve_kw,
                         window_source=window_sources,
                         initially_charging=bool(
                             getattr(state, "is_charging", False)
@@ -19682,7 +19577,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             Mapping of loadpoint id to Watts per interval.
         """
         from ..automations.ev_charging_planner import (
-            _plan_policy_weekday,
             get_auto_schedule_executor,
             is_smart_schedule_grid_price_allowed,
         )
@@ -19732,7 +19626,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # become household demand in the battery optimiser.
                 continue
 
-            departure_weekday = _plan_policy_weekday(plan, -1)
+            # A plan can outlive a settings change: apply the current price policy.
+            max_grid_price_cents = getattr(
+                settings, "max_grid_price_cents", getattr(plan, "max_grid_price_cents", None)
+            )
+            priority = getattr(settings, "priority", getattr(plan, "priority", None))
             vehicle_load = ev_load_by_vehicle.setdefault(
                 str(vehicle_id), [0.0] * n_intervals
             )
@@ -19774,43 +19672,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         else interval_start
                         + timedelta(minutes=interval_minutes)
                     )
-                    local_weekday = interval_start.astimezone(
-                        dt_util.DEFAULT_TIME_ZONE
-                    ).weekday()
-                    priority_getter = getattr(
-                        settings,
-                        "get_effective_priority",
-                        None,
-                    )
-                    price_weekday = local_weekday if departure_weekday < 0 else departure_weekday
-                    slot_priority = (
-                        priority_getter(price_weekday)
-                        if callable(priority_getter)
-                        else getattr(
-                            settings,
-                            "priority",
-                            getattr(plan, "priority", None),
-                        )
-                    )
-                    max_price_getter = getattr(
-                        settings,
-                        "get_effective_max_grid_price",
-                        None,
-                    )
-                    slot_max_grid_price_cents = (
-                        max_price_getter(price_weekday)
-                        if callable(max_price_getter)
-                        else getattr(
-                            settings,
-                            "max_grid_price_cents",
-                            getattr(plan, "max_grid_price_cents", None),
-                        )
-                    )
                     if not is_smart_schedule_grid_price_allowed(
                         source=getattr(window, "source", ""),
                         price_cents=getattr(window, "price_cents_kwh", None),
-                        max_grid_price_cents=slot_max_grid_price_cents,
-                        priority=slot_priority,
+                        max_grid_price_cents=max_grid_price_cents,
+                        priority=priority,
                     ):
                         continue
                     planner = getattr(executor, "planner", None)

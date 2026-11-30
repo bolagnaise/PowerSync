@@ -927,7 +927,7 @@ def test_rolling_solve_uses_live_time_for_in_progress_ev_slot(
     assert plan.allow_grid == (bool(first_slot_kw), True, False)
 
 
-def test_joint_plan_uses_departure_strategy_and_live_electrical_limits(build_ev_charge_plan):
+def test_joint_plan_uses_vehicle_policy_and_live_electrical_limits(build_ev_charge_plan):
     method, holder, warnings = build_ev_charge_plan
     executor = _ev_executor("2026-08-21T07:00:00+08:00")
     holder["executor"] = executor
@@ -943,9 +943,10 @@ def test_joint_plan_uses_departure_strategy_and_live_electrical_limits(build_ev_
     cfg.max_charge_amps = 32
     cfg.phases = 3
     cfg.min_charge_amps = 5
-    cfg.get_effective_priority = lambda day: "time_critical" if day == 4 else "cost_optimized"
-    cfg.get_effective_max_grid_price = lambda _day: 25.0
-    cfg.get_effective_preserve_home_battery = lambda day: day == 3
+    # Must reach by departure: the 30c window passes the 25c limit.
+    cfg.priority = "time_critical"
+    cfg.max_grid_price_cents = 25.0
+    cfg.preserve_home_battery = True
     coordinator = types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True)
     jobs = method(coordinator, [start])
 
@@ -985,11 +986,10 @@ def test_optimizer_plan_uses_smart_schedule_windows_and_policy(
         voltage=240,
         phases=1,
         min_charge_amps=6,
-        get_effective_consume_battery_level=lambda _weekday: 30,
-        get_effective_stop_at_battery_floor=lambda _weekday: True,
-        get_effective_preserve_home_battery=lambda _weekday: False,
-        get_effective_min_battery_to_start=lambda _weekday: 20,
-        get_effective_limit_grid_import=lambda _weekday: True,
+        consume_battery_level=30,
+        stop_at_battery_floor=True,
+        preserve_home_battery=False,
+        limit_grid_import=True,
     )
     holder["executor"] = types.SimpleNamespace(
         config_entry=_ENTRY,
@@ -1030,14 +1030,10 @@ def test_optimizer_plan_uses_smart_schedule_windows_and_policy(
     assert all(plan.allow_grid[index] for index in grid_slots)
     assert all(plan.allow_battery[index] for index in grid_slots)
     assert all(plan.battery_floor_soc[index] == pytest.approx(0.30) for index in grid_slots)
-    assert all(plan.min_start_soc[index] == pytest.approx(0.20) for index in grid_slots)
     assert all(not plan.allow_grid[index] for index in solar_slots)
     assert all(not plan.allow_battery[index] for index in solar_slots)
-    assert all(plan.min_start_soc[index] == pytest.approx(0.20) for index in solar_slots)
-    assert all(
-        not plan.allow_min_start_solar_exception[index]
-        for index in solar_slots
-    )
+    # Smart Schedule has no minimum to start.
+    assert not any(plan.min_start_soc) and not any(plan.allow_min_start_solar_exception)
     assert all(plan.limit_grid_import[index] for index in grid_slots + solar_slots)
     policy_segments = coordinator._last_ev_optimizer_policy["veh-1"]["segments"]
     assert {segment["window_source"] for segment in policy_segments} >= {
@@ -1076,8 +1072,8 @@ def test_optimizer_rejects_a_stale_grid_window_above_current_price_cap(
         voltage=240,
         phases=1,
         min_charge_amps=6,
-        get_effective_max_grid_price=lambda _weekday: 25.0,
-        get_effective_priority=lambda _weekday: "cost_optimized",
+        max_grid_price_cents=25.0,
+        priority="cost_optimized",
     )
     holder["executor"] = types.SimpleNamespace(
         config_entry=_ENTRY,
@@ -1101,6 +1097,66 @@ def test_optimizer_rejects_a_stale_grid_window_above_current_price_cap(
             "segments"
         ]
     )
+
+
+def test_home_battery_window_allows_battery_not_grid_under_zero_price_cap(
+    build_ev_charge_plan,
+):
+    """Charge from solar + home battery: a 0c grid cap must not block it."""
+    method, holder, warnings = build_ev_charge_plan
+    charging_plan = types.SimpleNamespace(
+        target_time="2026-08-20T15:00:00+08:00",
+        energy_needed_kwh=7.0,
+        priority="cost_optimized",
+        max_grid_price_cents=0.0,
+        windows=[
+            types.SimpleNamespace(
+                start_time="2026-08-20T06:00:00+08:00",
+                end_time="2026-08-20T10:00:00+08:00",
+                source="home_battery",
+                estimated_power_kw=4.83,
+                price_cents_kwh=0.0,
+            )
+        ],
+    )
+    settings = types.SimpleNamespace(
+        enabled=True,
+        max_charge_amps=32,
+        voltage=240,
+        phases=1,
+        min_charge_amps=6,
+        max_grid_price_cents=0.0,
+        priority="cost_optimized",
+        consume_battery_level=30,
+        limit_grid_import=True,
+        preserve_home_battery=False,
+    )
+    holder["executor"] = types.SimpleNamespace(
+        config_entry=_ENTRY,
+        _state={
+            "veh-1": types.SimpleNamespace(
+                current_plan=charging_plan,
+                is_charging=False,
+            )
+        },
+        _settings={"veh-1": settings},
+    )
+
+    plan = method(
+        types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True),
+        _solve_timestamps(),
+    )[0]
+
+    battery_slots = [
+        index
+        for index, source in enumerate(plan.window_source)
+        if source == "home_battery"
+    ]
+    assert warnings == []
+    assert battery_slots
+    assert all(plan.max_power_kw[index] > 0 for index in battery_slots)
+    assert all(plan.allow_battery[index] for index in battery_slots)
+    assert not any(plan.allow_grid[index] for index in battery_slots)
 
 
 @pytest.mark.parametrize("decision", ["away", "unplugged"])

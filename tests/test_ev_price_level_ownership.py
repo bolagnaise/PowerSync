@@ -124,19 +124,18 @@ VIN = "5YJTEST0000000001"
 
 
 @pytest.mark.parametrize(
-    "price,priority,window_source,expected",
+    "price,window_source,expected",
     [
-        (None, "cost_optimized", None, (False, "waiting")),
-        (None, "solar_preferred", None, (True, "solar_surplus")),
-        (None, "solar_only", None, (True, "solar_surplus")),
-        (None, "cost_optimized", "grid_offpeak", (True, "grid_offpeak")),
-        (None, "cost_optimized", "solar_surplus", (True, "solar_surplus")),
-        (-5, "cost_optimized", None, (True, "grid_free")),
-        (0, "cost_optimized", None, (True, "grid_free")),
+        # Live spare solar starts the car without any import price.
+        (None, None, (True, "solar_surplus")),
+        (None, "grid_offpeak", (True, "grid_offpeak")),
+        (None, "solar_surplus", (True, "solar_surplus")),
+        (-5, None, (True, "grid_free")),
+        (0, None, (True, "grid_free")),
     ],
 )
 def test_missing_import_price_preserves_independent_eligibility(
-    monkeypatch, price, priority, window_source, expected,
+    monkeypatch, price, window_source, expected,
 ):
     now = datetime(2026, 9, 17, 12, tzinfo=timezone.utc)
     monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
@@ -151,7 +150,7 @@ def test_missing_import_price_preserves_independent_eligibility(
     result = asyncio.run(planner.should_charge_now(
         vehicle_id=VIN, plan=SimpleNamespace(windows=windows, target_time=None),
         current_surplus_kw=5, current_price_cents=price,
-        current_export_price_cents=0, battery_soc=100, priority=priority,
+        current_export_price_cents=0, battery_soc=100,
     ))
     assert (result[0], result[2]) == expected
     if not expected[0]:
@@ -206,10 +205,10 @@ def test_missing_import_price_owned_stop_status_and_retry(
         assert guarded_stop.await_count == 2
 
 
-def test_auto_schedule_runtime_uses_plan_departure_policy_across_midnight(
+def test_auto_schedule_runtime_applies_the_current_price_policy_to_a_cached_plan(
     monkeypatch,
 ):
-    """A Monday deadline keeps its strategy and price policy on Sunday night."""
+    """Must-reach overrides the price limit; a changed limit beats a cached plan."""
     now = datetime(2026, 10, 4, 23, 46, tzinfo=timezone.utc)  # Sunday
     monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
     monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
@@ -239,8 +238,7 @@ def test_auto_schedule_runtime_uses_plan_departure_policy_across_midnight(
         enabled=True,
         vehicle_id=VIN,
         target_soc=80,
-        priority=ev_planner.ChargingPriority.SOLAR_PREFERRED,
-        departure_priorities={0: ev_planner.ChargingPriority.TIME_CRITICAL.value},
+        must_reach_by_departure=True,
         max_grid_price_cents=25.0,
     )
     state = executor.get_state(VIN)
@@ -275,15 +273,14 @@ def test_auto_schedule_runtime_uses_plan_departure_policy_across_midnight(
         )
     )
 
-    assert captured["priority"] == ev_planner.ChargingPriority.TIME_CRITICAL
+    assert captured["is_time_critical"] is True
     assert executor._start_charging.await_args.args[3] == "grid_peak"
     assert executor._start_charging.await_args.kwargs["force_max_rate"] is True
     assert "Grid price" not in state.last_decision_reason
-    # Editing the Monday ceiling takes effect even when Sunday's cached plan
-    # still carries 25 cents. A price of zero exceeds a negative ceiling.
-    settings.departure_priorities.clear()
+    # Editing the ceiling takes effect even when the cached plan still
+    # carries 25 cents. A price of zero exceeds a negative ceiling.
     executor._settings[VIN] = settings
-    executor.update_settings(VIN, {"departure_max_grid_price_cents": {"0": -2.0}})
+    executor.update_settings(VIN, {"must_reach_by_departure": False, "max_grid_price_cents": -2.0})
     executor._start_charging.reset_mock()
     live = {"battery_soc": 100, "solar_power": 0, "load_power": 1000, "grid_power": 1000}
     asyncio.run(executor._evaluate_vehicle(VIN, settings, live, current_price_cents=0))
@@ -323,7 +320,7 @@ def test_auto_schedule_rearms_after_dynamic_solar_owner_cleanup(monkeypatch):
         enabled=True,
         vehicle_id=VIN,
         target_soc=85,
-        priority=ev_planner.ChargingPriority.SOLAR_ONLY,
+        charge_from="solar_only",
     )
     state = executor.get_state(VIN)
     state.current_plan = SimpleNamespace(
@@ -523,20 +520,12 @@ def test_cost_optimized_waits_for_planned_free_window(monkeypatch):
     assert source == "waiting"
 
 
-@pytest.mark.parametrize(
-    ("priority", "expected_should_charge", "expected_source"),
-    (
-        (ev_planner.ChargingPriority.COST_OPTIMIZED, False, "waiting"),
-        (ev_planner.ChargingPriority.SOLAR_PREFERRED, True, "solar_surplus"),
-        (ev_planner.ChargingPriority.SOLAR_ONLY, True, "solar_surplus"),
-    ),
-)
-def test_opportunistic_solar_respects_smart_schedule_priority(
-    monkeypatch,
-    priority,
-    expected_should_charge,
-    expected_source,
-):
+@pytest.mark.parametrize("must_reach", [False, True])
+def test_live_spare_solar_starts_the_car_outside_planned_windows(monkeypatch, must_reach):
+    """Spare solar beats exporting it for every Charge from option (owner
+    2026-11-30): it starts the car even before the next planned window,
+    including with Must reach target by departure."""
+    expected_should_charge, expected_source = True, "solar_surplus"
     brisbane_tz = timezone(timedelta(hours=10))
     monkeypatch.setattr(
         ev_planner.dt_util,
@@ -555,7 +544,9 @@ def test_opportunistic_solar_respects_smart_schedule_priority(
                 price_cents_kwh=0.0,
                 reason="lowest_cost",
             )
-        ]
+        ],
+        target_time="2026-08-18T17:00:00",
+        can_meet_target=True,
     )
 
     should_charge, _reason, source = asyncio.run(
@@ -565,8 +556,8 @@ def test_opportunistic_solar_respects_smart_schedule_priority(
             current_surplus_kw=3.5,
             current_price_cents=31.0,
             current_export_price_cents=8.0,
+            is_time_critical=must_reach,
             battery_soc=80.0,
-            priority=priority,
         )
     )
 
@@ -595,7 +586,6 @@ def test_solar_only_live_decision_blocks_high_value_export(monkeypatch):
             current_price_cents=31.0,
             current_export_price_cents=20.0,
             battery_soc=80.0,
-            priority=ev_planner.ChargingPriority.SOLAR_ONLY,
         )
     )
 
@@ -637,7 +627,6 @@ def test_time_critical_live_decision_can_override_high_export_value(monkeypatch)
             current_export_price_cents=20.0,
             battery_soc=80.0,
             is_time_critical=True,
-            priority=ev_planner.ChargingPriority.TIME_CRITICAL,
         )
     )
 
@@ -675,7 +664,6 @@ def test_cost_optimized_still_executes_a_planned_solar_window(monkeypatch):
             current_price_cents=31.0,
             current_export_price_cents=8.0,
             battery_soc=80.0,
-            priority=ev_planner.ChargingPriority.COST_OPTIMIZED,
         )
     )
 
@@ -1325,6 +1313,180 @@ def test_cost_optimized_respects_max_grid_price_and_waits_for_free_window(
         )
     )
     assert should_charge is False
+
+
+def _no_grid_plan(monkeypatch, priority, *, saved_spec=None, **policy):
+    """Solar + home battery site: 13.5 kWh / 5 kW battery at 80%, 30% floor.
+
+    05:00 is the cheapest grid hour, 10:00-12:00 has 4 kW spare solar and the
+    car needs 20 kWh by 17:00.
+    """
+    brisbane_tz = timezone(timedelta(hours=10))
+    monkeypatch.setattr(
+        ev_planner.dt_util, "now", lambda: datetime(2026, 8, 19, 5, 0, tzinfo=brisbane_tz),
+    )
+    monkeypatch.setattr(
+        ev_planner.dt_util, "as_local", lambda value: value.astimezone(brisbane_tz), raising=False,
+    )
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    if saved_spec is None:
+        hass.data["power_sync"]["entry-1"]["optimization_coordinator"] = SimpleNamespace(
+            _config=SimpleNamespace(battery_capacity_wh=13500, max_discharge_w=5000, backup_reserve=0.2),
+        )
+    else:
+        # Native optimization provider or Smart Optimization off: no optimizer.
+        entry = SimpleNamespace(entry_id="entry-1", data={}, options=saved_spec)
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    hours = range(5, 17)
+    planner.surplus_forecaster.forecast_surplus = AsyncMock(return_value=[
+        ev_planner.SurplusForecast(
+            hour=f"2026-08-19T{hour:02d}:00:00",
+            solar_kw=5.0 if hour in (10, 11) else 0.0,
+            load_kw=1.0,
+            surplus_kw=4.0 if hour in (10, 11) else 0.0,
+            confidence=0.8,
+        )
+        for hour in hours
+    ])
+    planner.price_forecaster.get_price_forecast = AsyncMock(return_value=[
+        ev_planner.PriceForecast(
+            hour=f"2026-08-19T{hour:02d}:00:00",
+            import_cents=5.0 if hour == 5 else 15.0,
+            export_cents=0.0,
+            period="offpeak",
+        )
+        for hour in hours
+    ])
+    return asyncio.run(planner.plan_charging(
+        vehicle_id=VIN,
+        current_soc=50,
+        target_soc=80,
+        target_time=policy.pop("target_time", datetime(2026, 8, 19, 17, 0, tzinfo=brisbane_tz)),
+        resolved_capacity=ev_capacity.resolve_ev_battery_capacity(manual_capacity_kwh=60),
+        charger_power_kw=7.36,
+        priority=priority,
+        minimum_charging_power_kw=1.15,
+        charging_power_step_kw=0.23,
+        no_grid=True,
+        home_battery_soc=80.0,
+        home_battery_floor_pct=30,
+        **policy,
+    ))
+
+
+def _energy(windows, source):
+    return sum(w.estimated_energy_kwh for w in windows if w.source == source)
+
+
+@pytest.mark.parametrize("priority", [
+    ev_planner.ChargingPriority.TIME_CRITICAL,
+    ev_planner.ChargingPriority.COST_OPTIMIZED,
+    ev_planner.ChargingPriority.SOLAR_PREFERRED,
+])
+def test_no_grid_plans_home_battery_above_floor_and_never_grid(monkeypatch, priority):
+    """Charge from solar + home battery: no grid for the car, any priority or cap."""
+    plan = _no_grid_plan(monkeypatch, priority, max_grid_price_cents=0.0)
+
+    assert {w.source for w in plan.windows} == {"home_battery", "solar_surplus"}
+    assert plan.estimated_grid_kwh == 0
+    assert plan.estimated_cost_cents == 0
+    # (80% - 30%) of 13.5 kWh, at the 5 kW limit stepped to 0.23 kW, as late
+    # as possible: the car is ready just before its 17:00 departure (owner
+    # 2026-11-30: charge by the deadline, not from now).
+    battery = [w for w in plan.windows if w.source == "home_battery"]
+    assert _energy(battery, "home_battery") == pytest.approx(6.75)
+    assert battery[-1].end_time == "2026-08-19T17:00:00"
+    assert battery[0].start_time.startswith("2026-08-19T15:36")
+    assert all(w.estimated_power_kw == pytest.approx(4.83) for w in battery)
+    assert all(w.price_cents_kwh == 0 for w in battery)
+    assert _energy(plan.windows, "solar_surplus") == pytest.approx(7.82)
+    assert plan.can_meet_target is False
+    assert plan.warning == "Solar and home battery can provide 14.6 of 20.0 kWh needed without grid"
+    assert plan.to_dict()["planned_windows"][-1]["source"] == "home_battery"
+
+
+def test_no_grid_without_a_departure_uses_the_home_battery_now(monkeypatch):
+    plan = _no_grid_plan(
+        monkeypatch, ev_planner.ChargingPriority.COST_OPTIMIZED,
+        max_grid_price_cents=0.0, target_time=None,
+    )
+    battery = [w for w in plan.windows if w.source == "home_battery"]
+    assert battery and battery[0].start_time == "2026-08-19T05:00:00"
+
+
+def test_no_grid_grid_after_floor_uses_grid_only_after_battery_energy(monkeypatch):
+    plan = _no_grid_plan(
+        monkeypatch, ev_planner.ChargingPriority.COST_OPTIMIZED,
+        max_grid_price_cents=25.0, grid_after_floor=True,
+    )
+
+    battery = [w for w in plan.windows if w.source == "home_battery"]
+    grid = [w for w in plan.windows if w.source.startswith("grid")]
+    assert _energy(battery, "home_battery") == pytest.approx(6.75)
+    assert grid
+    # The cheaper 05:00 grid hour is battery time: grid starts at the floor.
+    assert min(w.start_time for w in grid) == max(w.end_time for w in battery)
+    assert sum(w.estimated_energy_kwh for w in plan.windows) == pytest.approx(plan.energy_needed_kwh)
+    assert plan.can_meet_target is True
+
+
+def test_no_grid_with_preserved_home_battery_plans_spare_solar_only(monkeypatch):
+    plan = _no_grid_plan(
+        monkeypatch, ev_planner.ChargingPriority.TIME_CRITICAL,
+        preserve_home_battery=True, grid_after_floor=True,
+    )
+
+    assert {w.source for w in plan.windows} == {"solar_surplus"}
+    assert plan.warning == "Spare solar can provide 7.8 of 20.0 kWh needed without grid"
+
+
+@pytest.mark.parametrize(("saved_spec", "battery_kw", "battery_kwh"), [
+    # The battery spec saved on the entry: (80% - 30%) of 13.5 kWh at 5 kW.
+    ({"optimization_battery_capacity_wh": 13500, "optimization_max_discharge_w": 5000}, 4.83, 6.75),
+    # Unknown spec is no bound: the charger rate, for the rest of the need.
+    ({}, 7.36, 20.0 - 7.82),
+])
+def test_no_grid_plans_home_battery_without_the_optimizer(
+    monkeypatch, saved_spec, battery_kw, battery_kwh,
+):
+    plan = _no_grid_plan(
+        monkeypatch, ev_planner.ChargingPriority.COST_OPTIMIZED, saved_spec=saved_spec,
+    )
+
+    battery = [w for w in plan.windows if w.source == "home_battery"]
+    assert battery
+    assert all(w.estimated_power_kw == pytest.approx(battery_kw) for w in battery)
+    assert _energy(battery, "home_battery") == pytest.approx(battery_kwh)
+    assert plan.estimated_grid_kwh == 0
+
+
+def test_time_critical_feasibility_applies_charging_efficiency_once(monkeypatch):
+    """7 kWh at 7.36 kW fits one hour; a second 0.85 factor called it 1.1h."""
+    brisbane_tz = timezone(timedelta(hours=10))
+    monkeypatch.setattr(
+        ev_planner.dt_util, "now", lambda: datetime(2026, 8, 19, 5, 0, tzinfo=brisbane_tz),
+    )
+    monkeypatch.setattr(
+        ev_planner.dt_util, "as_local", lambda value: value.astimezone(brisbane_tz), raising=False,
+    )
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry())
+
+    plan = asyncio.run(planner._plan_time_critical(
+        vehicle_id=VIN,
+        current_soc=70,
+        target_soc=80,
+        target_time=datetime(2026, 8, 19, 6, 0, tzinfo=brisbane_tz),
+        energy_needed_kwh=7.0,
+        charger_power_kw=7.36,
+        surplus_forecast=[],
+        price_forecast=[ev_planner.PriceForecast(
+            hour="2026-08-19T05:00:00", import_cents=40.0, export_cents=0.0, period="peak",
+        )],
+    ))
+
+    assert plan.can_meet_target is True
+    assert plan.warning is None
 
 
 def test_available_ev_power_uses_vehicle_minimum_and_other_ev_reservations():
@@ -3921,6 +4083,40 @@ def test_stop_guard_blocks_other_owner_family():
     assert "manual" in last_command["reason"]
 
 
+def test_stop_blocked_by_smart_schedule_owner_does_not_raise_stop_alert():
+    """Ticket #477: a stop that was deliberately not sent is not a failed stop.
+
+    Smart Schedule owned the generic charger, so another mode's stop was
+    correctly refused. That refusal must stay in diagnostics without raising
+    the "EV stop needs attention" warning or the stop-failed event.
+    """
+    from unittest.mock import Mock
+
+    ev_ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    hass = _FakeHass()
+    hass.bus = types.SimpleNamespace(async_fire=Mock())
+    entry = _FakeConfigEntry()
+    ev_ownership.claim_ev_ownership(hass, entry, VIN, owner_mode="smart_schedule")
+
+    allowed = ev_planner._can_stop_loadpoint_for_mode(
+        hass,
+        entry,
+        VIN,
+        expected_owner_mode="scheduled",
+        command="stop",
+    )
+
+    assert allowed is False
+    last_command = ev_ownership.get_ev_last_commands(hass, entry)[VIN]
+    assert last_command["success"] is False
+    assert last_command["reason"] == "smart_schedule owns this loadpoint"
+    assert hass.data["power_sync"]["entry-1"].get("ev_stop_alerts", {}) == {}
+    events = [c.args for c in hass.bus.async_fire.call_args_list]
+    assert not [e for e in events if e[0] == "power_sync_ev_stop_failed"]
+    published = [e[1] for e in events if e[0] == "power_sync_ev_command"]
+    assert published and published[-1]["record_type"] == "refusal"
+
+
 def test_stop_guard_allows_same_owner_family():
     ev_ownership = importlib.import_module("power_sync.automations.ev_ownership")
     hass = _FakeHass()
@@ -4515,6 +4711,36 @@ def test_scheduled_preserve_home_battery_sets_optimizer_intent(fake_actions, mon
     assert result is True
     preserve_state = hass.data["power_sync"]["entry-1"]["scheduled_ev_preserve_state"]
     assert preserve_state["active"] is False
+
+
+def test_scheduled_charge_complete_car_does_not_pulse_preserve(fake_actions, monkeypatch):
+    """Ticket 206: a Complete car made every cycle request then clear preserve."""
+    fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
+    fake_actions._scheduled_tesla_charge_complete = AsyncMock(return_value=True)
+
+    hass = _FakeHass()
+    runtime = hass.data["power_sync"]["entry-1"]
+    runtime["automation_store"]._data["scheduled_charging"] = {"preserve_home_battery": True}
+    published = []
+    state = runtime.setdefault("scheduled_ev_preserve_state", {})
+    runtime["optimization_coordinator"] = SimpleNamespace(
+        request_ev_preservation_refresh=lambda: published.append(bool(state.get("active"))),
+    )
+    monkeypatch.setattr(
+        ev_planner,
+        "discover_all_tesla_vehicles",
+        AsyncMock(return_value=[{"vin": VIN, "source": "fleet_api"}]),
+    )
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+
+    executor = ev_planner.ScheduledChargingExecutor(hass, _FakeConfigEntry())
+    for _ in range(3):
+        assert asyncio.run(executor._start_charging("Scheduled window")) is False
+
+    fake_actions._action_start_ev_charging_dynamic.assert_not_awaited()
+    assert published == []
+    assert state.get("active") is False
 
 
 def test_scheduled_no_grid_import_passes_dynamic_start_param(fake_actions, monkeypatch):
@@ -6142,8 +6368,8 @@ def test_auto_schedule_keeps_future_plan_without_preserving_for_away_vehicle(
         vehicle_id=VIN,
         display_name="Model 3",
         target_soc=80,
-        departure_time="07:00",
-        preserve_home_battery=preserve_home_battery,
+        departure_times=dict.fromkeys(range(5), "07:00"),
+        charge_from="solar_only" if preserve_home_battery else "cheapest",
     )
 
     asyncio.run(
@@ -6191,7 +6417,7 @@ def test_auto_schedule_clears_legacy_future_preserve_while_vehicle_away(
     settings = ev_planner.AutoScheduleSettings(
         enabled=True,
         vehicle_id=VIN,
-        preserve_home_battery=True,
+        charge_from="solar_only",
     )
     executor._settings[VIN] = settings
     state = executor.get_state(VIN)
@@ -6484,8 +6710,8 @@ def test_auto_schedule_battery_floor_reports_stop_result(
         enabled=True,
         vehicle_id=vehicle_id,
         target_soc=80,
-        consume_battery_level=30,
-        stop_at_battery_floor=True,
+        charge_from="solar_battery",
+        home_battery_floor=30,
     )
     state = ev_planner.AutoScheduleState(vehicle_id=vehicle_id)
     state.is_charging = managed
@@ -6637,7 +6863,7 @@ def test_auto_schedule_clears_stale_plan_when_away_vehicle_reaches_target(
         vehicle_id=VIN,
         display_name="Model 3",
         target_soc=80,
-        departure_time="07:00",
+        departure_times=dict.fromkeys(range(5), "07:00"),
     )
     state = executor.get_state(VIN)
     state.current_plan = ev_planner.ChargingPlan(
@@ -6735,7 +6961,7 @@ def test_auto_schedule_forecast_refresh_updates_plan_without_charger_commands(
         vehicle_id=VIN,
         display_name="Model 3",
         target_soc=80,
-        departure_time="07:00",
+        departure_times=dict.fromkeys(range(5), "07:00"),
     )
 
     asyncio.run(executor.refresh_optimizer_forecast_plans(current_price_cents=20))
@@ -6810,7 +7036,7 @@ def test_auto_schedule_active_preserve_sets_optimizer_intent():
     )
     settings = ev_planner.AutoScheduleSettings(
         vehicle_id=VIN,
-        preserve_home_battery=True,
+        charge_from="solar_only",
     )
     state = ev_planner.AutoScheduleState(vehicle_id=VIN, is_charging=True)
 
@@ -6835,7 +7061,7 @@ def test_auto_schedule_active_preserve_waits_for_all_vehicles_before_clear():
         _FakeConfigEntry(),
         planner=SimpleNamespace(),
     )
-    settings = ev_planner.AutoScheduleSettings(preserve_home_battery=True)
+    settings = ev_planner.AutoScheduleSettings(charge_from="solar_only")
     first = ev_planner.AutoScheduleState(vehicle_id="ev-1", is_charging=True)
     second = ev_planner.AutoScheduleState(vehicle_id="ev-2", is_charging=True)
 
@@ -6891,7 +7117,7 @@ def test_auto_schedule_active_preserve_does_not_overwrite_other_ev_mode():
         _FakeConfigEntry(),
         planner=SimpleNamespace(),
     )
-    settings = ev_planner.AutoScheduleSettings(preserve_home_battery=True)
+    settings = ev_planner.AutoScheduleSettings(charge_from="solar_only")
     state = ev_planner.AutoScheduleState(vehicle_id=VIN, is_charging=True)
 
     executor._sync_active_charging_preserve_intent(
@@ -6982,7 +7208,8 @@ def test_auto_schedule_grid_start_leaves_tesla_site_limit_to_runtime(monkeypatch
     assert "max_grid_import_kw" not in params
 
 
-def test_auto_schedule_solar_uses_smart_schedule_battery_floor(monkeypatch, fake_actions):
+def test_auto_schedule_solar_has_no_minimum_battery_to_start(monkeypatch, fake_actions):
+    """Smart Schedule has no start minimum: Solar Surplus's own does not apply."""
     start_calls: list[str] = []
 
     async def at_home(*args, **kwargs):
@@ -7000,7 +7227,7 @@ def test_auto_schedule_solar_uses_smart_schedule_battery_floor(monkeypatch, fake
 
     class SolarPlanner:
         async def should_charge_now(self, **kwargs):
-            assert kwargs["min_battery_soc"] == 45
+            assert "min_battery_soc" not in kwargs
             return True, "solar surplus available", "solar_surplus"
 
     fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
@@ -7015,7 +7242,9 @@ def test_auto_schedule_solar_uses_smart_schedule_battery_floor(monkeypatch, fake
     )
 
     hass = _FakeHass()
-    hass.data["power_sync"]["entry-1"]["automation_store"]._data["solar_surplus_config"] = {}
+    hass.data["power_sync"]["entry-1"]["automation_store"]._data["solar_surplus_config"] = {
+        "home_battery_minimum": 80,
+    }
     executor = ev_planner.AutoScheduleExecutor(
         hass,
         _FakeConfigEntry(),
@@ -7025,7 +7254,6 @@ def test_auto_schedule_solar_uses_smart_schedule_battery_floor(monkeypatch, fake
         vehicle_id=VIN,
         display_name="Model 3",
         target_soc=80,
-        min_battery_to_start=45,
     )
     state = ev_planner.AutoScheduleState(vehicle_id=VIN)
     state.current_plan = SimpleNamespace(windows=[])
@@ -7037,7 +7265,7 @@ def test_auto_schedule_solar_uses_smart_schedule_battery_floor(monkeypatch, fake
             VIN,
             settings,
             {
-                "battery_soc": 50,
+                "battery_soc": 10,
                 "solar_power": 7000,
                 "load_power": 1000,
                 "grid_power": -1000,
@@ -7103,8 +7331,10 @@ def test_time_critical_solar_window_falls_back_to_grid_only_when_permitted(
         vehicle_id=VIN,
         display_name="Model 3",
         target_soc=80,
-        priority=ev_planner.ChargingPriority.TIME_CRITICAL,
-        limit_grid_import=limit_grid_import,
+        # Must reach: grid after the floor is the only grid "Solar + home battery" has.
+        charge_from="solar_battery" if limit_grid_import else "cheapest",
+        grid_after_floor=True,
+        must_reach_by_departure=True,
     )
     state = executor.get_state(VIN)
     state.current_plan = ev_planner.ChargingPlan(
@@ -7151,20 +7381,23 @@ def test_time_critical_solar_window_falls_back_to_grid_only_when_permitted(
 
 
 @pytest.mark.parametrize(
-    ("priority", "demand_blocked", "price", "cap", "expected_start"),
+    ("charge_from", "must_reach", "demand_blocked", "price", "cap", "expected_start"),
     (
-        (ev_planner.ChargingPriority.TIME_CRITICAL, False, 0, -2, True),
-        (ev_planner.ChargingPriority.SOLAR_ONLY, False, 0, -2, False),
-        (ev_planner.ChargingPriority.SOLAR_ONLY, False, -2, -2, True),
-        (ev_planner.ChargingPriority.SOLAR_PREFERRED, False, 0, -2, False),
-        (ev_planner.ChargingPriority.COST_OPTIMIZED, False, 0, -2, False),
-        (ev_planner.ChargingPriority.SOLAR_ONLY, False, 0, 25, True),
-        (ev_planner.ChargingPriority.TIME_CRITICAL, True, 0, 25, False),
+        ("cheapest", True, False, 0, -2, True),
+        ("cheapest", False, False, 0, -2, False),
+        ("cheapest", False, False, 0, 25, True),
+        ("cheapest", False, False, -2, -2, True),
+        ("cheapest", True, True, 0, 25, False),
+        # Never grid, not even free or paid-to-import grid.
+        ("solar_only", False, False, 0, 25, False),
+        ("solar_only", False, False, -2, -2, False),
+        ("solar_battery", True, False, 0, 25, False),
     ),
 )
 def test_auto_schedule_free_grid_overrides_priority_without_forcing_max_rate(
     monkeypatch,
-    priority,
+    charge_from,
+    must_reach,
     demand_blocked,
     price,
     cap,
@@ -7221,7 +7454,9 @@ def test_auto_schedule_free_grid_overrides_priority_without_forcing_max_rate(
         vehicle_id=VIN,
         display_name="TESSY",
         target_soc=80,
-        priority=priority, max_grid_price_cents=cap,
+        charge_from=charge_from,
+        must_reach_by_departure=must_reach,
+        max_grid_price_cents=cap,
     )
     state = ev_planner.AutoScheduleState(vehicle_id=VIN)
     state.current_plan = SimpleNamespace(windows=[], target_time=None)
@@ -7248,7 +7483,8 @@ def test_auto_schedule_free_grid_overrides_priority_without_forcing_max_rate(
         "entry-1"
     ][VIN]
     assert authorization["allowed"] is expected_start
-    assert authorization["source"] == "grid_free"
+    if charge_from == "cheapest":
+        assert authorization["source"] == "grid_free"
     # Standalone Solar Surplus reads the same live decision before it may
     # claim this car (field case: it took the car between Start retries).
     settings.enabled = True
@@ -7257,29 +7493,23 @@ def test_auto_schedule_free_grid_overrides_priority_without_forcing_max_rate(
     assert executor.smart_schedule_wants_charge(VIN) is expected_start
 
 
+@pytest.mark.parametrize("must_reach", (False, True))
 @pytest.mark.parametrize(
-    "priority",
+    ("price", "charge_from", "demand_blocked", "battery_power", "grid_power", "source"),
     (
-        ev_planner.ChargingPriority.SOLAR_PREFERRED,
-        ev_planner.ChargingPriority.SOLAR_ONLY,
-        ev_planner.ChargingPriority.COST_OPTIMIZED,
-    ),
-)
-@pytest.mark.parametrize(
-    ("price", "grid_import_limited", "demand_blocked", "battery_power", "grid_power", "source"),
-    (
-        (0, False, False, -16000, 7500, "grid_free"),
+        (0, "cheapest", False, -16000, 7500, "grid_free"),
         # Ticket 158: spare solar during a free period must not throttle the
         # car to solar tracking while free grid headroom goes unused.
-        (0, False, False, -2000, -6500, "grid_free"),
-        (0, False, False, -300, -2000, "grid_free"),
-        (15, False, False, -16000, 7500, "solar_surplus"),
-        (0, True, False, -16000, 7500, "solar_surplus"),
-        (0, False, True, -16000, 7500, "solar_surplus"),
+        (0, "cheapest", False, -2000, -6500, "grid_free"),
+        (0, "cheapest", False, -300, -2000, "grid_free"),
+        (15, "cheapest", False, -16000, 7500, "solar_surplus"),
+        (0, "solar_battery", False, -16000, 7500, "solar_surplus"),
+        (0, "solar_only", False, -16000, 7500, "solar_surplus"),
+        (0, "cheapest", True, -16000, 7500, "solar_surplus"),
     ),
 )
-def test_solar_preferred_uses_free_grid_if_battery_leaves_no_ev_surplus(
-    monkeypatch, priority, price, grid_import_limited, demand_blocked, battery_power, grid_power, source,
+def test_planned_solar_uses_free_grid_if_battery_leaves_no_ev_surplus(
+    monkeypatch, must_reach, price, charge_from, demand_blocked, battery_power, grid_power, source,
 ):
     now = datetime(2026, 11, 21, 12, 46, tzinfo=timezone.utc)
     monkeypatch.setattr(ev_planner, "_ha_local_now_naive", lambda: now.replace(tzinfo=None))
@@ -7311,8 +7541,9 @@ def test_solar_preferred_uses_free_grid_if_battery_leaves_no_ev_surplus(
         vehicle_id=VIN,
         display_name="Test Tesla",
         target_soc=70,
-        priority=priority,
-        limit_grid_import=grid_import_limited,
+        charge_from=charge_from,
+        home_battery_floor=30,
+        must_reach_by_departure=must_reach,
         min_charge_amps=1,
     )
     state = executor.get_state(VIN)
@@ -7705,79 +7936,6 @@ def test_auto_schedule_active_solar_session_delegates_low_surplus_stop(
     )
 
 
-def test_auto_schedule_solar_allows_strict_surplus_below_battery_floor(monkeypatch, fake_actions):
-    start_calls: list[str] = []
-
-    async def at_home(*args, **kwargs):
-        return "home"
-
-    async def plugged_in(*args, **kwargs):
-        return True
-
-    async def vehicle_soc(self, vehicle_id):
-        return 40
-
-    async def start_charging(self, vehicle_id, settings, state, source, force_max_rate=False):
-        start_calls.append(source)
-        state.is_charging = True
-
-    class SolarPlanner:
-        async def should_charge_now(self, **kwargs):
-            return True, "solar surplus available", "solar_surplus"
-
-    fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
-    monkeypatch.setattr(ev_planner, "get_ev_location", at_home)
-    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", plugged_in)
-    monkeypatch.setattr(ev_planner.AutoScheduleExecutor, "_get_vehicle_soc", vehicle_soc)
-    monkeypatch.setattr(ev_planner.AutoScheduleExecutor, "_start_charging", start_charging)
-    monkeypatch.setattr(
-        ev_planner.dt_util,
-        "now",
-        lambda: SimpleNamespace(weekday=lambda: 0),
-    )
-
-    hass = _FakeHass()
-    hass.data["power_sync"]["entry-1"]["automation_store"]._data["solar_surplus_config"] = {
-        "allow_parallel_charging": True,
-        "max_battery_charge_rate_kw": 3.0,
-    }
-    executor = ev_planner.AutoScheduleExecutor(
-        hass,
-        _FakeConfigEntry(),
-        planner=SolarPlanner(),
-    )
-    settings = ev_planner.AutoScheduleSettings(
-        vehicle_id=VIN,
-        display_name="Model 3",
-        target_soc=80,
-        min_battery_to_start=45,
-    )
-    state = ev_planner.AutoScheduleState(vehicle_id=VIN)
-    state.current_plan = SimpleNamespace(windows=[])
-    state.last_plan_update = ev_planner.datetime.now()
-    executor._state[VIN] = state
-
-    asyncio.run(
-        executor._evaluate_vehicle(
-            VIN,
-            settings,
-            {
-                "battery_soc": 40,
-                "solar_power": 10000,
-                "load_power": 1000,
-                "grid_power": -4000,
-            },
-            current_price_cents=10,  # paid: free periods use a free-grid session
-        )
-    )
-
-    assert start_calls == ["solar_surplus"]
-    assert state.last_decision == "started"
-    assert state.last_decision_reason == (
-        "Strict solar surplus: total 9.0kW, battery reserve 3.0kW, EV gets 6.0kW"
-    )
-
-
 def test_auto_schedule_deadline_uses_vehicle_max_amps(monkeypatch, fake_actions):
     fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
     monkeypatch.setattr(
@@ -7796,7 +7954,6 @@ def test_auto_schedule_deadline_uses_vehicle_max_amps(monkeypatch, fake_actions)
         display_name="Model 3",
         max_charge_amps=24,
         min_charge_amps=5,
-        limit_grid_import=False,
     )
     state = ev_planner.AutoScheduleState(vehicle_id=VIN)
 
@@ -7849,7 +8006,6 @@ def test_auto_schedule_deadline_preserves_lower_active_tesla_limit(
         vehicle_id=VIN,
         display_name="Model 3",
         max_charge_amps=32,
-        limit_grid_import=False,
     )
     state = ev_planner.AutoScheduleState(vehicle_id=VIN)
 
@@ -7905,7 +8061,6 @@ def test_auto_schedule_deadline_preserves_exact_wall_connector_override(
         vehicle_id=VIN,
         display_name="Model 3",
         max_charge_amps=32,
-        limit_grid_import=False,
     )
     state = ev_planner.AutoScheduleState(vehicle_id=VIN)
 
@@ -10312,7 +10467,8 @@ def test_planning_shares_only_concurrent_ev_window_power(
         return (utc_start + timedelta(minutes=minutes)).astimezone(eastern).isoformat()
     def reserve(vehicle, windows):
         executor._settings[vehicle] = SimpleNamespace(enabled=True)
-        selected = [SimpleNamespace(start_time=stamp(a), end_time=stamp(b), estimated_power_kw=power)
+        selected = [SimpleNamespace(start_time=stamp(a), end_time=stamp(b), estimated_power_kw=power,
+                                    source="grid_offpeak")
                     for a, b, power in windows]
         executor._state[vehicle] = SimpleNamespace(last_decision="charging", current_plan=SimpleNamespace(windows=selected))
 
@@ -10342,6 +10498,32 @@ def test_planning_shares_only_concurrent_ev_window_power(
                 - (other_simultaneous_kw if 10 <= minute < 20 else 0) for minute in range(60)]
     assert draws == pytest.approx(expected)
     assert plan.estimated_grid_kwh + plan.estimated_solar_kwh == pytest.approx(sum(expected) / 60)
+
+
+def test_other_car_home_battery_window_reserves_no_site_power():
+    """Another car on the home battery takes neither site import nor solar."""
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry())
+    executor = ev_planner.AutoScheduleExecutor(planner.hass, planner.config_entry, planner)
+    executor._settings["car-a"] = SimpleNamespace(enabled=True)
+    executor._state["car-a"] = SimpleNamespace(
+        last_decision="charging",
+        current_plan=SimpleNamespace(windows=[
+            SimpleNamespace(
+                start_time="2026-08-19T05:00:00+10:00", end_time="2026-08-19T06:00:00+10:00",
+                estimated_power_kw=4.83, source="home_battery",
+            ),
+            SimpleNamespace(
+                start_time="2026-08-19T06:00:00+10:00", end_time="2026-08-19T07:00:00+10:00",
+                estimated_power_kw=7.0, source="grid_offpeak",
+            ),
+        ]),
+    )
+
+    reservations = executor._other_planned_ev_power_schedule("car-b")
+
+    brisbane_tz = timezone(timedelta(hours=10))
+    assert reservations.power_at(datetime(2026, 8, 19, 5, 30, tzinfo=brisbane_tz)) == 0
+    assert reservations.power_at(datetime(2026, 8, 19, 6, 30, tzinfo=brisbane_tz)) == 7.0
 
 
 @pytest.mark.parametrize("strategy", ["cost_optimized", "solar_preferred", "time_critical"])
@@ -11736,8 +11918,6 @@ def test_opportunistic_solar_threshold_gates_starts_not_running_sessions(monkeyp
             current_price_cents=35.0,
             current_export_price_cents=5.0,
             battery_soc=90.0,
-            min_battery_soc=0,
-            priority=ev_planner.ChargingPriority.SOLAR_PREFERRED,
             solar_session_active=active,
         )
     )
@@ -11774,7 +11954,7 @@ def test_price_level_unknown_home_battery_blocks_only_a_new_start(monkeypatch, v
         assert "Home battery level unknown" in decision[1]
 
 
-def _smart_schedule_floor_case(monkeypatch, *, charging, live_status, min_to_start=20, consume=0):
+def _smart_schedule_floor_case(monkeypatch, *, charging, live_status, floor=None):
     now = datetime(2026, 7, 31, 10, 0, tzinfo=timezone(timedelta(hours=10)))
     monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
     monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
@@ -11790,9 +11970,8 @@ def _smart_schedule_floor_case(monkeypatch, *, charging, live_status, min_to_sta
     executor._stop_charging = AsyncMock(return_value=True)
     executor._stop_external_charging_if_needed = AsyncMock(return_value=False)
     settings = ev_planner.AutoScheduleSettings(
-        enabled=True, vehicle_id=vehicle_id, target_soc=80,
-        min_battery_to_start=min_to_start, consume_battery_level=consume,
-        stop_at_battery_floor=True, max_grid_price_cents=50,
+        enabled=True, vehicle_id=vehicle_id, target_soc=80, max_grid_price_cents=50,
+        charge_from="cheapest" if floor is None else "solar_battery", home_battery_floor=floor or 0,
     )
     state = ev_planner.AutoScheduleState(vehicle_id=vehicle_id)
     state.is_charging = charging
@@ -11809,11 +11988,12 @@ def _smart_schedule_floor_case(monkeypatch, *, charging, live_status, min_to_sta
 
 
 @pytest.mark.parametrize(("live_status", "starts", "reason"), [
-    ({"battery_soc": 10}, False, "minimum"),
+    # No minimum to start: a low home battery does not hold a grid start.
+    ({"battery_soc": 10}, True, None),
     ({"battery_soc": None}, False, "Waiting for the home battery level"),
     ({"battery_soc": 40}, True, None),
 ])
-def test_smart_schedule_grid_start_respects_min_battery_to_start(monkeypatch, live_status, starts, reason):
+def test_smart_schedule_grid_start_waits_only_for_an_unknown_battery(monkeypatch, live_status, starts, reason):
     executor, state = _smart_schedule_floor_case(monkeypatch, charging=False, live_status=live_status)
     assert executor._start_charging.await_count == int(starts)
     if reason:
@@ -11822,11 +12002,116 @@ def test_smart_schedule_grid_start_respects_min_battery_to_start(monkeypatch, li
 
 def test_smart_schedule_unknown_battery_never_stops_a_running_session(monkeypatch):
     executor, _state = _smart_schedule_floor_case(
-        monkeypatch, charging=True, consume=30,
+        monkeypatch, charging=True, floor=30,
         live_status={"battery_soc": None},
     )
     executor._stop_charging.assert_not_awaited()
     executor._stop_external_charging_if_needed.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("consume", "reserve", "at_floor", "above_floor"), [
+    (30, None, 30, 45),
+    # Floor 0 is the battery's own reserve.
+    (0, 0.2, 18, 40),
+    # A floor below the reserve: the battery stops at its 20% reserve.
+    (10, 0.2, 19, 40),
+])
+def test_smart_schedule_grid_after_floor_lifts_no_grid_only_at_the_floor(
+    monkeypatch, fake_actions, consume, reserve, at_floor, above_floor,
+):
+    ev_ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    now = datetime(2026, 7, 31, 10, 0, tzinfo=timezone(timedelta(hours=10)))
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    monkeypatch.setattr(ev_planner.AutoScheduleExecutor, "_get_vehicle_soc", AsyncMock(return_value=60))
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda *args, **kwargs: now)
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    if reserve is not None:
+        hass.data["power_sync"][entry.entry_id]["optimization_coordinator"] = SimpleNamespace(
+            _hardware_reserve_ratio=lambda: reserve)
+    planner = SimpleNamespace(
+        should_charge_now=AsyncMock(return_value=(True, "Planned grid window", "grid_planned")),
+        _is_grid_charging_blocked_at=lambda *_: False,
+    )
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=planner)
+    executor._start_charging = AsyncMock(return_value=True)
+    executor._stop_charging = AsyncMock(return_value=True)
+    settings = ev_planner.AutoScheduleSettings(
+        enabled=True, vehicle_id=VIN, target_soc=80, charge_from="solar_battery",
+        home_battery_floor=consume, grid_after_floor=True, max_grid_price_cents=50,
+    )
+    state = ev_planner.AutoScheduleState(vehicle_id=VIN)
+    state.is_charging = True
+    state.current_plan = SimpleNamespace(windows=[])
+    state.last_plan_update = ev_planner._ha_local_now_naive()
+    executor._settings[VIN] = settings
+    executor._state[VIN] = state
+    ev_ownership.claim_ev_ownership(hass, entry, VIN, owner_mode="smart_schedule")
+    session = {"owner_mode": "smart_schedule", "dynamic_mode": "battery_target", "no_grid_import": True}
+    fake_actions._dynamic_ev_state[entry.entry_id] = {VIN: {"active": True, "params": session}}
+
+    for battery_soc, no_grid in ((at_floor, False), (above_floor, True)):
+        asyncio.run(executor._evaluate_vehicle(
+            VIN, settings,
+            {"battery_soc": battery_soc, "solar_power": 0, "load_power": 1000, "grid_power": 1000},
+            current_price_cents=10,
+        ))
+        assert session["no_grid_import"] is no_grid
+        assert session["home_battery_floor"] == pytest.approx(max(consume, (reserve or 0) * 100))
+    executor._stop_charging.assert_not_awaited()
+
+
+def test_smart_schedule_battery_window_at_the_floor_does_not_authorize_grid(
+    monkeypatch, fake_actions,
+):
+    """Grid after the floor needs a planned grid window, not the battery's.
+
+    At the floor the planned home_battery window is still current; treating
+    it as permission would lift the no-grid ceiling without the price cap
+    or demand-window checks, which only run for grid sources.
+    """
+    ev_ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    now = datetime(2026, 7, 31, 18, 0, tzinfo=timezone(timedelta(hours=10)))
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    monkeypatch.setattr(ev_planner.AutoScheduleExecutor, "_get_vehicle_soc", AsyncMock(return_value=60))
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda *args, **kwargs: now)
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    planner = SimpleNamespace(
+        should_charge_now=AsyncMock(
+            return_value=(True, "In planned home_battery window (0c)", "home_battery"),
+        ),
+        _is_grid_charging_blocked_at=lambda *_: False,
+    )
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=planner)
+    executor._start_charging = AsyncMock(return_value=True)
+    executor._stop_charging = AsyncMock(return_value=True)
+    settings = ev_planner.AutoScheduleSettings(
+        enabled=True, vehicle_id=VIN, target_soc=80, charge_from="solar_battery",
+        home_battery_floor=30, grid_after_floor=True, max_grid_price_cents=25,
+    )
+    state = ev_planner.AutoScheduleState(vehicle_id=VIN)
+    state.is_charging = True
+    state.current_plan = SimpleNamespace(windows=[])
+    state.last_plan_update = ev_planner._ha_local_now_naive()
+    executor._settings[VIN] = settings
+    executor._state[VIN] = state
+    ev_ownership.claim_ev_ownership(hass, entry, VIN, owner_mode="smart_schedule")
+    session = {"owner_mode": "smart_schedule", "dynamic_mode": "battery_target", "no_grid_import": True}
+    fake_actions._dynamic_ev_state[entry.entry_id] = {VIN: {"active": True, "params": session}}
+
+    asyncio.run(executor._evaluate_vehicle(
+        VIN, settings,
+        {"battery_soc": 30, "solar_power": 0, "load_power": 1000, "grid_power": 0},
+        current_price_cents=60,  # above the 25c cap
+    ))
+
+    executor._stop_charging.assert_awaited_once()
+    assert "replanning grid" in state.last_decision_reason
+    assert session["no_grid_import"] is True
+    # The existing regeneration path builds the next plan, with grid windows
+    # under the normal rules, on the next evaluation.
+    assert state.last_plan_update is None
 
 
 @pytest.mark.parametrize("stop_settling", [True, False])
@@ -12055,7 +12340,7 @@ def test_every_planner_plug_and_location_gate_uses_the_running_charge_check():
 # confirmed unplug with stale evidence.
 
 
-def _soc_gap_executor(monkeypatch, *, consume=0, stop_at_floor=True):
+def _soc_gap_executor(monkeypatch, *, floor=None):
     now = datetime.now()
     monkeypatch.setattr(ev_planner.AutoScheduleExecutor, "_get_vehicle_soc", AsyncMock(return_value=None))
     monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
@@ -12067,7 +12352,7 @@ def _soc_gap_executor(monkeypatch, *, consume=0, stop_at_floor=True):
     executor._stop_charging = AsyncMock(return_value=True)
     executor._settings[VIN] = ev_planner.AutoScheduleSettings(
         enabled=True, vehicle_id=VIN, target_soc=80,
-        consume_battery_level=consume, stop_at_battery_floor=stop_at_floor)
+        charge_from="cheapest" if floor is None else "solar_battery", home_battery_floor=floor or 0)
     state = executor.get_state(VIN)
     state.is_charging = True
     state.current_plan = ev_planner.ChargingPlan(
@@ -12078,7 +12363,7 @@ def _soc_gap_executor(monkeypatch, *, consume=0, stop_at_floor=True):
 
 
 def test_soc_grace_still_applies_the_home_battery_consume_floor(monkeypatch, fake_actions):
-    executor, state = _soc_gap_executor(monkeypatch, consume=40)
+    executor, state = _soc_gap_executor(monkeypatch, floor=40)
     asyncio.run(executor.evaluate(
         {"battery_soc": 20, "solar_power": 0, "load_power": 1000, "grid_power": 1000},
         current_price_cents=10))
@@ -12425,3 +12710,190 @@ def test_plan_capacity_uses_phase_load_management_margin_during_battery_overlap(
     # Without phase load management the Home Power limit is unchanged.
     store["home_power_settings"]["phase_load_management_enabled"] = False
     assert planner._get_grid_capacity_kw() == pytest.approx(20 * 230 * 3 / 1000)
+
+
+# --- Away release uses current location evidence (real planner -> reservation) ---
+
+_AWAY_VIN = "LRWYHCEK3PC907290"
+
+
+def _away_release_site(monkeypatch, tracker_state, *, reported_age=timedelta(0), extra_states=None):
+    """Real get_ev_location + refresh_managed_records + SharedRateBudget."""
+    admission = importlib.import_module("power_sync.native_rate_admission")
+    budget_module = importlib.import_module("power_sync.native_rate_budget")
+    states = {"device_tracker.tessy_location": tracker_state, **(extra_states or {})}
+    hass = _FakeHass(states=states)
+    tracker = hass.states.get("device_tracker.tessy_location")
+    tracker.last_reported = datetime.now(timezone.utc) - reported_age
+    hass.device_registry = SimpleNamespace(devices={
+        "device-1": SimpleNamespace(id="device-1", identifiers={("tesla_fleet", _AWAY_VIN)}),
+    })
+    hass.entity_registry = SimpleNamespace(entities={
+        "device_tracker.tessy_location": SimpleNamespace(
+            entity_id="device_tracker.tessy_location", device_id="device-1"),
+    })
+    monkeypatch.setattr(_ha_dr, "async_get", lambda _hass: _hass.device_registry)
+    monkeypatch.setattr(admission, "_AWAY_CHECK_INTERVAL_SECONDS", 0)
+    clock = [1_800_000_000.0]
+
+    class Store:
+        data = None
+        async def async_load(self): return self.data
+        async def async_save(self, data): self.data = data
+
+    budget = budget_module.SharedRateBudget(Store(), clock=lambda: clock[0])
+    entry = _FakeConfigEntry()
+    hass.data["power_sync"]["entry-1"]["entry"] = entry
+    hass.data[budget_module.RUNTIME_KEY] = budget
+    budget.managed[_AWAY_VIN] = {
+        "entry_id": "entry-1", "site": "site", "identity": "esphome:e:d:amps",
+        "entity_id": "number.teslable_charging_amps", "target_amps": 28,
+        "target_w": 6132.0, "reserved_w": 7584.0, "watts_per_amp": 219.0,
+        "submitted_at": clock[0] - 3600, "operation": "rate", "uncertain": True,
+        "attempt_id": "attempt-1",
+    }
+
+    async def refresh():
+        await admission.refresh_managed_records(hass, budget)
+
+    return SimpleNamespace(hass=hass, budget=budget, clock=clock, refresh=refresh,
+                           settle=budget_module.AWAY_SETTLE_SECONDS, tracker=tracker)
+
+
+def test_current_away_tracker_releases_the_reservation_after_settling(monkeypatch):
+    site = _away_release_site(monkeypatch, "not_home")
+    asyncio.run(site.refresh())
+    assert _AWAY_VIN in site.budget.managed
+    site.clock[0] += site.settle
+    asyncio.run(site.refresh())
+    assert _AWAY_VIN not in site.budget.managed
+
+
+@pytest.mark.parametrize("later_state", ["unavailable", "unknown"])
+def test_cached_away_after_tracker_drops_out_keeps_the_reservation(monkeypatch, later_state):
+    """A remembered away reading is not evidence the car is still away."""
+    site = _away_release_site(monkeypatch, "not_home")
+    asyncio.run(site.refresh())  # starts the away timer and fills the location cache
+    site.tracker.state = later_state
+    # The ordinary location read still falls back to the cached away value.
+    assert asyncio.run(ev_planner.get_ev_location(
+        site.hass, _FakeConfigEntry(), vehicle_vin=_AWAY_VIN)) == "not_home"
+    for _ in range(3):
+        site.clock[0] += site.settle
+        asyncio.run(site.refresh())
+    assert _AWAY_VIN in site.budget.managed
+
+
+def test_stale_away_report_keeps_the_reservation(monkeypatch):
+    site = _away_release_site(monkeypatch, "not_home", reported_age=timedelta(hours=2))
+    for _ in range(3):
+        asyncio.run(site.refresh())
+        site.clock[0] += site.settle
+    assert _AWAY_VIN in site.budget.managed
+
+
+def test_away_timer_restarts_when_the_tracker_drops_out(monkeypatch):
+    site = _away_release_site(monkeypatch, "not_home")
+    asyncio.run(site.refresh())
+    site.clock[0] += site.settle - 1
+    site.tracker.state = "unavailable"
+    asyncio.run(site.refresh())
+    site.tracker.state = "not_home"
+    site.clock[0] += 2
+    asyncio.run(site.refresh())
+    assert _AWAY_VIN in site.budget.managed
+    site.clock[0] += site.settle
+    asyncio.run(site.refresh())
+    assert _AWAY_VIN not in site.budget.managed
+
+
+@pytest.mark.parametrize(
+    ("bridge_states", "released"),
+    [
+        # Codex review on #242: a legacy node-only status is not vehicle contact.
+        ({"binary_sensor.tesla_ble_status": "on"}, True),
+        ({"binary_sensor.tesla_ble_status": "on", "binary_sensor.tesla_ble_ble_status": "off"}, True),
+        # The bridge's BLE link to the car does contradict an away tracker.
+        ({"binary_sensor.tesla_ble_status": "on", "binary_sensor.tesla_ble_ble_status": "on"}, False),
+    ],
+)
+def test_only_vehicle_contact_overrides_an_away_tracker(monkeypatch, bridge_states, released):
+    site = _away_release_site(monkeypatch, "not_home", extra_states=bridge_states)
+    admission = importlib.import_module("power_sync.native_rate_admission")
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+    monkeypatch.setattr(planner, "_configured_ble_prefixes", lambda entry, vin, hass=None: ["tesla_ble"])
+    asyncio.run(site.refresh())
+    site.clock[0] += site.settle
+    asyncio.run(site.refresh())
+    assert (_AWAY_VIN not in site.budget.managed) is released
+    assert admission._ble_reaches_vehicle(site.hass, "tesla_ble") is (not released)
+
+
+def test_recent_receipted_vehicle_reply_overrides_an_away_tracker(monkeypatch):
+    stamp = datetime.now(timezone.utc).replace(microsecond=0)
+    packet = '{"v":1,"t":"%s","x":"Stopped"}' % stamp.isoformat().replace("+00:00", "Z")
+    site = _away_release_site(monkeypatch, "not_home", extra_states={
+        "sensor.tesla_ble_charging_state": "Stopped",
+        "sensor.tesla_ble_charging_state_sample": packet,
+    })
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+    monkeypatch.setattr(planner, "_configured_ble_prefixes", lambda entry, vin, hass=None: ["tesla_ble"])
+    asyncio.run(site.refresh())
+    site.clock[0] += site.settle
+    asyncio.run(site.refresh())
+    assert _AWAY_VIN in site.budget.managed
+
+
+@pytest.mark.parametrize(("price", "time_critical"), [
+    (-5.0, True), (0.0, True),    # free / paid-to-use grid before a deadline
+    (5.0, False), (15.0, False),  # very cheap / better than planned
+])
+def test_no_grid_car_takes_no_unplanned_grid_start(monkeypatch, price, time_critical):
+    """'Solar + home battery': free, cheap, better-than-planned and negative grid
+    prices must not start the car outside its plan."""
+    monkeypatch.setattr(
+        ev_planner.dt_util,
+        "now",
+        lambda: datetime(2026, 8, 16, 1, 0, tzinfo=timezone(timedelta(hours=10))),
+    )
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry())
+    plan = SimpleNamespace(windows=[], target_time="2026-08-16T07:00:00", can_meet_target=True)
+
+    def decide(no_grid):
+        return asyncio.run(planner.should_charge_now(
+            vehicle_id=VIN, plan=plan, current_surplus_kw=0.0,
+            current_price_cents=price, battery_soc=82.0, is_time_critical=time_critical,
+            no_grid=no_grid,
+        ))
+
+    assert decide(False)[0] is True  # grid allowed: the cheap price starts it
+    should_charge, _reason, source = decide(True)
+    assert should_charge is False and not source.startswith("grid")
+
+
+
+@pytest.mark.parametrize("in_flight,allowed,replacement", [
+    (True, False, False), (False, True, False), (True, False, True), (False, True, True)])
+def test_untracked_stop_leaves_a_boost_start_in_flight_alone(fake_actions, in_flight, allowed, replacement):
+    """Live 2026-12-01: Smart Schedule stopped a Boost seconds after it started.
+
+    The Boost was still dispatching its start, so it had no lease yet, and the
+    "untracked charging while waiting" stop ended it. A Boost owns the car from
+    its dispatch.
+    """
+    fake_actions._dynamic_ev_state = {"entry-1": {}}
+    hass = _FakeHass()
+    intent = {"vehicle_id": VIN, "start_in_flight": in_flight, "status": "pending_start"}
+    hass.data["power_sync"]["entry-1"]["ev_boost_sessions"] = {
+        VIN: ({"vehicle_id": VIN, "start_in_flight": False, "status": "blocked_new_owner",
+               "pending_intent": intent} if replacement else intent)
+    }
+
+    assert ev_planner._can_stop_loadpoint_for_mode(
+        hass,
+        _FakeConfigEntry(),
+        VIN,
+        expected_owner_mode="smart_schedule",
+        command="stop_smart_schedule_external",
+        allow_unowned=True,
+    ) is allowed

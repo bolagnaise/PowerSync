@@ -1806,8 +1806,13 @@ def record_ev_command(
     success: bool,
     reason: str | None = None,
     source: str = "powersync",
+    record_type: str = "command",
 ) -> dict[str, Any]:
-    """Remember an EV command attempt without changing ownership."""
+    """Remember an EV command attempt without changing ownership.
+
+    ``record_type="refusal"`` marks a command PowerSync deliberately did not
+    send, so it is never reported as a failed physical stop.
+    """
     vid = _ownership_loadpoint_id(hass, config_entry, vehicle_id)
     now = _now_iso()
     last_command = {
@@ -1830,7 +1835,7 @@ def record_ev_command(
 
     _schedule_runtime_save(hass, config_entry)
     from ..action_events import publish_ev_command
-    publish_ev_command(hass, config_entry, vid, last_command)
+    publish_ev_command(hass, config_entry, vid, last_command, record_type=record_type)
     return last_command
 
 

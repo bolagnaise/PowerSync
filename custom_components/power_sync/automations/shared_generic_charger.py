@@ -132,7 +132,7 @@ async def save_selected_schedule(executor: Any, *, settings: Any = None) -> None
         raise SharedChargerSelectionChanged("Shared charger selection is changing.")
     runtime["_shared_generic_schedule_saving"] = runtime.get("_shared_generic_schedule_saving", 0) + 1
     previous = profile.get("schedule")
-    profile["schedule"] = settings.to_dict()
+    profile["schedule"] = settings.to_storage_dict()
     try:
         await profile_store(entry_runtime(executor.hass, executor.config_entry)).async_save()
     except BaseException:
@@ -264,12 +264,9 @@ async def update(hass: Any, entry: Any, executor: Any, payload: dict) -> dict:
                 raise ValueError("Vehicle profile not found.")
             if profile is None:
                 first = not data["profiles"] and original is None
-                settings = executor.get_settings(RUNTIME_ID).to_dict()
+                settings = executor.get_settings(RUNTIME_ID).to_storage_dict()
                 if not first:
-                    settings.update(enabled=False, target_soc=80, departure_times={}, departure_days=[], departure_time=None)
-                    for key in tuple(settings):
-                        if key.startswith("departure_") and isinstance(settings[key], dict):
-                            settings[key] = {}
+                    settings.update(enabled=False, target_soc=80, departure_times={})
                 profile = {"id": uuid.uuid4().hex, "schedule": settings}
                 data["profiles"].append(profile)
                 if first:

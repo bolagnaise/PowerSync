@@ -5343,13 +5343,137 @@ def test_dynamic_switch_only_charger_cannot_claim_reduced_current(monkeypatch, a
                         "charger_switch_entity": "switch.ev",
                         "charger_amps_entity": amps_entity,
                         "target_battery_charge_kw": 14.7, "max_grid_import_kw": 16.0,
-                        "no_grid_import": True, "min_charge_amps": 5,
+                        "min_charge_amps": 5,
                         "max_charge_amps": 32, "voltage": 240, "phases": 1}}
     actions._dynamic_ev_state.clear()
     actions._dynamic_ev_state["entry-1"] = {"generic_ev": state}
     asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "generic_ev"))
     assert calls == [expected]
     assert state["current_amps"] == expected
+
+
+@pytest.mark.parametrize(("solar_w", "expected"), [(0, 0), (2000, 6)])
+def test_no_grid_import_car_stays_off_grid_while_home_battery_is_idle(monkeypatch, solar_w, expected):
+    # The home battery is idle: at its floor or reserve, or held by the
+    # optimizer or by preserve. No grid means the car keeps only the spare
+    # solar (2.0 kW solar - 0.5 kW home = 6 A); it never moves onto grid.
+    calls = []
+
+    async def live_status(*args, **kwargs):
+        return {"battery_power": 0, "grid_power": 500 + 3840 - solar_w,
+                "solar_power": solar_w, "load_power": 500 + 3840,
+                "ev_power": 3840, "battery_soc": 30}
+
+    async def set_amps(hass, entry, vehicle_id, amps, params):
+        calls.append(amps)
+        return True
+
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_get_tesla_live_status", live_status)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+    state = {"active": True, "current_amps": 16, "target_amps": 16,
+             "params": {"dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
+                        "charger_type": "tesla", "target_battery_charge_kw": 0,
+                        "max_grid_import_kw": 14.9, "max_inverter_kw": 10.0,
+                        "no_grid_import": True, "min_charge_amps": 5,
+                        "max_charge_amps": 32, "voltage": 240, "phases": 1}}
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {"VIN123": state}
+    asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "VIN123"))
+    assert calls == [expected]
+    assert state["current_amps"] == expected
+
+
+def test_no_grid_import_paused_car_retries_home_battery_at_min_amps(monkeypatch):
+    # A Powerwall only discharges for load it sees: a no-grid car paused at
+    # 0 A asks again at the minimum rate once the retry interval has passed,
+    # and only while it may use the battery (above its floor, no preserve).
+    calls = []
+    battery_soc = 60
+
+    async def live_status(*args, **kwargs):
+        return {"battery_power": 0, "grid_power": 0, "solar_power": 500,
+                "load_power": 500, "ev_power": 0, "battery_soc": battery_soc}
+
+    async def set_amps(hass, entry, vehicle_id, amps, params):
+        calls.append(amps)
+        return True
+
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_get_tesla_live_status", live_status)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+    monkeypatch.setattr(actions, "_restart_owned_tesla", AsyncMock(return_value=True))
+
+    def ticks(soc, floor):
+        nonlocal battery_soc
+        battery_soc = soc
+        calls.clear()
+        state = {"active": True, "current_amps": 0, "target_amps": 0,
+                 "params": {"dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
+                            "charger_type": "tesla", "target_battery_charge_kw": 0,
+                            "max_grid_import_kw": 14.9, "max_inverter_kw": 10.0,
+                            "no_grid_import": True, "home_battery_floor": floor,
+                            "min_charge_amps": 5, "max_charge_amps": 32,
+                            "voltage": 240, "phases": 1}}
+        actions._dynamic_ev_state.clear()
+        actions._dynamic_ev_state["entry-1"] = {"VIN123": state}
+        for _ in range(2):  # Not before the interval.
+            asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "VIN123"))
+        before = list(calls)
+        if "no_grid_battery_retry_at" in state:
+            state["no_grid_battery_retry_at"] -= timedelta(
+                seconds=actions._NO_GRID_BATTERY_RETRY_SECONDS)
+        asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "VIN123"))
+        return before, calls[len(before):]
+
+    assert ticks(60, 30) == ([], [5])
+    assert ticks(30, 30) == ([], [])  # At the floor.
+    assert ticks(60, None) == ([], [])  # Preserve: no battery for the car.
+
+
+def test_no_grid_import_paused_switch_only_charger_retries_at_full_rate_within_inverter(monkeypatch):
+    # A switch cannot run at the minimum rate, so the battery retry restarts
+    # it at its full 32 A (7.68 kW), and only when the inverter can carry it
+    # beside the home load (10 kW inverter).
+    calls = []
+    home_w = 0
+
+    async def live_status(*args, **kwargs):
+        return {"battery_power": 0, "grid_power": 0, "solar_power": home_w,
+                "load_power": home_w, "ev_power": 0, "battery_soc": 60}
+
+    async def set_amps(hass, entry, vehicle_id, amps, params):
+        calls.append(amps)
+        return True
+
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_get_tesla_live_status", live_status)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+
+    def ticks(home_load_w, inverter_kw=10.0):
+        nonlocal home_w
+        home_w = home_load_w
+        calls.clear()
+        state = {"active": True, "current_amps": 0, "target_amps": 0,
+                 "params": {"dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
+                            "charger_type": "generic", "charger_switch_entity": "switch.ev",
+                            "target_battery_charge_kw": 0, "max_grid_import_kw": 14.9,
+                            "max_inverter_kw": inverter_kw, "no_grid_import": True,
+                            "home_battery_floor": 30, "min_charge_amps": 5,
+                            "max_charge_amps": 32, "voltage": 240, "phases": 1}}
+        actions._dynamic_ev_state.clear()
+        actions._dynamic_ev_state["entry-1"] = {"generic_ev": state}
+        asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "generic_ev"))
+        before = list(calls)
+        state["no_grid_battery_retry_at"] -= timedelta(seconds=actions._NO_GRID_BATTERY_RETRY_SECONDS)
+        asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "generic_ev"))
+        return before, calls[len(before):]
+
+    assert ticks(500) == ([], [32])  # 9.5 kW inverter headroom.
+    assert ticks(3000) == ([], [])  # 7.0 kW headroom cannot carry 7.68 kW.
+    # A 5 kW inverter caps the controller at 20 A (4.8 kW), but the switch
+    # still runs the charger at its full 7.68 kW: never retry it.
+    assert ticks(0, inverter_kw=5.0) == ([], [])
 
 
 @pytest.mark.parametrize(
@@ -5444,7 +5568,12 @@ def test_price_level_switch_only_uses_site_import_while_charger_draw_lags(monkey
     assert state["current_amps"] == 0
 
 
-def test_dynamic_battery_target_uses_solar_and_home_load_to_preserve_grid_charge(monkeypatch):
+# With no grid the battery-target budget is capped too: all 7.1 kW of this
+# car's draw is grid (solar 3.0 kW < home 3.6 kW, battery grid-charging).
+@pytest.mark.parametrize(("no_grid_import", "expected"), [(False, 5), (True, 0)])
+def test_dynamic_battery_target_uses_solar_and_home_load_to_preserve_grid_charge(
+    monkeypatch, no_grid_import, expected,
+):
     set_amps_calls: list[int] = []
 
     async def not_unplugged(*args, **kwargs):
@@ -5479,7 +5608,7 @@ def test_dynamic_battery_target_uses_solar_and_home_load_to_preserve_grid_charge
                 "charger_type": "tesla",
                 "target_battery_charge_kw": 14.7,
                 "max_grid_import_kw": 16.0,
-                "no_grid_import": True,
+                "no_grid_import": no_grid_import,
                 "min_charge_amps": 5,
                 "max_charge_amps": 32,
                 "voltage": 240,
@@ -5490,8 +5619,8 @@ def test_dynamic_battery_target_uses_solar_and_home_load_to_preserve_grid_charge
 
     asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "VIN123"))
 
-    assert set_amps_calls == [5]
-    assert actions._dynamic_ev_state["entry-1"]["VIN123"]["current_amps"] == 5
+    assert set_amps_calls == [expected]
+    assert actions._dynamic_ev_state["entry-1"]["VIN123"]["current_amps"] == expected
 
 
 def test_non_ev_home_load_uses_site_balance_when_load_power_is_already_adjusted():

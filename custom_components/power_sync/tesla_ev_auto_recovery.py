@@ -232,6 +232,14 @@ class NativeRecoveryWorker:
                     return
                 if not route or route.get("reason") != "native_recovery":
                     continue
+                if self._writers_free(vin):
+                    retired, reason = await recovery.async_expire_native_stops_from_bridge(
+                        self.hass, self.entry, vin, authorize=lambda: self._writers_free(vin))
+                    if retired:
+                        self.held_logged.pop(vin, None)
+                        _LOGGER.info("Automatic Tesla EV recovery for %s: %s; normal control admission can resume",
+                                     vin, reason)
+                        return
                 if (_candidates(recovery, self.hass, self.entry, self.runtime, vin,
                         check_settling=False) is None or not _no_writers(recovery, self.hass, vin)):
                     continue

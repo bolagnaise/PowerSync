@@ -7,6 +7,7 @@ frontend sources under node with minimal browser stubs.
 from __future__ import annotations
 
 import json
+import re
 from datetime import timedelta
 from pathlib import Path
 import subprocess
@@ -226,7 +227,7 @@ def _board_script(body: str) -> str:
         + r"""
   vm.createContext(context);
   const src = fs.readFileSync(process.argv[1], 'utf8').replace(/^export \{[^}]*\};?\s*$/m, '');
-  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, PsSettingsCard, PsTodayCard, PsNowCard, PsTariffCard, psExportOffer, PsPlanCard, PsControlsCard, PsInverterControlsCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsLoadForecastCard, PsSolarLoadCard, PsBatteryPlanCard, psApiCache, psPlannedRunEnd, psBatteryControl, PsOptimizerCard, psOptimizerStatus, psOptimizerAccess, psCommandFailureChip };', context);
+  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, PsSettingsCard, PsTodayCard, PsNowCard, PsTariffCard, psExportOffer, PsPlanCard, PsControlsCard, PsInverterControlsCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsLoadForecastCard, PsSolarLoadCard, PsBatteryPlanCard, psApiCache, psPlannedRunEnd, psBatteryControl, PsOptimizerCard, psOptimizerStatus, psOptimizerAccess, psCommandFailureChip, psForecastSeries, psShownCars, PsDetailDialog, psRollingRange, psShiftDate };', context);
   const T = context.__t;
 """
         + body
@@ -1446,6 +1447,66 @@ def test_self_consumption_heading_follows_measured_battery_flow():
         assert sample["headline"] == expected, sample
 
 
+def test_planned_charge_heading_follows_measured_battery_flow():
+    """A planned charge with no active battery command is only intent.
+    Observed 2026-11-30 during a Tesla calibration: with the optimiser on and
+    no command active, the board said "Charging from solar." while the battery
+    discharged 2.5 kW and the site exported 5.2 kW. The headline must follow
+    battery power and the lead must say the battery is not following the plan.
+    An actual charge, and an active charge command, keep their wording."""
+    out = _run_board(r"""
+  const now = Date.now();
+  const step = 5 * 60000;
+  const t0 = Math.floor(now / step) * step;
+  const ts = Array.from({ length: 12 }, (_, i) => new Date(t0 + i * step).toISOString());
+  const data = {
+    enabled: true, monitoring_mode: false,
+    current_action: 'charge', effective_current_action: 'charge', planned_current_action: 'charge',
+    schedule: {
+      timestamps: ts, soc: Array(12).fill(86), battery_charge_w: Array(12).fill(5000),
+      battery_discharge_w: Array(12).fill(0), grid_import_w: Array(12).fill(0), grid_export_w: Array(12).fill(0),
+      battery_export_w: Array(12).fill(0), ev_charging_w: Array(12).fill(0),
+      import_price: Array(12).fill(0.3), export_price: Array(12).fill(-0.012),
+    },
+  };
+  const st = (state, attributes = {unit_of_measurement: 'kW'}) => ({state: String(state), attributes});
+  const res = [];
+  for (const [mode, battery, grid, solar, home] of [
+    ['normal', 2.5, -5.2, 4.6, 1.9],
+    ['normal', 0, -5.8, 7.8, 2.0],
+    ['normal', 'unavailable', -5.8, 7.8, 2.0],
+    ['normal', -3.0, 0, 5.0, 2.0],
+    ['force_charge', 0, -5.8, 7.8, 2.0],
+  ]) {
+    const card = new T.PsNowCard();
+    card._config = {weather: false, entities: {battery: 'b', solar: 's', home: 'h', grid: 'g', mode: 'm'}};
+    card._hass = {config: {}, locale: {}, states: {
+      b: st(battery), s: st(solar), h: st(home), g: st(grid),
+      m: st(mode, mode === 'force_charge' ? {remaining_minutes: 3} : {}),
+    }};
+    card._api = () => data;
+    card._render();
+    res.push({mode, battery, html: card.innerHTML, headline: card.innerHTML.split('<h1>')[1].split('</h1>')[0]});
+  }
+  console.log(JSON.stringify(res));
+""")
+    flag = "The plan is to charge now, but the battery is not charging."
+    discharging, idle, unknown, charging, commanded = out
+    assert discharging["headline"] == "The battery is discharging and the site is exporting."
+    assert flag in discharging["html"]
+    assert "Charging" not in discharging["headline"]
+    assert idle["headline"] == "The battery is idle."
+    assert flag in idle["html"]
+    # Without battery power the plan wording is the only information.
+    assert unknown["headline"] == "Charging."
+    assert flag not in unknown["html"]
+    assert charging["headline"] == "Charging from solar."
+    assert flag not in charging["html"]
+    # An active charge command keeps its own request wording.
+    assert commanded["headline"] == "Charge requested."
+    assert flag not in commanded["html"]
+
+
 def test_right_now_in_monitoring_describes_battery_and_planned_action():
     """In monitoring mode nothing executes, so effective_current_action is the
     safe default (self_consumption). Observed 2026-11-01: the board said "The
@@ -2505,8 +2566,10 @@ def test_ev_panel_setting_forms_patch_and_confirm_selected_vehicle():
         }
         function makePanel() {
           const panel = new Panel();
+          // HA also returns derived legacy keys (priority) for older apps; the editor never writes them.
           const car = {vehicle_id:'generic_ev', shared_charger_profile_id:'car-a', enabled:false, target_soc:80,
-            departure_times:{'0':'07:00'}, max_grid_price_cents:0, departure_max_grid_price_cents:{'0':-2}};
+            departure_times:{'0':'07:00'}, max_grid_price_cents:0, charge_from:'cheapest', home_battery_floor:0,
+            grid_after_floor:false, must_reach_by_departure:false, auto_apply_suggestions:true, priority:'cost_optimized'};
           const price = {enabled:false, recovery_soc:30, recovery_price_cents:12.5, opportunity_price_cents:3};
           const shared = {available:true, enabled:true, selection_allowed:true, selected_vehicle_id:'car-a',
             profiles:[{id:'car-a',name:'A',soc_entity:'sensor.a',battery_capacity_kwh:50}]};
@@ -2533,7 +2596,7 @@ def test_ev_panel_setting_forms_patch_and_confirm_selected_vehicle():
             }
             if ([api.autoSettings,api.autoToggle].includes(path)) {
               const {expected_settings,...update}=payload;
-              if (p.conflict) throw {status_code:409,body:{success:false,code:'settings_conflict',field:'departure_max_grid_price_cents',error:'Weekday prices changed. Reload and retry.'}};
+              if (p.conflict) throw {status_code:409,body:{success:false,code:'settings_conflict',field:'departure_times',error:'Departure times changed. Reload and retry.'}};
               p.car={...p.car,...update};
               return path === api.autoToggle ? {success:true,...copy(p.car)} : {success:true,settings:copy(p.car)};
             }
@@ -2551,11 +2614,11 @@ def test_ev_panel_setting_forms_patch_and_confirm_selected_vehicle():
           panel.shadowRoot.querySelectorAll = selector => {
             if (selector.includes(', ')) return controls.filter(i => i.type !== 'button');
             if (selector.startsWith('[data-setting^=')) return controls.filter(i => i.dataset.setting?.startsWith('price:'));
-            if (selector.startsWith('[data-departure-time=')) return controls.filter(i => i.dataset.departureTime === 'generic_ev');
-            const buttonFields = {'[data-save-mode]':'saveMode','[data-target-save]':'targetSave','[data-departure-save]':'departureSave','[data-smart-toggle]':'smartToggle'};
+            if (selector.startsWith('[data-smart-input=')) return controls.filter(i => i.dataset.smartInput === 'generic_ev');
+            const buttonFields = {'[data-save-mode]':'saveMode','[data-smart-save]':'smartSave','[data-smart-toggle]':'smartToggle'};
             return controls.filter(i=>Object.hasOwn(i.dataset,buttonFields[selector]));
           };
-          panel.shadowRoot.querySelector = selector => selector.includes('data-target-input') ? controls.find(i=>i.dataset.targetInput) : null;
+          panel.shadowRoot.querySelector = () => null;
           p.bind = () => { panel._bindSettingDrafts(); panel._attachEvents(); };
           return p;
         }
@@ -2600,22 +2663,22 @@ def test_ev_panel_setting_forms_patch_and_confirm_selected_vehicle():
             assert.deepEqual(p.writes[0][1],{recovery_price_cents:Number(raw)});
           }
           const p=makePanel();
-          const target=input({targetInput:'generic_ev'},'number','80','1');
-          const targetButton=input({targetSave:'generic_ev'},'button');
-          const departure=input({departureTime:'generic_ev',departureDay:'0'},'time','07:00');
-          const departureButton=input({departureSave:'generic_ev'},'button');
+          const target=input({smartInput:'generic_ev',smartField:'target_soc'},'number','80','1');
+          const departure=input({smartInput:'generic_ev',smartField:'departure_times',departureDay:'0'},'time','07:00');
+          const save=input({smartSave:'generic_ev',vehicleName:'A'},'button');
           const toggle=input({smartToggle:'generic_ev',enabled:'true'},'button');
-          p.controls.push(target,targetButton,departure,departureButton,toggle); p.bind();
-          target.edit('92'); targetButton.click(); await tick();
+          p.controls.push(target,departure,save,toggle); p.bind();
+          target.edit('92'); save.click(); await tick();
           assert.deepEqual(p.writes[0],[api.autoSettings,{vehicle_id:'generic_ev',target_soc:92,shared_charger_profile_id:'car-a'}]);
-          departure.edit('06:30'); p.car.departure_times['1']='08:00'; departureButton.click(); await tick();
-          assert.deepEqual(p.writes[1][1].departure_times,{'0':'06:30','1':'08:00'});
+          departure.edit('06:30'); p.car.departure_times['1']='08:00'; save.click(); await tick();
+          assert.deepEqual(p.writes[1][1],{vehicle_id:'generic_ev',departure_times:{'0':'06:30','1':'08:00'},shared_charger_profile_id:'car-a'});
           toggle.click(); await tick();
           assert.deepEqual(p.writes[2],[api.autoToggle,{vehicle_id:'generic_ev',enabled:true,shared_charger_profile_id:'car-a'}]);
+          // Only the edited day is merged into the latest map.
           const current=copy(p.car);
-          p.car.departure_max_grid_price_cents['1']=0;
-          assert.equal(await p.panel._writeSmartSettings('generic_ev',current,{departure_max_grid_price_cents:{'2':-2.111}}),true);
-          assert.deepEqual(p.writes[3][1].departure_max_grid_price_cents,{'1':0,'2':-2.111});
+          p.car.departure_times['2']='09:00';
+          assert.equal(await p.panel._writeSmartSettings('generic_ev',current,{departure_times:{...current.departure_times,'3':'10:00'}}),true);
+          assert.deepEqual(p.writes[3][1].departure_times,{'0':'06:30','1':'08:00','2':'09:00','3':'10:00'});
           for (const mode of ['conflict','changed-before','changed-after','wrong-vehicle','not-finite']) {
             const p=makePanel(), opened=copy(p.car);
             if (mode==='conflict') p.car.target_soc=55;
@@ -2638,16 +2701,16 @@ def test_ev_panel_setting_forms_patch_and_confirm_selected_vehicle():
           assert.match(race.panel._notice.message,/different car was selected/);
           const guarded = makePanel();
           guarded.car.settings_precondition_supported=true;
-          guarded.car.departure_max_grid_price_cents['2']=0;
+          guarded.car.departure_times['2']='09:00';
           const opened=copy(guarded.car);
-          guarded.car.departure_max_grid_price_cents['1']=-1.5;
-          assert.equal(await guarded.panel._writeSmartSettings('generic_ev',opened,{departure_max_grid_price_cents:{...opened.departure_max_grid_price_cents,'3':0}}),true);
-          assert.deepEqual(guarded.writes[0][1].expected_settings,{departure_max_grid_price_cents:{'0':-2,'1':-1.5,'2':0}});
-          assert.deepEqual(guarded.writes[0][1].departure_max_grid_price_cents,{'0':-2,'1':-1.5,'2':0,'3':0});
+          guarded.car.departure_times['1']='08:15';
+          assert.equal(await guarded.panel._writeSmartSettings('generic_ev',opened,{departure_times:{...opened.departure_times,'3':'10:00'}}),true);
+          assert.deepEqual(guarded.writes[0][1].expected_settings,{departure_times:{'0':'07:00','1':'08:15','2':'09:00'}});
+          assert.deepEqual(guarded.writes[0][1].departure_times,{'0':'07:00','1':'08:15','2':'09:00','3':'10:00'});
           guarded.conflict=true;
-          assert.equal(await guarded.panel._writeSmartSettings('generic_ev',copy(guarded.car),{departure_max_grid_price_cents:{'4':-2.25}}),false);
+          assert.equal(await guarded.panel._writeSmartSettings('generic_ev',copy(guarded.car),{departure_times:{'4':'06:00'}}),false);
           assert.equal(guarded.writes.length,2);
-          assert.match(guarded.panel._notice.message,/Weekday prices changed/);
+          assert.match(guarded.panel._notice.message,/Departure times changed/);
           assert.equal(guarded.panel._notice.type,'error');
           guarded.conflict=false;
           assert.equal(await guarded.panel._writeSmartSettings('generic_ev',copy(guarded.car),{enabled:true},{toggle:true}),true);
@@ -2658,7 +2721,9 @@ def test_ev_panel_setting_forms_patch_and_confirm_selected_vehicle():
           assert.equal(await unshared.panel._writeSmartSettings('generic_ev',copy(unshared.car),{target_soc:75}),true);
           assert.deepEqual(unshared.writes[0][1],{vehicle_id:'generic_ev',target_soc:75,shared_charger_profile_id:null});
           for (const setting of [{target_soc:0},{target_soc:44.5},{enabled:'false'},{departure_times:{'0':'25:00'}},
-               {departure_max_grid_price_cents:{'8':2}}, {departure_max_grid_price_cents:{'0':false}}]) {
+               {departure_times:{'8':'07:00'}}, {departure_times:{'0':false}}, {home_battery_floor:101}, {home_battery_floor:-1},
+               {charge_from:'custom'}, {max_grid_price_cents:Infinity}, {grid_after_floor:1}, {must_reach_by_departure:'true'},
+               {priority:'time_critical'}, {vehicle_id:'other'}]) {
             const p=makePanel();
             assert.equal(await p.panel._writeSmartSettings('generic_ev',copy(p.car),setting),false);
             assert.deepEqual(p.writes,[]);
@@ -2680,13 +2745,14 @@ def test_ev_panel_setting_forms_patch_and_confirm_selected_vehicle():
             assert.equal(saved.charger_fallback_battery_capacity_kwh,scenario==='clear'?null:60.125);
           }
           const d=makePanel();
-          const a=input({targetInput:'generic_ev'},'number','80');
+          const targetField=()=>({smartInput:'generic_ev',smartField:'target_soc'});
+          const a=input(targetField(),'number','80');
           d.controls.push(a); d.bind(); a.edit('91');
           d.controls.length=0;
-          const again=input({targetInput:'generic_ev'},'number','80');
+          const again=input(targetField(),'number','80');
           d.controls.push(again); d.bind(); assert.equal(again.value,'91');
           d.panel._data.autoSettings.generic_ev.shared_charger_profile_id='car-b';
-          const other=input({targetInput:'generic_ev'},'number','65');
+          const other=input(targetField(),'number','65');
           d.controls.splice(0,1,other); d.bind(); assert.equal(other.value,'65');
           const s=makePanel();
           const create={operation:'save',vehicle_id:null,name:'B',soc_entity:'sensor.b',battery_capacity_kwh:55.5};
@@ -2702,18 +2768,8 @@ def test_ev_panel_setting_forms_patch_and_confirm_selected_vehicle():
     assert result == {"ok": True}
 
 
-def test_ev_smart_policy_editor_prices_strategies_weekdays_and_shared_profile_changes():
-    """The Smart Schedule policy editor writes only edited defaults/weekdays.
-
-    Monday 22:00 in Brisbane with a Tuesday 07:00 departure plans on Tuesday's
-    rules. A different shared-charger car selected mid-edit discards the stale
-    draft instead of writing it to the newly selected car.
-    """
-    result = _run(
-        "const fs = require('node:fs'); const vm = require('node:vm');"
-        + BROWSER_STUBS
-        + f"const strategy = {json.dumps(str(STRATEGY_PATH))};"
-        + r"""
+_SMART_EDITOR_SETUP = r"""
+        // Monday 22:00 in Brisbane.
         const RealDate = Date;
         class FixedDate extends RealDate {
           constructor(...args) { if (args.length) super(...args); else super('2026-11-23T12:00:00Z'); }
@@ -2725,37 +2781,55 @@ def test_ev_smart_policy_editor_prices_strategies_weekdays_and_shared_profile_ch
         vm.createContext(context);
         vm.runInContext(fs.readFileSync(strategy, 'utf8'), context);
         const Panel = vm.runInContext('PowerSyncEVPanel', context);
-        const api = vm.runInContext('EV_PANEL_PATHS', context);
         const assert = require('node:assert/strict');
         const copy = x => JSON.parse(JSON.stringify(x));
         const tick = () => new Promise(resolve => setImmediate(resolve));
+        const hassConfig = {currency: 'AUD', time_zone: 'Australia/Brisbane'};
+"""
+
+
+def test_ev_smart_schedule_editor_sends_only_canonical_fields_that_apply():
+    """One Save writes the edited canonical settings the Charge from choice uses.
+
+    Edits to a part the chosen Charge from hides (home battery floor for
+    Cheapest, grid price when the grid is never used) are discarded instead of
+    sent, so they cannot block or surprise a save. Legacy keys HA still returns
+    for older apps are never written. A different shared-charger car selected
+    mid-edit discards the stale draft instead of writing it to that car.
+    """
+    result = _run(
+        "const fs = require('node:fs'); const vm = require('node:vm');"
+        + BROWSER_STUBS
+        + f"const strategy = {json.dumps(str(STRATEGY_PATH))};"
+        + _SMART_EDITOR_SETUP
+        + r"""
         const baseCar = () => ({
           vehicle_id: 'generic_ev', shared_charger_profile_id: 'car-a', settings_precondition_supported: true,
-          enabled: true, target_soc: 80, priority: 'cost_optimized', max_grid_price_cents: 25,
-          departure_times: {'1': '07:00', '5': '09:00'}, departure_priorities: {'5': 'solar_only'},
-          departure_max_grid_price_cents: {'0': -2, '5': 18.25},
-          min_battery_to_start: 20, preserve_home_battery: false, consume_battery_level: 0,
-          stop_at_battery_floor: true, limit_grid_import: false,
-          departure_min_battery_to_start: {}, departure_preserve_home_battery: {},
-          departure_consume_battery_level: {}, departure_stop_at_battery_floor: {}, departure_limit_grid_import: {},
+          enabled: true, charge_from: 'solar_battery', target_soc: 80, departure_times: {'1': '07:00', '5': '09:00'},
+          max_grid_price_cents: 25, home_battery_floor: 30, grid_after_floor: false, must_reach_by_departure: false,
+          auto_apply_suggestions: true,
+          // Derived legacy keys HA still returns for older apps.
+          charge_source: 'solar_battery', priority: 'cost_optimized', limit_grid_import: true, consume_battery_level: 30,
+          departure_time: '07:00', departure_priorities: {},
         });
-        function control(dataset, type, value) {
-          return {dataset, type, value, checked: value === true, validity: {}, listeners: {}, closest: () => null, focus() {},
+        function control(dataset, type, value, validity = {}) {
+          return {dataset, type, value, checked: value === true, validity, listeners: {}, closest: () => null, focus() {},
             addEventListener(name, fn) { this.listeners[name] = fn; },
             edit(next) { if (type === 'checkbox') this.checked = next; else this.value = next; this.listeners.input({target: this}); },
             click() { return this.listeners.click({currentTarget: this}); }};
         }
         function makePanel(car = baseCar()) {
           const panel = new Panel();
-          const p = {panel, car, writes: [], loads: 0, conflict: null};
+          const p = {panel, car, writes: [], loads: 0, conflict: null, reject: null, forms: []};
           panel._data = {autoSettings: {generic_ev: copy(car)}, autoStatus: {settings: {generic_ev: copy(car)}},
             sharedCharger: {available: true, enabled: true, selected_vehicle_id: 'car-a', profiles: []}};
           panel._scheduleRender = () => {};
           panel._loadData = async () => { p.loads += 1; };
-          panel._hass = {config: {currency: 'AUD', time_zone: 'Australia/Brisbane'}, callApi: async (verb, path, payload) => {
+          panel._hass = {config: hassConfig, callApi: async (verb, path, payload) => {
             if (verb === 'GET') return {success: true, settings: {generic_ev: copy(p.car)}};
             p.writes.push([path, copy(payload)]);
             if (p.conflict) throw {status_code: 409, body: {success: false, ...p.conflict}};
+            if (p.reject) throw {status_code: 400, body: {success: false, error: p.reject, field: 'target_soc'}};
             const {expected_settings, ...update} = payload;
             p.car = {...p.car, ...update};
             return {success: true, settings: copy(p.car)};
@@ -2764,97 +2838,94 @@ def test_ev_smart_policy_editor_prices_strategies_weekdays_and_shared_profile_ch
           p.controls = controls;
           panel.shadowRoot.querySelectorAll = selector => {
             if (selector.includes(', ')) return controls.filter(c => c.type !== 'button');
-            if (selector.startsWith('[data-smart-policy=')) return controls.filter(c => c.dataset.smartPolicy);
-            if (selector === '[data-policy-save]') return controls.filter(c => c.dataset.policySave);
+            if (selector.startsWith('[data-smart-input=')) return controls.filter(c => c.dataset.smartInput);
+            if (selector === '[data-smart-save]') return controls.filter(c => c.dataset.smartSave);
+            if (selector === '[data-smart-form]') return p.forms;
             return [];
           };
           panel.shadowRoot.querySelector = () => null;
-          p.field = (field, day, type, value) => {
-            const dataset = {smartPolicy: 'generic_ev', policyField: field, label: field};
-            if (day != null) dataset.policyDay = day;
-            const c = control(dataset, type, value); controls.push(c); return c;
+          p.field = (field, type, value, day, validity) => {
+            const dataset = {smartInput: 'generic_ev', smartField: field};
+            if (day != null) dataset.departureDay = day;
+            const c = control(dataset, type, value, validity); controls.push(c); return c;
           };
-          p.save = control({policySave: 'generic_ev', vehicleName: 'Model Y'}, 'button');
+          p.save = control({smartSave: 'generic_ev', vehicleName: 'Model Y'}, 'button');
           controls.push(p.save);
           p.bind = () => { panel._bindSettingDrafts(); panel._attachEvents(); };
+          p.click = async () => { p.save.click(); await tick(); await tick(); };
           return p;
         }
         (async () => {
           const out = {};
-          // Rendering: labelled default, unit, inherited weekday cells, applicability.
-          const view = makePanel();
-          view.panel._hass = {config: {currency: 'AUD', time_zone: 'Australia/Brisbane'}};
-          out.html = view.panel._smartPolicyHtml('generic_ev', baseCar(), 'Model Y');
-          out.day = view.panel._policyDay(baseCar());
-          out.noDeparture = view.panel._policyDay({...baseCar(), departure_times: {}});
-          out.onlyPassedToday = view.panel._policyDay({...baseCar(), departure_times: {'0': '07:00'}});
-          const legacy = baseCar();
-          delete legacy.departure_max_grid_price_cents;
-          delete legacy.settings_precondition_supported;
-          out.legacyHtml = view.panel._smartPolicyHtml('generic_ev', legacy, 'Model Y');
-
-          // Save: default price, Tuesday price, Wednesday strategy and clearing Monday.
+          // Switching to Cheapest: the hidden floor edit is dropped; grid settings apply.
           const p = makePanel();
-          const price = p.field('max_grid_price_cents', null, 'number', '25');
-          const tue = p.field('max_grid_price_cents', '1', 'number', '');
-          const mon = p.field('max_grid_price_cents', '0', 'number', '-2');
-          const wed = p.field('priority', '2', 'select-one', '');
+          const source = p.field('charge_from', 'select-one', 'solar_battery');
+          const floor = p.field('home_battery_floor', 'number', '30');
+          const target = p.field('target_soc', 'number', '80');
+          const wed = p.field('departure_times', 'time', '', '2');
+          const sat = p.field('departure_times', 'time', '09:00', '5');
+          const price = p.field('max_grid_price_cents', 'number', '25');
+          const reach = p.field('must_reach_by_departure', 'checkbox', false);
+          const learn = p.field('auto_apply_suggestions', 'checkbox', true);
           p.bind();
-          price.edit('12.25'); tue.edit('-1.5'); mon.edit(''); wed.edit('time_critical');
-          p.save.click(); await tick(); await tick();
-          out.write = p.writes[0];
-          out.message = p.panel._notice.message;
-          out.savedRules = p.panel._smartPolicyHtml('generic_ev', p.car, 'Model Y');
-          out.otherRules = p.panel._smartPolicyHtml('second_ev', baseCar(), 'Second EV');
-          out.draftsAfter = p.panel._settingDrafts.size;
+          source.edit('cheapest'); floor.edit('40'); target.edit('90'); wed.edit('06:45'); sat.edit('');
+          price.edit('12.25'); reach.edit(true); learn.edit(false);
+          await p.click();
+          out.cheapest = p.writes;
+          out.cheapestNotice = p.panel._notice;
+          out.cheapestDrafts = p.panel._settingDrafts.size;
 
-          // Zero is an explicit limit, not inheritance.
-          const zero = makePanel();
-          const sat = zero.field('max_grid_price_cents', '5', 'number', '18.25');
-          zero.bind(); sat.edit('0'); zero.save.click(); await tick(); await tick();
-          out.zero = zero.writes[0][1].departure_max_grid_price_cents;
+          // Solar + home battery with grid after the floor sends the floor and the grid price.
+          const grid = makePanel({...baseCar(), charge_from: 'cheapest'});
+          const gSource = grid.field('charge_from', 'select-one', 'cheapest');
+          const gFloor = grid.field('home_battery_floor', 'number', '30');
+          const gAfter = grid.field('grid_after_floor', 'checkbox', false);
+          const gPrice = grid.field('max_grid_price_cents', 'number', '25');
+          grid.bind();
+          gSource.edit('solar_battery'); gFloor.edit('0'); gAfter.edit(true); gPrice.edit('-1.5');
+          await grid.click();
+          out.gridAfter = grid.writes[0][1];
 
-          // Mutually exclusive battery choices are rejected before any request.
-          const both = makePanel();
-          const keep = both.field('preserve_home_battery', null, 'checkbox', false);
-          const use = both.field('consume_battery_level', null, 'number', '0');
-          both.bind(); keep.edit(true); use.edit('30');
-          both.save.click(); await tick();
-          out.both = {writes: both.writes.length, type: both.panel._notice.type, message: both.panel._notice.message,
-            rules: both.panel._smartPolicyHtml('generic_ev', both.car, 'Model Y')};
+          // A hidden, invalid grid price does not block saving Solar only.
+          const solar = makePanel({...baseCar(), charge_from: 'cheapest'});
+          const sSource = solar.field('charge_from', 'select-one', 'cheapest');
+          const sPrice = solar.field('max_grid_price_cents', 'number', '25');
+          solar.bind(); sPrice.edit(''); sSource.edit('solar_only');
+          await solar.click();
+          out.solarOnly = {write: solar.writes[0][1], drafts: solar.panel._settingDrafts.size};
 
-          const car = {...baseCar(), preserve_home_battery: true,
-            departure_preserve_home_battery: {'0': false}, departure_consume_battery_level: {'0': 30}};
-          const inherit = makePanel(car);
-          const mondayKeep = inherit.field('preserve_home_battery', '0', 'select-one', 'false');
-          const mondayFloor = inherit.field('consume_battery_level', '0', 'number', '30');
-          inherit.bind(); mondayKeep.edit('');
-          inherit.save.click(); await tick(); await tick();
-          assert.equal(inherit.writes.length, 0); assert.match(inherit.panel._notice.message, /Monday/);
-          mondayFloor.edit('');
-          inherit.save.click(); await tick(); await tick();
-          assert.deepEqual(inherit.writes[0][1].departure_preserve_home_battery, {});
-          assert.deepEqual(inherit.writes[0][1].departure_consume_battery_level, {});
+          // Local validation rejects before any request and keeps the edit.
+          out.invalid = [];
+          for (const [field, raw, day, validity] of [
+              ['target_soc', '0'], ['target_soc', '44.5'], ['target_soc', '101'],
+              ['home_battery_floor', '101'], ['home_battery_floor', '-1'],
+              ['max_grid_price_cents', ''], ['max_grid_price_cents', 'abc'],
+              ['departure_times', '25:00', '0'], ['departure_times', '', '3', {badInput: true}]]) {
+            const v = makePanel({...baseCar(), charge_from: field === 'max_grid_price_cents' ? 'cheapest' : 'solar_battery'});
+            const c = v.field(field, field === 'departure_times' ? 'time' : 'number', '7', day, validity);
+            v.bind(); c.edit(raw);
+            if (validity) c.listeners.input({target: c});
+            await v.click();
+            out.invalid.push({field, raw, writes: v.writes.length, type: v.panel._notice.type,
+              message: v.panel._notice.message, vehicle: v.panel._notice.smartVehicle, drafts: v.panel._settingDrafts.size});
+          }
 
-          // An unrelated price can still be saved from an old, inconsistent record.
-          const legacyRules = makePanel({...car, departure_preserve_home_battery: {}});
-          const unrelated = legacyRules.field('max_grid_price_cents', null, 'number', '25');
-          legacyRules.bind(); unrelated.edit('12');
-          legacyRules.save.click(); await tick(); await tick();
-          assert.equal(legacyRules.writes[0][1].max_grid_price_cents, 12);
+          // The Tesla 50-100% range is HA's: its error is shown and the edit kept.
+          const tesla = makePanel();
+          tesla.reject = 'Tesla charge limits must be between 50% and 100%.';
+          const tTarget = tesla.field('target_soc', 'number', '80');
+          tesla.bind(); tTarget.edit('45');
+          await tesla.click();
+          out.tesla = {writes: tesla.writes.map(w => w[1]), notice: tesla.panel._notice, drafts: tesla.panel._settingDrafts.size};
 
-          // Choosing one weekday rule can safely override the inherited opposite
-          // via the backend's existing one-setting normalization.
-          const single = makePanel({...baseCar(), preserve_home_battery: true});
-          const singleFloor = single.field('consume_battery_level', '0', 'number', '');
-          single.bind(); singleFloor.edit('35');
-          single.save.click(); await tick(); await tick();
-          assert.deepEqual(single.writes[0][1].departure_consume_battery_level, {'0':35});
+          const none = makePanel();
+          none.bind(); await none.click();
+          out.none = {writes: none.writes.length, notice: none.panel._notice};
 
           // A poll shows another car selected on the shared charger mid-edit.
           const poll = makePanel();
-          const pollPrice = poll.field('max_grid_price_cents', null, 'number', '25');
-          poll.bind(); pollPrice.edit('5');
+          const pollPrice = poll.field('target_soc', 'number', '80');
+          poll.bind(); pollPrice.edit('85');
           poll.panel._data.autoSettings.generic_ev.shared_charger_profile_id = 'car-b';
           out.pruned = poll.panel._pruneStaleProfileDrafts();
           out.pollDrafts = poll.panel._settingDrafts.size;
@@ -2863,63 +2934,106 @@ def test_ev_smart_policy_editor_prices_strategies_weekdays_and_shared_profile_ch
           // The car changes between the preflight read and the POST: HA returns 409.
           const server = makePanel();
           server.conflict = {code: 'shared_profile_changed', error: 'Shared charger selection is changing.'};
-          const serverPrice = server.field('max_grid_price_cents', null, 'number', '25');
-          server.bind(); serverPrice.edit('7.5');
-          server.save.click(); await tick(); await tick();
+          const serverTarget = server.field('target_soc', 'number', '80');
+          server.bind(); serverTarget.edit('75');
+          await server.click();
           out.server = {writes: server.writes.map(w => w[1]), drafts: server.panel._settingDrafts.size,
             notice: server.panel._notice, loads: server.loads};
 
-          // An older integration without per-day prices never receives the map.
-          const old = makePanel(legacy);
-          const oldDefault = old.field('max_grid_price_cents', null, 'number', '25');
-          old.bind(); oldDefault.edit('30');
-          old.save.click(); await tick(); await tick();
-          out.old = old.writes.map(w => w[1]);
+          // Unsaved choices update the help text and which parts show.
+          const formPanel = makePanel();
+          const el = {charge_from: {value: 'solar_battery', addEventListener(name, fn) { this[name] = fn; }},
+            grid_after_floor: {checked: false, addEventListener(name, fn) { this[name] = fn; }},
+            help: {textContent: ''}, battery: {hidden: false}, grid: {hidden: false}};
+          formPanel.forms.push({
+            querySelectorAll: () => [el.charge_from, el.grid_after_floor],
+            querySelector: selector => ({
+              '[data-smart-field="charge_from"]': el.charge_from, '[data-smart-field="grid_after_floor"]': el.grid_after_floor,
+              '[data-charge-from-help]': el.help, '[data-smart-part="battery"]': el.battery, '[data-smart-part="grid"]': el.grid,
+            })[selector] || null,
+          });
+          formPanel.bind();
+          const shown = () => ({battery: !el.battery.hidden, grid: !el.grid.hidden, help: el.help.textContent});
+          out.sync = [shown()];
+          el.grid_after_floor.checked = true; el.grid_after_floor.change(); out.sync.push(shown());
+          el.charge_from.value = 'cheapest'; el.charge_from.change(); out.sync.push(shown());
+          el.charge_from.value = 'solar_only'; el.charge_from.change(); out.sync.push(shown());
+
+          const view = makePanel().panel;
+          out.next = view._nextDeparture(baseCar());
+          out.noDeparture = view._nextDeparture({...baseCar(), departure_times: {}});
+          out.onlyPassedToday = view._nextDeparture({...baseCar(), departure_times: {'0': '07:00'}});
+          out.laterToday = view._nextDeparture({...baseCar(), departure_times: {'0': '23:30', '1': '07:00'}});
           console.log(JSON.stringify(out));
         })().catch(err => { console.error(err); process.exit(1); });
         """
     )
-    html = result["html"]
-    assert "Maximum grid price (c/kWh)" in html
-    assert 'value="25"' in html
-    assert "Default strategy" in html and "Weekday overrides" in html
-    for day in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"):
-        assert f'<div class="day-name">{day}</div>' in html
-    assert 'placeholder="Default 25"' in html
-    assert "Default (Cheapest)" in html
-    assert "Meet Deadline" in html and "Prefer Solar" in html and "Solar Only" in html
-    assert "Next departure Tuesday 07:00: planning uses Tuesday&#39;s settings" in html or \
-        "Next departure Tuesday 07:00: planning uses Tuesday's settings" in html
-    assert "separate from export credit" in html
-    assert "Save charging rules for Model Y" in html
-    assert result["day"] == {"day": "1", "time": "07:00"}
-    assert result["noDeparture"] == {"day": "0", "time": None}
-    assert result["onlyPassedToday"] == {"day": "0", "time": "07:00"}
-    assert "Per-day price limits need a newer PowerSync version." in result["legacyHtml"]
-    assert "Max grid price (c/kWh)" not in result["legacyHtml"]
-
-    path, payload = result["write"]
+    [(path, payload)] = result["cheapest"]
     assert path == "power_sync/ev/auto_schedule/settings"
-    assert payload["vehicle_id"] == "generic_ev"
-    assert payload["shared_charger_profile_id"] == "car-a"
-    assert payload["max_grid_price_cents"] == 12.25
-    assert payload["departure_max_grid_price_cents"] == {"1": -1.5, "5": 18.25}
-    assert payload["departure_priorities"] == {"2": "time_critical", "5": "solar_only"}
-    assert payload["expected_settings"] == {
-        "max_grid_price_cents": 25,
-        "departure_max_grid_price_cents": {"0": -2, "5": 18.25},
-        "departure_priorities": {"5": "solar_only"},
+    assert payload == {
+        "vehicle_id": "generic_ev",
+        "charge_from": "cheapest",
+        "target_soc": 90,
+        "departure_times": {"1": "07:00", "2": "06:45"},
+        "max_grid_price_cents": 12.25,
+        "must_reach_by_departure": True,
+        "auto_apply_suggestions": False,
+        "shared_charger_profile_id": "car-a",
+        "expected_settings": {
+            "charge_from": "solar_battery",
+            "target_soc": 80,
+            "departure_times": {"1": "07:00", "5": "09:00"},
+            "max_grid_price_cents": 25,
+            "must_reach_by_departure": False,
+            "auto_apply_suggestions": True,
+        },
     }
-    assert "target_soc" not in payload and "departure_times" not in payload
-    assert "confirmed by Home Assistant" in result["message"]
-    assert "Meet Deadline days may buy grid energy above the price limit" in result["message"]
-    assert result["draftsAfter"] == 0
-    assert result["zero"] == {"0": -2, "5": 0}
-    assert 'role="status" aria-atomic="true" data-policy-feedback' in result["savedRules"]
-    assert 'data-policy-feedback' not in result["otherRules"]
-    assert 'role="alert" aria-atomic="true" data-policy-feedback' in result["both"]["rules"]
+    assert result["cheapestNotice"]["message"] == (
+        "Saved for Model Y and confirmed by Home Assistant: Charge from, Target, Departure times, "
+        "Maximum grid price, Must reach target by departure, Learn from my trips. "
+        "Applies from the next charging decision."
+    )
+    assert result["cheapestNotice"]["smartVehicle"] == "generic_ev"
+    assert result["cheapestDrafts"] == 0
 
-    assert result["both"]["writes"] == 0 and result["both"]["type"] == "error"
+    grid = result["gridAfter"]
+    assert {k: grid[k] for k in ("charge_from", "home_battery_floor", "grid_after_floor", "max_grid_price_cents")} == {
+        "charge_from": "solar_battery", "home_battery_floor": 0, "grid_after_floor": True, "max_grid_price_cents": -1.5,
+    }
+
+    assert result["solarOnly"] == {
+        "write": {
+            "vehicle_id": "generic_ev", "charge_from": "solar_only", "shared_charger_profile_id": "car-a",
+            "expected_settings": {"charge_from": "cheapest"},
+        },
+        "drafts": 0,
+    }
+
+    messages = {
+        ("target_soc", "0"): "Target must be a whole percentage from 1 to 100.",
+        ("target_soc", "44.5"): "Target must be a whole percentage from 1 to 100.",
+        ("target_soc", "101"): "Target must be a whole percentage from 1 to 100.",
+        ("home_battery_floor", "101"): "Keep home battery above must be a whole percentage from 0 to 100.",
+        ("home_battery_floor", "-1"): "Keep home battery above must be a whole percentage from 0 to 100.",
+        ("max_grid_price_cents", ""): "Enter a valid number for Maximum grid price.",
+        ("max_grid_price_cents", "abc"): "Enter a valid number for Maximum grid price.",
+        ("departure_times", "25:00"): "Enter a valid departure time for Monday.",
+        ("departure_times", ""): "Enter a valid departure time for Thursday.",
+    }
+    for case in result["invalid"]:
+        assert case["writes"] == 0 and case["type"] == "error" and case["drafts"] == 1, case
+        assert case["vehicle"] == "generic_ev"
+        assert case["message"] == messages[(case["field"], case["raw"])]
+
+    tesla = result["tesla"]
+    assert [w["target_soc"] for w in tesla["writes"]] == [45]
+    assert tesla["notice"]["type"] == "error"
+    assert tesla["notice"]["message"] == "Tesla charge limits must be between 50% and 100%."
+    assert tesla["drafts"] == 1
+
+    assert result["none"]["writes"] == 0
+    assert result["none"]["notice"]["message"] == "No unsaved Smart Schedule changes for Model Y."
+
     assert result["pruned"] is True and result["pollDrafts"] == 0
     assert result["pollNotice"]["type"] == "warn"
     assert "different car was selected" in result["pollNotice"]["message"]
@@ -2930,7 +3044,18 @@ def test_ev_smart_policy_editor_prices_strategies_weekdays_and_shared_profile_ch
     assert server["notice"]["type"] == "warn" and "Not saved" in server["notice"]["message"]
     assert server["loads"] == 1
 
-    assert result["old"] == [{"vehicle_id": "generic_ev", "max_grid_price_cents": 30, "shared_charger_profile_id": "car-a"}]
+    battery_help = "Never uses the grid. Uses spare solar, then the home battery down to your floor."
+    assert result["sync"] == [
+        {"battery": True, "grid": False, "help": battery_help},
+        {"battery": True, "grid": True, "help": battery_help},
+        {"battery": False, "grid": True, "help": "Uses spare solar first and buys grid at or below your price limit."},
+        {"battery": False, "grid": False, "help": "Spare solar only. Never uses the grid or the home battery."},
+    ]
+
+    assert result["next"] == {"day": "1", "time": "07:00"}
+    assert result["noDeparture"] is None
+    assert result["onlyPassedToday"] == {"day": "0", "time": "07:00"}
+    assert result["laterToday"] == {"day": "0", "time": "23:30"}
 
 
 _OPT_CARD_SETUP = r"""
@@ -3221,72 +3346,378 @@ def test_plan_chip_explains_blocked_optimizer_command():
     assert out["none"] == ""
 
 
-def test_smart_schedule_card_is_simple_first_and_saves_charge_source():
+def test_smart_schedule_card_is_one_section_and_shows_learning_once():
     result = _run(
         "const fs = require('node:fs'); const vm = require('node:vm');"
         + BROWSER_STUBS
         + f"const strategy = {json.dumps(str(STRATEGY_PATH))};"
+        + _SMART_EDITOR_SETUP
         + r"""
-        context.CSS = {escape: x => x};
-        vm.createContext(context);
-        vm.runInContext(fs.readFileSync(strategy, 'utf8'), context);
-        const Panel = vm.runInContext('PowerSyncEVPanel', context);
-        const assert = require('node:assert/strict');
-        const copy = x => JSON.parse(JSON.stringify(x));
-        const tick = () => new Promise(resolve => setImmediate(resolve));
-        const api = vm.runInContext('EV_PANEL_PATHS', context);
         const panel = new Panel();
-        let car = {vehicle_id:'VIN8420', enabled:true, target_soc:70, priority:'time_critical',
-          departure_times:{'0':'07:30'}, limit_grid_import:true, stop_at_battery_floor:true,
-          consume_battery_level:30, preserve_home_battery:false, auto_apply_suggestions:true,
-          charge_source:'solar_battery', home_battery_floor:30, max_grid_price_cents:0};
-        const advice = {status:'ready', history_days:20, typical_plug_in_soc:33.2,
+        panel._hass = {config: hassConfig};
+        // Legacy keys (departure_time, priority, ...) are what older apps read; the card ignores them.
+        const car = {vehicle_id:'VIN8420', enabled:true, charge_from:'solar_battery', target_soc:70,
+          departure_times:{'1':'07:00','5':'09:00'}, max_grid_price_cents:25, home_battery_floor:0,
+          grid_after_floor:false, must_reach_by_departure:false, auto_apply_suggestions:true,
+          departure_time:'06:00', priority:'time_critical', charge_source:'solar_battery', limit_grid_import:true,
+          stop_at_battery_floor:true, consume_battery_level:0, preserve_home_battery:false, min_battery_to_start:0,
+          departure_priorities:{}, departure_max_grid_price_cents:{}};
+        const cheap = {...car, vehicle_id:'VIN9000', charge_from:'cheapest', home_battery_floor:30,
+          departure_times:{}, auto_apply_suggestions:false, must_reach_by_departure:true};
+        const advice = {status:'ready', history_days:20, typical_plug_in_soc:33.2, auto_apply:true,
           suggestions:[{kind:'target_soc', suggested:55, current:70, typical_daily_use_soc:35}],
           conflicts:[{kind:'target_unreachable_without_grid', message:'70% is not reachable without grid',
             options:[{action:'set_target_soc', target_soc:65},{action:'allow_grid_after_floor', stop_at_battery_floor:false}]}]};
-        panel._data = {autoSettings:{VIN8420:copy(car)}, autoStatus:{settings:{VIN8420:copy(car)},
+        panel._data = {autoSettings:{VIN8420:car, VIN9000:cheap}, autoStatus:{settings:{VIN8420:car, VIN9000:cheap},
           states:{VIN8420:{vehicle_id:'VIN8420', setting_suggestions:advice}}}, vehicleConfigs:[]};
         panel._loadpoints = () => [];
-        panel._scheduleRender = () => {};
-        panel._loadData = async () => {};
-        const html = panel._smartScheduleCard();
-        const simple = html.indexOf('Charge from');
-        const advanced = html.indexOf('<details class="smart-advanced">');
-        assert.ok(simple > 0 && advanced > simple, 'Charge from comes before Advanced');
-        assert.ok(html.indexOf('Target SOC (%)') > advanced, 'target editor is under Advanced');
-        assert.ok(html.indexOf('Departure times') > advanced, 'departure editor is under Advanced');
-        assert.match(html, /<option value="solar_battery" selected>Solar \+ home battery only<\/option>/);
-        assert.match(html, /Learning departure times and target from 20 days of trips; usually plugs in around 33%/);
-        assert.match(html, /data-suggestion-auto="VIN8420" checked/);
-        assert.doesNotMatch(html, /Custom \(see Advanced\)/);
-
-        const writes = [];
-        panel._hass = {callApi: async (verb, path, payload) => {
-          if (verb === 'GET') return {success:true, settings:{VIN8420:copy(car)}};
-          writes.push([path, copy(payload)]);
-          const {vehicle_id, expected_settings, ...update} = payload;
-          if (update.charge_source === 'cheapest') {
-            car = {...car, charge_source:'cheapest', limit_grid_import:false, consume_battery_level:0,
-              home_battery_floor:0, priority:'cost_optimized'};
-          } else car = {...car, ...update};
-          return {success:true, settings:copy(car)};
-        }};
-        const listeners = {};
-        const select = {dataset:{chargeSource:'VIN8420'}, value:'cheapest', addEventListener(n, f) { listeners.select = f; }};
-        const save = {dataset:{chargeSourceSave:'VIN8420'}, addEventListener(n, f) { listeners.save = f; }};
-        const learn = {dataset:{suggestionAuto:'VIN8420'}, checked:false, addEventListener(n, f) { listeners.learn = f; }};
-        panel.shadowRoot.querySelectorAll = selector => ({
-          '[data-charge-source]': [select], '[data-charge-source-save]': [save], '[data-suggestion-auto]': [learn],
-        })[selector] || [];
-        panel.shadowRoot.querySelector = selector => selector.startsWith('[data-charge-source=') ? select : null;
-        panel._attachEvents();
-        (async () => {
-          listeners.save(); await tick(); await tick();
-          assert.deepEqual(writes[0], [api.autoSettings, {vehicle_id:'VIN8420', charge_source:'cheapest'}]);
-          listeners.learn(); await tick(); await tick();
-          assert.deepEqual(writes[1], [api.autoSettings, {vehicle_id:'VIN8420', auto_apply_suggestions:false}]);
-          console.log(JSON.stringify({ok:true, notice: panel._notice?.message || null}));
-        })().catch(error => { console.error(error); process.exit(1); });
+        console.log(JSON.stringify({
+          card: panel._smartScheduleCard(),
+          suggestions: panel._smartScheduleSuggestionsHtml({loadpoint_id:'VIN8420'}),
+        }));
         """
     )
-    assert result["ok"] is True
+    card = result["card"]
+    battery_row, cheap_row = card.split('<div class="smart-row">')[1:]
+
+    for removed in (
+        "Advanced", "smart-advanced", "Strategy", "Solar Only", "Prefer Solar", "Meet Deadline",
+        "Start only above", "Keep home battery for the house", "Stop the car at that level",
+        "Limit grid import", "Weekday overrides", "Departure 06:00", "06:00", "Save times", "Save target",
+        "data-departure-clear", "departure_priorities",
+    ):
+        assert removed not in card, removed
+
+    ordered = [
+        "data-smart-toggle=",
+        ">Charge from</label>",
+        ">Keep home battery above (%)</label>",
+        ">Use grid after the floor to be ready by departure</label>",
+        ">Target (%)</label>",
+        "Departure times (HA local time)",
+        ">Maximum grid price (c/kWh)</label>",
+        ">Must reach target by departure (may buy grid above the limit)</label>",
+        ">Learn departure times and target from my trips</label>",
+        "Updates the target and departure times daily.",
+        "data-smart-save=",
+        "Capacity override (kWh)",
+    ]
+    positions = [battery_row.index(text) for text in ordered]
+    assert positions == sorted(positions)
+
+    assert "Target 70% | Next departure Tue 07:00 | Solar + home battery (above its backup reserve)" in battery_row
+    assert "Target 70% | No departure set | Cheapest | Grid up to 25 c/kWh" in cheap_row
+    for label in ("Cheapest", "Solar + home battery", "Solar only"):
+        assert f">{label}</option>" in battery_row
+    assert '<option value="solar_battery" selected>Solar + home battery</option>' in battery_row
+    assert "Never uses the grid. Uses spare solar, then the home battery down to your floor." in battery_row
+    assert "0% keeps it above its backup reserve." in battery_row
+    assert "Uses spare solar first and buys grid at or below your price limit." in cheap_row
+
+    # Solar + home battery without grid after the floor never uses the grid.
+    assert 'data-smart-part="battery" >' in battery_row
+    assert 'data-smart-part="grid" hidden>' in battery_row
+    assert 'data-smart-part="battery" hidden>' in cheap_row
+    assert 'data-smart-part="grid" >' in cheap_row
+    assert 'data-smart-field="must_reach_by_departure" checked>' in cheap_row
+
+    days = re.findall(r'data-smart-field="departure_times" data-departure-day="(\d)" aria-label="(\w+) departure" value="([0-9:]*)"', battery_row)
+    assert days == [("0", "Monday", ""), ("1", "Tuesday", "07:00"), ("2", "Wednesday", ""), ("3", "Thursday", ""),
+                    ("4", "Friday", ""), ("5", "Saturday", "09:00"), ("6", "Sunday", "")]
+
+    # Learning from trips is one toggle, in the editor only.
+    learn = "Learn departure times and target from my trips"
+    assert battery_row.count(learn) == 1 and cheap_row.count(learn) == 1
+    assert learn not in result["suggestions"] and "checkbox" not in result["suggestions"]
+    assert 'data-smart-field="auto_apply_suggestions" checked>' in battery_row
+    assert 'data-smart-field="auto_apply_suggestions" >' in cheap_row
+    assert "Learning departure times and target from 20 days of trips; usually plugs in around 33%." in battery_row
+    assert 'data-suggestion-accept="VIN8420"' in result["suggestions"]
+    assert result["suggestions"].count('data-suggestion-option="VIN8420"') == 2
+
+
+def test_plan_history_battery_cells_stay_fixed_as_now_advances():
+    """Ticket 439: past Battery cells repainted on every live update.
+
+    Cells were anchored to now - 12 h, so each render sampled measured battery
+    power at different instants and noise around the 300 W deadband flipped
+    Hold / Power the home. Cells now sit on clock quarter-hours.
+    """
+    out = _run_board(r"""
+  class El {
+    constructor(tag = '') { this.tag = tag; this.children = []; this.attrs = {}; this.style = {}; }
+    appendChild(el) { this.children.push(el); }
+    setAttribute(k, v) { this.attrs[k] = v; }
+    set textContent(v) { this.text = v; this.children = []; }
+    get textContent() { return this.text || ''; }
+  }
+  context.document.createElementNS = (_, tag) => new El(tag);
+  const RealDate = Date;
+  let fake = new RealDate(2026, 10, 30, 8, 24, 0).getTime();
+  class FakeDate extends RealDate {
+    constructor(...a) { if (a.length) super(...a); else super(fake); }
+    static now() { return fake; }
+  }
+  context.Date = FakeDate;
+  // Measured battery power hovers around the 300 W deadband: a deterministic
+  // pseudo-random 0.2 / 0.45 kW reading every 10 s.
+  const base = fake - 13 * 3600000, bat = [];
+  let seed = 439;
+  for (let t = base; t <= fake + 600000; t += 10000) {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    bat.push([t, seed % 7 < 3 ? 0.45 : 0.2]);
+  }
+  const start = fake;
+  const ts = Array.from({length: 8}, (_, i) => new FakeDate(start + i * 1800000).toISOString());
+  const data = {schedule: {timestamps: ts, action: ts.map(() => 'self_consumption')}};
+  const card = new T.PsPlanCard(); card._hass = {config: {currency: 'AUD'}, states: {}};
+  card._config = {entities: {battery: 'sensor.ps_battery_power', grid: 'sensor.ps_grid_power'}};
+  context.getComputedStyle = () => ({getPropertyValue: name => name});
+  card._api = () => data;
+  card._loadHistory = () => {};
+  const en = card.ents;
+  card._hist = {[en.battery]: bat};
+  const svg = new El('svg'); svg.clientWidth = 1200; svg.clientHeight = 320;
+  card.querySelector = s => s === 'svg.dayline' ? svg : null;
+  const pastCells = () => {
+    svg.children = [];
+    card._model = card._buildModel(data);
+    card._draw();
+    const nowX = card._geo.x(card._model.nowH);
+    const cutoff = card._geo.x(card._model.nowH - 0.5);
+    const map = {};
+    for (const e of svg.children) {
+      if (e.tag !== 'rect' || e.attrs.opacity !== 0.45) continue;
+      const cx = Number(e.attrs.x) + Number(e.attrs.width) / 2;
+      if (cx > cutoff || cx >= nowX) continue;
+      // Key by the clock time of the cell's centre.
+      const h = card._model.start + (cx - card._geo.x(card._model.start)) / (card._geo.x(1) - card._geo.x(0));
+      map[Math.floor(h * 4) / 4] = e.attrs.fill;
+    }
+    return map;
+  };
+  const first = pastCells();
+  fake += 37000;
+  const second = pastCells();
+  fake += 83000;
+  const third = pastCells();
+  const keys = Object.keys(first).filter(k => k in second && k in third && Number(k) > card._model.start + 0.25);
+  const changed = keys.filter(k => first[k] !== second[k] || first[k] !== third[k]);
+  console.log(JSON.stringify({n: keys.length, changed: changed.length,
+    fills: [...new Set(Object.values(first))].sort()}));
+""")
+    assert out["n"] >= 40
+    assert out["fills"] == ["--hold", "--purple"]
+    assert out["changed"] == 0
+
+
+def test_solar_forecast_adds_planned_curtailment_back():
+    """Owner report 2026-11-30: the Solar and load forecast dipped to the
+    home load in a 0c import window because the plan's zero-value export ties
+    with curtailment. The chart must show what the panels can produce."""
+    out = _run_board(r"""
+  const ts = ['2026-12-01T00:00:00Z', '2026-12-01T00:05:00Z', '2026-12-01T00:10:00Z'];
+  const curtailed = T.psForecastSeries({ forecast_series: { timestamps: ts, interval_minutes: 5,
+    raw_forecast_values_kw: [11.67, 12.07, 12.43], planned_forecast_values_kw: [11.67, 4.35, 4.03],
+    curtailment_values_kw: [0, 7.72, 8.4], load_forecast_values_kw: [4, 4, 4] } });
+  const plannedOnly = T.psForecastSeries({ forecast_series: { timestamps: ts,
+    planned_forecast_values_kw: [1, 2, 3], load_forecast_values_kw: [1, 1, 1] } });
+  const greedy = T.psForecastSeries({ forecast_series: { timestamps: ts,
+    solar_forecast_values_kw: [5, 6, 7], load_forecast_values_kw: [1, 1, 1] } });
+  console.log(JSON.stringify({ curtailed: curtailed.solar.map(v => Math.round(v * 100) / 100),
+    plannedOnly: plannedOnly.solar, greedy: greedy.solar }));
+""")
+    assert out["curtailed"] == [11.67, 12.07, 12.43]
+    assert out["plannedOnly"] == [1, 2, 3]
+    assert out["greedy"] == [5, 6, 7]
+
+
+def test_right_now_tiles_open_details_and_cars_link_to_car_charging():
+    out = _run_board(r"""
+  const s = (state, unit) => ({ state: String(state), attributes: unit ? { unit_of_measurement: unit } : {} });
+  const card = new T.PsNowCard();
+  card._hass = { states: { solar: s(0, 'kW'), home: s(1.4, 'kW'), battery: s(1.4, 'kW'), grid: s(0, 'kW') }, config: {} };
+  card._config = { entities: { solar: 'solar', home: 'home', battery: 'battery', grid: 'grid' }, weather: false };
+  const lp = { loadpoints: [
+    { vin: 'a', vehicle_name: 'W3RT1E', connected: true, site_presence: 'home', current_power_kw: 0, soc: 45, confidence: 'measured' },
+    { vin: 'b', vehicle_name: 'TESSY', connected: true, site_presence: 'home', current_power_kw: 7.2, soc: 60, confidence: 'measured' },
+    { vin: 'b', loadpoint_id: 'z', vehicle_name: 'TESSY', connected: true, current_power_kw: 7.2, soc: 60 },
+    { vin: 'c', vehicle_name: 'Away', connected: false, site_presence: 'away', current_power_kw: 0, soc: 70 },
+    { vin: 'd', vehicle_name: 'Unknown power', connected: true, current_power_kw: 3, confidence: 'commanded' } ] };
+  card._api = path => (path === 'power_sync/ev/loadpoints/status' ? lp : null);
+  card._render();
+  const html = card.innerHTML;
+  const signals = [];
+  card._signal = (name, detail) => signals.push([name, detail.metric || detail.key]);
+  const click = attrs => card._onTileClick({ target: { closest: () => ({ dataset: attrs }) } });
+  click({ detail: 'battery' }); click({ goto: 'ev' });
+  console.log(JSON.stringify({ html, signals, cars: T.psShownCars(lp).map(c => [c.name, c.sub]) }));
+""")
+    html = out["html"]
+    for metric in ("solar", "home", "battery", "grid"):
+        assert f'<button type="button" class="read' in html and f'data-detail="{metric}"' in html
+    assert html.count('data-goto="ev"') == 2
+    assert "Show battery history" in html and "Show car charging" in html
+    assert out["cars"] == [["W3RT1E", "Plugged in · 45%"], ["TESSY", "Charging · 60%"]]
+    assert "Away" not in html
+    # The To bar includes car charging.
+    assert "--blue);flex:7.20" in html
+    assert out["signals"] == [["ps-detail-open", "battery"], ["ps-goto", "ev"]]
+
+
+def test_shown_cars_reports_unknown_power_without_inventing_a_reading():
+    out = _run_board(r"""
+  const cars = T.psShownCars({ loadpoints: [
+    { vin: 'd', vehicle_name: 'Car', connected: true, current_power_kw: 3, confidence: 'commanded', soc: 50 },
+    { vin: 'e', vehicle_name: 'Parked', connected: false, current_power_kw: 0 } ] });
+  console.log(JSON.stringify(cars.map(c => [c.name, Number.isFinite(c.kw), c.sub])));
+""")
+    assert out == [["Car", False, "Plugged in · power not reported · 50%"]]
+
+
+def test_detail_rolling_ranges_match_the_mobile_history_screen():
+    out = _run_board(r"""
+  console.log(JSON.stringify({
+    monday: T.psRollingRange('2026-11-30', 'week'),
+    sunday: T.psRollingRange('2026-11-29', 'week'),
+    month: T.psRollingRange('2026-11-30', 'month'),
+    monthStart: T.psRollingRange('2026-12-02', 'month'),
+    year: T.psRollingRange('2026-11-30', 'year'),
+    clamp: T.psShiftDate('2026-03-31', 'month', -1),
+  }));
+""")
+    assert out["monday"] == {"ends": ["2026-11-29", "2026-11-30"], "from": "2026-11-24"}
+    assert out["sunday"] == {"ends": ["2026-11-29"], "from": "2026-11-23"}
+    assert out["month"] == {"ends": ["2026-10-31", "2026-11-30"], "from": "2026-10-31"}
+    assert out["monthStart"] == {"ends": ["2026-11-30", "2026-12-02"], "from": "2026-11-03"}
+    assert out["year"] == {"ends": ["2026-11-30"], "from": "2026-01-01"}
+    assert out["clamp"] == "2026-02-28"
+
+
+def test_detail_loads_day_power_and_rolling_week_energy():
+    """Codex review on #245: recorder rows are state changes, so a constant
+    load reported once must count for its whole duration, and HA's time zone
+    (not the browser's) sets the day and the rolling-week buckets."""
+    out = _run_board(r"""
+  process.env.TZ = 'UTC';
+  vm.runInContext(`Date.now = () => ${Date.parse('2026-12-02T00:00:00Z')}`, context);
+  const calls = [];
+  const d = new T.PsDetailDialog();
+  d._metric = 'grid';
+  d._config = { entities: { grid: 'sensor.grid' } };
+  // Sydney (UTC+11 in summer): 30 Nov starts at 29 Nov 13:00 UTC.
+  const day0 = Date.parse('2026-11-29T13:00:00Z');
+  const rows = [
+    { entity_id: 'sensor.grid', state: '2000', last_changed: new Date(day0).toISOString() },
+    { state: '-3000', last_changed: new Date(day0 + 3600000).toISOString() },
+    { state: 'unavailable', last_changed: new Date(day0 + 2 * 3600000).toISOString() },
+    { state: '0', last_changed: new Date(day0 + 2.5 * 3600000).toISOString() },
+  ];
+  // Calendar buckets at Sydney midnights, as the integration returns them.
+  const cal = (end, n) => Array.from({ length: n }, (_, i) => ({ timestamp: new Date(Date.parse(end + 'T13:00:00Z') - 86400000 - i * 86400000).toISOString(),
+    grid_import: 2000, grid_export: 5000, solar_generation: 0, home_consumption: 0, battery_charge: 0, battery_discharge: 0 }));
+  let failWeekBefore = false;
+  d._hass = { config: { time_zone: 'Australia/Sydney' }, states: { 'sensor.grid': { state: '0', attributes: { unit_of_measurement: 'W' } } }, callApi: async (method, path) => {
+    calls.push(path);
+    if (path.startsWith('history/period/')) return [rows];
+    if (path.includes('period=day')) return { success: true, time_series: [] };
+    if (path.includes('end_date=2026-11-29')) return failWeekBefore ? { success: false, error: 'boom' } : { success: true, time_series: cal('2026-11-29', 7) };
+    if (path.includes('end_date=2026-11-30')) return { success: true, time_series: cal('2026-11-30', 1) };
+    return null;
+  } };
+  (async () => {
+    const day = await d._fetch('day', '2026-11-30');
+    const week = await d._fetch('week', '2026-11-30');
+    T.psApiCache.clear(); failWeekBefore = true;
+    const partial = await d._fetch('week', '2026-11-30');
+    console.log(JSON.stringify({
+      day: { up: day.up.slice(0, 13).map(p => p[1]), down: day.down.slice(12, 25).map(p => p[1]), points: day.up.length, hours: day.hours, totals: day.totals },
+      week: { bars: week.buckets.length, first: week.buckets[0].label, last: week.buckets.at(-1).label, imp: week.totals.gridImport, partial: week.partial },
+      partial: { bars: partial.buckets.length, partial: partial.partial },
+      calls: calls.map(c => c.replace(/end_time=[^&]+/, 'end_time=T')),
+    }));
+  })();
+""")
+    day = out["day"]
+    # One 2 kW reading holds for the hour (12 points of 2 kW), then -3 kW.
+    assert day["up"] == [2] * 12 + [0]
+    assert day["down"] == [-3] * 12 + [0]
+    assert abs(day["totals"]["gridImport"] - 2) < 1e-9
+    assert abs(day["totals"]["gridExport"] - 3) < 1e-9
+    # Unavailable leaves a gap: 02:00-02:30 has no points.
+    assert day["points"] == 24 * 12 - 6 and day["hours"] == 24
+    assert out["week"] == {"bars": 7, "first": "2026-11-24", "last": "2026-11-30", "imp": 14.0, "partial": False}
+    assert out["partial"] == {"bars": 1, "partial": True}
+    assert "history/period/2026-11-29T13:00:00.000Z?end_time=T&filter_entity_id=sensor.grid&minimal_response&no_attributes" in out["calls"]
+    assert "power_sync/calendar_history?period=week&end_date=2026-11-29" in out["calls"]
+
+
+def test_detail_refreshes_today_and_retries_failed_history():
+    out = _run_board(r"""
+  let now = Date.parse('2026-11-30T02:00:00Z');
+  vm.runInContext('Date.now = () => globalThis.__now', context);
+  context.__now = now;
+  const d = new T.PsDetailDialog();
+  d._metric = 'solar'; d._rev = 0;
+  d._config = { entities: { solar: 'sensor.solar' } };
+  let fail = true; const fetched = [];
+  d._hass = { config: { time_zone: 'Australia/Sydney' }, states: {}, callApi: async (method, path) => {
+    fetched.push(path.split('?')[0].replace(/\/20.*/, ''));
+    if (fail) throw new Error('offline');
+    if (path.startsWith('history/period/')) return [[{ entity_id: 'sensor.solar', state: '3', last_changed: '2026-11-29T21:00:00Z' }]];
+    return { success: true, time_series: [] };
+  } };
+  d._invalidate = () => {};
+  const el = () => ({ innerHTML: '', contains: () => false, querySelector: () => null });
+  const nowEl = el(), histEl = el();
+  d.querySelector = sel => (sel === '[data-now]' ? nowEl : sel === '[data-hist]' ? histEl : null);
+  d._period = 'day'; d._date = '2026-11-30';
+  (async () => {
+    await d._load('day|2026-11-30');
+    const failed = { retry: d._hist.retry, wait: d._hist.refreshAt - now, error: !!d._hist.error };
+    fail = false;
+    d._render(); // not due yet: no new request
+    const before = fetched.length;
+    context.__now = now + 61000;
+    d._render(); // due: retries
+    await new Promise(r => setTimeout(r, 20));
+    const retried = { requests: fetched.length - before, error: !!d._hist.error, rev: d._hist.rev, wait: d._hist.refreshAt - context.__now };
+    const timer = !!d._refreshTimer;
+    d.disconnectedCallback();
+    console.log(JSON.stringify({ failed, retried, timer }));
+  })();
+""")
+    assert out["failed"] == {"retry": True, "wait": 60000, "error": True}
+    # Today's successful history refreshes when its 5-minute cache expires.
+    assert out["retried"]["requests"] >= 2 and out["retried"]["error"] is False
+    assert out["retried"]["rev"] == 2 and out["retried"]["wait"] == 300000
+    # A timer wakes the dialog for the refresh even without Home Assistant updates.
+    assert out["timer"] is True
+
+
+def test_detail_marks_limited_calendar_history_incomplete():
+    """Codex review on #245: without long-term statistics the calendar API
+    answers a month or year with today's row and history_limited."""
+    out = _run_board(r"""
+  process.env.TZ = 'UTC';
+  vm.runInContext(`Date.now = () => ${Date.parse('2026-11-30T03:00:00Z')}`, context);
+  const d = new T.PsDetailDialog();
+  d._metric = 'home'; d._config = { entities: { home: 'sensor.home' } };
+  const message = 'No Home Assistant long-term statistics are available for this period.';
+  d._hass = { config: { time_zone: 'UTC' }, states: {}, callApi: async (method, path) => {
+    if (path.startsWith('history/period/')) return [];
+    return { success: true, history_limited: true, history_message: message,
+      time_series: [{ timestamp: '2026-11-30T00:00:00Z', home_consumption: 12000 }] };
+  } };
+  (async () => {
+    const year = await d._fetch('year', '2026-11-30');
+    const day = await d._fetch('day', '2026-11-30');
+    d._period = 'year'; d._date = '2026-11-30';
+    const html = d._histHtml({ key: 'year|2026-11-30', rev: 1, ...year });
+    console.log(JSON.stringify({ limited: year.limited, bars: year.buckets.length, home: year.totals.home, dayLimited: day.limited, html }));
+  })();
+""")
+    assert out["limited"].startswith("No Home Assistant long-term statistics")
+    assert out["bars"] == 1 and out["home"] == 12
+    assert out["dayLimited"]
+    assert "History is limited" in out["html"] and "Totals (incomplete)" in out["html"]

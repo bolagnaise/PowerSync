@@ -236,6 +236,34 @@ def _fresh_at(state):
     return stamp.timestamp() if stamp else 0.0
 
 
+def _setting_fresh_at(hass, registry, state):
+    """When a charge-current setting was last read from the car.
+
+    ESPHome does not republish an unchanged number, so a Tesla BLE bridge's
+    charging-amps setting looked stale however recently the car reported it,
+    and every BLE start needed a cloud read (live 2026-11-30: TESSY could not
+    start while Teslemetry was out of credits). The bridge's paired
+    ``current_limit`` sample is the car's own report of the same setting; it
+    counts when it shows the same value.
+    """
+    at = _fresh_at(state)
+    entity_id = str(getattr(state, "entity_id", ""))
+    match = re.fullmatch(r"number\.(.+)_charging_amps", entity_id)
+    registration = registry.async_get(entity_id) if match else None
+    if getattr(registration, "platform", None) != "esphome":
+        return at
+    from .tesla_ble import get_tesla_ble_native_sample_time, tesla_ble_states_share_bridge
+    reported = hass.states.get(f"sensor.{match.group(1)}_current_limit")
+    # The setting, the reading and its sample must all be this bridge's own.
+    if reported is None or not tesla_ble_states_share_bridge(hass, match.group(1), state, reported):
+        return at
+    value = _number(getattr(reported, "state", None))
+    if not math.isfinite(value) or value != _number(getattr(state, "state", None)):
+        return at
+    sampled = get_tesla_ble_native_sample_time(hass, reported)
+    return max(at, sampled.timestamp()) if sampled is not None else at
+
+
 def _number(value):
     if isinstance(value, bool):
         return math.nan
@@ -272,7 +300,7 @@ def _current_setting(hass, registry, registration, entity_id, operation, *, max_
                     and re.search(r"^number\..*(charging_amps|charge_current)(?:_\d+)?$", candidate.entity_id)):
                 state = hass.states.get(candidate.entity_id)
                 value = _number(getattr(state, "state", None))
-                if math.isfinite(value) and 0 <= value <= 80 and (max_age is None or 0 <= time.time()-_fresh_at(state) <= max_age):
+                if math.isfinite(value) and 0 <= value <= 80 and (max_age is None or 0 <= time.time()-_setting_fresh_at(hass, registry, state) <= max_age):
                     candidates.append(state)
     # Duplicate provider entities must never make a start reserve less than
     # any of their current settings. Missing setting blocks an armed start.
@@ -539,7 +567,42 @@ async def refresh_managed_records(hass, budget, *, vins=None, site=None, native_
 
 
 _AWAY_CHECK_INTERVAL_SECONDS = 30
+# A tracker report older than this is not current evidence that the car is away.
+_AWAY_REPORT_MAX_AGE_SECONDS = 30 * 60
 _NOT_AWAY = {"", "home", "unknown", "unavailable", "none"}
+
+
+_BLE_VEHICLE_REPLY_MAX_AGE_SECONDS = 300
+
+
+def _ble_reaches_vehicle(hass, prefix):
+    """Whether this bridge currently has vehicle-specific contact with the car.
+
+    Only the bridge's BLE connection to the vehicle, or a receipted vehicle
+    charge-state reply from the last few minutes, counts. The ESPHome node's
+    own online status says nothing about where the car is.
+    """
+    from datetime import datetime, timezone
+    from .tesla_ble import (
+        get_tesla_ble_charging_state,
+        get_tesla_ble_companion_state,
+        get_tesla_ble_observed_at,
+        tesla_ble_status_entity_ids,
+    )
+    connection = hass.states.get(tesla_ble_status_entity_ids(prefix)[1])
+    if connection is not None and str(connection.state).lower() == "on":
+        return True
+    charging = get_tesla_ble_charging_state(hass, prefix)
+    entity_id = getattr(charging, "entity_id", "")
+    if not entity_id or not any(
+            get_tesla_ble_companion_state(hass, entity_id, suffix) is not None
+            for suffix in ("_sample", "_received")):
+        return False
+    observed = get_tesla_ble_observed_at(hass, charging)
+    if observed is None:
+        return False
+    age = (datetime.now(timezone.utc) - observed).total_seconds()
+    return 0 <= age <= _BLE_VEHICLE_REPLY_MAX_AGE_SECONDS
 
 
 async def _release_if_away(hass, budget, runtime, vin, is_current):
@@ -560,11 +623,21 @@ async def _release_if_away(hass, budget, runtime, vin, is_current):
         return False
     checked[vin] = now
     try:
-        from .automations.ev_charging_planner import get_ev_location
-        location = str(await get_ev_location(hass, entry, vehicle_vin=vin) or "").strip().lower()
+        from .automations import ev_charging_planner as planner
+        # Only current, VIN-specific evidence: never the remembered last
+        # location, and never a tracker report older than the freshness limit.
+        location = str(await planner.get_ev_location(
+            hass, entry, vehicle_vin=vin, allow_cached=False,
+            max_report_age_seconds=_AWAY_REPORT_MAX_AGE_SECONDS) or "").strip().lower()
+        # A bridge that currently reaches the car contradicts an away tracker.
+        if location not in _NOT_AWAY and any(
+                _ble_reaches_vehicle(hass, prefix)
+                for prefix in planner._configured_ble_prefixes(entry, vin, hass=hass)):
+            location = "home"
     except Exception as err:  # noqa: BLE001 - a failed read keeps the reservation
         _LOGGER.debug("EV headroom reservation kept for %s: location read failed (%s)",
                       vin_label(vin), type(err).__name__)
+        budget.clear_managed_away(vin)
         return False
     if location in _NOT_AWAY:
         budget.clear_managed_away(vin)
@@ -872,7 +945,7 @@ async def _prepare_ev_submission(hass, entity_id, *, operation, amps, committed)
     native_producer = getattr(registration, "platform", None) in {"tesla_fleet", "teslemetry"}
     state = _current_setting(hass, registry, registration, entity_id, operation)
     current = _number(getattr(state, "state", None))
-    known_setting = math.isfinite(current) and current.is_integer() and 0 <= current <= 80 and 0 <= time.time()-_fresh_at(state) <= 90
+    known_setting = math.isfinite(current) and current.is_integer() and 0 <= current <= 80 and 0 <= time.time()-_setting_fresh_at(hass, registry, state) <= 90
     known_draw = False
     if not native_producer and known_setting and (budget.site_armed(site) or budget.native_max_claim(site)):
         # The projected setting can be recent while the independent actual

@@ -19,11 +19,11 @@ Rules
   percentile of daily use plus ``RESERVE_SOC``, rounded up to 5 and clamped to
   [``MIN_TARGET_SOC``, 100], from at least ``MIN_USE_SAMPLES`` trips, and only
   when it differs from the saved target by ``MIN_TARGET_CHANGE``.
-* Policy conflict: a weekday with Limit grid import and Stop at battery floor
-  has no grid fallback. When even a full home battery above its floor cannot
-  lift the car from its typical plug-in SOC to the target, the conflict is
-  reported with two choices: a reachable target, or allowing grid after the
-  floor. Conflicts are never applied automatically.
+* Policy conflict: "Solar + home battery" without grid after the floor has no
+  grid fallback. When even a full home battery above its floor cannot lift
+  the car from its typical plug-in SOC to the target, the conflict is
+  reported for the saved departure days with two choices: a reachable target,
+  or allowing grid after the floor. Conflicts are never applied automatically.
 """
 from __future__ import annotations
 
@@ -165,24 +165,7 @@ def _saved_departures(settings: Mapping[str, Any]) -> dict[int, str]:
                 continue
             if 0 <= day <= 6 and _minutes(value) is not None:
                 saved[day] = str(value)[:5]
-    if not saved and settings.get("departure_time"):
-        for day in settings.get("departure_days") or ():
-            try:
-                day = int(day)
-            except (TypeError, ValueError):
-                continue
-            if 0 <= day <= 6:
-                saved[day] = str(settings["departure_time"])[:5]
     return saved
-
-
-def _per_day(settings: Mapping[str, Any], name: str, day: int, default: Any) -> Any:
-    overrides = settings.get(f"departure_{name}") or {}
-    if isinstance(overrides, Mapping):
-        for key in (day, str(day)):
-            if key in overrides:
-                return overrides[key]
-    return settings.get(name, default)
 
 
 def suggest_settings(
@@ -193,8 +176,13 @@ def suggest_settings(
     car_capacity_kwh: float | None,
     home_battery_capacity_kwh: float | None = None,
     charge_efficiency: float = 0.9,
+    min_target_soc: int = MIN_TARGET_SOC,
 ) -> dict[str, Any]:
-    """Return per-vehicle suggestions; never mutates ``settings``."""
+    """Return per-vehicle suggestions; never mutates ``settings``.
+
+    ``min_target_soc`` is the lowest target the car accepts (Tesla charge
+    limits start at 50%); no suggestion or conflict option goes below it.
+    """
     routine = learn_routine(points, tz)
     saved = _saved_departures(settings)
     suggestions: list[dict[str, Any]] = []
@@ -242,7 +230,7 @@ def suggest_settings(
         saved_target = None
     if len(uses) >= MIN_USE_SAMPLES:
         need = _percentile(uses, 0.8) + RESERVE_SOC
-        target = int(min(100, max(MIN_TARGET_SOC, math.ceil(need / 5) * 5)))
+        target = int(min(100, max(min_target_soc, math.ceil(need / 5) * 5)))
         if saved_target is None or abs(target - saved_target) >= MIN_TARGET_CHANGE:
             suggestions.append({
                 "kind": "target_soc",
@@ -264,27 +252,21 @@ def suggest_settings(
     except (TypeError, ValueError):
         car_cap = home_cap = 0.0
         efficiency = 1.0
-    if plug_in_soc is not None and car_cap > 0 and home_cap > 0 and saved_target is not None:
-        conflict_days = []
-        best_reachable = None
-        for day in sorted(saved):
-            limit_grid = bool(_per_day(settings, "limit_grid_import", day, False))
-            stop_floor = bool(_per_day(settings, "stop_at_battery_floor", day, True))
-            try:
-                floor = float(_per_day(settings, "consume_battery_level", day, 0) or 0)
-            except (TypeError, ValueError):
-                floor = 0.0
-            if not (limit_grid and stop_floor):
-                continue
-            available_kwh = max(0.0, (100.0 - floor) / 100.0 * home_cap)
-            needed_kwh = max(0.0, saved_target - plug_in_soc) / 100.0 * car_cap / efficiency
-            if needed_kwh <= available_kwh + 1e-6:
-                continue
+    no_grid_fallback = (
+        settings.get("charge_from") == "solar_battery" and not settings.get("grid_after_floor")
+    )
+    if (no_grid_fallback and saved and plug_in_soc is not None and car_cap > 0
+            and home_cap > 0 and saved_target is not None):
+        try:
+            floor = float(settings.get("home_battery_floor") or 0)
+        except (TypeError, ValueError):
+            floor = 0.0
+        available_kwh = max(0.0, (100.0 - floor) / 100.0 * home_cap)
+        needed_kwh = max(0.0, saved_target - plug_in_soc) / 100.0 * car_cap / efficiency
+        if needed_kwh > available_kwh + 1e-6:
             reachable = plug_in_soc + available_kwh * efficiency / car_cap * 100.0
             reachable = int(max(0, min(100, math.floor(reachable / 5) * 5)))
-            best_reachable = reachable if best_reachable is None else min(best_reachable, reachable)
-            conflict_days.append(day)
-        if conflict_days:
+            conflict_days = sorted(saved)
             conflicts.append({
                 "kind": "target_unreachable_without_grid",
                 "weekdays": conflict_days,
@@ -294,12 +276,12 @@ def suggest_settings(
                 "message": (
                     f"{saved_target}% is not reachable without grid: even a full "
                     f"home battery above its floor lifts the car from about "
-                    f"{round(plug_in_soc)}% to about {best_reachable}%."
+                    f"{round(plug_in_soc)}% to about {reachable}%."
                 ),
                 "options": [
-                    {"action": "set_target_soc", "target_soc": best_reachable},
-                    {"action": "allow_grid_after_floor",
-                     "stop_at_battery_floor": False},
+                    *([{"action": "set_target_soc", "target_soc": reachable}]
+                      if reachable >= min_target_soc else []),
+                    {"action": "allow_grid_after_floor", "grid_after_floor": True},
                 ],
                 "auto_applicable": False,
             })
