@@ -194,10 +194,15 @@ svg.chart text { font-family: var(--mono); font-size: 10.5px; fill: var(--muted)
 .gauge-read .soc small { font-size: 20px; color: var(--fg-2); font-weight: 400; margin-left: 2px; }
 .gauge-read span { font-size: 13px; color: var(--fg-2); }
 .gauge-read span b { font-weight: 500; color: var(--fg); }
-.power { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px 24px; padding-top: 4px; }
+.power { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding-top: 4px; }
 .read { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .read .k { font-size: 13px; color: var(--fg-2); display: flex; align-items: center; gap: 7px; }
-.read .k::before { content: ""; width: 8px; height: 8px; border-radius: 2px; background: var(--c); }
+.read .k::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 2px; background: var(--c); }
+button.read { box-sizing: border-box; margin: 0; padding: 10px 12px; font: inherit; color: inherit; text-align: left; background: var(--bg-2); border: 1px solid var(--border-subtle); border-radius: 14px; cursor: pointer; transition: border-color .15s, background .15s; }
+button.read:hover { border-color: var(--border-hi); background: var(--card-hi); }
+button.read:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.read .k .lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.read .k .chev { flex: none; color: var(--muted); font-size: 16px; line-height: 1; }
 .read .v { font-size: 28px; font-weight: 500; color: var(--c); line-height: 1.15; }
 .read .v small { font-size: 14px; color: var(--muted); margin-left: 3px; font-weight: 400; }
 .read.zero .v { color: var(--muted); }
@@ -358,6 +363,22 @@ details.res .kv { margin-top: 10px; font-size: 13px; }
 .settings-checkbox:checked::after { transform: translateX(18px); }
 .settings-dialog :focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
 .settings-dialog :disabled { opacity: .45; cursor: wait; }
+.detail-dialog { width: min(640px, calc(100vw - 32px)); }
+.detail-dialog[open] { gap: 16px; }
+.detail-dialog [data-hist] { display: flex; flex-direction: column; gap: 14px; }
+.detail-dialog section { display: flex; flex-direction: column; gap: 10px; }
+.detail-dialog h3 { margin: 0; display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 15px; font-weight: 600; color: var(--fg); }
+.detail-dialog h3 .meta { font-size: 12.5px; font-weight: 400; color: var(--muted); }
+.detail-dialog .stat-grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
+.detail-dialog .stat .v small { display: inline; font-size: 13px; }
+.detail-dialog .date-row { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; align-items: center; gap: 12px; text-align: center; font-weight: 500; }
+.detail-dialog .date-row button { height: 36px; border: 1px solid var(--border); border-radius: 9px; background: var(--card); color: var(--fg-2); font-size: 20px; line-height: 1; cursor: pointer; }
+.detail-dialog .date-row button:disabled { opacity: .35; cursor: default; }
+.detail-dialog .links { display: flex; flex-direction: column; gap: 8px; }
+.detail-dialog .link { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r); background: var(--bg-2); color: var(--fg); font: inherit; text-align: left; cursor: pointer; }
+.detail-dialog .link:hover { border-color: var(--border-hi); }
+.detail-dialog .link > span:last-child { color: var(--muted); font-size: 18px; }
+.detail-dialog .empty { color: var(--muted); margin: 0; padding: 24px 0; text-align: center; }
 @media (max-width: 480px) { .settings-dialog { padding: 18px; } .settings-dialog footer .btn { flex: 1; } }
 
 /* Tariff */
@@ -757,7 +778,10 @@ function psChart(svg, o) {
   if (o.now != null) {
     psSvg('line', { x1: x(o.now), x2: x(o.now), y1: T, y2: H - B, stroke: css('--fg'), 'stroke-width': 1, opacity: 0.7 }, svg);
   }
-  psChartTooltip(svg, o, at => o.series.map(s => ({ name: s.name, value: psChartValue(s, at) })));
+  psChartTooltip(svg, o, at => o.series.map(s => {
+    const value = psChartValue(s, at);
+    return { name: s.name, value: s.abs ? Math.abs(value) : value };
+  }));
 }
 
 // Bar chart with positive and negative colours.
@@ -772,14 +796,22 @@ function psBars(svg, o) {
   const bw = (W - L - R) / n;
   (o.yTicks || []).forEach(v => {
     psSvg('line', { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: v === 0 ? css('--border-hi') : css('--grid-line') }, svg);
-    psSvg('text', { x: L - 5, y: y(v) + 3.5, 'text-anchor': 'end' }, svg).textContent = v;
+    psSvg('text', { x: L - 5, y: y(v) + 3.5, 'text-anchor': 'end' }, svg).textContent = o.yFmt ? o.yFmt(v) : v;
   });
+  // Optional `down`: a second, positive series drawn below the line in the
+  // negative colour (export under import), each bar a single period.
+  const gap = o.down ? Math.min(6, bw * 0.2) : (bw > 3 ? 0.6 : 0);
+  const rect = (v, i, colour) => psSvg('rect', {
+    x: L + i * bw + (o.down ? gap / 2 : 0), y: Math.min(y(v), y(0)), width: Math.max(0.5, bw - gap),
+    height: Math.abs(y(v) - y(0)), fill: css(colour),
+  }, svg);
   o.vals.forEach((v, i) => {
     if (!Number.isFinite(v) || v === 0) return;
-    psSvg('rect', {
-      x: L + i * bw, y: Math.min(y(v), y(0)), width: Math.max(0.5, bw - (bw > 3 ? 0.6 : 0)),
-      height: Math.abs(y(v) - y(0)), fill: css(v >= 0 ? o.pos : o.neg),
-    }, svg);
+    rect(v, i, v >= 0 ? o.pos : o.neg);
+  });
+  (o.down || []).forEach((v, i) => {
+    if (!Number.isFinite(v) || v <= 0) return;
+    rect(-v, i, o.neg);
   });
   let labelRight = -Infinity;
   (o.labels || []).forEach(([i, txt, anchor = 'middle']) => {
@@ -798,9 +830,11 @@ function psBars(svg, o) {
     label.setAttribute('text-anchor', 'start');
     labelRight = left + width;
   });
-  psChartTooltip(svg, { x0: 0, x1: n, tooltipStep: 1, tooltipTime: at => o.times?.[Math.min(n - 1, Math.floor(at))] || '' }, at => {
-    const value = o.vals[Math.min(n - 1, Math.floor(at))];
-    return [{ name: value >= 0 ? 'Charging' : 'Discharging', value: Math.abs(value) }];
+  const names = o.names || ['Charging', 'Discharging'];
+  psChartTooltip(svg, { x0: 0, x1: n, unit: o.unit, tooltipStep: 1, tooltipTime: at => o.times?.[Math.min(n - 1, Math.floor(at))] || '' }, at => {
+    const i = Math.min(n - 1, Math.floor(at)), value = o.vals[i];
+    if (o.down) return [{ name: names[0], value }, ...(names[1] ? [{ name: names[1], value: o.down[i] }] : [])];
+    return [{ name: value >= 0 ? names[0] : names[1], value: Math.abs(value) }];
   });
 }
 
@@ -1062,6 +1096,7 @@ class PowerSyncBoard extends HTMLElement {
     for (const body of Object.values(this._bodies)) {
       if (body) body.hass = hass;
     }
+    if (this._detail?.isConnected) this._detail.hass = hass;
     this._updateLive();
   }
 
@@ -1126,6 +1161,24 @@ class PowerSyncBoard extends HTMLElement {
     root.addEventListener('ps-settings-saved', e => {
       if (e.detail === 'power_sync/ev/solar_surplus_config') this._bodies.ev?.refresh?.();
     });
+    root.addEventListener('ps-detail-open', e => {
+      const cards = this._cards.map(c => c.key).filter(k => this._isShown(k));
+      this._detail = psOpenDetail(root, this._hass, e.detail, cards) || this._detail;
+    });
+    root.addEventListener('ps-goto', e => this._goto(e.detail?.key));
+  }
+
+  // Bring a card into view from a Right now tile or a detail link.
+  _goto(key) {
+    const el = this._els[key];
+    if (!el) { this._toast('That card isn’t on this dashboard'); return; }
+    if (!this._isShown(key) || !el.isConnected) {
+      this._toast(`${this._title(key)} is hidden. Use Customize layout, then Show hidden, to bring it back.`);
+      return;
+    }
+    el.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '-1');
+    el.focus?.({ preventScroll: true });
   }
 
   _observe() {
@@ -2271,11 +2324,43 @@ function psWeatherChip(hass, w, open, now = Date.now()) {
   </div>`;
 }
 
+// Cars for the Right now tiles, from the same canonical loadpoint snapshot as
+// the Energy flow scene: at most two, plugged in at home or drawing power.
+// A car with several loadpoint rows (charger and vehicle telemetry) is one tile.
+function psShownCars(snapshot) {
+  const rows = Array.isArray(snapshot?.loadpoints) ? snapshot.loadpoints : [];
+  const groups = new Map();
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const id = String(row.vin || row.vehicle_id || row.loadpoint_id || '').trim().toLowerCase();
+    if (!id) continue;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(row);
+  }
+  const cars = [];
+  for (const [id, list] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+    if (list.some(r => r.connected === false || (r.site_presence && String(r.site_presence).trim().toLowerCase() !== 'home'))) continue;
+    const connected = list.filter(r => r.connected === true)
+      .sort((a, b) => String(a.loadpoint_id || '').localeCompare(String(b.loadpoint_id || '')));
+    const row = connected[0] || list[0];
+    const kw = typeof row.current_power_kw === 'number' && Number.isFinite(row.current_power_kw)
+      && !['unknown', 'commanded'].includes(row.confidence) ? row.current_power_kw : NaN;
+    const charging = typeof row.actual_charging === 'boolean' ? row.actual_charging : (row.is_charging === true || row.status === 'charging');
+    if (!connected.length && !(Math.abs(kw) > 0.05) && !charging) continue;
+    const soc = typeof row.soc === 'number' && row.soc >= 0 && row.soc <= 100 ? ` · ${Math.round(row.soc)}%` : '';
+    const state = !Number.isFinite(kw) ? (connected.length ? 'Plugged in · power not reported' : 'Power not reported')
+      : charging || kw > 0.05 ? 'Charging' : kw < -0.05 ? 'Powering the home' : 'Plugged in';
+    cars.push({ id, name: String(row.vehicle_name || 'EV').trim() || 'EV', kw, sub: `${state}${soc}` });
+  }
+  return cars.slice(0, 2);
+}
+
 class PsNowCard extends PsCardBase {
   constructor() {
     super();
     this._wxOpen = false;
     this.addEventListener('click', e => this._onWxClick(e));
+    this.addEventListener('click', e => this._onTileClick(e));
     this._wxOutside = e => {
       if (!this._wxOpen) return;
       const wx = this.querySelector?.('.wx');
@@ -2299,6 +2384,13 @@ class PsNowCard extends PsCardBase {
     window.removeEventListener?.('keydown', this._wxKey);
   }
 
+  _onTileClick(e) {
+    const btn = e.target?.closest?.('[data-detail], [data-goto]');
+    if (!btn) return;
+    if (btn.dataset.detail) this._signal('ps-detail-open', { metric: btn.dataset.detail, entities: this.ents, opener: btn });
+    else this._signal('ps-goto', { key: btn.dataset.goto });
+  }
+
   _onWxClick(e) {
     const btn = e.target?.closest?.('[data-wx]');
     if (!btn) return;
@@ -2319,7 +2411,8 @@ class PsNowCard extends PsCardBase {
   _signature() {
     const data = psApiPeek('power_sync/optimization');
     const wx = psApiPeek(PS_WX_PATH);
-    return `${super._signature()}#${data?.last_optimization || ''}|${data?.current_action || ''}|${data?.planned_current_action || ''}|${data?.next_action_time || ''}|${this._hass?.config?.time_zone}|${Math.floor(Date.now() / 60000)}|${wx?.fetched_at || ''}`;
+    const cars = psShownCars(psApiPeek('power_sync/ev/loadpoints/status')).map(c => `${c.name}:${c.kw}:${c.sub}`).join(',');
+    return `${super._signature()}#${cars}|${data?.last_optimization || ''}|${data?.current_action || ''}|${data?.planned_current_action || ''}|${data?.next_action_time || ''}|${this._hass?.config?.time_zone}|${Math.floor(Date.now() / 60000)}|${wx?.fetched_at || ''}`;
   }
 
   _render() {
@@ -2442,11 +2535,17 @@ class PsNowCard extends PsCardBase {
         </div>
       </div>` : '';
 
-    // Readouts
-    const read = (label, color, kw, sub, idle) => {
+    // Readouts. Each one opens its detail (history and totals), as on mobile;
+    // a car opens the Car charging card.
+    const read = (label, color, kw, sub, idle, target) => {
       const zero = !Number.isFinite(kw) || Math.abs(kw) < 0.05;
-      return `<div class="read ${zero && idle ? 'zero' : ''}${!zero ? ' active' : ''}" style="--c:var(${color})"><span class="k">${label}</span><span class="v num">${Number.isFinite(kw) ? Math.abs(kw).toFixed(1) : '—'}<small>kW</small></span><span class="s">${psEsc(sub)}</span></div>`;
+      const value = Number.isFinite(kw) ? Math.abs(kw).toFixed(1) : '—';
+      const attr = target.metric ? `data-detail="${target.metric}"` : `data-goto="${target.card}"`;
+      const action = target.metric ? `Show ${label.toLowerCase()} history` : 'Show car charging';
+      return `<button type="button" class="read ${zero && idle ? 'zero' : ''}${!zero ? ' active' : ''}" style="--c:var(${color})" ${attr} aria-label="${psEsc(`${label} ${value} kilowatts, ${sub}. ${action}`)}"><span class="k"><span class="lbl">${psEsc(label)}</span><span class="chev" aria-hidden="true">›</span></span><span class="v num">${value}<small>kW</small></span><span class="s">${psEsc(sub)}</span></button>`;
     };
+    const cars = psShownCars(this._api('power_sync/ev/loadpoints/status'));
+    const carKw = homeLoad.mayIncludeEv ? 0 : cars.reduce((sum, car) => sum + Math.max(0, Number.isFinite(car.kw) ? car.kw : 0), 0);
     const dailySolar = psKwh(hass, en.dailySolar);
     const solarSub = Number.isFinite(solar) && solar >= 0.05 ? 'Generating'
       : Number.isFinite(dailySolar) ? (dailySolar < 0.05 ? 'Nothing generated today' : `${psFix(dailySolar)} kWh today`) : 'Not generating';
@@ -2456,7 +2555,7 @@ class PsNowCard extends PsCardBase {
         : `Exporting${Number.isFinite(exp.minor) ? ` at ${exp.minor.toFixed(1)} ${exp.unit}/kWh` : ''}${exp.qualifier}`;
     const pos = v => (Number.isFinite(v) && v > 0.05 ? v : 0);
     const from = [['--yellow', pos(solar)], ['--green', pos(battery)], ['--cyan', pos(grid)]];
-    const to = [['--purple', pos(home)], ['--green', pos(-battery)], ['--red', pos(-grid)]];
+    const to = [['--purple', pos(home)], ['--blue', pos(carKw)], ['--green', pos(-battery)], ['--red', pos(-grid)]];
     const bar = list => list.filter(([, v]) => v > 0).map(([c, v]) => `<span style="--c:var(${c});flex:${v.toFixed(2)}"></span>`).join('');
     const cachedWx = psApiPeek(PS_WX_PATH);
     const wxDay = psWxDay(hass, now);
@@ -2475,16 +2574,498 @@ class PsNowCard extends PsCardBase {
         ${gauge}
       </div>
       <div class="power">
-        ${en.solar ? read('Solar', '--yellow', solar, solarSub, true) : ''}
-        ${en.home ? read('Home', '--purple', home, 'Using', false) : ''}
-        ${en.battery ? read('Battery', '--green', battery, battSub, true) : ''}
-        ${en.grid ? read('Grid', grid < -0.05 ? '--red' : '--cyan', grid, gridSub, true) : ''}
+        ${en.solar ? read('Solar', '--yellow', solar, solarSub, true, { metric: 'solar' }) : ''}
+        ${en.home ? read('Home', '--purple', home, 'Using', false, { metric: 'home' }) : ''}
+        ${en.battery ? read('Battery', '--green', battery, battSub, true, { metric: 'battery' }) : ''}
+        ${en.grid ? read('Grid', grid < -0.05 ? '--red' : '--cyan', grid, gridSub, true, { metric: 'grid' }) : ''}
+        ${cars.map(car => read(car.name, '--blue', car.kw, car.sub, true, { card: 'ev' })).join('')}
         <div class="balance" aria-hidden="true">
           <span>From</span><div class="bar">${bar(from)}</div>
           <span>To</span><div class="bar">${bar(to)}</div>
         </div>
       </div>`;
   }
+}
+
+// ─── Right now: detail ───────────────────────────────────────────
+// Opened from a Right now tile, as the mobile app's detail screen: the live
+// value, a day of power or a rolling period of energy, totals and related
+// cards. Day power comes from the recorder; energy from calendar history.
+// Dates are Home Assistant dates (its time zone), as calendar history uses.
+
+const PS_DETAIL = {
+  solar: { title: 'Solar', up: '--yellow', upName: 'Solar' },
+  home: { title: 'Home', up: '--purple', upName: 'Home' },
+  grid: { title: 'Grid', up: '--cyan', down: '--red', upName: 'Import', downName: 'Export' },
+  battery: { title: 'Battery', up: '--purple', down: '--green', upName: 'Discharge', downName: 'Charge' },
+};
+const PS_DETAIL_PERIODS = [['day', 'Day'], ['week', 'Week'], ['month', 'Month'], ['year', 'Year']];
+const PS_DETAIL_LINKS = {
+  solar: [['sl48', 'Solar and load forecast', 'The next 48 hours']],
+  home: [['forecast', 'Load forecast', 'What the home is expected to use']],
+  grid: [['tariff', 'Tariff today', 'Your prices and tariff periods']],
+  battery: [['health', 'Battery health', 'Capacity and degradation'], ['packs', 'Battery packs', 'Each pack’s charge and status']],
+};
+// Retry a failed or incomplete history read after this long.
+const PS_DETAIL_RETRY_MS = 60_000;
+
+const psPad2 = n => String(n).padStart(2, '0');
+// Wall-clock parts of `t` in `tz` (the browser's zone when unset or invalid).
+function psZoneParts(t, tz) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz || undefined, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+    }).formatToParts(new Date(t));
+    const p = Object.fromEntries(parts.map(x => [x.type, x.value]));
+    return { y: +p.year, m: +p.month, d: +p.day, h: +p.hour % 24, mi: +p.minute, s: +p.second };
+  } catch (_) {
+    const d = new Date(t);
+    return { y: d.getFullYear(), m: d.getMonth() + 1, d: d.getDate(), h: d.getHours(), mi: d.getMinutes(), s: d.getSeconds() };
+  }
+}
+// The YYYY-MM-DD date of `t` in `tz`.
+function psZoneDate(t, tz) {
+  const p = psZoneParts(t, tz);
+  return `${p.y}-${psPad2(p.m)}-${psPad2(p.d)}`;
+}
+// Epoch ms of midnight starting `date` in `tz`, across DST changes.
+function psZoneMidnight(date, tz) {
+  const [y, m, d] = String(date).split('-').map(Number);
+  const want = Date.UTC(y, m - 1, d);
+  let t = want;
+  for (let i = 0; i < 3; i++) {
+    const p = psZoneParts(t, tz);
+    const diff = want - Date.UTC(p.y, p.m - 1, p.d, p.h, p.mi, p.s);
+    if (!diff) break;
+    t += diff;
+  }
+  return t;
+}
+// Calendar arithmetic on YYYY-MM-DD strings, independent of any time zone.
+function psDateUtc(date) {
+  const [y, m, d] = String(date).split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d));
+}
+function psUtcDate(dt) {
+  return `${dt.getUTCFullYear()}-${psPad2(dt.getUTCMonth() + 1)}-${psPad2(dt.getUTCDate())}`;
+}
+// The date `steps` periods away. Months clamp, so 31 March less a month is 28 February.
+function psShiftDate(date, period, steps) {
+  const dt = psDateUtc(date), day = dt.getUTCDate();
+  if (period === 'day') dt.setUTCDate(day + steps);
+  else if (period === 'week') dt.setUTCDate(day + 7 * steps);
+  else {
+    dt.setUTCDate(1);
+    if (period === 'month') dt.setUTCMonth(dt.getUTCMonth() + steps); else dt.setUTCFullYear(dt.getUTCFullYear() + steps);
+    dt.setUTCDate(Math.min(day, new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 0)).getUTCDate()));
+  }
+  return psUtcDate(dt);
+}
+// Calendar history answers a week with the Monday-to-Sunday week holding the
+// end date and a month with its calendar month, each cut at that date. A
+// rolling week or month can need the period before as well.
+function psRollingRange(date, period) {
+  const end = psDateUtc(date);
+  if (period === 'week') {
+    const ends = [date];
+    const sinceMonday = (end.getUTCDay() + 6) % 7;
+    if (sinceMonday < 6) ends.unshift(psShiftDate(date, 'day', -sinceMonday - 1));
+    return { ends, from: psShiftDate(date, 'day', -6) };
+  }
+  if (period === 'month') {
+    const from = psShiftDate(psShiftDate(date, 'month', -1), 'day', 1);
+    const ends = [date];
+    if (from.slice(0, 7) !== date.slice(0, 7)) ends.unshift(psUtcDate(new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), 0))));
+    return { ends, from };
+  }
+  return { ends: [date], from: `${end.getUTCFullYear()}-01-01` };
+}
+// Calendar history rows are Wh.
+function psEnergyBucket(row) {
+  const t = Date.parse(String(row?.timestamp ?? ''));
+  if (!Number.isFinite(t)) return null;
+  const kwh = key => { const v = Number(row[key]); return Number.isFinite(v) ? v / 1000 : 0; };
+  return {
+    t, solar: kwh('solar_generation'), home: kwh('home_consumption'),
+    gridImport: kwh('grid_import'), gridExport: kwh('grid_export'),
+    batteryCharge: kwh('battery_charge'), batteryDischarge: kwh('battery_discharge'),
+  };
+}
+function psSumBuckets(list) {
+  if (!list.length) return null;
+  const keys = ['solar', 'home', 'gridImport', 'gridExport', 'batteryCharge', 'batteryDischarge'];
+  const out = { t: list[0].t };
+  for (const k of keys) out[k] = list.reduce((a, b) => a + (b[k] || 0), 0);
+  return out;
+}
+// One bar per Home Assistant day (week, month) or month (year).
+function psGroupBuckets(list, period, tz) {
+  const groups = new Map();
+  for (const b of list) {
+    const day = psZoneDate(b.t, tz);
+    const k = period === 'year' ? day.slice(0, 7) : day;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(b);
+  }
+  return [...groups].sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([k, g]) => ({ ...psSumBuckets(g), t: g[0].t, label: k.length === 7 ? `${k}-01` : k }));
+}
+// Up and down energy for one bucket: import/export, discharge/charge.
+function psMetricKwh(b, metric) {
+  if (metric === 'solar') return { up: b.solar, down: 0 };
+  if (metric === 'home') return { up: b.home, down: 0 };
+  if (metric === 'grid') return { up: b.gridImport, down: b.gridExport };
+  return { up: b.batteryDischarge, down: b.batteryCharge };
+}
+function psMetricEntity(en, metric) {
+  return { solar: en.solar, home: en.home, grid: en.grid, battery: en.battery }[metric];
+}
+// Recorder rows are state changes. Each value holds until the next change
+// (the last until `stop`), so integrate durations: 5-minute time-weighted
+// points for the chart, and kWh above and below zero.
+function psIntegratePower(rows, s0, s1, stop, scale = 1) {
+  const bucketMs = 5 * 60_000, n = Math.max(1, Math.ceil((s1 - s0) / bucketMs));
+  const sum = new Array(n).fill(0), dur = new Array(n).fill(0);
+  const pts = rows.map(row => {
+    const t = Date.parse(row.last_changed || (row.lu ? row.lu * 1000 : '') || row.last_updated);
+    const raw = row.state ?? row.s;
+    const v = raw === null || raw === undefined || raw === '' ? NaN : Number(raw) * scale;
+    return [t, v];
+  }).filter(([t]) => Number.isFinite(t)).sort((a, b) => a[0] - b[0]);
+  let upKwh = 0, downKwh = 0;
+  const end = Math.min(s1, stop);
+  for (let i = 0; i < pts.length; i++) {
+    const [t, v] = pts[i];
+    const a = Math.max(t, s0), b = Math.min(i + 1 < pts.length ? pts[i + 1][0] : end, end);
+    if (!(b > a) || !Number.isFinite(v)) continue;
+    const kwh = v * (b - a) / 3_600_000;
+    if (kwh > 0) upKwh += kwh; else downKwh -= kwh;
+    for (let x = a; x < b;) {
+      const k = Math.min(n - 1, Math.floor((x - s0) / bucketMs));
+      const edge = Math.min(b, s0 + (k + 1) * bucketMs);
+      sum[k] += v * (edge - x); dur[k] += edge - x;
+      x = edge > x ? edge : b;
+    }
+  }
+  const points = [];
+  for (let k = 0; k < n; k++) if (dur[k] > 0) points.push([(k * bucketMs) / 3_600_000, sum[k] / dur[k]]);
+  return { points, upKwh, downKwh };
+}
+
+class PsDetailDialog extends PsCardBase {
+  open({ hass, metric, entities, opener, cards }) {
+    this._metric = metric;
+    this._config = { entities: entities || {} };
+    this._opener = opener;
+    this._owner = opener?.closest?.('ps-now-card') || null;
+    this._cards = new Set(cards || []);
+    this._hass = hass;
+    this._period = 'day';
+    this._date = this._today();
+    this._hist = null;
+    this._histSig = '';
+    this._rev = 0;
+    const cfg = PS_DETAIL[metric];
+    this.innerHTML = `<dialog class="settings-dialog detail-dialog" aria-labelledby="detail-title"><header><h2 id="detail-title">${psEsc(cfg.title)}</h2><button type="button" class="btn quiet" data-close aria-label="Close ${psEsc(cfg.title.toLowerCase())} details">×</button></header><div data-now></div><div data-hist></div><div data-links></div></dialog>`;
+    const dialog = this.querySelector('dialog');
+    this._dialog = dialog;
+    dialog.addEventListener('click', e => this._onClick(e));
+    dialog.addEventListener('keydown', e => {
+      if (e.key !== 'Tab') return;
+      const controls = [...dialog.querySelectorAll('button:not(:disabled), svg[tabindex]')];
+      const active = dialog.getRootNode().activeElement;
+      if (!controls.length) { e.preventDefault(); return; }
+      if (e.shiftKey && active === controls[0]) { e.preventDefault(); controls.at(-1).focus(); }
+      else if (!e.shiftKey && active === controls.at(-1)) { e.preventDefault(); controls[0].focus(); }
+    });
+    dialog.addEventListener('close', () => {
+      const goto = this._goto;
+      if (goto) this._signal('ps-goto', { key: goto });
+      this._ro?.disconnect();
+      const focusTarget = this._opener?.isConnected ? this._opener : this._owner?.querySelector?.(`[data-detail="${metric}"]`);
+      this.remove();
+      if (!goto) focusTarget?.focus?.();
+    });
+    this._renderLinks();
+    dialog.showModal();
+    if ('ResizeObserver' in window) {
+      let lastWidth = 0;
+      this._ro = new ResizeObserver(entries => {
+        const w = Math.round(entries[0]?.contentRect?.width || 0);
+        if (w && w !== lastWidth) { lastWidth = w; this._draw(); }
+      });
+      this._ro.observe(dialog);
+    }
+    this.hass = hass;
+  }
+
+  get _tz() { return this._hass?.config?.time_zone || undefined; }
+  _today() { return psZoneDate(Date.now(), this._tz); }
+
+  _onClick(e) {
+    const btn = e.target?.closest?.('button');
+    if (!btn || btn.disabled) return;
+    if (btn.hasAttribute('data-close')) { this._dialog.close(); return; }
+    if (btn.dataset.link) { this._goto = btn.dataset.link; this._dialog.close(); return; }
+    const today = this._today();
+    if (btn.dataset.period) {
+      this._period = btn.dataset.period;
+      this._date = today;
+    } else if (btn.dataset.step) {
+      const next = psShiftDate(this._date, this._period, Number(btn.dataset.step));
+      this._date = next > today ? today : next;
+    } else return;
+    this._refocus = btn.dataset.period ? `[data-period="${btn.dataset.period}"]` : `[data-step="${btn.dataset.step}"]`;
+    this._invalidate();
+  }
+
+  _signature() {
+    const data = psApiPeek('power_sync/optimization');
+    // The minute keeps an open dialog checking whether its history is due a refresh.
+    return `${super._signature()}#${this._period}|${this._date}|${this._hist?.rev || 0}|${data?.last_optimization || ''}|${Math.floor(Date.now() / 60000)}`;
+  }
+
+  _renderLinks() {
+    const rows = (PS_DETAIL_LINKS[this._metric] || []).filter(([key]) => this._cards.has(key));
+    this.querySelector('[data-links]').innerHTML = rows.length
+      ? `<div class="links">${rows.map(([key, label, sub]) => `<button type="button" class="link" data-link="${key}"><span>${psEsc(label)}<small>${psEsc(sub)}</small></span><span aria-hidden="true">›</span></button>`).join('')}</div>`
+      : '';
+  }
+
+  _render() {
+    const nowEl = this.querySelector('[data-now]'), histEl = this.querySelector('[data-hist]');
+    if (!nowEl || !histEl) return;
+    nowEl.innerHTML = this._nowHtml();
+    const key = `${this._period}|${this._date}`;
+    const hist = this._hist?.key === key ? this._hist : null;
+    // Load a new selection; refresh today's history once its cache expires
+    // and retry a failed or incomplete read, keeping the last result shown.
+    const due = hist && hist.refreshAt && Date.now() >= hist.refreshAt;
+    if ((!hist || due) && this._loading !== key) this._load(key, !!hist?.retry);
+    const sig = `${key}|${hist ? hist.rev : 'loading'}`;
+    if (sig === this._histSig) return;
+    this._histSig = sig;
+    const active = this.getRootNode?.()?.activeElement;
+    const restore = this._refocus || (active && histEl.contains(active)
+      ? (active.dataset.period ? `[data-period="${active.dataset.period}"]` : active.dataset.step ? `[data-step="${active.dataset.step}"]` : null) : null);
+    this._refocus = null;
+    histEl.innerHTML = this._histHtml(hist);
+    if (restore) histEl.querySelector(restore)?.focus();
+  }
+
+  _nowHtml() {
+    const hass = this._hass, en = this.ents, m = this._metric, cfg = PS_DETAIL[m];
+    const stat = (k, v, unit, sub, color) => `<div class="stat"><span class="k">${psEsc(k)}</span><span class="v"${color ? ` style="color:var(${color})"` : ''}>${v}${unit ? `<small>${psEsc(unit)}</small>` : ''}</span>${sub ? `<span class="s">${psEsc(sub)}</span>` : ''}</div>`;
+    const kw = m === 'home' ? psHomeLoad(hass, en.home).kw : psKw(hass, psMetricEntity(en, m));
+    const idle = !Number.isFinite(kw) || Math.abs(kw) < 0.05;
+    const sub = m === 'solar' ? (idle ? 'Not generating' : 'Generating')
+      : m === 'home' ? 'Using now'
+        : m === 'grid' ? (idle ? 'Idle' : kw > 0 ? 'Importing' : 'Exporting')
+          : (idle ? 'Idle' : kw > 0 ? 'Discharging' : 'Charging');
+    const color = m === 'battery' ? '--green' : m === 'grid' && kw < -0.05 ? cfg.down : cfg.up;
+    const stats = [stat('Now', Number.isFinite(kw) ? Math.abs(kw).toFixed(1) : '—', 'kW', sub, color)];
+    if (m === 'battery') {
+      const soc = psNum(hass, en.soc);
+      if (Number.isFinite(soc)) {
+        const left = psKwh(hass, en.energyLeft), cap = psKwh(hass, en.capacity);
+        stats.push(stat('Charge', Math.round(soc), '%', Number.isFinite(left) && Number.isFinite(cap) && cap > 0 ? `${psFix(left)} of ${psFix(cap)} kWh` : '', '--green'));
+      }
+    }
+    if (m === 'grid') {
+      const imp = psMinor(hass, en.importPrice), exp = psLiveExportRate(hass, en, Date.now());
+      if (Number.isFinite(imp)) stats.push(stat('Import price', imp.toFixed(1), `${psMinorUnit(hass)}/kWh`, Number.isFinite(exp.minor) ? `Export ${exp.minor.toFixed(1)} ${exp.unit}/kWh${exp.qualifier}` : ''));
+    }
+    if (m === 'solar') {
+      const daily = psKwh(hass, en.dailySolar);
+      if (Number.isFinite(daily)) stats.push(stat('Today', psFix(daily), 'kWh', 'Generated so far', '--yellow'));
+      const fs = psForecastSeries(psApiPeek('power_sync/optimization'));
+      if (fs) {
+        const now = Date.now(), today = this._today();
+        const midnight = psZoneMidnight(psShiftDate(today, 'day', 1), this._tz), next = psZoneMidnight(psShiftDate(today, 'day', 2), this._tz);
+        let rest = 0, tomorrow = 0, peak = 0, any = false;
+        fs.solar.forEach((v, i) => {
+          if (!Number.isFinite(v) || !Number.isFinite(fs.t[i])) return;
+          const kwh = v * fs.interval / 60;
+          if (fs.t[i] >= now && fs.t[i] < midnight) { rest += kwh; any = true; }
+          else if (fs.t[i] >= midnight && fs.t[i] < next) { tomorrow += kwh; peak = Math.max(peak, v); any = true; }
+        });
+        if (any) {
+          stats.push(stat('Forecast, rest of today', psFix(rest), 'kWh', '', '--yellow'));
+          if (tomorrow > 0 || peak > 0) stats.push(stat('Forecast, tomorrow', psFix(tomorrow), 'kWh', `Peak ${psFix(peak)} kW`, '--yellow'));
+        }
+      }
+    }
+    return `<div class="stat-grid">${stats.join('')}</div>`;
+  }
+
+  // A calendar date (YYYY-MM-DD) in the user's language.
+  _dateText(date, opts) {
+    return psDateUtc(date).toLocaleDateString(this._hass?.locale?.language || undefined, { ...opts, timeZone: 'UTC' });
+  }
+
+  _histHtml(hist) {
+    const m = this._metric, cfg = PS_DETAIL[m], period = this._period, date = this._date;
+    const today = this._today();
+    const label = period === 'day' ? (date === today ? 'Today' : this._dateText(date, { weekday: 'short', day: 'numeric', month: 'short' }))
+      : period === 'year' ? date.slice(0, 4)
+        : `${period === 'week' ? 'Week' : 'Month'} to ${this._dateText(date, { day: 'numeric', month: 'short' })}`;
+    const seg = `<div class="seg" style="--n:4" role="group" aria-label="History period">${PS_DETAIL_PERIODS.map(([p, text]) => `<button type="button" data-period="${p}" aria-pressed="${p === period}">${text}</button>`).join('')}</div>`;
+    const dates = `<div class="date-row"><button type="button" data-step="-1" aria-label="Earlier">‹</button><b>${psEsc(label)}</b><button type="button" data-step="1" aria-label="Later"${date >= today ? ' disabled' : ''}>›</button></div>`;
+    let chart, totals = '';
+    if (!hist) chart = '<p class="empty">Loading history…</p>';
+    else if (hist.error) chart = `<p class="empty">${psEsc(hist.error)}</p>`;
+    else {
+      const legend = m === 'grid' ? (period === 'day' ? 'Import above the line, export below.' : 'Imported above the line, exported below.')
+        : m === 'battery' ? (period === 'day' ? 'Discharge above the line, charge below.' : 'Discharged above the line, charged below.') : '';
+      const partial = hist.partial ? '<div class="callout amber"><b>Some of this period is missing</b><span>Part of the history couldn’t be loaded, so these totals are incomplete. PowerSync will try again shortly.</span></div>'
+        : hist.limited ? `<div class="callout amber"><b>History is limited</b><span>${psEsc(hist.limited)} These totals may be incomplete.</span></div>` : '';
+      chart = `<svg class="chart" role="img" aria-label="${psEsc(`${cfg.title} ${period === 'day' ? 'power' : 'energy'}, ${label}`)}"></svg>${legend ? `<p class="hint">${legend}</p>` : ''}${partial}`;
+      const t = hist.totals;
+      if (t) {
+        const k = v => `${psFix(v)} kWh`;
+        const rows = m === 'solar' ? [['Generated', k(t.solar)]] : m === 'home' ? [['Used', k(t.home)]]
+          : m === 'grid' ? [['Imported', k(t.gridImport)], ['Exported', k(t.gridExport), 'ok'], ['Net', k(t.gridImport - t.gridExport)]]
+            : [['Charged', k(t.batteryCharge)], ['Discharged', k(t.batteryDischarge)]];
+        if (period === 'day' && (m === 'solar' || m === 'home') && Number.isFinite(hist.peak)) rows.push(['Peak', `${psFix(hist.peak)} kW`]);
+        totals = `<section><h3><span>Totals${hist.partial || hist.limited ? ' (incomplete)' : ''}</span><span class="meta">${psEsc(label)}</span></h3><dl class="kv">${rows.map(([a, b, c]) => `<dt>${psEsc(a)}</dt><dd${c ? ` class="${c}"` : ''}>${psEsc(b)}</dd>`).join('')}</dl></section>`;
+      }
+    }
+    return `${seg}${dates}<section><h3><span>${period === 'day' ? 'Power' : 'Energy'}</span><span class="meta">${period === 'day' ? 'kW' : 'kWh'}</span></h3>${chart}</section>${totals}`;
+  }
+
+  async _load(key, force = false) {
+    this._loading = key;
+    const [period, date] = key.split('|');
+    let result;
+    try {
+      result = await this._fetch(period, date, force);
+    } catch (err) {
+      result = { error: 'History is unavailable right now.' };
+    }
+    if (this._loading !== key) return;
+    this._loading = null;
+    const now = Date.now();
+    const retry = !!(result.error || result.partial);
+    const refreshAt = retry ? now + PS_DETAIL_RETRY_MS : date >= this._today() ? now + PS_HISTORY_TTL_MS : 0;
+    this._hist = { key, rev: ++this._rev, retry, refreshAt, ...result };
+    clearTimeout(this._refreshTimer);
+    if (refreshAt) this._refreshTimer = setTimeout(() => this._invalidate(), refreshAt - now + 50);
+    this._invalidate();
+  }
+
+  disconnectedCallback() {
+    super.disconnectedCallback();
+    clearTimeout(this._refreshTimer);
+  }
+
+  async _calendar(period, end, ttl, force) {
+    const path = `power_sync/calendar_history?period=${period}&end_date=${end}`;
+    let r = await psApi(this._hass, path, ttl, force);
+    // Slow recorder or Tesla history keeps loading after the response; ask once more.
+    if (r?.success === false && r?.reason === 'loading') {
+      await new Promise(resolve => setTimeout(resolve, 2500));
+      r = await psApi(this._hass, path, ttl, true);
+    }
+    if (!r || r.success === false || !Array.isArray(r.time_series)) return null;
+    // Without long-term statistics the API can answer with today's row only.
+    return { rows: r.time_series.map(psEnergyBucket).filter(Boolean), limited: r.history_limited === true, message: r.history_message || '' };
+  }
+
+  async _fetch(period, date, force = false) {
+    const tz = this._tz;
+    const ttl = date >= this._today() ? PS_HISTORY_TTL_MS : 3_600_000;
+    if (period === 'day') {
+      const [power, day] = await Promise.all([this._dayPower(date, ttl, force), this._calendar('day', date, ttl, force)]);
+      // Limited calendar history may hold only part of the day; the recorder covers it all.
+      const calendar = day && !(day.limited && power.totals) ? psSumBuckets(day.rows) : null;
+      const totals = calendar || power.totals;
+      if (!power.up.length && !totals) return { error: power.failed || !day ? 'History is unavailable right now.' : 'No history for this day.' };
+      // Totals without the chart (or the reverse) still show; retry the missing half.
+      const limited = calendar && day.limited ? (day.message || 'Home Assistant has no long-term statistics for this day.') : '';
+      return { ...power, totals, partial: !!power.failed, limited };
+    }
+    const { ends, from } = psRollingRange(date, period);
+    const parts = await Promise.all(ends.map(end => this._calendar(period, end, ttl, force)));
+    const failed = parts.filter(p => !p).length;
+    if (failed === parts.length) return { error: 'History is unavailable right now.' };
+    const limited = parts.find(p => p?.limited);
+    const limitedText = limited ? (limited.message || 'Home Assistant has no long-term statistics for part of this period.') : '';
+    const rows = parts.flatMap(p => p?.rows || []).filter(b => { const day = psZoneDate(b.t, tz); return day >= from && day <= date; });
+    const buckets = psGroupBuckets(rows, period, tz);
+    if (!buckets.length) return failed ? { error: 'History is unavailable right now.' } : { error: limitedText || 'No history for this period.' };
+    return { buckets, totals: psSumBuckets(buckets), partial: failed > 0, limited: limitedText };
+  }
+
+  // A day of the metric's power in Home Assistant's day, as 5-minute points.
+  async _dayPower(date, ttl, force) {
+    const m = this._metric, id = psMetricEntity(this.ents, m), tz = this._tz;
+    const s0 = psZoneMidnight(date, tz), s1 = psZoneMidnight(psShiftDate(date, 'day', 1), tz);
+    const empty = { up: [], down: [], peak: NaN, totals: null, start: s0, hours: (s1 - s0) / 3_600_000 };
+    if (!id) return empty;
+    const raw = await psApi(this._hass, `history/period/${new Date(s0).toISOString()}?end_time=${new Date(s1).toISOString()}&filter_entity_id=${id}&minimal_response&no_attributes`, ttl, force);
+    if (!Array.isArray(raw)) return { ...empty, failed: true };
+    const series = raw.find(s => Array.isArray(s) && s.length);
+    if (!series) return empty;
+    const unit = String(psState(this._hass, id)?.attributes?.unit_of_measurement || '').toLowerCase();
+    const scale = unit === 'w' ? 0.001 : unit === 'mw' ? 1000 : 1;
+    const { points, upKwh, downKwh } = psIntegratePower(series, s0, s1, Date.now(), scale);
+    const up = points.map(([h, v]) => [h, Math.max(0, v)]), down = points.map(([h, v]) => [h, Math.min(0, v)]);
+    // Totals when calendar history has none.
+    const totals = { t: s0, solar: 0, home: 0, gridImport: 0, gridExport: 0, batteryCharge: 0, batteryDischarge: 0 };
+    if (m === 'solar') totals.solar = upKwh;
+    else if (m === 'home') totals.home = upKwh;
+    else if (m === 'grid') { totals.gridImport = upKwh; totals.gridExport = downKwh; }
+    else { totals.batteryDischarge = upKwh; totals.batteryCharge = downKwh; }
+    return { ...empty, up, down, peak: up.length ? Math.max(...up.map(p => p[1])) : NaN, totals: points.length ? totals : null };
+  }
+
+  _draw() {
+    const svg = this.querySelector('svg.chart');
+    const hist = this._hist;
+    if (!svg || !hist || hist.error || hist.key !== `${this._period}|${this._date}`) return;
+    // Live state updates re-run _draw; redrawing would hide an open tooltip.
+    const drawn = `${hist.rev}|${svg.clientWidth}`;
+    if (svg === this._drawnSvg && drawn === this._drawnSig) return;
+    this._drawnSvg = svg; this._drawnSig = drawn;
+    const m = this._metric, cfg = PS_DETAIL[m], hass = this._hass, two = !!cfg.down;
+    const lang = hass?.locale?.language || undefined;
+    if (this._period === 'day') {
+      const at = h => new Date(hist.start + h * 3_600_000);
+      const upMax = psNiceMax(hist.up.map(p => p[1]), 1);
+      const downMax = two ? psNiceMax(hist.down.map(p => -p[1]), 0) : 0;
+      const y0 = two && downMax > 0 ? -downMax : 0;
+      const series = [{ name: cfg.upName, pts: hist.up, c: cfg.up, fill: cfg.up, fillOp: 0.15 }];
+      if (two) series.push({ name: cfg.downName, pts: hist.down, c: cfg.down, fill: cfg.down, fillOp: 0.15, abs: true });
+      psChart(svg, {
+        x0: 0, x1: hist.hours || 24, y0, y1: upMax, yTicks: psTicks(y0, upMax, 4), yFmt: v => Math.abs(v),
+        xFmt: h => psWxTime(hass, at(h)), tooltipTime: h => psWxTime(hass, at(h)), series,
+      });
+      return;
+    }
+    const year = this._period === 'year';
+    const vals = hist.buckets.map(b => psMetricKwh(b, m));
+    const up = vals.map(v => v.up), down = two ? vals.map(v => v.down) : null;
+    const y1 = psNiceMax(up, 1), dMax = two ? psNiceMax(down, 0) : 0;
+    const y0 = two && dMax > 0 ? -dMax : 0;
+    const text = (date, opts) => psDateUtc(date).toLocaleDateString(lang, { ...opts, timeZone: 'UTC' });
+    const short = year ? { month: 'short' } : this._period === 'week' ? { weekday: 'short' } : { day: 'numeric' };
+    psBars(svg, {
+      vals: up, down, y0, y1, yTicks: psTicks(y0, y1, 4), yFmt: v => Math.abs(v), pos: cfg.up, neg: cfg.down || cfg.up,
+      names: [cfg.upName, cfg.downName], unit: 'kWh',
+      times: hist.buckets.map(b => text(b.label, year ? { month: 'long', year: 'numeric' } : { weekday: 'short', day: 'numeric', month: 'short' })),
+      labels: hist.buckets.map((b, i) => [i + 0.5, text(b.label, short)]),
+    });
+  }
+}
+
+function psOpenDetail(root, hass, detail, cards) {
+  if (!PS_DETAIL[detail?.metric] || root.querySelector('ps-detail-dialog')) return null;
+  const dialog = document.createElement('ps-detail-dialog');
+  // Keep the modal outside movable cards so responsive reflow preserves it.
+  root.appendChild(dialog);
+  dialog.open({ hass, metric: detail.metric, entities: detail.entities, opener: detail.opener, cards });
+  return dialog;
 }
 
 // Manual AC inverter controls use the same services as the classic dashboard.
@@ -3802,6 +4383,22 @@ class PsEnergyCard extends PsCardBase {
 
 // ─── Forecast cards ──────────────────────────────────────────────
 
+// Solar the panels are forecast to produce. The plan's own solar use
+// (planned_forecast_values_kw) drops wherever the optimiser books spare solar
+// as curtailment, which it can do whenever exporting pays nothing (a free
+// import window with a full battery, for example). Add that curtailment back
+// so the forecast doesn't appear to collapse at midday.
+function psAvailableSolar(fs) {
+  const planned = fs.planned_forecast_values_kw, curtailed = fs.curtailment_values_kw;
+  if (Array.isArray(planned)) {
+    return planned.map((v, i) => {
+      const p = Number(v), c = Array.isArray(curtailed) ? Number(curtailed[i]) : 0;
+      return Number.isFinite(p) && Number.isFinite(c) && c > 0 ? p + c : p;
+    });
+  }
+  return Array.isArray(fs.solar_forecast_values_kw) ? fs.solar_forecast_values_kw.map(Number) : [];
+}
+
 function psForecastSeries(data) {
   const fs = data?.forecast_series;
   if (!fs || !Array.isArray(fs.timestamps)) return null;
@@ -3809,8 +4406,7 @@ function psForecastSeries(data) {
   return {
     t,
     interval: Number(fs.interval_minutes) || 30,
-    solar: Array.isArray(fs.planned_forecast_values_kw) ? fs.planned_forecast_values_kw.map(Number)
-      : (Array.isArray(fs.solar_forecast_values_kw) ? fs.solar_forecast_values_kw.map(Number) : []),
+    solar: psAvailableSolar(fs),
     load: Array.isArray(fs.load_forecast_values_kw) ? fs.load_forecast_values_kw.map(Number) : [],
   };
 }
@@ -4049,6 +4645,7 @@ const PS_ELEMENTS = {
   'ps-settings-dialog': PsSettingsDialog,
   'ps-missing-cards': PsMissingCards,
   'ps-now-card': PsNowCard,
+  'ps-detail-dialog': PsDetailDialog,
   'ps-controls-card': PsControlsCard,
   'ps-inverter-controls-card': PsInverterControlsCard,
   'ps-plan-card': PsPlanCard,

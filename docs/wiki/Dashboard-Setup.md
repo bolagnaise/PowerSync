@@ -6,6 +6,8 @@ PowerSync includes an **auto-generated Lovelace dashboard** that adapts to your 
 
 In the **Right now** tile, active Solar, Home, Battery, and Grid state labels use the same bright colour as their power readings. Idle and unavailable flow states stay muted.
 
+The Solar, Home, Battery and Grid readings in **Right now** are buttons, as in the mobile app. Select one to see its live value, a day of power or a rolling week, month or year of energy (use the arrows to go back in time), the totals for that period, and links to related cards such as **Battery health** or **Tariff today**. Grid shows import above the line and export below; Battery shows discharge above and charge below. Day power comes from the Home Assistant recorder and energy totals from PowerSync's calendar history. Up to two cars that are plugged in at home (or drawing power) also appear as tiles; select one to jump to **Car charging**.
+
 In monitoring mode PowerSync plans but does not control the battery, so the **Right now** headline describes what the battery is measured doing (charging, powering the home, or idle). The plan's intended action is shown separately, for example "The plan would charge now.", and upcoming changes read "Next it would…" rather than "will".
 
 When the optimiser plans a charge but no charge command is active, the headline also follows the measured battery. If the battery is discharging or idle instead, for example while the Powerwall runs its own calibration, the card shows what the battery is doing and adds "The plan is to charge now, but the battery is not charging."
@@ -61,6 +63,8 @@ Two full-width cards sit at the top:
 The other cards sit in one to three columns, depending on screen width.
 
 Hover over or tap the **Prices today**, **Energy since midnight**, **Load forecast**, **Planned battery power**, and **Solar and load forecast** graphs to see the time and values. You can also focus a graph and use the left and right arrow keys; press Escape to dismiss the tooltip. Power values use kW, prices use your tariff’s minor currency unit per kWh, and battery power above zero means charging.
+
+The **Solar and load forecast** shows the solar your panels are forecast to produce. It includes solar the plan may leave curtailed when exporting pays nothing (for example during a free import window with a full battery), so the line doesn't dip at midday.
 
 The **Planned battery power** graph leaves out time labels that would overlap, including midnight close to the start of the plan. Labels adapt to the card width; hover, tap, or use the arrow keys to see the exact time for any bar.
 

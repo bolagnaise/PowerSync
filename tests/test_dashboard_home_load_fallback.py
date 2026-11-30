@@ -25,8 +25,10 @@ def test_now_card_shows_measured_load_when_ev_adjustment_is_withheld():
       card._api = () => null;
       card._render();
       const html = card.innerHTML;
-      const tile = html.slice(html.indexOf('<span class="k">Home</span>'));
-      return tile.slice(0, tile.indexOf('</div>'));
+      const start = html.indexOf('data-detail="home"');
+      if (start < 0) return '';
+      const tile = html.slice(start);
+      return tile.slice(0, tile.indexOf('</button>'));
     };
     console.log(JSON.stringify({
       incomplete: render(st('unknown', {normalization_quality:'incomplete', raw_home_load_kw:1.731})),
