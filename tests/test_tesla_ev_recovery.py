@@ -3009,3 +3009,106 @@ async def test_pending_attempt_without_live_sender_still_holds(harness, monkeypa
 
     recovery._IN_FLIGHT_ATTEMPTS.clear()
     assert recovery.ble_quarantined(hass, "bridge_a", include_in_flight=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", [
+    "none", "unchanged_pairing", "unresolved", "hazard", "producer_changed", "denied",
+])
+async def test_settled_ble_pin_released_after_pairing_change(harness, blocker):
+    """Ticket 156: a BLE pin from before Both + VIN mapping refused every Start.
+
+    The confirmed BLE Rate kept the route pinned. Changing the EV provider and
+    vehicle mapping changed its pairing digest, so the route reported
+    ``route_identity_changed`` and only native pins could be released.
+    """
+    import ast
+    from collections.abc import Mapping
+    from conftest import load_source_node
+
+    hass, entry, store, registrations, owners = _sidecar_harness(harness)
+    entry.data.update(ev_provider="tesla_ble", tesla_ble_entity_prefix="bridge_a")
+    assert await recovery.async_load_recovery_state(hass, entry)
+    route = {"kind": "ble", "prefix": "bridge_a", "entity_id": "switch.car_a_charger"}
+    owners[VIN_A] = {"owner": "powersync", "owner_mode": "solar_surplus", "session_id": "s1"}
+    ticket = await recovery.async_begin_attempt(
+        hass, entry, VIN_A, route, "rate", "switch.car_a_charger")
+    assert ticket and await recovery.async_finish_attempt(ticket, "confirmed")
+    assert recovery.get_vehicle_route(hass, entry, VIN_A)["kind"] == "ble"
+    if blocker != "unchanged_pairing":
+        entry.data.update(ev_provider="both", tesla_ble_vehicle_mapping=f"{VIN_A}:bridge_a")
+    ledger = hass.data["power_sync"][entry.entry_id][recovery.RECOVERY_KEY]["vehicles"][VIN_A]
+    if blocker == "unresolved":
+        ledger["attempts"]["u"] = {"attempt_id": "u", "route": dict(route), "outcome": "sent_unknown"}
+    elif blocker == "hazard":
+        ledger["hazards"]["ble:bridge_a"] = {"kind": "ble_quarantine", "state": "isolated",
+                                            "prefix": "bridge_a"}
+    elif blocker == "producer_changed":
+        registrations["switch.car_a_charger"].unique_id = "replacement"
+    before = recovery.get_vehicle_route(hass, entry, VIN_A)
+    history = deepcopy((ledger["attempts"], ledger["hazards"]))
+
+    source = ROOT / "automations/actions.py"
+    node = load_source_node(source, "_tesla_transport_route")
+    scope = {"__name__": "power_sync.automations._route_probe",
+             "__package__": "power_sync.automations", "DOMAIN": "power_sync",
+             "Mapping": Mapping,
+             "_tesla_transport_authority": lambda *a, **k: lambda: blocker != "denied"}
+
+    async def reconcile(*_args, **_kwargs):
+        return None
+
+    scope["_tesla_reconcile_native_history"] = reconcile
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])),
+                 str(source), "exec"), scope)
+    selected = await scope["_tesla_transport_route"](
+        hass, entry, {"vehicle_vin": VIN_A, "owner_mode": "solar_surplus"}, "start")
+    if blocker == "none":
+        assert before["reason"] == "route_identity_changed"
+        # No pin remains: the Start follows the current pairing.
+        assert selected is None
+        assert ledger["route"] is None
+        assert store.value["recovery"]["vehicles"][VIN_A]["route"] is None
+    elif blocker == "unchanged_pairing":
+        assert selected["kind"] == "ble"
+    else:
+        assert selected["kind"] == "blocked"
+        assert isinstance(ledger["route"], Mapping)
+    assert (ledger["attempts"], ledger["hazards"]) == history
+    assert not hass.services.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", ["unresolved", "hazard", "obligation", "cleanup_only", "persist_failed"])
+async def test_stale_ble_pin_release_keeps_in_lock_guards(harness, blocker):
+    """The release itself refuses a pin that still fences unresolved history."""
+    hass, entry, store, _, owners = _sidecar_harness(harness)
+    entry.data.update(ev_provider="tesla_ble", tesla_ble_entity_prefix="bridge_a")
+    assert await recovery.async_load_recovery_state(hass, entry)
+    route = {"kind": "ble", "prefix": "bridge_a", "entity_id": "switch.car_a_charger"}
+    owners[VIN_A] = {"owner": "powersync", "owner_mode": "solar_surplus", "session_id": "s1"}
+    ticket = await recovery.async_begin_attempt(
+        hass, entry, VIN_A, route, "rate", "switch.car_a_charger")
+    assert ticket and await recovery.async_finish_attempt(ticket, "confirmed")
+    entry.data.update(ev_provider="both", tesla_ble_vehicle_mapping=f"{VIN_A}:bridge_a")
+    runtime = hass.data["power_sync"][entry.entry_id]
+    ledger = runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]
+    if blocker == "unresolved":
+        ledger["attempts"]["u"] = {"attempt_id": "u", "route": dict(route), "outcome": "sent_unknown"}
+    elif blocker == "hazard":
+        ledger["hazards"]["ble:bridge_a"] = {"kind": "ble_quarantine", "state": "pending",
+                                            "prefix": "bridge_a"}
+    elif blocker == "obligation":
+        runtime[recovery._SIDECAR_STATE_KEY].setdefault("obligations", {}).setdefault(
+            "ev_boost_sessions", {})[VIN_A] = {"phase": "held"}
+    elif blocker == "cleanup_only":
+        ledger["route"]["cleanup_only"] = True
+    elif blocker == "persist_failed":
+        store.fail = True
+    pinned = deepcopy(ledger["route"])
+    released = await recovery.async_release_stale_ble_route(
+        hass, entry, VIN_A, authorize=lambda: True)
+    assert released is False
+    # A failed save restores the recovery snapshot rather than mutating in place.
+    assert runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]["route"] == pinned
+    assert not hass.services.calls

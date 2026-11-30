@@ -6507,12 +6507,20 @@ async def _tesla_transport_route(hass, entry, params, operation):
         # The pinned session ended with nobody owning the car (for example a
         # restart cleared ownership). Release the settled pin instead of
         # refusing every later command for this vehicle.
-        from ..tesla_ev_recovery import async_release_ended_native_route
+        from ..tesla_ev_recovery import (
+            async_release_ended_native_route,
+            async_release_stale_ble_route,
+        )
 
         release_authority = _tesla_transport_authority(
             hass, entry, params, operation=operation, ignore_recovery_gate=True)
-        if await async_release_ended_native_route(
-                hass, entry, vehicle, authorize=release_authority):
+        # A settled BLE pin from before a provider/prefix/mapping change has
+        # the same dead-end: release it under the same unresolved-history
+        # checks so the next command follows the current pairing.
+        if (await async_release_ended_native_route(
+                hass, entry, vehicle, authorize=release_authority)
+                or await async_release_stale_ble_route(
+                    hass, entry, vehicle, authorize=release_authority)):
             route = get_vehicle_route(hass, entry, vehicle)
     if (operation != "stop" and route and route.get("reason") == "native_recovery"):
         await _tesla_reconcile_native_history(hass, entry, params)

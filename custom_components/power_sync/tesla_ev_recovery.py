@@ -3824,6 +3824,69 @@ async def async_release_ended_native_route(hass, entry, vehicle_id, *, authorize
     return True
 
 
+async def async_release_stale_ble_route(hass, entry, vehicle_id, *, authorize):
+    """Release a settled BLE pin after the vehicle's pairing changed.
+
+    A BLE route stays pinned after a confirmed command. Changing the EV
+    provider, bridge prefix or vehicle mapping changes the pairing digest,
+    so the pin reports ``route_identity_changed`` and every later Start was
+    refused with no recovery left to run. Release it only when the exact
+    producer entity is unchanged and nothing about the route is unresolved:
+    no unknown attempt, unretired hazard, cleanup fence or pending
+    obligation. No command is sent or replayed; the next command selects its
+    route from the current configuration.
+    """
+    import sys
+    from .tesla_native_recovery import ACTIVE_KEY, _no_writers
+
+    runtime = _runtime(hass, entry)
+    vid = str(vehicle_id or "")
+    if runtime is None or not vid:
+        return False
+    generation = current_vehicle_generation(hass, entry, vid)
+    async with _journal_lock(runtime):
+        ledger = _ledger(runtime, vid, create=False)
+        route = ledger.get("route") if isinstance(ledger, Mapping) else None
+        if (not isinstance(route, Mapping) or route.get("kind") != "ble"
+                or route.get("vehicle_id") not in (None, vid)
+                or route.get("session_scope") is not None
+                or route.get("cleanup_only") is True
+                or not isinstance(route.get("entity_identity"), Mapping)
+                or _identity(hass, str(route.get("entity_id") or ""))
+                != route.get("entity_identity")
+                or _compatible(hass, entry, runtime, vid, route)):
+            return False
+        if (_runtime(hass, entry) is not runtime or not _sidecar_ready(runtime)
+                or runtime.get(_SIDECAR_HOLD_KEY) is not None
+                or runtime.get(_RECOVERY_STOPPING_KEY)
+                or runtime.get(ACTIVE_KEY) is not None
+                or not recovery_control_allowed(hass, entry, vid, generation, "start")
+                or _journal_malformed(runtime, vid)
+                or _unresolved_routes(ledger)
+                or any(not item.get("recovery_retired") for item in _hazards(ledger))
+                or any(vid in runtime[_SIDECAR_STATE_KEY].get("obligations", {}).get(family, {})
+                       for family in ("ev_boost_sessions", "ev_quick_control_obligations"))
+                or not _no_writers(sys.modules[__name__], hass, vid)
+                or authorize() is not True):
+            return False
+        before = _snapshot_recovery(runtime)
+        ledger["route"] = None
+        try:
+            if not await _persist(hass, entry, runtime):
+                _restore_recovery(runtime, before)
+                return False
+        except asyncio.CancelledError:
+            await _restore_after_cancel(hass, entry, runtime, before)
+            raise
+    import logging
+
+    logging.getLogger(__name__).info(
+        "EV recovery: released the settled BLE route for vehicle ...%s after its "
+        "pairing changed; nothing was unresolved", vid[-4:],
+    )
+    return True
+
+
 def _ble_binding(hass: Any, prefix: str, charger: str) -> dict[str, Any] | None:
     ids = (charger, f"switch.{prefix}_ble_connection", f"binary_sensor.{prefix}_ble_status")
     entities = [_identity(hass, item) for item in ids]
