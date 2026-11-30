@@ -3824,17 +3824,14 @@ async def async_release_ended_native_route(hass, entry, vehicle_id, *, authorize
     return True
 
 
-async def async_release_stale_ble_route(hass, entry, vehicle_id, *, authorize):
-    """Release a settled BLE pin after the vehicle's pairing changed.
+async def _async_release_settled_route(hass, entry, vehicle_id, *, authorize, stale, label):
+    """Release a settled pin that ``stale`` says the pairing change made dead.
 
-    A BLE route stays pinned after a confirmed command. Changing the EV
-    provider, bridge prefix or vehicle mapping changes the pairing digest,
-    so the pin reports ``route_identity_changed`` and every later Start was
-    refused with no recovery left to run. Release it only when the exact
-    producer entity is unchanged and nothing about the route is unresolved:
-    no unknown attempt, unretired hazard, cleanup fence or pending
-    obligation. No command is sent or replayed; the next command selects its
-    route from the current configuration.
+    Shared by the BLE and native releases below. The route must belong to
+    this vehicle, must not be a cleanup fence, and nothing about it may be
+    unresolved: no unknown attempt, unretired hazard, pending obligation,
+    active recovery or writer. No command is sent or replayed; the next
+    command selects its route from the current configuration.
     """
     import sys
     from .tesla_native_recovery import ACTIVE_KEY, _no_writers
@@ -3847,14 +3844,10 @@ async def async_release_stale_ble_route(hass, entry, vehicle_id, *, authorize):
     async with _journal_lock(runtime):
         ledger = _ledger(runtime, vid, create=False)
         route = ledger.get("route") if isinstance(ledger, Mapping) else None
-        if (not isinstance(route, Mapping) or route.get("kind") != "ble"
+        if (not isinstance(route, Mapping)
                 or route.get("vehicle_id") not in (None, vid)
-                or route.get("session_scope") is not None
                 or route.get("cleanup_only") is True
-                or not isinstance(route.get("entity_identity"), Mapping)
-                or _identity(hass, str(route.get("entity_id") or ""))
-                != route.get("entity_identity")
-                or _compatible(hass, entry, runtime, vid, route)):
+                or not stale(runtime, vid, route)):
             return False
         if (_runtime(hass, entry) is not runtime or not _sidecar_ready(runtime)
                 or runtime.get(_SIDECAR_HOLD_KEY) is not None
@@ -3881,10 +3874,71 @@ async def async_release_stale_ble_route(hass, entry, vehicle_id, *, authorize):
     import logging
 
     logging.getLogger(__name__).info(
-        "EV recovery: released the settled BLE route for vehicle ...%s after its "
-        "pairing changed; nothing was unresolved", vid[-4:],
+        "EV recovery: released the settled %s route for vehicle ...%s after its "
+        "pairing changed; nothing was unresolved", label, vid[-4:],
     )
     return True
+
+
+async def async_release_stale_ble_route(hass, entry, vehicle_id, *, authorize):
+    """Release a settled BLE pin after the vehicle's pairing changed.
+
+    A BLE route stays pinned after a confirmed command. Changing the EV
+    provider, bridge prefix or vehicle mapping changes the pairing digest,
+    so the pin reports ``route_identity_changed`` and every later Start was
+    refused with no recovery left to run. Release it only when the exact
+    producer entity is unchanged and nothing about the route is unresolved:
+    no unknown attempt, unretired hazard, cleanup fence or pending
+    obligation. No command is sent or replayed; the next command selects its
+    route from the current configuration.
+    """
+    def stale(runtime, vid, route):
+        return (route.get("kind") == "ble"
+                and route.get("session_scope") is None
+                and isinstance(route.get("entity_identity"), Mapping)
+                and _identity(hass, str(route.get("entity_id") or ""))
+                == route.get("entity_identity")
+                and not _compatible(hass, entry, runtime, vid, route))
+
+    return await _async_release_settled_route(
+        hass, entry, vehicle_id, authorize=authorize, stale=stale, label="BLE")
+
+
+async def async_release_stale_native_route(hass, entry, vehicle_id, *, authorize, operation=None):
+    """Release a settled native (Fleet/Teslemetry) pin after the pairing changed.
+
+    A native session route keeps the pairing digest from when it was pinned.
+    Switching the Tesla control method (for example Both back to Fleet API)
+    changes that digest, so the pin reports ``route_identity_changed``.
+    Rebinding to a new lease and the ended-session release both require the
+    old pairing, so Start, Rate and the Stop's journal admission were all
+    refused with no recovery left to run.
+
+    Release it only when the pairing actually changed, the exact producer
+    entity and the session's Start anchor are unchanged, and nothing about
+    the route is unresolved. A lease-only change keeps the existing resume
+    and ended-session rules. A Stop releases only a lease-scoped pin: Stop
+    admission already accepts the same producer from an unscoped pin.
+    """
+    def stale(runtime, vid, route):
+        if operation == "stop" and not isinstance(route.get("session_scope"), Mapping):
+            return False
+        identity = _identity(hass, str(route.get("entity_id") or ""))
+        if (route.get("kind") != "ha" or identity is None
+                or not isinstance(route.get("entity_identity"), Mapping)
+                or identity != route.get("entity_identity")):
+            return False
+        anchor = route.get("session_anchor")
+        if anchor is not None and (
+                not isinstance(anchor, Mapping)
+                or not isinstance(anchor.get("entity_identity"), Mapping)
+                or _identity(hass, str(anchor.get("entity_id") or ""))
+                != anchor.get("entity_identity")):
+            return False
+        return route.get("pairing_digest") != _pairing_digest(entry, route, identity=identity)
+
+    return await _async_release_settled_route(
+        hass, entry, vehicle_id, authorize=authorize, stale=stale, label="native")
 
 
 def _ble_binding(hass: Any, prefix: str, charger: str) -> dict[str, Any] | None:

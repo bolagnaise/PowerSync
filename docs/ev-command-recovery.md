@@ -297,6 +297,16 @@ unchanged and nothing is unresolved: no unknown attempt, hazard, cleanup fence
 or pending Boost or finite obligation. No command is sent; the next request
 selects its route normally. Another owner keeps the route protected.
 
+Changing the Tesla control method, BLE prefix or vehicle mapping also changes
+the saved route's pairing, so neither rule above applies. A Start, current
+change or Stop releases that native route when the pairing really changed, the
+exact command entity and the session's Start entity are unchanged, and the same
+unresolved-history checks pass. This applies whoever owns the session, because
+the old pairing can never be carried into a new lease. A Stop releases only a
+lease-scoped route; an unscoped route already admits the same producer's Stop.
+A Boost or other finite session still waiting for its Stop keeps the route
+protected, and that Stop still needs the original control method.
+
 A new charging request can reconcile old native Start, Stop, current or limit
 attempts when:
 

@@ -6503,24 +6503,34 @@ async def _tesla_transport_route(hass, entry, params, operation):
 
         if await async_resume_completed_native_route(hass, entry, vehicle, authorize=can_resume):
             route = get_vehicle_route(hass, entry, vehicle)
-    if (operation != "stop" and route and route.get("reason") == "route_identity_changed"):
+    if route and route.get("reason") == "route_identity_changed":
         # The pinned session ended with nobody owning the car (for example a
         # restart cleared ownership). Release the settled pin instead of
         # refusing every later command for this vehicle.
         from ..tesla_ev_recovery import (
             async_release_ended_native_route,
             async_release_stale_ble_route,
+            async_release_stale_native_route,
         )
 
         release_authority = _tesla_transport_authority(
             hass, entry, params, operation=operation, ignore_recovery_gate=True)
-        # A settled BLE pin from before a provider/prefix/mapping change has
-        # the same dead-end: release it under the same unresolved-history
-        # checks so the next command follows the current pairing.
-        if (await async_release_ended_native_route(
-                hass, entry, vehicle, authorize=release_authority)
+        # A settled BLE or native pin from before a provider/prefix/mapping
+        # change has the same dead-end: release it under the same
+        # unresolved-history checks so the next command follows the current
+        # pairing. A stale lease-scoped native pin also refuses the Stop's
+        # journal admission, so a Stop may release that pin too.
+        if operation == "stop":
+            released = await async_release_stale_native_route(
+                hass, entry, vehicle, authorize=release_authority, operation="stop")
+        else:
+            released = (await async_release_ended_native_route(
+                    hass, entry, vehicle, authorize=release_authority)
                 or await async_release_stale_ble_route(
-                    hass, entry, vehicle, authorize=release_authority)):
+                    hass, entry, vehicle, authorize=release_authority)
+                or await async_release_stale_native_route(
+                    hass, entry, vehicle, authorize=release_authority))
+        if released:
             route = get_vehicle_route(hass, entry, vehicle)
     if (operation != "stop" and route and route.get("reason") == "native_recovery"):
         await _tesla_reconcile_native_history(hass, entry, params)
