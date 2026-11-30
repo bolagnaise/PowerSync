@@ -12872,8 +12872,9 @@ def test_no_grid_car_takes_no_unplanned_grid_start(monkeypatch, price, time_crit
 
 
 
-@pytest.mark.parametrize("in_flight,allowed", [(True, False), (False, True)])
-def test_untracked_stop_leaves_a_boost_start_in_flight_alone(fake_actions, in_flight, allowed):
+@pytest.mark.parametrize("in_flight,allowed,replacement", [
+    (True, False, False), (False, True, False), (True, False, True), (False, True, True)])
+def test_untracked_stop_leaves_a_boost_start_in_flight_alone(fake_actions, in_flight, allowed, replacement):
     """Live 2026-12-01: Smart Schedule stopped a Boost seconds after it started.
 
     The Boost was still dispatching its start, so it had no lease yet, and the
@@ -12882,8 +12883,10 @@ def test_untracked_stop_leaves_a_boost_start_in_flight_alone(fake_actions, in_fl
     """
     fake_actions._dynamic_ev_state = {"entry-1": {}}
     hass = _FakeHass()
+    intent = {"vehicle_id": VIN, "start_in_flight": in_flight, "status": "pending_start"}
     hass.data["power_sync"]["entry-1"]["ev_boost_sessions"] = {
-        VIN: {"vehicle_id": VIN, "start_in_flight": in_flight, "status": "pending_start"}
+        VIN: ({"vehicle_id": VIN, "start_in_flight": False, "status": "blocked_new_owner",
+               "pending_intent": intent} if replacement else intent)
     }
 
     assert ev_planner._can_stop_loadpoint_for_mode(

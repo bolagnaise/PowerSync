@@ -9541,7 +9541,12 @@ def _boost_start_in_flight(hass: "HomeAssistant", config_entry: "ConfigEntry", v
     runtime = hass.data.get(DOMAIN, {}).get(getattr(config_entry, "entry_id", None), {})
     sessions = runtime.get("ev_boost_sessions") if isinstance(runtime, dict) else None
     record = sessions.get(str(vehicle_id or "")) if isinstance(sessions, dict) else None
-    return isinstance(record, dict) and record.get("start_in_flight") is True
+    if not isinstance(record, dict):
+        return False
+    # A replacement Boost dispatches as the earlier record's pending intent.
+    intent = record.get("pending_intent")
+    return record.get("start_in_flight") is True or (
+        isinstance(intent, dict) and intent.get("start_in_flight") is True)
 
 
 def _can_stop_loadpoint_for_mode(
