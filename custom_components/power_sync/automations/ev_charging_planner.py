@@ -3196,7 +3196,7 @@ class ChargingPlanner:
                 )
                 if current_schedule is None:
                     return {}
-                schedule_getter = current_schedule.to_executor_schedule
+                schedule_getter = lambda: getattr(current_schedule, "actions", None) or current_schedule.to_executor_schedule()
 
             schedule = schedule_getter()
             if hasattr(schedule, '__await__'):
@@ -3213,10 +3213,17 @@ class ChargingPlanner:
                     ts_str = action.get("timestamp")
                     action_type = action.get("action")
                     power_w = action.get("power_w", 0)
+                    if "battery_charge_w" in action:
+                        power_w = action["battery_charge_w"] / 1000
                 else:
+                    # power_w is the command power for the whole charge block;
+                    # battery_charge_w is what the battery actually takes, which
+                    # drops to 0 once it is full.
                     ts_str = getattr(action, "timestamp", None)
                     action_type = getattr(action, "action", None)
                     power_w = getattr(action, "power_w", 0)
+                    if hasattr(action, "battery_charge_w"):
+                        power_w = action.battery_charge_w / 1000
 
                 if not ts_str or action_type != "charge":
                     continue
@@ -3233,6 +3240,8 @@ class ChargingPlanner:
                     microsecond=0,
                 ).isoformat()
                 power_kw = power_w / 1000 if power_w > 100 else power_w  # Handle W vs kW
+                if power_kw <= 0:
+                    continue
 
                 # Take max power for each hour (conservative estimate)
                 if hour_key in battery_power:
