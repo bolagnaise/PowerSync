@@ -4296,9 +4296,58 @@ def ev_recovery_status(hass: Any, entry: Any, vehicle_id: Any) -> dict[str, Any]
 # (a BLE command lands within seconds or not at all), any fresh independent
 # cloud report of the charging state ends the uncertainty, whatever it shows:
 # control then resumes from the car's real state instead of staying held.
+#
+# A charge-limit write cannot make the car draw power. Once its own bridge
+# reads the car's limit from a receipted vehicle response received after the
+# write was sent, the car's limit is known, whatever value it shows, and
+# whether the write landed no longer matters. No cloud read is needed.
 BLE_ATTEMPT_SETTLE_SECONDS = 3 * 60
-_EXPIRABLE_BLE_OPERATIONS = ("start", "stop", "rate")
-_REPORTLESS_BLE_OPERATIONS = ("rate",)
+_EXPIRABLE_BLE_OPERATIONS = ("start", "stop", "rate", "limit")
+_REPORTLESS_BLE_OPERATIONS = ("rate", "limit")
+
+
+def _ble_limit_reading(
+    hass: Any, record: Mapping[str, Any],
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Return (None, evidence) once the attempt's bridge has read the limit.
+
+    Live 2026-11-30: a 50% limit write lost its readback and held every BLE
+    charging command for 30 hours while the bridge kept reading the limit.
+    The receipt is the bridge-stamped ``_sample`` of a charging-state
+    response, so a replayed or reconnected value cannot pass as new.
+    """
+    from .const import TESLA_BLE_SENSOR_CHARGE_LIMIT
+    from .tesla_ble import (
+        get_tesla_ble_charging_state, get_tesla_ble_native_sample_time,
+        get_tesla_ble_observed_at, tesla_ble_states_share_bridge,
+    )
+
+    route = record.get("route") if isinstance(record.get("route"), Mapping) else {}
+    prefix = str(route.get("prefix") or "")
+    recorded = route.get("entity_identity")
+    submitted = _epoch(record.get("submitted_epoch"))
+    if not prefix or not isinstance(recorded, Mapping) or submitted is None:
+        return "the attempt's bridge or submission time is not recorded", None
+    limit = hass.states.get(TESLA_BLE_SENSOR_CHARGE_LIMIT.format(prefix=prefix))
+    charging = get_tesla_ble_charging_state(hass, prefix)
+    current = _identity(hass, str(getattr(limit, "entity_id", "")))
+    try:
+        value = float(limit.state) if limit is not None else math.nan
+    except (TypeError, ValueError):
+        value = math.nan
+    if (not 0 <= value <= 100 or charging is None or current is None
+            or any(current.get(key) != recorded.get(key)
+                   for key in ("platform", "config_entry_id", "device_id"))
+            or not tesla_ble_states_share_bridge(hass, prefix, limit, charging)
+            or get_tesla_ble_observed_at(hass, limit) is None):
+        return "the attempt's bridge has no charge-limit reading", None
+    sampled = get_tesla_ble_native_sample_time(hass, charging)
+    if sampled is None or sampled.timestamp() <= submitted:
+        return "no receipted bridge reading since the limit was sent", None
+    bound = route.get("effect_bound")
+    return None, {"prefix": prefix, "charge_limit": value,
+                  "requested": bound.get("max_percent") if isinstance(bound, Mapping) else None,
+                  "receipt_entity": charging.entity_id, "received_at": sampled.timestamp()}
 
 
 def _unresolved_ble_attempts(ledger: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
@@ -4405,7 +4454,7 @@ def _settled_ble_attempt_reason(
     operation = str(record.get("operation") or "").strip().lower()
     if operation not in _EXPIRABLE_BLE_OPERATIONS:
         return f"{operation or 'unknown'} commands are not expired automatically"
-    if operation in _REPORTLESS_BLE_OPERATIONS:
+    if operation == "rate":
         # Old or new amps: either is a valid rate and neither changes whether
         # the car charges. The next rate write replaces it.
         return None
@@ -4429,7 +4478,7 @@ def _settled_ble_attempt_reason(
 def ble_attempt_expiry_needs_report(hass: Any, entry: Any, vehicle_id: Any) -> bool:
     """Whether retiring this vehicle's BLE attempts needs a cloud report.
 
-    Rate-only uncertainty is retired without one, so no paid read is made.
+    Rate and limit uncertainty is retired without one, so no paid read is made.
     """
     runtime = _runtime(hass, entry)
     if runtime is None:
@@ -4448,7 +4497,7 @@ async def async_expire_settled_ble_attempts(
 ) -> tuple[bool, str]:
     """Retire unconfirmed BLE attempts whose effect an independent report proves.
 
-    Start, stop and rate attempts qualify, only when no BLE quarantine
+    Start, stop, rate and limit attempts qualify, only when no BLE quarantine
     hazard or non-BLE uncertainty remains. Anything unproven stays held.
     The durable sidecar is the commit point, as for the bridge recovery.
     Returns ``(retired, reason)``.
@@ -4466,8 +4515,13 @@ async def async_expire_settled_ble_attempts(
         ledger = _ledger(runtime, vid, migrate=False)
         state = runtime[_SIDECAR_STATE_KEY]
         now = time.time()
+        bridge_readings = []
         for key, record in pending:
-            reason = _settled_ble_attempt_reason(record, observation, now)
+            if str(record.get("operation") or "").strip().lower() == "limit":
+                reason, reading = _ble_limit_reading(hass, record)
+                bridge_readings.append({"attempt_id": key, **(reading or {})})
+            else:
+                reason = _settled_ble_attempt_reason(record, observation, now)
             if reason:
                 return False, f"{record.get('operation')} attempt {key}: {reason}"
         before = _snapshot_recovery(runtime)
@@ -4484,6 +4538,8 @@ async def async_expire_settled_ble_attempts(
             "requested_current": getattr(observation, "requested_current", None),
             "provenance": deepcopy(dict(getattr(observation, "field_provenance", {}) or {})),
         }
+        if bridge_readings:
+            evidence["bridge_readings"] = bridge_readings
         _retire_recovery_liabilities(
             runtime,
             [{"vehicle_id": vid, "attempt_id": key} for key, _ in pending],

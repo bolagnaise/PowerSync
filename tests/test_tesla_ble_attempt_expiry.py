@@ -393,3 +393,100 @@ async def test_worker_retires_a_lost_rate_without_reading(harness, monkeypatch):
     assert reads == []
     assert restarts == []
     assert recovery.get_vehicle_route(hass, entry, VIN_A) is None
+
+
+_LIMIT = {"kind": "limit", "min_percent": 50, "max_percent": 50}
+
+
+def _limit_bridge(hass, *, limit="50", received_age=60, paired=True, device="device-a"):
+    """bridge_a with companion firmware: a charge limit and a paired receipt.
+
+    The charging-state ``_sample`` is the bridge-stamped receipt of one raw
+    vehicle response; ``received_age`` is how long ago it arrived.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from test_tesla_ev_stock_recovery import _Entity, _State
+
+    now = datetime.now(timezone.utc)
+    received = (now - timedelta(seconds=received_age)).replace(microsecond=0)
+    values = {
+        "sensor.bridge_a_charge_limit": (limit, device),
+        "sensor.bridge_a_charging_state": ("Complete", "device-a"),
+    }
+    if paired:
+        values["sensor.bridge_a_charging_state_sample"] = (
+            '{"v":1,"t":"%s","x":"Complete"}' % received.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "device-a",
+        )
+    for entity_id, (value, owner) in values.items():
+        hass.entities[entity_id] = _Entity(entity_id, device=owner)
+        hass.states_by_id[entity_id] = _State(entity_id, value, now)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["50", "80"])
+async def test_limit_the_bridge_has_read_since_is_retired_without_a_report(harness, limit):
+    """Live 2026-11-30: a 50% limit write lost its readback at 17:11.
+
+    The bridge then read the car's limit (50%, later 80% after an app change),
+    yet every BLE charging command stayed held for 30 hours: limit attempts
+    were never retired. A limit cannot make the car draw power, so any fresh
+    receipted reading ends the uncertainty, whatever value it shows.
+    """
+    hass, entry = harness
+    runtime, _ = _seed(hass, entry, operation="limit", age=30 * 3600, bound=_LIMIT)
+    _limit_bridge(hass, limit=limit)
+    assert recovery.ble_quarantined(hass, "bridge_a")
+    assert recovery.ble_attempt_expiry_needs_report(hass, entry, VIN_A) is False
+    assert recovery.ble_attempt_expiry_due(hass, entry, VIN_A)[0] <= time.time()
+
+    retired, reason = await recovery.async_expire_settled_ble_attempts(hass, entry, VIN_A, None)
+
+    assert retired, reason
+    assert _attempt(runtime)["recovery_retired"]
+    assert recovery.get_vehicle_route(hass, entry, VIN_A) is None
+    assert not recovery.ble_quarantined(hass, "bridge_a")
+    saved = runtime["_tesla_ev_recovery_sidecar_store"].value
+    record = saved["recovery"]["vehicles"][VIN_A]["attempts"]["attempt-1"]
+    # History is kept; the store marks it retired like other retirements.
+    assert record["outcome"] == "sent_unknown"
+    assert record["recovery_retired"]["incident_id"].startswith(f"settled:{VIN_A}:")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge,expected", [
+    ({"received_age": 31 * 3600}, "no receipted bridge reading since the limit was sent"),
+    ({"limit": "unavailable"}, "has no charge-limit reading"),
+    ({"paired": False}, "no receipted bridge reading since the limit was sent"),
+    ({"device": "device-b"}, "has no charge-limit reading"),
+    (None, "has no charge-limit reading"),
+])
+async def test_limit_without_a_matching_receipted_reading_stays_held(harness, bridge, expected):
+    hass, entry = harness
+    runtime, _ = _seed(hass, entry, operation="limit", age=30 * 3600, bound=_LIMIT)
+    if bridge is not None:
+        _limit_bridge(hass, **bridge)
+    before = deepcopy(runtime["_tesla_ev_recovery_sidecar"])
+
+    retired, reason = await recovery.async_expire_settled_ble_attempts(hass, entry, VIN_A, None)
+
+    assert not retired and expected in reason, reason
+    assert runtime["_tesla_ev_recovery_sidecar"] == before
+    assert recovery.get_vehicle_route(hass, entry, VIN_A)["reason"] == "ble_recovery"
+
+
+@pytest.mark.asyncio
+async def test_worker_retires_a_limit_the_bridge_reads_back_without_reading(harness, monkeypatch):
+    hass, entry = harness
+    runtime, _ = _seed(hass, entry, operation="limit", age=30 * 3600, bound=_LIMIT)
+    _limit_bridge(hass)
+    reads = []
+    worker, restarts = _worker(hass, entry, runtime, monkeypatch, reads)
+
+    await worker.async_tick()
+
+    assert reads == []
+    assert restarts == []
+    assert recovery.get_vehicle_route(hass, entry, VIN_A) is None
+    assert not recovery.ble_quarantined(hass, "bridge_a")
