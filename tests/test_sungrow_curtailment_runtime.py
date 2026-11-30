@@ -525,6 +525,7 @@ def _run_fast_load_following_case(
     allow_monitoring_curtailment: bool = False,
     control_mode: str | None = "load_following",
     last_state: str = "curtailed",
+    restore_pending: bool = False,
 ):
     """Run the extracted timer callback against one generation lifecycle."""
     entry_id = "entry-id"
@@ -555,6 +556,8 @@ def _run_fast_load_following_case(
     }
     if kind == "stopping":
         live_entry_data["aemo_dispatch_stopping"] = True
+    if restore_pending:
+        live_entry_data["inverter_restore_pending"] = True
     replacement_entry_data = {
         "aemo_dispatch_generation": replacement_generation,
         "replacement_state": "untouched",
@@ -677,7 +680,6 @@ def test_load_following_uses_gross_site_load_for_initial_and_refresh():
     assert controller_calls == [2_857]
 
 
-
 @pytest.mark.parametrize("brand", ["solaredge", "sungrow", "goodwe"])
 @pytest.mark.parametrize("control_mode", ["curtailed", None])
 def test_device_reported_curtailment_is_not_refreshed_as_powersync_limit(
@@ -729,6 +731,28 @@ def test_fronius_simple_mode_curtailed_command_is_still_refreshed():
     )
 
     assert controller_calls == [2_361]
+
+
+def test_restore_pending_blocks_fast_relimit_until_next_decision():
+    """An unconfirmed restore must not be followed by a fresh 30s limit.
+
+    SolarEdge restore() fails closed when its readback is not 100%, e.g. while
+    another controller also writes the active power limit.  The retained
+    load-following mode is a retry obligation, not permission to re-curtail.
+    """
+    _result, status_calls, controller_calls, state_calls, _replacement = (
+        _run_fast_load_following_case(
+            "live",
+            brand="solaredge",
+            load_power=2_361,
+            restore_pending=True,
+        )
+    )
+
+    assert controller_calls == []
+    assert status_calls == []
+    assert state_calls == []
+
 
 def test_load_following_preserves_legacy_load_and_battery_charge_addition():
     _result, _status_calls, controller_calls, _state_calls, _replacement = (

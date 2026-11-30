@@ -188,6 +188,12 @@ def test_rest_and_websocket_handlers_reach_ac_curtail_and_restore():
 
 
 def _build_sigenergy_dispatch(entry, hass, sigenergy_calls, ac_handler):
+    from conftest import load_power_sync_submodule
+
+    get_effective_solar_curtailment_configuration = load_power_sync_submodule(
+        "curtailment_config"
+    ).get_effective_solar_curtailment_configuration
+
     async def handle_sigenergy_curtailment(feedin_price=None, import_price=None):
         # The native handler returns early in several states (DC curtailment
         # disabled, no controller, EV headroom); none may starve the AC path.
@@ -200,7 +206,9 @@ def _build_sigenergy_dispatch(entry, hass, sigenergy_calls, ac_handler):
         "DOMAIN": "power_sync",
         "CONF_AC_INVERTER_CURTAILMENT_ENABLED": "ac_inverter_curtailment_enabled",
         "CONF_INVERTER_BRAND": "inverter_brand",
-        "CONF_SIGENERGY_DC_CURTAILMENT_ENABLED": "sigenergy_dc_curtailment_enabled",
+        "get_effective_solar_curtailment_configuration": (
+            get_effective_solar_curtailment_configuration
+        ),
         "_effective_solar_curtailment_enabled": lambda: True,
         "_monitoring_mode_allows_curtailment": lambda enabled: True,
         "_ac_only_solar_curtailment_enabled": lambda: False,
@@ -306,7 +314,8 @@ def test_sigenergy_route_does_not_double_drive_its_own_export_register():
     assert len(sigenergy_calls) == 4
     assert ac_calls == []
 
-    # Without the DC route the AC Sigenergy entry keeps today's AC-only result.
+    # Without the DC route the AC Sigenergy entry is controlled through the
+    # AC path, as an AC-only configuration already is.
     sigenergy_calls, ac_calls = _run_sigenergy_dispatch(
         _sigenergy_entry(
             inverter_brand="sigenergy",
@@ -314,6 +323,19 @@ def test_sigenergy_route_does_not_double_drive_its_own_export_register():
         )
     )
     assert len(sigenergy_calls) == 4
+    assert [call[0] for call in ac_calls] == [True, False, True, False]
+
+
+def test_sigenergy_skip_uses_effective_dc_permission():
+    # A stale DC option on an entry without an explicit Sigenergy selection
+    # grants no DC route, so it cannot claim the export register either.
+    entry = _sigenergy_entry(
+        inverter_brand="sigenergy",
+        sigenergy_dc_curtailment_enabled=True,
+        battery_curtailment_enabled=True,
+    )
+    entry.options.pop("battery_system")
+    _sigenergy_calls, ac_calls = _run_sigenergy_dispatch(entry)
     assert [call[0] for call in ac_calls] == [True, False, True, False]
 
 

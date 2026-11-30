@@ -28452,6 +28452,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if entry_data is None:
             return
         mode = control_mode if control_mode in INVERTER_CONTROL_MODES else INVERTER_CONTROL_MODE_CURTAILED
+        # A newly recorded command supersedes an unconfirmed restore decision.
+        entry_data.pop("inverter_restore_pending", None)
         entry_data["inverter_control_mode"] = mode
         entry_data["inverter_last_state"] = (
             "normal" if mode == INVERTER_CONTROL_MODE_NORMAL else "curtailed"
@@ -28983,6 +28985,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     inverter_last_state = entry_data.get("inverter_last_state")
                     if inverter_last_state == "curtailed":
                         _LOGGER.info(f"⚡ AC-COUPLED: Battery absorbing solar - RESTORING previously curtailed inverter")
+                        # An unconfirmed restore keeps its ownership state for
+                        # retry, but the fast timer must not re-limit meanwhile.
+                        entry_data["inverter_restore_pending"] = True
                         success = await controller.restore()
                         if _aemo_dispatch_entry_data() is not entry_data:
                             return False
@@ -29161,6 +29166,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 restore_sig = inspect.signature(controller.restore)
                 if _aemo_dispatch_entry_data() is not entry_data:
                     return False
+                # An unconfirmed restore keeps its ownership state for retry,
+                # but the fast timer must not re-limit meanwhile.
+                entry_data["inverter_restore_pending"] = True
                 if "verify" in restore_sig.parameters:
                     success = await controller.restore(verify=False)
                 else:
@@ -33354,9 +33362,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             CONF_INVERTER_BRAND,
             entry.data.get(CONF_INVERTER_BRAND),
         )
-        dc_enabled = entry.options.get(
-            CONF_SIGENERGY_DC_CURTAILMENT_ENABLED,
-            entry.data.get(CONF_SIGENERGY_DC_CURTAILMENT_ENABLED, False),
+        _battery_export_enabled, dc_enabled = (
+            get_effective_solar_curtailment_configuration(entry)
         )
         if inverter_brand == "sigenergy" and dc_enabled:
             # Both routes would write the same Sigenergy export-limit
@@ -33365,6 +33372,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "Separate AC curtailment skipped: Sigenergy DC curtailment "
                 "already owns the Sigenergy export limit"
             )
+            return
+        if not _monitoring_mode_allows_curtailment(True):
             return
         await handle_ac_inverter_curtailment_only(
             feedin_price=feedin_price,
@@ -50320,10 +50329,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 INVERTER_CONTROL_MODE_SHUTDOWN,
             ):
                 # Only Fronius simple mode records a PowerSync "curtailed"
-                # command.  For other brands that mode, or a missing one, comes
-                # from the status poll seeing the inverter's own throttling or
-                # another controller's limit: there is no PowerSync limit here
-                # to refresh, so never start writing one from this timer.
+                # command.  For other brands that mode comes from the status
+                # poll seeing the inverter's own throttling or another
+                # controller's limit, and a missing mode means PowerSync has not
+                # decided anything yet: there is no PowerSync limit to refresh,
+                # so never start writing one from this timer.
+                return
+            if entry_data.get("inverter_restore_pending"):
+                # The latest automatic decision is to restore; retrying that
+                # belongs to the next curtailment check, not a new limit here.
                 return
             if control_mode not in INVERTER_CONTROL_MODES:
                 control_mode = (
@@ -50377,6 +50391,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         _aemo_dispatch_entry_data() is not entry_data
                         or entry_data.get("inverter_controller") is not controller
                         or current_control_mode != control_mode
+                        or entry_data.get("inverter_restore_pending")
                     ):
                         return None
                     if kwargs:

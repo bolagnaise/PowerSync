@@ -1278,12 +1278,16 @@ def test_ac_solaredge_restore_retains_owned_state_until_confirmed(monkeypatch, c
     assert entry_data["inverter_controller"] is controller
     controller._set_active_power_limit.assert_awaited_once_with(100)
     assert controller.read_active_power_limit.await_count == 3
+    # Ticket #479: the retained state is a retry obligation; the fast timer
+    # must not re-limit while the latest automatic decision is a restore.
+    assert entry_data["inverter_restore_pending"] is True
     # Existing owned curtailment remains retryable; normal never acquires ownership.
     controller.read_active_power_limit.return_value = 100
     assert asyncio.run(call(curtail, 54, 3))
     assert entry_data["inverter_last_state"] == "normal"
     assert entry_data["inverter_control_mode"] == "normal"
     assert "inverter_curtailment_device_limit_confirmed" not in entry_data
+    assert "inverter_restore_pending" not in entry_data
     assert controller._set_active_power_limit.await_count == 2
 
 
