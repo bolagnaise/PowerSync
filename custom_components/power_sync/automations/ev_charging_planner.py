@@ -3338,20 +3338,35 @@ class ChargingPlanner:
         return self._grid_capacity_kw
 
     def _home_battery_supply(self, soc: Optional[float], floor_pct: float) -> tuple[float, float]:
-        """Return the home battery kWh above the floor and its discharge limit in kW."""
-        entry_data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+        """Return the home battery kWh above the floor and its discharge limit in kW.
+
+        An unknown capacity or discharge limit is no bound (inf): the live
+        controller enforces the floor and the no-grid ceiling anyway.
+        """
+        from ..const import CONF_OPTIMIZATION_BATTERY_CAPACITY_WH, CONF_OPTIMIZATION_MAX_DISCHARGE_W
+        from ..home_battery_floor import valid_home_battery_soc
+
+        entry = self.config_entry
+        entry_data = self.hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
         config = getattr(entry_data.get("optimization_coordinator"), "_config", None)
-        try:
-            capacity_kwh = float(config.battery_capacity_wh) / 1000.0
-            discharge_kw = float(config.max_discharge_w) / 1000.0
-            # The battery cannot discharge below its backup reserve either.
-            floor = max(float(floor_pct or 0), float(getattr(config, "backup_reserve", 0) or 0) * 100)
-            energy_kwh = (float(soc) - floor) / 100.0 * capacity_kwh
-        except (AttributeError, TypeError, ValueError):
+        # The optimizer is optional; the battery spec is also saved on the entry.
+        saved = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
+
+        def spec_kilo(attr: str, key: str) -> float:
+            try:
+                value = float(getattr(config, attr, None) or saved.get(key) or 0) / 1000.0
+            except (TypeError, ValueError):
+                return math.inf
+            return value if math.isfinite(value) and value > 0 else math.inf
+
+        soc = valid_home_battery_soc(soc)
+        if soc is None:
             return 0.0, 0.0
-        if not (math.isfinite(energy_kwh) and math.isfinite(discharge_kw)):
-            return 0.0, 0.0
-        return max(0.0, energy_kwh), max(0.0, discharge_kw)
+        # The battery cannot discharge below its backup reserve either.
+        floor = max(float(floor_pct or 0), float(getattr(config, "backup_reserve", 0) or 0) * 100)
+        capacity_kwh = spec_kilo("battery_capacity_wh", CONF_OPTIMIZATION_BATTERY_CAPACITY_WH)
+        energy_kwh = (soc - floor) / 100.0 * capacity_kwh if soc > floor else 0.0
+        return energy_kwh, spec_kilo("max_discharge_w", CONF_OPTIMIZATION_MAX_DISCHARGE_W)
 
     def _get_available_ev_power(
         self,
@@ -7560,7 +7575,7 @@ class AutoScheduleExecutor:
 
         # Grid after the floor: at or below it (0 = the battery's own reserve)
         # the car may use grid under the normal rules; above it, no grid.
-        if (
+        grid_after_floor_now = bool(
             effective_limit_grid
             and not effective_stop_at_floor
             and not effective_preserve_home_battery
@@ -7569,7 +7584,8 @@ class AutoScheduleExecutor:
                 effective_consume_level or self._home_battery_reserve_percent(),
                 True,
             )
-        ):
+        )
+        if grid_after_floor_now:
             effective_limit_grid = False
 
         # Use planner's should_charge_now logic
@@ -7623,6 +7639,15 @@ class AutoScheduleExecutor:
                 and _hold_running_charge_through_gap(state, missing_price_key, reason)
             ):
                 should_charge, reason, source = True, state.last_decision_reason, held_source
+
+        if grid_after_floor_now and should_charge and source == "home_battery":
+            # The battery window's energy is used. Grid needs a planned grid
+            # window under the normal price/demand rules: keep the no-grid
+            # ceiling, wait, and replan on the next evaluation.
+            effective_limit_grid = True
+            should_charge = False
+            reason = "Home battery at its floor; replanning grid under the normal rules"
+            state.last_plan_update = None
 
         # An active free-grid period is used by every Smart Schedule strategy.
         # Solar-first plans can store that period as a forecast solar window;

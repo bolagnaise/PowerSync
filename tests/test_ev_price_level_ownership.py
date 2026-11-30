@@ -1327,7 +1327,7 @@ def test_cost_optimized_respects_max_grid_price_and_waits_for_free_window(
     assert should_charge is False
 
 
-def _no_grid_plan(monkeypatch, priority, **policy):
+def _no_grid_plan(monkeypatch, priority, *, saved_spec=None, **policy):
     """Solar + home battery site: 13.5 kWh / 5 kW battery at 80%, 30% floor.
 
     05:00 is the cheapest grid hour, 10:00-12:00 has 4 kW spare solar and the
@@ -1341,10 +1341,15 @@ def _no_grid_plan(monkeypatch, priority, **policy):
         ev_planner.dt_util, "as_local", lambda value: value.astimezone(brisbane_tz), raising=False,
     )
     hass = _FakeHass()
-    hass.data["power_sync"]["entry-1"]["optimization_coordinator"] = SimpleNamespace(
-        _config=SimpleNamespace(battery_capacity_wh=13500, max_discharge_w=5000, backup_reserve=0.2),
-    )
-    planner = ev_planner.ChargingPlanner(hass, _FakeConfigEntry())
+    entry = _FakeConfigEntry()
+    if saved_spec is None:
+        hass.data["power_sync"]["entry-1"]["optimization_coordinator"] = SimpleNamespace(
+            _config=SimpleNamespace(battery_capacity_wh=13500, max_discharge_w=5000, backup_reserve=0.2),
+        )
+    else:
+        # Native optimization provider or Smart Optimization off: no optimizer.
+        entry = SimpleNamespace(entry_id="entry-1", data={}, options=saved_spec)
+    planner = ev_planner.ChargingPlanner(hass, entry)
     hours = range(5, 17)
     planner.surplus_forecaster.forecast_surplus = AsyncMock(return_value=[
         ev_planner.SurplusForecast(
@@ -1435,6 +1440,26 @@ def test_no_grid_with_preserved_home_battery_plans_spare_solar_only(monkeypatch)
 
     assert {w.source for w in plan.windows} == {"solar_surplus"}
     assert plan.warning == "Spare solar can provide 7.8 of 20.0 kWh needed without grid"
+
+
+@pytest.mark.parametrize(("saved_spec", "battery_kw", "battery_kwh"), [
+    # The battery spec saved on the entry: (80% - 30%) of 13.5 kWh at 5 kW.
+    ({"optimization_battery_capacity_wh": 13500, "optimization_max_discharge_w": 5000}, 4.83, 6.75),
+    # Unknown spec is no bound: the charger rate, for the rest of the need.
+    ({}, 7.36, 20.0 - 7.82),
+])
+def test_no_grid_plans_home_battery_without_the_optimizer(
+    monkeypatch, saved_spec, battery_kw, battery_kwh,
+):
+    plan = _no_grid_plan(
+        monkeypatch, ev_planner.ChargingPriority.COST_OPTIMIZED, saved_spec=saved_spec,
+    )
+
+    battery = [w for w in plan.windows if w.source == "home_battery"]
+    assert battery
+    assert all(w.estimated_power_kw == pytest.approx(battery_kw) for w in battery)
+    assert _energy(battery, "home_battery") == pytest.approx(battery_kwh)
+    assert plan.estimated_grid_kwh == 0
 
 
 def test_time_critical_feasibility_applies_charging_efficiency_once(monkeypatch):
@@ -12076,6 +12101,59 @@ def test_smart_schedule_grid_after_floor_lifts_no_grid_only_at_the_floor(
         assert session["no_grid_import"] is no_grid
         assert session["home_battery_floor"] == pytest.approx(max(consume, (reserve or 0) * 100))
     executor._stop_charging.assert_not_awaited()
+
+
+def test_smart_schedule_battery_window_at_the_floor_does_not_authorize_grid(
+    monkeypatch, fake_actions,
+):
+    """Grid after the floor needs a planned grid window, not the battery's.
+
+    At the floor the planned home_battery window is still current; treating
+    it as permission would lift the no-grid ceiling without the price cap
+    or demand-window checks, which only run for grid sources.
+    """
+    ev_ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    now = datetime(2026, 7, 31, 18, 0, tzinfo=timezone(timedelta(hours=10)))
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    monkeypatch.setattr(ev_planner.AutoScheduleExecutor, "_get_vehicle_soc", AsyncMock(return_value=60))
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda *args, **kwargs: now)
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    planner = SimpleNamespace(
+        should_charge_now=AsyncMock(
+            return_value=(True, "In planned home_battery window (0c)", "home_battery"),
+        ),
+        _is_grid_charging_blocked_at=lambda *_: False,
+    )
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=planner)
+    executor._start_charging = AsyncMock(return_value=True)
+    executor._stop_charging = AsyncMock(return_value=True)
+    settings = ev_planner.AutoScheduleSettings(
+        enabled=True, vehicle_id=VIN, target_soc=80, limit_grid_import=True,
+        consume_battery_level=30, stop_at_battery_floor=False, max_grid_price_cents=25,
+    )
+    state = ev_planner.AutoScheduleState(vehicle_id=VIN)
+    state.is_charging = True
+    state.current_plan = SimpleNamespace(windows=[])
+    state.last_plan_update = ev_planner._ha_local_now_naive()
+    executor._settings[VIN] = settings
+    executor._state[VIN] = state
+    ev_ownership.claim_ev_ownership(hass, entry, VIN, owner_mode="smart_schedule")
+    session = {"owner_mode": "smart_schedule", "dynamic_mode": "battery_target", "no_grid_import": True}
+    fake_actions._dynamic_ev_state[entry.entry_id] = {VIN: {"active": True, "params": session}}
+
+    asyncio.run(executor._evaluate_vehicle(
+        VIN, settings,
+        {"battery_soc": 30, "solar_power": 0, "load_power": 1000, "grid_power": 0},
+        current_price_cents=60,  # above the 25c cap
+    ))
+
+    executor._stop_charging.assert_awaited_once()
+    assert "replanning grid" in state.last_decision_reason
+    assert session["no_grid_import"] is True
+    # The existing regeneration path builds the next plan, with grid windows
+    # under the normal rules, on the next evaluation.
+    assert state.last_plan_update is None
 
 
 @pytest.mark.parametrize("stop_settling", [True, False])
