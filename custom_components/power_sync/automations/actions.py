@@ -12162,6 +12162,8 @@ _BATTERY_ACCEPTANCE_STABLE_SAMPLES = 2
 _BATTERY_ACCEPTANCE_EMA_ALPHA = 0.35
 _ACTIVE_EV_POWER_EPSILON_KW = 0.05
 _BATTERY_FLOOR_STOP_RETRY_SECONDS = 30
+_NO_GRID_BATTERY_RETRY_SECONDS = 300
+_NO_GRID_BATTERY_RETRY_MARGIN_PCT = 2.0
 
 # Lock to prevent duplicate dynamic EV charging sessions from concurrent triggers
 _start_dynamic_lock = asyncio.Lock()
@@ -19695,6 +19697,34 @@ async def _dynamic_ev_update(
             current_amps + site_headroom_kw * 1000 / (voltage * phases) + 1e-9
         )
         new_amps = min(new_amps, max(0, site_ceiling_amps))
+
+    if no_grid_import:
+        # A home battery only discharges to cover load it sees, so a car the
+        # no-grid ceiling paused would never get battery power back. While
+        # the battery may supply it (above its floor, not reserved for
+        # charging, grid balanced), retry at the minimum rate every few
+        # minutes. If the battery does not cover it, the car's grid import
+        # shows next tick and the ceiling cuts it again. The optimizer's EV
+        # ceiling below still applies.
+        battery_floor = params.get("home_battery_floor")
+        if (
+            current_amps > 0
+            or new_amps > 0
+            or battery_floor is None
+            or battery_soc <= battery_floor + _NO_GRID_BATTERY_RETRY_MARGIN_PCT
+            or effective_battery_target_kw > 0
+            or ev_relevant_grid_kw > grid_import_tolerance_kw
+        ):
+            state.pop("no_grid_battery_retry_at", None)
+        else:
+            retry_now = datetime.now().astimezone()
+            last_retry = state.setdefault("no_grid_battery_retry_at", retry_now)
+            if (
+                retry_now - last_retry
+            ).total_seconds() >= _NO_GRID_BATTERY_RETRY_SECONDS:
+                new_amps = min_amps
+                state["no_grid_battery_retry_at"] = retry_now
+
     optimizer_ceiling_amps = _optimizer_ev_ceiling_amps(
         planned_ev_charge_kw,
         voltage=voltage,

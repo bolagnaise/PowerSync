@@ -11909,6 +11909,7 @@ def test_smart_schedule_grid_after_floor_lifts_no_grid_only_at_the_floor(
             current_price_cents=10,
         ))
         assert session["no_grid_import"] is no_grid
+        assert session["home_battery_floor"] == pytest.approx(max(consume, (reserve or 0) * 100))
     executor._stop_charging.assert_not_awaited()
 
 

@@ -5384,6 +5384,53 @@ def test_no_grid_import_car_stays_off_grid_while_home_battery_is_idle(monkeypatc
     assert state["current_amps"] == expected
 
 
+def test_no_grid_import_paused_car_retries_home_battery_at_min_amps(monkeypatch):
+    # A Powerwall only discharges for load it sees: a no-grid car paused at
+    # 0 A asks again at the minimum rate once the retry interval has passed,
+    # and only while it may use the battery (above its floor, no preserve).
+    calls = []
+    battery_soc = 60
+
+    async def live_status(*args, **kwargs):
+        return {"battery_power": 0, "grid_power": 0, "solar_power": 500,
+                "load_power": 500, "ev_power": 0, "battery_soc": battery_soc}
+
+    async def set_amps(hass, entry, vehicle_id, amps, params):
+        calls.append(amps)
+        return True
+
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_get_tesla_live_status", live_status)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+    monkeypatch.setattr(actions, "_restart_owned_tesla", AsyncMock(return_value=True))
+
+    def ticks(soc, floor):
+        nonlocal battery_soc
+        battery_soc = soc
+        calls.clear()
+        state = {"active": True, "current_amps": 0, "target_amps": 0,
+                 "params": {"dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
+                            "charger_type": "tesla", "target_battery_charge_kw": 0,
+                            "max_grid_import_kw": 14.9, "max_inverter_kw": 10.0,
+                            "no_grid_import": True, "home_battery_floor": floor,
+                            "min_charge_amps": 5, "max_charge_amps": 32,
+                            "voltage": 240, "phases": 1}}
+        actions._dynamic_ev_state.clear()
+        actions._dynamic_ev_state["entry-1"] = {"VIN123": state}
+        for _ in range(2):  # Not before the interval.
+            asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "VIN123"))
+        before = list(calls)
+        if "no_grid_battery_retry_at" in state:
+            state["no_grid_battery_retry_at"] -= timedelta(
+                seconds=actions._NO_GRID_BATTERY_RETRY_SECONDS)
+        asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "VIN123"))
+        return before, calls[len(before):]
+
+    assert ticks(60, 30) == ([], [5])
+    assert ticks(30, 30) == ([], [])  # At the floor.
+    assert ticks(60, None) == ([], [])  # Preserve: no battery for the car.
+
+
 @pytest.mark.parametrize(
     ("prefer_ev", "phase_aware", "grid_w", "current_amps", "planned_ev_kw", "overrides", "expected"),
     [

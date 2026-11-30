@@ -7955,8 +7955,12 @@ class AutoScheduleExecutor:
             state.last_decision = "charging"
             state.last_decision_reason = reason
         if state.is_charging:
-            self._apply_session_no_grid_import(
-                vehicle_vin or vehicle_id, effective_limit_grid,
+            self._apply_session_grid_rules(
+                vehicle_vin or vehicle_id,
+                effective_limit_grid,
+                None if effective_preserve_home_battery else max(
+                    effective_consume_level, self._home_battery_reserve_percent(),
+                ),
             )
         self._sync_active_charging_preserve_intent(
             vehicle_id,
@@ -7975,10 +7979,17 @@ class AutoScheduleExecutor:
         reserve_ratio = getattr(optimizer, "_hardware_reserve_ratio", None)
         return reserve_ratio() * 100 if callable(reserve_ratio) else 0.0
 
-    def _apply_session_no_grid_import(
-        self, vehicle_id: str, no_grid_import: bool,
+    def _apply_session_grid_rules(
+        self,
+        vehicle_id: str,
+        no_grid_import: bool,
+        home_battery_floor: float | None,
     ) -> None:
-        """Keep the running Smart Schedule controller on this interval's grid rule."""
+        """Keep the running Smart Schedule controller on this interval's rules.
+
+        ``home_battery_floor`` is the level the car may use the home battery
+        down to, or None when it may not use the battery (preserve).
+        """
         from .actions import _dynamic_ev_state
         from .ev_ownership import get_ev_ownership
 
@@ -7995,6 +8006,7 @@ class AutoScheduleExecutor:
             and params.get("owner_mode") == "smart_schedule"
         ):
             params["no_grid_import"] = no_grid_import
+            params["home_battery_floor"] = home_battery_floor
 
     def _other_planned_ev_power_schedule(
         self,
