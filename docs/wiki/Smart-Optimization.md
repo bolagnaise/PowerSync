@@ -755,6 +755,7 @@ Each car's Smart Schedule is one list in **EV Charging → Smart Schedule**, wit
   - **Cheapest**: spare solar first, then grid at or below **Maximum grid price**.
   - **Solar + home battery**: never uses the grid. Spare solar, then the home battery down to **Keep home battery above** (0% means its own backup reserve), then the car waits. Turn on **Use grid after the floor to be ready by departure** to let it use grid under the price limit once the battery reaches the floor.
   - **Solar only**: spare solar only. Never the grid or the home battery.
+- With every option, spare solar charges the car whenever it is available (at least 1.5 kW above home use and the export price is within the Solar Surplus limit), even outside the planned windows, so it is used instead of exported.
 - **Target** and a **departure time** for each weekday. Departure is the only per-day setting.
 - **Maximum grid price** and **Must reach target by departure** (which may buy grid above the limit) apply only when the car may use grid.
 - **Learn departure times and target from my trips** is on by default for cars new to Smart Schedule. With learning on, PowerSync updates the target and departure times once a day.

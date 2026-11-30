@@ -124,19 +124,18 @@ VIN = "5YJTEST0000000001"
 
 
 @pytest.mark.parametrize(
-    "price,priority,window_source,expected",
+    "price,window_source,expected",
     [
-        (None, "cost_optimized", None, (False, "waiting")),
-        (None, "solar_preferred", None, (True, "solar_surplus")),
-        (None, "solar_only", None, (True, "solar_surplus")),
-        (None, "cost_optimized", "grid_offpeak", (True, "grid_offpeak")),
-        (None, "cost_optimized", "solar_surplus", (True, "solar_surplus")),
-        (-5, "cost_optimized", None, (True, "grid_free")),
-        (0, "cost_optimized", None, (True, "grid_free")),
+        # Live spare solar starts the car without any import price.
+        (None, None, (True, "solar_surplus")),
+        (None, "grid_offpeak", (True, "grid_offpeak")),
+        (None, "solar_surplus", (True, "solar_surplus")),
+        (-5, None, (True, "grid_free")),
+        (0, None, (True, "grid_free")),
     ],
 )
 def test_missing_import_price_preserves_independent_eligibility(
-    monkeypatch, price, priority, window_source, expected,
+    monkeypatch, price, window_source, expected,
 ):
     now = datetime(2026, 9, 17, 12, tzinfo=timezone.utc)
     monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
@@ -151,7 +150,7 @@ def test_missing_import_price_preserves_independent_eligibility(
     result = asyncio.run(planner.should_charge_now(
         vehicle_id=VIN, plan=SimpleNamespace(windows=windows, target_time=None),
         current_surplus_kw=5, current_price_cents=price,
-        current_export_price_cents=0, battery_soc=100, priority=priority,
+        current_export_price_cents=0, battery_soc=100,
     ))
     assert (result[0], result[2]) == expected
     if not expected[0]:
@@ -274,7 +273,7 @@ def test_auto_schedule_runtime_applies_the_current_price_policy_to_a_cached_plan
         )
     )
 
-    assert captured["priority"] == ev_planner.ChargingPriority.TIME_CRITICAL
+    assert captured["is_time_critical"] is True
     assert executor._start_charging.await_args.args[3] == "grid_peak"
     assert executor._start_charging.await_args.kwargs["force_max_rate"] is True
     assert "Grid price" not in state.last_decision_reason
@@ -521,20 +520,12 @@ def test_cost_optimized_waits_for_planned_free_window(monkeypatch):
     assert source == "waiting"
 
 
-@pytest.mark.parametrize(
-    ("priority", "expected_should_charge", "expected_source"),
-    (
-        (ev_planner.ChargingPriority.COST_OPTIMIZED, False, "waiting"),
-        (ev_planner.ChargingPriority.SOLAR_PREFERRED, True, "solar_surplus"),
-        (ev_planner.ChargingPriority.SOLAR_ONLY, True, "solar_surplus"),
-    ),
-)
-def test_opportunistic_solar_respects_smart_schedule_priority(
-    monkeypatch,
-    priority,
-    expected_should_charge,
-    expected_source,
-):
+@pytest.mark.parametrize("must_reach", [False, True])
+def test_live_spare_solar_starts_the_car_outside_planned_windows(monkeypatch, must_reach):
+    """Spare solar beats exporting it for every Charge from option (owner
+    2026-11-30): it starts the car even before the next planned window,
+    including with Must reach target by departure."""
+    expected_should_charge, expected_source = True, "solar_surplus"
     brisbane_tz = timezone(timedelta(hours=10))
     monkeypatch.setattr(
         ev_planner.dt_util,
@@ -553,7 +544,9 @@ def test_opportunistic_solar_respects_smart_schedule_priority(
                 price_cents_kwh=0.0,
                 reason="lowest_cost",
             )
-        ]
+        ],
+        target_time="2026-08-18T17:00:00",
+        can_meet_target=True,
     )
 
     should_charge, _reason, source = asyncio.run(
@@ -563,8 +556,8 @@ def test_opportunistic_solar_respects_smart_schedule_priority(
             current_surplus_kw=3.5,
             current_price_cents=31.0,
             current_export_price_cents=8.0,
+            is_time_critical=must_reach,
             battery_soc=80.0,
-            priority=priority,
         )
     )
 
@@ -593,7 +586,6 @@ def test_solar_only_live_decision_blocks_high_value_export(monkeypatch):
             current_price_cents=31.0,
             current_export_price_cents=20.0,
             battery_soc=80.0,
-            priority=ev_planner.ChargingPriority.SOLAR_ONLY,
         )
     )
 
@@ -635,7 +627,6 @@ def test_time_critical_live_decision_can_override_high_export_value(monkeypatch)
             current_export_price_cents=20.0,
             battery_soc=80.0,
             is_time_critical=True,
-            priority=ev_planner.ChargingPriority.TIME_CRITICAL,
         )
     )
 
@@ -673,7 +664,6 @@ def test_cost_optimized_still_executes_a_planned_solar_window(monkeypatch):
             current_price_cents=31.0,
             current_export_price_cents=8.0,
             battery_soc=80.0,
-            priority=ev_planner.ChargingPriority.COST_OPTIMIZED,
         )
     )
 
@@ -11887,7 +11877,6 @@ def test_opportunistic_solar_threshold_gates_starts_not_running_sessions(monkeyp
             current_price_cents=35.0,
             current_export_price_cents=5.0,
             battery_soc=90.0,
-            priority=ev_planner.ChargingPriority.SOLAR_PREFERRED,
             solar_session_active=active,
         )
     )

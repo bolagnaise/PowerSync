@@ -4481,7 +4481,6 @@ class ChargingPlanner:
         battery_soc: float,
         current_export_price_cents: Optional[float] = None,
         is_time_critical: bool = False,
-        priority: ChargingPriority = ChargingPriority.COST_OPTIMIZED,
         solar_session_active: bool = False,
         no_grid: bool = False,
     ) -> Tuple[bool, str, str]:
@@ -4507,7 +4506,6 @@ class ChargingPlanner:
             current_price_cents: Current import price
             battery_soc: Current home battery SoC
             is_time_critical: If True, meeting deadline takes priority over battery/price
-            priority: Active Smart Schedule charging strategy
 
         Returns:
             Tuple of (should_charge, reason, source)
@@ -4583,6 +4581,17 @@ class ChargingPlanner:
                 "grid_free",
             )
 
+        # Spare solar beats exporting it, whatever Charge from says: start on
+        # live surplus even outside the planned windows. 1.5 kW gates a
+        # *start*; a running Solar Surplus session keeps going here and its
+        # own controller stops it after stop_delay_minutes, so a passing cloud
+        # does not stop the car immediately.
+        if current_surplus_kw >= 1.5 or solar_session_active:
+            solar_allowed, solar_reason = _solar_export_gate()
+            if not solar_allowed:
+                return False, solar_reason, "waiting"
+            return True, f"Solar surplus ({current_surplus_kw:.1f}kW)", "solar_surplus"
+
         # A fresh time-critical plan already exhausts every permitted interval
         # when the deadline is infeasible. Do not bypass its timestamps,
         # demand-window exclusions, or configured power with a second duration
@@ -4618,28 +4627,6 @@ class ChargingPlanner:
                     "waiting",
                 )
             return False, "No current deadline charging window", "waiting"
-
-        # Cost Optimized/Cheapest Period follows the windows selected by its
-        # cost plan.  Starting a separate Solar Surplus controller outside
-        # those windows bypasses that plan and can briefly draw from the home
-        # battery while the EV rate responds to changing solar.  Solar-first
-        # strategies retain the live-surplus opportunity; a planned solar
-        # window for Cost Optimized was already accepted above.
-        priority_value = getattr(priority, "value", priority)
-        opportunistic_solar_enabled = str(priority_value or "").lower() in {
-            ChargingPriority.SOLAR_ONLY.value,
-            ChargingPriority.SOLAR_PREFERRED.value,
-        }
-        # 1.5 kW gates a *start*. A running Solar Surplus session keeps going
-        # here and its own controller stops it after stop_delay_minutes, so a
-        # passing cloud does not stop the car immediately.
-        if opportunistic_solar_enabled and (
-            current_surplus_kw >= 1.5 or solar_session_active
-        ):
-            solar_allowed, solar_reason = _solar_export_gate()
-            if not solar_allowed:
-                return False, solar_reason, "waiting"
-            return True, f"Solar surplus ({current_surplus_kw:.1f}kW)", "solar_surplus"
 
         # Keep free planned windows in the comparison.  Dropping zero prices
         # makes an all-free plan look like a default 30c plan, which can start
@@ -7358,7 +7345,6 @@ class AutoScheduleExecutor:
             current_export_price_cents=current_export_price_cents,
             battery_soc=battery_soc,
             is_time_critical=is_time_critical,
-            priority=effective_priority,
             solar_session_active=solar_session_active,
             no_grid=effective_limit_grid,
         )
