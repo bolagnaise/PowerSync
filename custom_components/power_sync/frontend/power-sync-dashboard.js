@@ -2584,6 +2584,7 @@ class PsNowCard extends PsCardBase {
 // Opened from a Right now tile, as the mobile app's detail screen: the live
 // value, a day of power or a rolling period of energy, totals and related
 // cards. Day power comes from the recorder; energy from calendar history.
+// Dates are Home Assistant dates (its time zone), as calendar history uses.
 
 const PS_DETAIL = {
   solar: { title: 'Solar', up: '--yellow', upName: 'Solar' },
@@ -2598,46 +2599,80 @@ const PS_DETAIL_LINKS = {
   grid: [['tariff', 'Tariff today', 'Your prices and tariff periods']],
   battery: [['health', 'Battery health', 'Capacity and degradation'], ['packs', 'Battery packs', 'Each pack’s charge and status']],
 };
+// Retry a failed or incomplete history read after this long.
+const PS_DETAIL_RETRY_MS = 60_000;
 
-function psLocalDate(t) {
-  const d = new Date(t);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const psPad2 = n => String(n).padStart(2, '0');
+// Wall-clock parts of `t` in `tz` (the browser's zone when unset or invalid).
+function psZoneParts(t, tz) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz || undefined, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+    }).formatToParts(new Date(t));
+    const p = Object.fromEntries(parts.map(x => [x.type, x.value]));
+    return { y: +p.year, m: +p.month, d: +p.day, h: +p.hour % 24, mi: +p.minute, s: +p.second };
+  } catch (_) {
+    const d = new Date(t);
+    return { y: d.getFullYear(), m: d.getMonth() + 1, d: d.getDate(), h: d.getHours(), mi: d.getMinutes(), s: d.getSeconds() };
+  }
 }
-function psParseDate(date) {
+// The YYYY-MM-DD date of `t` in `tz`.
+function psZoneDate(t, tz) {
+  const p = psZoneParts(t, tz);
+  return `${p.y}-${psPad2(p.m)}-${psPad2(p.d)}`;
+}
+// Epoch ms of midnight starting `date` in `tz`, across DST changes.
+function psZoneMidnight(date, tz) {
   const [y, m, d] = String(date).split('-').map(Number);
-  return new Date(y, m - 1, d);
+  const want = Date.UTC(y, m - 1, d);
+  let t = want;
+  for (let i = 0; i < 3; i++) {
+    const p = psZoneParts(t, tz);
+    const diff = want - Date.UTC(p.y, p.m - 1, p.d, p.h, p.mi, p.s);
+    if (!diff) break;
+    t += diff;
+  }
+  return t;
+}
+// Calendar arithmetic on YYYY-MM-DD strings, independent of any time zone.
+function psDateUtc(date) {
+  const [y, m, d] = String(date).split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d));
+}
+function psUtcDate(dt) {
+  return `${dt.getUTCFullYear()}-${psPad2(dt.getUTCMonth() + 1)}-${psPad2(dt.getUTCDate())}`;
 }
 // The date `steps` periods away. Months clamp, so 31 March less a month is 28 February.
 function psShiftDate(date, period, steps) {
-  const dt = psParseDate(date), day = dt.getDate();
-  if (period === 'day') dt.setDate(day + steps);
-  else if (period === 'week') dt.setDate(day + 7 * steps);
+  const dt = psDateUtc(date), day = dt.getUTCDate();
+  if (period === 'day') dt.setUTCDate(day + steps);
+  else if (period === 'week') dt.setUTCDate(day + 7 * steps);
   else {
-    dt.setDate(1);
-    if (period === 'month') dt.setMonth(dt.getMonth() + steps); else dt.setFullYear(dt.getFullYear() + steps);
-    dt.setDate(Math.min(day, new Date(dt.getFullYear(), dt.getMonth() + 1, 0).getDate()));
+    dt.setUTCDate(1);
+    if (period === 'month') dt.setUTCMonth(dt.getUTCMonth() + steps); else dt.setUTCFullYear(dt.getUTCFullYear() + steps);
+    dt.setUTCDate(Math.min(day, new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 0)).getUTCDate()));
   }
-  return psLocalDate(dt.getTime());
+  return psUtcDate(dt);
 }
 // Calendar history answers a week with the Monday-to-Sunday week holding the
 // end date and a month with its calendar month, each cut at that date. A
 // rolling week or month can need the period before as well.
 function psRollingRange(date, period) {
-  const end = psParseDate(date);
+  const end = psDateUtc(date);
   if (period === 'week') {
     const ends = [date];
-    const sinceMonday = (end.getDay() + 6) % 7;
-    if (sinceMonday < 6) ends.unshift(psLocalDate(new Date(end.getFullYear(), end.getMonth(), end.getDate() - sinceMonday - 1).getTime()));
-    return { ends, from: psLocalDate(new Date(end.getFullYear(), end.getMonth(), end.getDate() - 6).getTime()) };
+    const sinceMonday = (end.getUTCDay() + 6) % 7;
+    if (sinceMonday < 6) ends.unshift(psShiftDate(date, 'day', -sinceMonday - 1));
+    return { ends, from: psShiftDate(date, 'day', -6) };
   }
   if (period === 'month') {
-    const back = psParseDate(psShiftDate(date, 'month', -1));
-    const from = psLocalDate(new Date(back.getFullYear(), back.getMonth(), back.getDate() + 1).getTime());
+    const from = psShiftDate(psShiftDate(date, 'month', -1), 'day', 1);
     const ends = [date];
-    if (from.slice(0, 7) !== date.slice(0, 7)) ends.unshift(psLocalDate(new Date(end.getFullYear(), end.getMonth(), 0).getTime()));
+    if (from.slice(0, 7) !== date.slice(0, 7)) ends.unshift(psUtcDate(new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), 0))));
     return { ends, from };
   }
-  return { ends: [date], from: `${end.getFullYear()}-01-01` };
+  return { ends: [date], from: `${end.getUTCFullYear()}-01-01` };
 }
 // Calendar history rows are Wh.
 function psEnergyBucket(row) {
@@ -2657,19 +2692,17 @@ function psSumBuckets(list) {
   for (const k of keys) out[k] = list.reduce((a, b) => a + (b[k] || 0), 0);
   return out;
 }
-// One bar per local day (week, month) or month (year).
-function psGroupBuckets(list, period) {
-  const keyOf = t => {
-    const d = new Date(t);
-    return (period === 'year' ? new Date(d.getFullYear(), d.getMonth(), 1) : new Date(d.getFullYear(), d.getMonth(), d.getDate())).getTime();
-  };
+// One bar per Home Assistant day (week, month) or month (year).
+function psGroupBuckets(list, period, tz) {
   const groups = new Map();
   for (const b of list) {
-    const k = keyOf(b.t);
+    const day = psZoneDate(b.t, tz);
+    const k = period === 'year' ? day.slice(0, 7) : day;
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k).push(b);
   }
-  return [...groups].sort((a, b) => a[0] - b[0]).map(([t, g]) => ({ ...psSumBuckets(g), t }));
+  return [...groups].sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([k, g]) => ({ ...psSumBuckets(g), t: g[0].t, label: k.length === 7 ? `${k}-01` : k }));
 }
 // Up and down energy for one bucket: import/export, discharge/charge.
 function psMetricKwh(b, metric) {
@@ -2681,6 +2714,37 @@ function psMetricKwh(b, metric) {
 function psMetricEntity(en, metric) {
   return { solar: en.solar, home: en.home, grid: en.grid, battery: en.battery }[metric];
 }
+// Recorder rows are state changes. Each value holds until the next change
+// (the last until `stop`), so integrate durations: 5-minute time-weighted
+// points for the chart, and kWh above and below zero.
+function psIntegratePower(rows, s0, s1, stop, scale = 1) {
+  const bucketMs = 5 * 60_000, n = Math.max(1, Math.ceil((s1 - s0) / bucketMs));
+  const sum = new Array(n).fill(0), dur = new Array(n).fill(0);
+  const pts = rows.map(row => {
+    const t = Date.parse(row.last_changed || (row.lu ? row.lu * 1000 : '') || row.last_updated);
+    const raw = row.state ?? row.s;
+    const v = raw === null || raw === undefined || raw === '' ? NaN : Number(raw) * scale;
+    return [t, v];
+  }).filter(([t]) => Number.isFinite(t)).sort((a, b) => a[0] - b[0]);
+  let upKwh = 0, downKwh = 0;
+  const end = Math.min(s1, stop);
+  for (let i = 0; i < pts.length; i++) {
+    const [t, v] = pts[i];
+    const a = Math.max(t, s0), b = Math.min(i + 1 < pts.length ? pts[i + 1][0] : end, end);
+    if (!(b > a) || !Number.isFinite(v)) continue;
+    const kwh = v * (b - a) / 3_600_000;
+    if (kwh > 0) upKwh += kwh; else downKwh -= kwh;
+    for (let x = a; x < b;) {
+      const k = Math.min(n - 1, Math.floor((x - s0) / bucketMs));
+      const edge = Math.min(b, s0 + (k + 1) * bucketMs);
+      sum[k] += v * (edge - x); dur[k] += edge - x;
+      x = edge > x ? edge : b;
+    }
+  }
+  const points = [];
+  for (let k = 0; k < n; k++) if (dur[k] > 0) points.push([(k * bucketMs) / 3_600_000, sum[k] / dur[k]]);
+  return { points, upKwh, downKwh };
+}
 
 class PsDetailDialog extends PsCardBase {
   open({ hass, metric, entities, opener, cards }) {
@@ -2689,10 +2753,12 @@ class PsDetailDialog extends PsCardBase {
     this._opener = opener;
     this._owner = opener?.closest?.('ps-now-card') || null;
     this._cards = new Set(cards || []);
+    this._hass = hass;
     this._period = 'day';
-    this._date = psLocalDate(Date.now());
+    this._date = this._today();
     this._hist = null;
     this._histSig = '';
+    this._rev = 0;
     const cfg = PS_DETAIL[metric];
     this.innerHTML = `<dialog class="settings-dialog detail-dialog" aria-labelledby="detail-title"><header><h2 id="detail-title">${psEsc(cfg.title)}</h2><button type="button" class="btn quiet" data-close aria-label="Close ${psEsc(cfg.title.toLowerCase())} details">×</button></header><div data-now></div><div data-hist></div><div data-links></div></dialog>`;
     const dialog = this.querySelector('dialog');
@@ -2727,12 +2793,15 @@ class PsDetailDialog extends PsCardBase {
     this.hass = hass;
   }
 
+  get _tz() { return this._hass?.config?.time_zone || undefined; }
+  _today() { return psZoneDate(Date.now(), this._tz); }
+
   _onClick(e) {
     const btn = e.target?.closest?.('button');
     if (!btn || btn.disabled) return;
     if (btn.hasAttribute('data-close')) { this._dialog.close(); return; }
     if (btn.dataset.link) { this._goto = btn.dataset.link; this._dialog.close(); return; }
-    const today = psLocalDate(Date.now());
+    const today = this._today();
     if (btn.dataset.period) {
       this._period = btn.dataset.period;
       this._date = today;
@@ -2746,7 +2815,8 @@ class PsDetailDialog extends PsCardBase {
 
   _signature() {
     const data = psApiPeek('power_sync/optimization');
-    return `${super._signature()}#${this._period}|${this._date}|${this._hist?.key || ''}|${data?.last_optimization || ''}`;
+    // The minute keeps an open dialog checking whether its history is due a refresh.
+    return `${super._signature()}#${this._period}|${this._date}|${this._hist?.rev || 0}|${data?.last_optimization || ''}|${Math.floor(Date.now() / 60000)}`;
   }
 
   _renderLinks() {
@@ -2761,9 +2831,12 @@ class PsDetailDialog extends PsCardBase {
     if (!nowEl || !histEl) return;
     nowEl.innerHTML = this._nowHtml();
     const key = `${this._period}|${this._date}`;
-    if (this._hist?.key !== key && this._loading !== key) this._load(key);
     const hist = this._hist?.key === key ? this._hist : null;
-    const sig = `${key}|${hist ? 'ready' : 'loading'}`;
+    // Load a new selection; refresh today's history once its cache expires
+    // and retry a failed or incomplete read, keeping the last result shown.
+    const due = hist && hist.refreshAt && Date.now() >= hist.refreshAt;
+    if ((!hist || due) && this._loading !== key) this._load(key, !!hist?.retry);
+    const sig = `${key}|${hist ? hist.rev : 'loading'}`;
     if (sig === this._histSig) return;
     this._histSig = sig;
     const active = this.getRootNode?.()?.activeElement;
@@ -2801,7 +2874,8 @@ class PsDetailDialog extends PsCardBase {
       if (Number.isFinite(daily)) stats.push(stat('Today', psFix(daily), 'kWh', 'Generated so far', '--yellow'));
       const fs = psForecastSeries(psApiPeek('power_sync/optimization'));
       if (fs) {
-        const now = Date.now(), midnight = psParseDate(psShiftDate(psLocalDate(now), 'day', 1)).getTime(), next = psParseDate(psShiftDate(psLocalDate(now), 'day', 2)).getTime();
+        const now = Date.now(), today = this._today();
+        const midnight = psZoneMidnight(psShiftDate(today, 'day', 1), this._tz), next = psZoneMidnight(psShiftDate(today, 'day', 2), this._tz);
         let rest = 0, tomorrow = 0, peak = 0, any = false;
         fs.solar.forEach((v, i) => {
           if (!Number.isFinite(v) || !Number.isFinite(fs.t[i])) return;
@@ -2818,12 +2892,17 @@ class PsDetailDialog extends PsCardBase {
     return `<div class="stat-grid">${stats.join('')}</div>`;
   }
 
+  // A calendar date (YYYY-MM-DD) in the user's language.
+  _dateText(date, opts) {
+    return psDateUtc(date).toLocaleDateString(this._hass?.locale?.language || undefined, { ...opts, timeZone: 'UTC' });
+  }
+
   _histHtml(hist) {
     const m = this._metric, cfg = PS_DETAIL[m], period = this._period, date = this._date;
-    const today = psLocalDate(Date.now()), d = psParseDate(date), lang = this._hass?.locale?.language || undefined;
-    const label = period === 'day' ? (date === today ? 'Today' : d.toLocaleDateString(lang, { weekday: 'short', day: 'numeric', month: 'short' }))
-      : period === 'year' ? String(d.getFullYear())
-        : `${period === 'week' ? 'Week' : 'Month'} to ${d.toLocaleDateString(lang, { day: 'numeric', month: 'short' })}`;
+    const today = this._today();
+    const label = period === 'day' ? (date === today ? 'Today' : this._dateText(date, { weekday: 'short', day: 'numeric', month: 'short' }))
+      : period === 'year' ? date.slice(0, 4)
+        : `${period === 'week' ? 'Week' : 'Month'} to ${this._dateText(date, { day: 'numeric', month: 'short' })}`;
     const seg = `<div class="seg" style="--n:4" role="group" aria-label="History period">${PS_DETAIL_PERIODS.map(([p, text]) => `<button type="button" data-period="${p}" aria-pressed="${p === period}">${text}</button>`).join('')}</div>`;
     const dates = `<div class="date-row"><button type="button" data-step="-1" aria-label="Earlier">‹</button><b>${psEsc(label)}</b><button type="button" data-step="1" aria-label="Later"${date >= today ? ' disabled' : ''}>›</button></div>`;
     let chart, totals = '';
@@ -2832,7 +2911,8 @@ class PsDetailDialog extends PsCardBase {
     else {
       const legend = m === 'grid' ? (period === 'day' ? 'Import above the line, export below.' : 'Imported above the line, exported below.')
         : m === 'battery' ? (period === 'day' ? 'Discharge above the line, charge below.' : 'Discharged above the line, charged below.') : '';
-      chart = `<svg class="chart" role="img" aria-label="${psEsc(`${cfg.title} ${period === 'day' ? 'power' : 'energy'}, ${label}`)}"></svg>${legend ? `<p class="hint">${legend}</p>` : ''}`;
+      const partial = hist.partial ? '<div class="callout amber"><b>Some of this period is missing</b><span>Part of the history couldn’t be loaded, so these totals are incomplete. PowerSync will try again shortly.</span></div>' : '';
+      chart = `<svg class="chart" role="img" aria-label="${psEsc(`${cfg.title} ${period === 'day' ? 'power' : 'energy'}, ${label}`)}"></svg>${legend ? `<p class="hint">${legend}</p>` : ''}${partial}`;
       const t = hist.totals;
       if (t) {
         const k = v => `${psFix(v)} kWh`;
@@ -2840,30 +2920,33 @@ class PsDetailDialog extends PsCardBase {
           : m === 'grid' ? [['Imported', k(t.gridImport)], ['Exported', k(t.gridExport), 'ok'], ['Net', k(t.gridImport - t.gridExport)]]
             : [['Charged', k(t.batteryCharge)], ['Discharged', k(t.batteryDischarge)]];
         if (period === 'day' && (m === 'solar' || m === 'home') && Number.isFinite(hist.peak)) rows.push(['Peak', `${psFix(hist.peak)} kW`]);
-        totals = `<section><h3><span>Totals</span><span class="meta">${psEsc(label)}</span></h3><dl class="kv">${rows.map(([a, b, c]) => `<dt>${psEsc(a)}</dt><dd${c ? ` class="${c}"` : ''}>${psEsc(b)}</dd>`).join('')}</dl></section>`;
+        totals = `<section><h3><span>Totals${hist.partial ? ' (incomplete)' : ''}</span><span class="meta">${psEsc(label)}</span></h3><dl class="kv">${rows.map(([a, b, c]) => `<dt>${psEsc(a)}</dt><dd${c ? ` class="${c}"` : ''}>${psEsc(b)}</dd>`).join('')}</dl></section>`;
       }
     }
     return `${seg}${dates}<section><h3><span>${period === 'day' ? 'Power' : 'Energy'}</span><span class="meta">${period === 'day' ? 'kW' : 'kWh'}</span></h3>${chart}</section>${totals}`;
   }
 
-  async _load(key) {
+  async _load(key, force = false) {
     this._loading = key;
     const [period, date] = key.split('|');
     let result;
     try {
-      result = await this._fetch(period, date);
+      result = await this._fetch(period, date, force);
     } catch (err) {
       result = { error: 'History is unavailable right now.' };
     }
     if (this._loading !== key) return;
     this._loading = null;
-    this._hist = { key, ...result };
+    const now = Date.now();
+    const retry = !!(result.error || result.partial);
+    const refreshAt = retry ? now + PS_DETAIL_RETRY_MS : date >= this._today() ? now + PS_HISTORY_TTL_MS : 0;
+    this._hist = { key, rev: ++this._rev, retry, refreshAt, ...result };
     this._invalidate();
   }
 
-  async _calendar(period, end, ttl) {
+  async _calendar(period, end, ttl, force) {
     const path = `power_sync/calendar_history?period=${period}&end_date=${end}`;
-    let r = await psApi(this._hass, path, ttl);
+    let r = await psApi(this._hass, path, ttl, force);
     // Slow recorder or Tesla history keeps loading after the response; ask once more.
     if (r?.success === false && r?.reason === 'loading') {
       await new Promise(resolve => setTimeout(resolve, 2500));
@@ -2872,56 +2955,47 @@ class PsDetailDialog extends PsCardBase {
     return r && r.success !== false && Array.isArray(r.time_series) ? r.time_series.map(psEnergyBucket).filter(Boolean) : null;
   }
 
-  async _fetch(period, date) {
-    const ttl = date >= psLocalDate(Date.now()) ? PS_HISTORY_TTL_MS : 3_600_000;
+  async _fetch(period, date, force = false) {
+    const tz = this._tz;
+    const ttl = date >= this._today() ? PS_HISTORY_TTL_MS : 3_600_000;
     if (period === 'day') {
-      const [power, day] = await Promise.all([this._dayPower(date, ttl), this._calendar('day', date, ttl)]);
+      const [power, day] = await Promise.all([this._dayPower(date, ttl, force), this._calendar('day', date, ttl, force)]);
       const totals = day?.length ? psSumBuckets(day) : power.totals;
-      if (!power.up.length && !totals) return { error: 'No history for this day.' };
-      return { ...power, totals };
+      if (!power.up.length && !totals) return { error: power.failed || !day ? 'History is unavailable right now.' : 'No history for this day.' };
+      // Totals without the chart (or the reverse) still show; retry the missing half.
+      return { ...power, totals, partial: !!power.failed };
     }
     const { ends, from } = psRollingRange(date, period);
-    const parts = await Promise.all(ends.map(end => this._calendar(period, end, ttl)));
-    if (parts.every(p => !p)) return { error: 'History is unavailable right now.' };
-    const start = psParseDate(from).getTime(), end = psParseDate(psShiftDate(date, 'day', 1)).getTime();
-    const buckets = psGroupBuckets(parts.flatMap(p => p || []).filter(b => b.t >= start && b.t < end), period);
-    if (!buckets.length) return { error: 'No history for this period.' };
-    return { buckets, totals: psSumBuckets(buckets) };
+    const parts = await Promise.all(ends.map(end => this._calendar(period, end, ttl, force)));
+    const failed = parts.filter(p => !p).length;
+    if (failed === parts.length) return { error: 'History is unavailable right now.' };
+    const rows = parts.flatMap(p => p || []).filter(b => { const day = psZoneDate(b.t, tz); return day >= from && day <= date; });
+    const buckets = psGroupBuckets(rows, period, tz);
+    if (!buckets.length) return failed ? { error: 'History is unavailable right now.' } : { error: 'No history for this period.' };
+    return { buckets, totals: psSumBuckets(buckets), partial: failed > 0 };
   }
 
-  // A day of the metric's power, averaged into 5-minute points.
-  async _dayPower(date, ttl) {
-    const m = this._metric, id = psMetricEntity(this.ents, m);
-    const empty = { up: [], down: [], peak: NaN, totals: null, start: psParseDate(date).getTime() };
+  // A day of the metric's power in Home Assistant's day, as 5-minute points.
+  async _dayPower(date, ttl, force) {
+    const m = this._metric, id = psMetricEntity(this.ents, m), tz = this._tz;
+    const s0 = psZoneMidnight(date, tz), s1 = psZoneMidnight(psShiftDate(date, 'day', 1), tz);
+    const empty = { up: [], down: [], peak: NaN, totals: null, start: s0, hours: (s1 - s0) / 3_600_000 };
     if (!id) return empty;
-    const start = psParseDate(date), end = psParseDate(psShiftDate(date, 'day', 1));
-    const raw = await psApi(this._hass, `history/period/${start.toISOString()}?end_time=${end.toISOString()}&filter_entity_id=${id}&minimal_response&no_attributes`, ttl);
-    const series = Array.isArray(raw) ? raw.find(s => Array.isArray(s) && s.length) : null;
+    const raw = await psApi(this._hass, `history/period/${new Date(s0).toISOString()}?end_time=${new Date(s1).toISOString()}&filter_entity_id=${id}&minimal_response&no_attributes`, ttl, force);
+    if (!Array.isArray(raw)) return { ...empty, failed: true };
+    const series = raw.find(s => Array.isArray(s) && s.length);
     if (!series) return empty;
     const unit = String(psState(this._hass, id)?.attributes?.unit_of_measurement || '').toLowerCase();
     const scale = unit === 'w' ? 0.001 : unit === 'mw' ? 1000 : 1;
-    const bucketMs = 5 * 60_000, s0 = start.getTime(), s1 = end.getTime();
-    const sums = new Map();
-    for (const row of series) {
-      const t = Date.parse(row.last_changed || (row.lu ? row.lu * 1000 : '') || row.last_updated);
-      const v = Number(row.state ?? row.s) * scale;
-      if (!Number.isFinite(t) || !Number.isFinite(v) || row.state === '' || row.state === null) continue;
-      const b = Math.floor((Math.max(t, s0) - s0) / bucketMs);
-      if (s0 + b * bucketMs >= s1) continue;
-      const cur = sums.get(b) || [0, 0];
-      cur[0] += v; cur[1] += 1;
-      sums.set(b, cur);
-    }
-    const pts = [...sums].sort((a, b) => a[0] - b[0]).map(([b, [sum, n]]) => [(b * bucketMs) / 3_600_000, sum / n]);
-    const up = pts.map(([h, v]) => [h, Math.max(0, v)]), down = pts.map(([h, v]) => [h, Math.min(0, v)]);
-    // Totals when calendar history has none: 5-minute averages times 5 minutes.
-    const upKwh = up.reduce((a, [, v]) => a + v / 12, 0), downKwh = down.reduce((a, [, v]) => a - v / 12, 0);
+    const { points, upKwh, downKwh } = psIntegratePower(series, s0, s1, Date.now(), scale);
+    const up = points.map(([h, v]) => [h, Math.max(0, v)]), down = points.map(([h, v]) => [h, Math.min(0, v)]);
+    // Totals when calendar history has none.
     const totals = { t: s0, solar: 0, home: 0, gridImport: 0, gridExport: 0, batteryCharge: 0, batteryDischarge: 0 };
     if (m === 'solar') totals.solar = upKwh;
     else if (m === 'home') totals.home = upKwh;
     else if (m === 'grid') { totals.gridImport = upKwh; totals.gridExport = downKwh; }
     else { totals.batteryDischarge = upKwh; totals.batteryCharge = downKwh; }
-    return { up, down, peak: up.length ? Math.max(...up.map(p => p[1])) : NaN, totals: pts.length ? totals : null, start: s0 };
+    return { ...empty, up, down, peak: up.length ? Math.max(...up.map(p => p[1])) : NaN, totals: points.length ? totals : null };
   }
 
   _draw() {
@@ -2929,7 +3003,7 @@ class PsDetailDialog extends PsCardBase {
     const hist = this._hist;
     if (!svg || !hist || hist.error || hist.key !== `${this._period}|${this._date}`) return;
     // Live state updates re-run _draw; redrawing would hide an open tooltip.
-    const drawn = `${hist.key}|${svg.clientWidth}`;
+    const drawn = `${hist.rev}|${svg.clientWidth}`;
     if (svg === this._drawnSvg && drawn === this._drawnSig) return;
     this._drawnSvg = svg; this._drawnSig = drawn;
     const m = this._metric, cfg = PS_DETAIL[m], hass = this._hass, two = !!cfg.down;
@@ -2942,8 +3016,8 @@ class PsDetailDialog extends PsCardBase {
       const series = [{ name: cfg.upName, pts: hist.up, c: cfg.up, fill: cfg.up, fillOp: 0.15 }];
       if (two) series.push({ name: cfg.downName, pts: hist.down, c: cfg.down, fill: cfg.down, fillOp: 0.15, abs: true });
       psChart(svg, {
-        x0: 0, x1: 24, y0, y1: upMax, yTicks: psTicks(y0, upMax, 4), yFmt: v => Math.abs(v),
-        xFmt: h => psTime(hass, at(h)), tooltipTime: h => psTime(hass, at(h)), series,
+        x0: 0, x1: hist.hours || 24, y0, y1: upMax, yTicks: psTicks(y0, upMax, 4), yFmt: v => Math.abs(v),
+        xFmt: h => psWxTime(hass, at(h)), tooltipTime: h => psWxTime(hass, at(h)), series,
       });
       return;
     }
@@ -2952,12 +3026,13 @@ class PsDetailDialog extends PsCardBase {
     const up = vals.map(v => v.up), down = two ? vals.map(v => v.down) : null;
     const y1 = psNiceMax(up, 1), dMax = two ? psNiceMax(down, 0) : 0;
     const y0 = two && dMax > 0 ? -dMax : 0;
-    const fmt = t => new Date(t).toLocaleDateString(lang, year ? { month: 'short' } : this._period === 'week' ? { weekday: 'short' } : { day: 'numeric' });
+    const text = (date, opts) => psDateUtc(date).toLocaleDateString(lang, { ...opts, timeZone: 'UTC' });
+    const short = year ? { month: 'short' } : this._period === 'week' ? { weekday: 'short' } : { day: 'numeric' };
     psBars(svg, {
       vals: up, down, y0, y1, yTicks: psTicks(y0, y1, 4), yFmt: v => Math.abs(v), pos: cfg.up, neg: cfg.down || cfg.up,
       names: [cfg.upName, cfg.downName], unit: 'kWh',
-      times: hist.buckets.map(b => new Date(b.t).toLocaleDateString(lang, year ? { month: 'long', year: 'numeric' } : { weekday: 'short', day: 'numeric', month: 'short' })),
-      labels: hist.buckets.map((b, i) => [i + 0.5, fmt(b.t)]),
+      times: hist.buckets.map(b => text(b.label, year ? { month: 'long', year: 'numeric' } : { weekday: 'short', day: 'numeric', month: 'short' })),
+      labels: hist.buckets.map((b, i) => [i + 0.5, text(b.label, short)]),
     });
   }
 }

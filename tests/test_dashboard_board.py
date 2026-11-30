@@ -3535,42 +3535,97 @@ def test_detail_rolling_ranges_match_the_mobile_history_screen():
 
 
 def test_detail_loads_day_power_and_rolling_week_energy():
+    """Codex review on #245: recorder rows are state changes, so a constant
+    load reported once must count for its whole duration, and HA's time zone
+    (not the browser's) sets the day and the rolling-week buckets."""
     out = _run_board(r"""
+  process.env.TZ = 'UTC';
+  vm.runInContext(`Date.now = () => ${Date.parse('2026-12-02T00:00:00Z')}`, context);
   const calls = [];
   const d = new T.PsDetailDialog();
   d._metric = 'grid';
   d._config = { entities: { grid: 'sensor.grid' } };
-  const day0 = new Date(2026, 10, 30).getTime();
-  const rows = [];
-  for (let m = 0; m < 120; m++) rows.push({ state: m < 60 ? '2000' : '-3000', last_changed: new Date(day0 + m * 60000).toISOString() });
-  rows[0].entity_id = 'sensor.grid';
-  const cal = (end, n) => Array.from({ length: n }, (_, i) => ({ timestamp: new Date(new Date(end + 'T00:00:00').getTime() - i * 86400000).toISOString(),
+  // Sydney (UTC+11 in summer): 30 Nov starts at 29 Nov 13:00 UTC.
+  const day0 = Date.parse('2026-11-29T13:00:00Z');
+  const rows = [
+    { entity_id: 'sensor.grid', state: '2000', last_changed: new Date(day0).toISOString() },
+    { state: '-3000', last_changed: new Date(day0 + 3600000).toISOString() },
+    { state: 'unavailable', last_changed: new Date(day0 + 2 * 3600000).toISOString() },
+    { state: '0', last_changed: new Date(day0 + 2.5 * 3600000).toISOString() },
+  ];
+  // Calendar buckets at Sydney midnights, as the integration returns them.
+  const cal = (end, n) => Array.from({ length: n }, (_, i) => ({ timestamp: new Date(Date.parse(end + 'T13:00:00Z') - 86400000 - i * 86400000).toISOString(),
     grid_import: 2000, grid_export: 5000, solar_generation: 0, home_consumption: 0, battery_charge: 0, battery_discharge: 0 }));
-  d._hass = { states: { 'sensor.grid': { state: '0', attributes: { unit_of_measurement: 'W' } } }, callApi: async (method, path) => {
+  let failWeekBefore = false;
+  d._hass = { config: { time_zone: 'Australia/Sydney' }, states: { 'sensor.grid': { state: '0', attributes: { unit_of_measurement: 'W' } } }, callApi: async (method, path) => {
     calls.push(path);
     if (path.startsWith('history/period/')) return [rows];
     if (path.includes('period=day')) return { success: true, time_series: [] };
-    if (path.includes('end_date=2026-11-29')) return { success: true, time_series: cal('2026-11-29', 7) };
+    if (path.includes('end_date=2026-11-29')) return failWeekBefore ? { success: false, error: 'boom' } : { success: true, time_series: cal('2026-11-29', 7) };
     if (path.includes('end_date=2026-11-30')) return { success: true, time_series: cal('2026-11-30', 1) };
     return null;
   } };
   (async () => {
     const day = await d._fetch('day', '2026-11-30');
     const week = await d._fetch('week', '2026-11-30');
+    T.psApiCache.clear(); failWeekBefore = true;
+    const partial = await d._fetch('week', '2026-11-30');
     console.log(JSON.stringify({
-      day: { up: day.up.length, first: day.up[0], lastDown: day.down.at(-1), totals: day.totals },
-      week: { bars: week.buckets.length, imp: Math.round(week.totals.gridImport * 10) / 10, exp: Math.round(week.totals.gridExport * 10) / 10 },
-      calls: calls.map(c => c.replace(/history\/period\/[^?]+/, 'history/period/T').replace(/end_time=[^&]+/, 'end_time=T')),
+      day: { up: day.up.slice(0, 13).map(p => p[1]), down: day.down.slice(12, 25).map(p => p[1]), points: day.up.length, hours: day.hours, totals: day.totals },
+      week: { bars: week.buckets.length, first: week.buckets[0].label, last: week.buckets.at(-1).label, imp: week.totals.gridImport, partial: week.partial },
+      partial: { bars: partial.buckets.length, partial: partial.partial },
+      calls: calls.map(c => c.replace(/end_time=[^&]+/, 'end_time=T')),
     }));
   })();
 """)
-    # Watts become kW, averaged into 5-minute points; export sits below the line.
-    assert out["day"]["up"] == 24 and out["day"]["first"] == [0, 2]
-    assert out["day"]["lastDown"][1] == -3
-    # No calendar rows for the day: totals integrate the power history.
-    assert abs(out["day"]["totals"]["gridImport"] - 2) < 1e-9
-    assert abs(out["day"]["totals"]["gridExport"] - 3) < 1e-9
-    # A rolling week ending on a Monday needs last week too: 7 days, Wh to kWh.
-    assert out["week"] == {"bars": 7, "imp": 14.0, "exp": 35.0}
-    assert "history/period/T?end_time=T&filter_entity_id=sensor.grid&minimal_response&no_attributes" in out["calls"]
+    day = out["day"]
+    # One 2 kW reading holds for the hour (12 points of 2 kW), then -3 kW.
+    assert day["up"] == [2] * 12 + [0]
+    assert day["down"] == [-3] * 12 + [0]
+    assert abs(day["totals"]["gridImport"] - 2) < 1e-9
+    assert abs(day["totals"]["gridExport"] - 3) < 1e-9
+    # Unavailable leaves a gap: 02:00-02:30 has no points.
+    assert day["points"] == 24 * 12 - 6 and day["hours"] == 24
+    assert out["week"] == {"bars": 7, "first": "2026-11-24", "last": "2026-11-30", "imp": 14.0, "partial": False}
+    assert out["partial"] == {"bars": 1, "partial": True}
+    assert "history/period/2026-11-29T13:00:00.000Z?end_time=T&filter_entity_id=sensor.grid&minimal_response&no_attributes" in out["calls"]
     assert "power_sync/calendar_history?period=week&end_date=2026-11-29" in out["calls"]
+
+
+def test_detail_refreshes_today_and_retries_failed_history():
+    out = _run_board(r"""
+  let now = Date.parse('2026-11-30T02:00:00Z');
+  vm.runInContext('Date.now = () => globalThis.__now', context);
+  context.__now = now;
+  const d = new T.PsDetailDialog();
+  d._metric = 'solar'; d._rev = 0;
+  d._config = { entities: { solar: 'sensor.solar' } };
+  let fail = true; const fetched = [];
+  d._hass = { config: { time_zone: 'Australia/Sydney' }, states: {}, callApi: async (method, path) => {
+    fetched.push(path.split('?')[0].replace(/\/20.*/, ''));
+    if (fail) throw new Error('offline');
+    if (path.startsWith('history/period/')) return [[{ entity_id: 'sensor.solar', state: '3', last_changed: '2026-11-29T21:00:00Z' }]];
+    return { success: true, time_series: [] };
+  } };
+  d._invalidate = () => {};
+  const el = () => ({ innerHTML: '', contains: () => false, querySelector: () => null });
+  const nowEl = el(), histEl = el();
+  d.querySelector = sel => (sel === '[data-now]' ? nowEl : sel === '[data-hist]' ? histEl : null);
+  d._period = 'day'; d._date = '2026-11-30';
+  (async () => {
+    await d._load('day|2026-11-30');
+    const failed = { retry: d._hist.retry, wait: d._hist.refreshAt - now, error: !!d._hist.error };
+    fail = false;
+    d._render(); // not due yet: no new request
+    const before = fetched.length;
+    context.__now = now + 61000;
+    d._render(); // due: retries
+    await new Promise(r => setTimeout(r, 20));
+    const retried = { requests: fetched.length - before, error: !!d._hist.error, rev: d._hist.rev, wait: d._hist.refreshAt - context.__now };
+    console.log(JSON.stringify({ failed, retried }));
+  })();
+""")
+    assert out["failed"] == {"retry": True, "wait": 60000, "error": True}
+    # Today's successful history refreshes when its 5-minute cache expires.
+    assert out["retried"]["requests"] >= 2 and out["retried"]["error"] is False
+    assert out["retried"]["rev"] == 2 and out["retried"]["wait"] == 300000
