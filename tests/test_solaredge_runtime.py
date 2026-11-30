@@ -1291,6 +1291,27 @@ def test_ac_solaredge_restore_retains_owned_state_until_confirmed(monkeypatch, c
     assert controller._set_active_power_limit.await_count == 2
 
 
+
+@pytest.mark.parametrize(
+    "mode, target", [("load_following", 2_361), ("shutdown", 0), ("normal", None)]
+)
+def test_new_inverter_control_state_clears_pending_restore(mode, target):
+    """A later recorded command lets the fast timer resume its own limit."""
+    entry_data = {"inverter_restore_pending": True}
+    namespace = {
+        "_aemo_dispatch_entry_data": lambda: entry_data,
+        "datetime": __import__("datetime").datetime,
+        "INVERTER_CONTROL_MODE_NORMAL": "normal",
+        "INVERTER_CONTROL_MODE_CURTAILED": "curtailed",
+        "INVERTER_CONTROL_MODES": {"normal", "load_following", "shutdown", "curtailed"},
+    }
+    record = _load_node(_setup_node("_set_inverter_control_state"), namespace)
+
+    record(mode, target)
+
+    assert "inverter_restore_pending" not in entry_data
+    assert entry_data["inverter_control_mode"] == mode
+
 @pytest.mark.parametrize("path", ["price", "dispatch"])
 def test_dc_solaredge_unconfirmed_restore_keeps_persisted_obligation(monkeypatch, path):
     from power_sync.inverters.solaredge import SolarEdgeController
