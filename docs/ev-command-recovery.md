@@ -306,6 +306,9 @@ the old pairing can never be carried into a new lease. A Stop releases only a
 lease-scoped route; an unscoped route already admits the same producer's Stop.
 A Boost or other finite session still waiting for its Stop keeps the route
 protected, and that Stop still needs the original control method.
+A new Boost or finite Start runs the same releases before it journals its
+own cleanup obligation, because that obligation would otherwise fence the
+release the Start needs. Any earlier obligation still fences it.
 
 A new charging request can reconcile old native Start, Stop, current or limit
 attempts when:

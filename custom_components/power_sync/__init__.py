@@ -21680,6 +21680,17 @@ class ChargingBoostView(HomeAssistantView):
             from .tesla_ev_recovery import get_vehicle_route
 
             route = get_vehicle_route(self._hass, self._config_entry, vehicle_id)
+            if route and route.get("reason") == "route_identity_changed":
+                # This Boost's own journal below would fence the release of a
+                # pin left by a control-method change. Release it first; the
+                # release sends nothing and keeps its own guards.
+                await ev_actions._tesla_release_dead_route_before_finite_obligation(
+                    self._hass, self._config_entry, dict(action_params))
+                if (self._hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id) is not runtime
+                        or runtime.get("powerwall_local_dispatch_stopping")
+                        or self._boost_pairing_identity() != pairing or dt_util.utcnow() >= deadline):
+                    return {"success": False, "error": "Boost expired or was superseded during recovery"}
+                route = get_vehicle_route(self._hass, self._config_entry, vehicle_id)
             if route and route.get("reason") == "ble_recovery":
                 # Give the existing transport hold its normal recovery attempt
                 # before journaling a Start or applying a charge limit. A fresh
