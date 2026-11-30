@@ -1,4 +1,4 @@
-<!-- release: v2.12.1906 -->
+<!-- release: v2.12.1907 -->
 
 ## Tesla Boost and timed Start work after changing the control method
 
@@ -13,5 +13,9 @@ With **Solar + home battery** and a departure time set, the plan charged the car
 ## Tesla Bluetooth charging no longer held by an unconfirmed charge-limit change
 
 If a charge-limit change sent through the ESPHome Tesla BLE bridge was never confirmed, PowerSync could block every Bluetooth charging command for that car, in one case for more than a day, so planned charging did not happen. PowerSync now clears that hold once the same bridge reports a charge-limit reading received after the change. **Recover BLE command history** also no longer refuses because another car has Fleet API commands on record.
+
+## Free-grid hours show up in the car plan when the home battery is full
+
+When the optimiser planned to refill the home battery during a free period, Smart Schedule assumed the battery used the whole site import limit for that period, even after the battery would be full. A car on **Cheapest** with a 0c price limit could then show no planned charging at all, for example on a 10 am to 2 pm free window. The plan now gives the car the hours after the home battery is full.
 
 Update through HACS and restart Home Assistant.
