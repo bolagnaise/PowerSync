@@ -1152,3 +1152,32 @@ async def test_readded_ble_stop_rejects_previous_challenge_after_preparing_a_new
         await continuity_action(case, "recover", response)
     assert case.auth_calls == case.calls == []
     assert len(stop._live_refs(case.runtime)) == 2
+
+
+@pytest.mark.asyncio
+async def test_fleet_command_history_does_not_refuse_bridge_recovery(inventory):
+    """Live 2026-11-30: a second car's unknown Fleet Stop (no bridge prefix)
+    made every BLE command recovery refuse with retained_inventory_incomplete.
+
+    Fleet/HA records have their own native recovery; the bridge inventory can
+    never cover them. They stay retained and untouched.
+    """
+    c = inventory
+    fleet_vin = "5YJ3E1EA7NF0000C3"
+    native = await recovery.async_begin_attempt(
+        c.hass, c.entry, fleet_vin, {"kind": "ha", "entity_id": "switch.fallback"},
+        "stop", "switch.fallback",
+    )
+    assert native and await recovery.async_finish_attempt(native, "sent_unknown")
+
+    result = await stop.async_recover_ble_history(
+        c.hass, c.entry, c.declared, confirm_complete_history=True)
+
+    assert result["success"]
+    assert [x[1] for x in c.calls] == ["prepare", "prepare", "commit", "commit"]
+    assert not stop._live_refs(c.runtime)
+    for alias in c.aliases.values():
+        assert recovery.get_vehicle_route(c.hass, c.entry, alias) is None
+    fleet = c.store.value["recovery"]["vehicles"][fleet_vin]["attempts"][native.attempt_id]
+    assert fleet["outcome"] == "sent_unknown" and not fleet.get("recovery_retired")
+    assert recovery.get_vehicle_route(c.hass, c.entry, fleet_vin)["reason"] == "native_recovery"

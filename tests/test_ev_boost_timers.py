@@ -103,6 +103,7 @@ class BoostHarness:
         self.ambiguous_start = set()
         self.start_hook = None
         self.ble_recovery_held = set()
+        self.stale_route = set()
         self.fail_stop = set()
         self.unknown_stop = set()
         self.default_vin = VIN_A
@@ -245,6 +246,8 @@ class BoostHarness:
     def get_vehicle_route(self, hass, entry, vin):
         if vin in self.ble_recovery_held:
             return {"kind": "blocked", "reason": "ble_recovery"}
+        if vin in self.stale_route:
+            return {"kind": "blocked", "reason": "route_identity_changed"}
         return recovery.get_vehicle_route(hass, entry, vin)
 
     async def reload(self, at=None, fail_stop=(), blocked=()):
@@ -452,6 +455,40 @@ async def test_ble_stop_hold_does_not_create_another_boost_recovery_obligation(r
     assert (await h.start(VIN_A, 60))["success"]
     assert h.runtime["ev_boost_sessions"][VIN_B] is other_record
     assert h.runtime["ev_boost_timers"][VIN_B] is other_timer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("released", [True, False])
+async def test_boost_releases_stale_route_before_journaling_its_obligation(released):
+    """Ticket 207 follow-up: Boost after switching Both back to Fleet API.
+
+    Boost journals its finite obligation before dispatch, and every settled
+    route release refuses while the vehicle has one. The Boost's own record
+    therefore fenced the release of the pin left by the control-method
+    change: its Start was withheld with route_identity_changed and the
+    record kept fencing later commands. The release must run first.
+    """
+    h = BoostHarness()
+    h.stale_route.add(VIN_A)
+    calls = []
+
+    async def release(_hass, _entry, params):
+        saved = (h.store.saved or {}).get("ev_runtime_state", {}).get("boost_sessions", {})
+        calls.append((params["vehicle_vin"], VIN_A in h.runtime.get("ev_boost_sessions", {}),
+                      VIN_A in saved, VIN_A in h.runtime.get("ev_boost_timers", {})))
+        if released:
+            h.stale_route.discard(VIN_A)
+        return released
+
+    h.ev_actions._tesla_release_dead_route_before_finite_obligation = release
+    reply = await h.start(VIN_A, 60)
+    # Released before any journal, deadline save or timer for this Boost.
+    assert calls == [(VIN_A, False, False, False)]
+    # The harness Start does not model the route, so this only shows a
+    # refused release leaves the existing Boost dispatch path unchanged.
+    assert reply["success"] is True
+    assert [vin for kind, vin, _ in h.calls if kind == "start_ev_charging_dynamic"] == [VIN_A]
+    assert (VIN_A in h.stale_route) is not released
 
 
 @pytest.mark.asyncio

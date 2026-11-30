@@ -3824,17 +3824,14 @@ async def async_release_ended_native_route(hass, entry, vehicle_id, *, authorize
     return True
 
 
-async def async_release_stale_ble_route(hass, entry, vehicle_id, *, authorize):
-    """Release a settled BLE pin after the vehicle's pairing changed.
+async def _async_release_settled_route(hass, entry, vehicle_id, *, authorize, stale, label):
+    """Release a settled pin that ``stale`` says the pairing change made dead.
 
-    A BLE route stays pinned after a confirmed command. Changing the EV
-    provider, bridge prefix or vehicle mapping changes the pairing digest,
-    so the pin reports ``route_identity_changed`` and every later Start was
-    refused with no recovery left to run. Release it only when the exact
-    producer entity is unchanged and nothing about the route is unresolved:
-    no unknown attempt, unretired hazard, cleanup fence or pending
-    obligation. No command is sent or replayed; the next command selects its
-    route from the current configuration.
+    Shared by the BLE and native releases below. The route must belong to
+    this vehicle, must not be a cleanup fence, and nothing about it may be
+    unresolved: no unknown attempt, unretired hazard, pending obligation,
+    active recovery or writer. No command is sent or replayed; the next
+    command selects its route from the current configuration.
     """
     import sys
     from .tesla_native_recovery import ACTIVE_KEY, _no_writers
@@ -3847,14 +3844,10 @@ async def async_release_stale_ble_route(hass, entry, vehicle_id, *, authorize):
     async with _journal_lock(runtime):
         ledger = _ledger(runtime, vid, create=False)
         route = ledger.get("route") if isinstance(ledger, Mapping) else None
-        if (not isinstance(route, Mapping) or route.get("kind") != "ble"
+        if (not isinstance(route, Mapping)
                 or route.get("vehicle_id") not in (None, vid)
-                or route.get("session_scope") is not None
                 or route.get("cleanup_only") is True
-                or not isinstance(route.get("entity_identity"), Mapping)
-                or _identity(hass, str(route.get("entity_id") or ""))
-                != route.get("entity_identity")
-                or _compatible(hass, entry, runtime, vid, route)):
+                or not stale(runtime, vid, route)):
             return False
         if (_runtime(hass, entry) is not runtime or not _sidecar_ready(runtime)
                 or runtime.get(_SIDECAR_HOLD_KEY) is not None
@@ -3881,10 +3874,71 @@ async def async_release_stale_ble_route(hass, entry, vehicle_id, *, authorize):
     import logging
 
     logging.getLogger(__name__).info(
-        "EV recovery: released the settled BLE route for vehicle ...%s after its "
-        "pairing changed; nothing was unresolved", vid[-4:],
+        "EV recovery: released the settled %s route for vehicle ...%s after its "
+        "pairing changed; nothing was unresolved", label, vid[-4:],
     )
     return True
+
+
+async def async_release_stale_ble_route(hass, entry, vehicle_id, *, authorize):
+    """Release a settled BLE pin after the vehicle's pairing changed.
+
+    A BLE route stays pinned after a confirmed command. Changing the EV
+    provider, bridge prefix or vehicle mapping changes the pairing digest,
+    so the pin reports ``route_identity_changed`` and every later Start was
+    refused with no recovery left to run. Release it only when the exact
+    producer entity is unchanged and nothing about the route is unresolved:
+    no unknown attempt, unretired hazard, cleanup fence or pending
+    obligation. No command is sent or replayed; the next command selects its
+    route from the current configuration.
+    """
+    def stale(runtime, vid, route):
+        return (route.get("kind") == "ble"
+                and route.get("session_scope") is None
+                and isinstance(route.get("entity_identity"), Mapping)
+                and _identity(hass, str(route.get("entity_id") or ""))
+                == route.get("entity_identity")
+                and not _compatible(hass, entry, runtime, vid, route))
+
+    return await _async_release_settled_route(
+        hass, entry, vehicle_id, authorize=authorize, stale=stale, label="BLE")
+
+
+async def async_release_stale_native_route(hass, entry, vehicle_id, *, authorize, operation=None):
+    """Release a settled native (Fleet/Teslemetry) pin after the pairing changed.
+
+    A native session route keeps the pairing digest from when it was pinned.
+    Switching the Tesla control method (for example Both back to Fleet API)
+    changes that digest, so the pin reports ``route_identity_changed``.
+    Rebinding to a new lease and the ended-session release both require the
+    old pairing, so Start, Rate and the Stop's journal admission were all
+    refused with no recovery left to run.
+
+    Release it only when the pairing actually changed, the exact producer
+    entity and the session's Start anchor are unchanged, and nothing about
+    the route is unresolved. A lease-only change keeps the existing resume
+    and ended-session rules. A Stop releases only a lease-scoped pin: Stop
+    admission already accepts the same producer from an unscoped pin.
+    """
+    def stale(runtime, vid, route):
+        if operation == "stop" and not isinstance(route.get("session_scope"), Mapping):
+            return False
+        identity = _identity(hass, str(route.get("entity_id") or ""))
+        if (route.get("kind") != "ha" or identity is None
+                or not isinstance(route.get("entity_identity"), Mapping)
+                or identity != route.get("entity_identity")):
+            return False
+        anchor = route.get("session_anchor")
+        if anchor is not None and (
+                not isinstance(anchor, Mapping)
+                or not isinstance(anchor.get("entity_identity"), Mapping)
+                or _identity(hass, str(anchor.get("entity_id") or ""))
+                != anchor.get("entity_identity")):
+            return False
+        return route.get("pairing_digest") != _pairing_digest(entry, route, identity=identity)
+
+    return await _async_release_settled_route(
+        hass, entry, vehicle_id, authorize=authorize, stale=stale, label="native")
 
 
 def _ble_binding(hass: Any, prefix: str, charger: str) -> dict[str, Any] | None:
@@ -4242,9 +4296,62 @@ def ev_recovery_status(hass: Any, entry: Any, vehicle_id: Any) -> dict[str, Any]
 # (a BLE command lands within seconds or not at all), any fresh independent
 # cloud report of the charging state ends the uncertainty, whatever it shows:
 # control then resumes from the car's real state instead of staying held.
+#
+# A charge-limit write cannot make the car draw power. Once its own bridge
+# reads the car's limit from a receipted vehicle response received after the
+# write was sent, the car's limit is known, whatever value it shows, and
+# whether the write landed no longer matters. No cloud read is needed.
 BLE_ATTEMPT_SETTLE_SECONDS = 3 * 60
-_EXPIRABLE_BLE_OPERATIONS = ("start", "stop", "rate")
-_REPORTLESS_BLE_OPERATIONS = ("rate",)
+_EXPIRABLE_BLE_OPERATIONS = ("start", "stop", "rate", "limit")
+_REPORTLESS_BLE_OPERATIONS = ("rate", "limit")
+
+
+def _ble_limit_reading(
+    hass: Any, record: Mapping[str, Any],
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Return (None, evidence) once the attempt's bridge has read the limit.
+
+    Live 2026-11-30: a 50% limit write lost its readback and held every BLE
+    charging command for 30 hours while the bridge kept reading the limit.
+    The receipt is the bridge-stamped ``_sample`` of a charging-state
+    response, so a replayed or reconnected value cannot pass as new.
+    """
+    from .const import TESLA_BLE_SENSOR_CHARGE_LIMIT
+    from .tesla_ble import (
+        get_tesla_ble_charging_state, get_tesla_ble_native_sample_time,
+        get_tesla_ble_observed_at, tesla_ble_states_share_bridge,
+    )
+
+    route = record.get("route") if isinstance(record.get("route"), Mapping) else {}
+    prefix = str(route.get("prefix") or "")
+    recorded = route.get("entity_identity")
+    submitted = _epoch(record.get("submitted_epoch"))
+    if not prefix or not isinstance(recorded, Mapping) or submitted is None:
+        return "the attempt's bridge or submission time is not recorded", None
+    limit = hass.states.get(TESLA_BLE_SENSOR_CHARGE_LIMIT.format(prefix=prefix))
+    charging = get_tesla_ble_charging_state(hass, prefix)
+    current = _identity(hass, str(getattr(limit, "entity_id", "")))
+    try:
+        value = float(limit.state) if limit is not None else math.nan
+    except (TypeError, ValueError):
+        value = math.nan
+    if (not 0 <= value <= 100 or charging is None or current is None
+            or any(current.get(key) != recorded.get(key)
+                   for key in ("platform", "config_entry_id", "device_id"))
+            or not tesla_ble_states_share_bridge(hass, prefix, limit, charging)):
+        return "the attempt's bridge has no charge-limit reading", None
+    limit_at = get_tesla_ble_observed_at(hass, limit)
+    if limit_at is None or limit_at.timestamp() <= submitted:
+        # The limit itself must have been received after the write; a fresh
+        # charging-state response does not guarantee a limit update.
+        return "no charge-limit reading since the limit was sent", None
+    sampled = get_tesla_ble_native_sample_time(hass, charging)
+    if sampled is None or sampled.timestamp() <= submitted:
+        return "no receipted bridge reading since the limit was sent", None
+    bound = route.get("effect_bound")
+    return None, {"prefix": prefix, "charge_limit": value,
+                  "requested": bound.get("max_percent") if isinstance(bound, Mapping) else None,
+                  "receipt_entity": charging.entity_id, "received_at": sampled.timestamp()}
 
 
 def _unresolved_ble_attempts(ledger: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
@@ -4351,7 +4458,7 @@ def _settled_ble_attempt_reason(
     operation = str(record.get("operation") or "").strip().lower()
     if operation not in _EXPIRABLE_BLE_OPERATIONS:
         return f"{operation or 'unknown'} commands are not expired automatically"
-    if operation in _REPORTLESS_BLE_OPERATIONS:
+    if operation == "rate":
         # Old or new amps: either is a valid rate and neither changes whether
         # the car charges. The next rate write replaces it.
         return None
@@ -4375,7 +4482,7 @@ def _settled_ble_attempt_reason(
 def ble_attempt_expiry_needs_report(hass: Any, entry: Any, vehicle_id: Any) -> bool:
     """Whether retiring this vehicle's BLE attempts needs a cloud report.
 
-    Rate-only uncertainty is retired without one, so no paid read is made.
+    Rate and limit uncertainty is retired without one, so no paid read is made.
     """
     runtime = _runtime(hass, entry)
     if runtime is None:
@@ -4394,7 +4501,7 @@ async def async_expire_settled_ble_attempts(
 ) -> tuple[bool, str]:
     """Retire unconfirmed BLE attempts whose effect an independent report proves.
 
-    Start, stop and rate attempts qualify, only when no BLE quarantine
+    Start, stop, rate and limit attempts qualify, only when no BLE quarantine
     hazard or non-BLE uncertainty remains. Anything unproven stays held.
     The durable sidecar is the commit point, as for the bridge recovery.
     Returns ``(retired, reason)``.
@@ -4412,8 +4519,13 @@ async def async_expire_settled_ble_attempts(
         ledger = _ledger(runtime, vid, migrate=False)
         state = runtime[_SIDECAR_STATE_KEY]
         now = time.time()
+        bridge_readings = []
         for key, record in pending:
-            reason = _settled_ble_attempt_reason(record, observation, now)
+            if str(record.get("operation") or "").strip().lower() == "limit":
+                reason, reading = _ble_limit_reading(hass, record)
+                bridge_readings.append({"attempt_id": key, **(reading or {})})
+            else:
+                reason = _settled_ble_attempt_reason(record, observation, now)
             if reason:
                 return False, f"{record.get('operation')} attempt {key}: {reason}"
         before = _snapshot_recovery(runtime)
@@ -4430,6 +4542,8 @@ async def async_expire_settled_ble_attempts(
             "requested_current": getattr(observation, "requested_current", None),
             "provenance": deepcopy(dict(getattr(observation, "field_provenance", {}) or {})),
         }
+        if bridge_readings:
+            evidence["bridge_readings"] = bridge_readings
         _retire_recovery_liabilities(
             runtime,
             [{"vehicle_id": vid, "attempt_id": key} for key, _ in pending],

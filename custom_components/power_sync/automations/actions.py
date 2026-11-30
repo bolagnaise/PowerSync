@@ -6503,24 +6503,34 @@ async def _tesla_transport_route(hass, entry, params, operation):
 
         if await async_resume_completed_native_route(hass, entry, vehicle, authorize=can_resume):
             route = get_vehicle_route(hass, entry, vehicle)
-    if (operation != "stop" and route and route.get("reason") == "route_identity_changed"):
+    if route and route.get("reason") == "route_identity_changed":
         # The pinned session ended with nobody owning the car (for example a
         # restart cleared ownership). Release the settled pin instead of
         # refusing every later command for this vehicle.
         from ..tesla_ev_recovery import (
             async_release_ended_native_route,
             async_release_stale_ble_route,
+            async_release_stale_native_route,
         )
 
         release_authority = _tesla_transport_authority(
             hass, entry, params, operation=operation, ignore_recovery_gate=True)
-        # A settled BLE pin from before a provider/prefix/mapping change has
-        # the same dead-end: release it under the same unresolved-history
-        # checks so the next command follows the current pairing.
-        if (await async_release_ended_native_route(
-                hass, entry, vehicle, authorize=release_authority)
+        # A settled BLE or native pin from before a provider/prefix/mapping
+        # change has the same dead-end: release it under the same
+        # unresolved-history checks so the next command follows the current
+        # pairing. A stale lease-scoped native pin also refuses the Stop's
+        # journal admission, so a Stop may release that pin too.
+        if operation == "stop":
+            released = await async_release_stale_native_route(
+                hass, entry, vehicle, authorize=release_authority, operation="stop")
+        else:
+            released = (await async_release_ended_native_route(
+                    hass, entry, vehicle, authorize=release_authority)
                 or await async_release_stale_ble_route(
-                    hass, entry, vehicle, authorize=release_authority)):
+                    hass, entry, vehicle, authorize=release_authority)
+                or await async_release_stale_native_route(
+                    hass, entry, vehicle, authorize=release_authority))
+        if released:
             route = get_vehicle_route(hass, entry, vehicle)
     if (operation != "stop" and route and route.get("reason") == "native_recovery"):
         await _tesla_reconcile_native_history(hass, entry, params)
@@ -7250,6 +7260,47 @@ def _quick_control_identity_rows(value: Any) -> tuple[tuple[Any, ...], ...] | No
     return tuple(rows)
 
 
+async def _tesla_release_dead_route_before_finite_obligation(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    params: Mapping[str, Any],
+) -> bool:
+    """Release a pin that can no longer match before a finite Start journals.
+
+    Boost and finite (Quick) Starts persist their cleanup obligation before
+    dispatch, and every settled-route release refuses while the vehicle has
+    such an obligation. A pin left by a Tesla control-method change (or by a
+    session that ended unowned) therefore stayed ``route_identity_changed``:
+    the Start's own obligation fenced the release it needed, so it was
+    withheld and nothing reached the car. Run the same releases as Start
+    route resolution first, under their own guards. Sends nothing.
+    """
+    from ..tesla_ev_recovery import (
+        async_release_ended_native_route,
+        async_release_stale_ble_route,
+        async_release_stale_native_route,
+        get_vehicle_route,
+    )
+
+    vehicle = str(params.get("vehicle_vin") or params.get("vehicle_id") or "").strip()
+    if not vehicle:
+        return False
+    route = get_vehicle_route(hass, entry, vehicle)
+    if not isinstance(route, Mapping) or route.get("reason") != "route_identity_changed":
+        return False
+    # The finite binding is captured after this release; an older one must
+    # not make the authority refuse it.
+    request = {key: value for key, value in params.items() if key != "_quick_control_binding"}
+    request["vehicle_vin"] = vehicle
+    authority = _tesla_transport_authority(
+        hass, entry, request, operation="start", ignore_recovery_gate=True)
+    return bool(
+        await async_release_ended_native_route(hass, entry, vehicle, authorize=authority)
+        or await async_release_stale_ble_route(hass, entry, vehicle, authorize=authority)
+        or await async_release_stale_native_route(hass, entry, vehicle, authorize=authority)
+    )
+
+
 async def _tesla_quick_control_binding(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -7422,7 +7473,10 @@ def _tesla_quick_control_binding_refusal(hass, entry, params) -> str:
     if reason == "malformed_recovery":
         return "Tesla finite EV control held by invalid retained recovery history"
     if reason == "route_identity_changed":
-        return changed
+        # The pre-journal release refused: an earlier command, Boost or timed
+        # charge (or another owner) still holds the route.
+        return ("Tesla finite EV route from a previous control method or session "
+                "is still held until earlier commands, Boost or timed charging finish")
     return "Tesla finite EV native command entity unavailable or disabled before dispatch"
 
 
@@ -21070,6 +21124,9 @@ async def _action_start_ev_charging_dynamic_locked(
             )
             return False
         if charger_type == "tesla":
+            # A dead pin would make the binding below capture no producer.
+            await _tesla_release_dead_route_before_finite_obligation(
+                hass, config_entry, {**params, "vehicle_vin": vehicle_id})
             # The predispatch crash window has no transport journal yet. Pin
             # the configured pairing and every currently selected producer so
             # reload cleanup cannot silently follow a rebounded alias/entity.

@@ -506,3 +506,294 @@ async def test_ended_native_session_pin_is_released_only_when_nothing_holds_it(c
     else:
         assert recovery.get_vehicle_route(c.hass, c.entry, VIN_A)["kind"] == "blocked"
     assert not c.hass.services.calls
+
+
+def _transport_route_probe(authorized):
+    """Source-extract the production route resolver with a fake authority."""
+    import ast
+    from collections.abc import Mapping
+    from pathlib import Path
+    from conftest import load_source_node
+    source = Path(__file__).parents[1] / "custom_components/power_sync/automations/actions.py"
+    node = load_source_node(source, "_tesla_transport_route")
+    scope = {"__name__": "power_sync.automations._route_probe", "__package__": "power_sync.automations",
+        "DOMAIN": "power_sync", "Mapping": Mapping,
+        "_tesla_transport_authority": lambda *a, **k: lambda: authorized}
+
+    async def reconcile(*_args, **_kwargs):
+        return None
+
+    scope["_tesla_reconcile_native_history"] = reconcile
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), str(source), "exec"), scope)
+    return scope["_tesla_transport_route"]
+
+
+async def _pin_native_session_in_both_mode(c):
+    """Pin a settled Fleet Start while the Tesla control method is Both."""
+    await worker(c).async_tick()
+    c.entry.data.update(ev_provider="both", tesla_ble_entity_prefix="tesla_ble")
+    c.owners[VIN_A] = {"owner": "powersync", "owner_mode": "solar_surplus", "session_id": "s1"}
+    ticket = await recovery.async_begin_attempt(c.hass, c.entry, VIN_A,
+        {"kind": "ha"}, "start", "switch.fallback")
+    assert ticket and await recovery.async_finish_attempt(ticket, "accepted_unconfirmed")
+    assert recovery.get_vehicle_route(c.hass, c.entry, VIN_A)["kind"] == "ha"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["start", "rate", "limit", "stop"])
+@pytest.mark.parametrize("blocker", [
+    "none", "no_owner", "unchanged_pairing", "unresolved", "hazard", "obligation",
+    "producer_changed", "anchor_changed", "denied",
+])
+async def test_settled_native_pin_released_after_control_method_change(case, blocker, operation):
+    """Ticket 207: switching Both back to Fleet API left every command refused.
+
+    A settled Fleet Start pinned while the control method was Both kept that
+    pairing. After switching back to Fleet API only, the pin reported
+    ``route_identity_changed``: Solar Surplus Start waited for "fresh
+    charging-state confirmation", every Rate was refused and the Stop's
+    journal admission refused the same producer. Only BLE pins and ownerless
+    native pins with an unchanged pairing could be released.
+    """
+    c = case
+    await _pin_native_session_in_both_mode(c)
+    ledger = c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]
+    if blocker != "unchanged_pairing":
+        c.entry.data.update(ev_provider="fleet_api")
+    if blocker == "unchanged_pairing":
+        # The control method is unchanged; a foreign owner keeps the lease fence.
+        c.owners[VIN_A] = {"owner": "external", "owner_mode": "tesla_app", "session_id": "x"}
+    elif blocker == "no_owner":
+        # Dynamic teardown releases the lease before its physical Stop.
+        c.owners.pop(VIN_A)
+    else:
+        # The Solar Surplus session restarted after the reload as a new lease.
+        c.owners[VIN_A] = {"owner": "powersync", "owner_mode": "solar_surplus", "session_id": "s2"}
+    if blocker == "unresolved":
+        ledger["attempts"]["u"] = {"attempt_id": "u", "route": {"kind": "ha"}, "outcome": "sent_unknown"}
+    elif blocker == "hazard":
+        ledger["hazards"]["native:u"] = {"kind": "native_unknown", "state": "pending"}
+    elif blocker == "obligation":
+        c.runtime[recovery._SIDECAR_STATE_KEY].setdefault("obligations", {}).setdefault(
+            "ev_quick_control_obligations", {})[VIN_A] = {"phase": "held"}
+    elif blocker == "producer_changed":
+        c.registry["switch.fallback"].unique_id = "replacement"
+    elif blocker == "anchor_changed":
+        ledger["route"]["session_anchor"]["entity_identity"] = {
+            **ledger["route"]["session_anchor"]["entity_identity"], "unique_id": "older"}
+    before = recovery.get_vehicle_route(c.hass, c.entry, VIN_A)
+    assert before["kind"] == "blocked"
+    if blocker not in {"unresolved", "producer_changed"}:
+        assert before["reason"] == "route_identity_changed"
+    history = deepcopy((ledger["attempts"], ledger["hazards"]))
+    pinned = deepcopy(ledger["route"])
+
+    params = {"vehicle_vin": VIN_A, "owner_mode": "solar_surplus"}
+    route = await _transport_route_probe(blocker != "denied")(c.hass, c.entry, params, operation)
+    if blocker in {"none", "no_owner"}:
+        # Nothing was unresolved: the stale pin is released and the command
+        # follows the current Fleet API configuration.
+        assert route is None
+        assert ledger["route"] is None
+        assert c.store.value["recovery"]["vehicles"][VIN_A]["route"] is None
+        # The Stop journal now admits the exact Fleet producer again.
+        stop = await recovery.async_begin_attempt(c.hass, c.entry, VIN_A,
+            {"kind": "ha", "entity_id": "switch.fallback"}, "stop", "switch.fallback")
+        assert stop is not None
+        await recovery.async_finish_attempt(stop, "not_sent")
+    else:
+        assert route["kind"] == ("ha" if operation == "stop" else "blocked")
+        assert "entity_id" not in route or operation != "stop"
+        assert ledger["route"] == pinned
+    assert (ledger["attempts"], ledger["hazards"]) == history
+    assert not c.hass.services.calls
+
+
+@pytest.mark.asyncio
+async def test_stale_native_pin_refuses_stop_admission_before_release(case):
+    """The reported Stop refusal: the journal would not admit the same producer."""
+    c = case
+    await _pin_native_session_in_both_mode(c)
+    c.entry.data.update(ev_provider="fleet_api")
+    c.owners.pop(VIN_A)
+    pinned = deepcopy(c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]["route"])
+    assert await recovery.async_begin_attempt(c.hass, c.entry, VIN_A,
+        {"kind": "ha", "entity_id": "switch.fallback"}, "stop", "switch.fallback") is None
+    assert c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]["route"] == pinned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", [
+    "cleanup_only", "ble_route", "writer", "persist_failed", "unresolved", "hazard",
+    "boost_obligation", "quick_obligation", "anchor_malformed",
+])
+async def test_stale_native_pin_release_keeps_in_lock_guards(case, blocker, monkeypatch):
+    """The release itself refuses pins it must not clear."""
+    c = case
+    await _pin_native_session_in_both_mode(c)
+    c.entry.data.update(ev_provider="fleet_api")
+    ledger = c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]
+    if blocker == "cleanup_only":
+        ledger["route"]["cleanup_only"] = True
+    elif blocker == "ble_route":
+        ledger["route"]["kind"] = "ble"
+    elif blocker == "writer":
+        from power_sync import tesla_native_recovery
+        monkeypatch.setattr(tesla_native_recovery, "_no_writers", lambda *a, **k: False)
+    elif blocker == "persist_failed":
+        c.store.fail = True
+    elif blocker == "unresolved":
+        ledger["attempts"]["u"] = {"attempt_id": "u", "route": {"kind": "ha"}, "outcome": "sent_unknown"}
+    elif blocker == "hazard":
+        ledger["hazards"]["native:u"] = {"kind": "native_unknown", "state": "pending"}
+    elif blocker in {"boost_obligation", "quick_obligation"}:
+        family = "ev_boost_sessions" if blocker == "boost_obligation" else "ev_quick_control_obligations"
+        c.runtime[recovery._SIDECAR_STATE_KEY].setdefault("obligations", {}).setdefault(
+            family, {})[VIN_A] = {"phase": "held"}
+    elif blocker == "anchor_malformed":
+        ledger["route"]["session_anchor"] = {"entity_id": "switch.fallback"}
+    pinned = deepcopy(ledger["route"])
+    released = await recovery.async_release_stale_native_route(
+        c.hass, c.entry, VIN_A, authorize=lambda: True)
+    assert released is False
+    assert c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]["route"] == pinned
+    assert not c.hass.services.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["start", "rate", "stop"])
+async def test_unscoped_native_pin_after_control_method_change(case, operation):
+    """A native Start without an ownership lease pins no session scope.
+
+    Start and Rate are still refused after the control method changes, so the
+    pin is released. Stop admission already accepts that exact producer, so a
+    Stop keeps the pin and goes to the pinned Fleet entity as before.
+    """
+    c = case
+    await worker(c).async_tick()
+    c.entry.data.update(ev_provider="both", tesla_ble_entity_prefix="tesla_ble")
+    c.owners.pop(VIN_A)
+    ticket = await recovery.async_begin_attempt(c.hass, c.entry, VIN_A,
+        {"kind": "ha"}, "start", "switch.fallback")
+    assert ticket and await recovery.async_finish_attempt(ticket, "accepted_unconfirmed")
+    ledger = c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]
+    assert ledger["route"].get("session_scope") is None
+    c.entry.data.update(ev_provider="fleet_api")
+    assert recovery.get_vehicle_route(c.hass, c.entry, VIN_A)["reason"] == "route_identity_changed"
+    pinned = deepcopy(ledger["route"])
+    route = await _transport_route_probe(True)(
+        c.hass, c.entry, {"vehicle_vin": VIN_A}, operation)
+    if operation == "stop":
+        assert route == {"kind": "ha"}
+        assert ledger["route"] == pinned
+        stop = await recovery.async_begin_attempt(c.hass, c.entry, VIN_A,
+            {"kind": "ha", "entity_id": "switch.fallback"}, "stop", "switch.fallback")
+        assert stop is not None
+        await recovery.async_finish_attempt(stop, "not_sent")
+    else:
+        assert route is None
+        assert ledger["route"] is None
+    assert not c.hass.services.calls
+
+
+@pytest.mark.asyncio
+async def test_legacy_native_pin_without_digest_or_anchor_is_released(case):
+    """An older native pin with no pairing digest or anchor can never match again."""
+    c = case
+    await _pin_native_session_in_both_mode(c)
+    ledger = c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]
+    ledger["route"].pop("pairing_digest")
+    ledger["route"].pop("session_anchor")
+    assert recovery.get_vehicle_route(c.hass, c.entry, VIN_A)["reason"] == "route_identity_changed"
+    assert await recovery.async_release_stale_native_route(
+        c.hass, c.entry, VIN_A, authorize=lambda: True) is True
+    assert recovery.get_vehicle_route(c.hass, c.entry, VIN_A) is None
+    assert not c.hass.services.calls
+
+
+def _finite_release_probe(authorized):
+    """Source-extract the pre-journal release with a fake authority."""
+    import ast
+    from collections.abc import Mapping
+    from pathlib import Path
+    from typing import Any
+    from conftest import load_source_node
+    source = Path(__file__).parents[1] / "custom_components/power_sync/automations/actions.py"
+    node = load_source_node(source, "_tesla_release_dead_route_before_finite_obligation")
+    scope = {"__name__": "power_sync.automations._finite_probe", "__package__": "power_sync.automations",
+        "Mapping": Mapping, "Any": Any, "HomeAssistant": object, "ConfigEntry": object,
+        "_tesla_transport_authority": lambda *a, **k: lambda: authorized}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), str(source), "exec"), scope)
+    return scope["_tesla_release_dead_route_before_finite_obligation"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("family", ["ev_boost_sessions", "ev_quick_control_obligations"])
+@pytest.mark.parametrize("order", ["release_first", "journal_first"])
+async def test_finite_start_obligation_no_longer_fences_its_own_release(case, family, order):
+    """Ticket 207 follow-up: Boost and Start stayed withheld on Fleet API.
+
+    The release keeps refusing while a Boost or finite obligation exists, so
+    an obligation journaled before the Start's route resolution fenced the
+    very release that Start needed (``journal_first``, the old order). With
+    the release run before the journal, the Start follows the current Fleet
+    API configuration.
+    """
+    c = case
+    await _pin_native_session_in_both_mode(c)
+    c.entry.data.update(ev_provider="fleet_api")
+    c.owners[VIN_A] = {"owner": "powersync", "owner_mode": "boost", "session_id": "b1"}
+    ledger = c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]
+    pinned = deepcopy(ledger["route"])
+    history = deepcopy((ledger["attempts"], ledger["hazards"]))
+
+    def journal():
+        c.runtime[recovery._SIDECAR_STATE_KEY].setdefault("obligations", {}).setdefault(
+            family, {})[VIN_A] = {"phase": "pending_start"}
+
+    params = {"vehicle_vin": VIN_A, "owner_mode": "boost"}
+    if order == "journal_first":
+        journal()
+        assert await _finite_release_probe(True)(c.hass, c.entry, params) is False
+    else:
+        assert await _finite_release_probe(True)(c.hass, c.entry, params) is True
+        journal()
+    route = await _transport_route_probe(True)(c.hass, c.entry, dict(params), "start")
+    if order == "journal_first":
+        assert route["kind"] == "blocked" and route["reason"] == "route_identity_changed"
+        assert ledger["route"] == pinned
+    else:
+        assert route is None and ledger["route"] is None
+        assert c.store.value["recovery"]["vehicles"][VIN_A]["route"] is None
+    assert (ledger["attempts"], ledger["hazards"]) == history
+    assert not c.hass.services.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", [
+    "clean", "ended_no_owner", "foreign_owner", "denied", "unresolved", "hazard",
+])
+async def test_finite_pre_journal_release_keeps_release_guards(case, blocker):
+    """The pre-journal release only runs the existing guarded releases."""
+    c = case
+    await _pin_native_session_in_both_mode(c)
+    ledger = c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]
+    if blocker == "ended_no_owner":
+        # Same pairing; the pinned session ended and nobody owns the car.
+        c.owners.pop(VIN_A)
+    elif blocker == "foreign_owner":
+        # Same pairing; another owner keeps the lease fence.
+        c.owners[VIN_A] = {"owner": "external", "owner_mode": "tesla_app", "session_id": "x"}
+    else:
+        c.entry.data.update(ev_provider="fleet_api")
+    if blocker == "unresolved":
+        # An unknown write reports native_recovery, so no dead pin is seen.
+        ledger["attempts"]["u"] = {"attempt_id": "u", "route": {"kind": "ha"}, "outcome": "sent_unknown"}
+    elif blocker == "hazard":
+        ledger["hazards"]["native:u"] = {"kind": "native_unknown", "state": "pending"}
+    pinned = deepcopy(ledger["route"])
+    released = await _finite_release_probe(blocker != "denied")(
+        c.hass, c.entry, {"vehicle_vin": VIN_A, "owner_mode": "manual"})
+    assert released is (blocker in {"clean", "ended_no_owner"})
+    assert ledger["route"] == (None if released else pinned)
+    assert not c.hass.services.calls
