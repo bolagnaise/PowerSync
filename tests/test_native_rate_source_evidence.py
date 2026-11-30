@@ -529,9 +529,10 @@ def test_device_info_captured_source_cannot_rebind_after_read(admission, domain,
     assert not telemetry().native_charge_setting_current(a.hass, VIN, a.state.entity_id, native)
 
 
-@pytest.mark.parametrize('platform,sample_value,fresh', [
-    ('esphome', 10, True), ('esphome', 16, False), ('tesla_fleet', 10, False)])
-def test_bridge_current_limit_sample_counts_as_a_fresh_ble_setting(admission, monkeypatch, platform, sample_value, fresh):
+@pytest.mark.parametrize('platform,sample_value,sensor_device,fresh', [
+    ('esphome', 10, 'bridge', True), ('esphome', 16, 'bridge', False),
+    ('tesla_fleet', 10, 'bridge', False), ('esphome', 10, 'other-bridge', False)])
+def test_bridge_current_limit_sample_counts_as_a_fresh_ble_setting(admission, monkeypatch, platform, sample_value, sensor_device, fresh):
     """Live 2026-11-30: ESPHome never republishes an unchanged charging amps.
 
     TESSY's BLE start was refused ("no fresh charge-current reading") because
@@ -553,6 +554,11 @@ def test_bridge_current_limit_sample_counts_as_a_fresh_ble_setting(admission, mo
     registry.entities['number.bridge_charging_amps'] = NS(
         entity_id='number.bridge_charging_amps', unique_id='amps', device_id='bridge',
         platform=platform, config_entry_id='ble', disabled_by=None)
+    for entity_id, device in (('switch.bridge_charger', 'bridge'), ('binary_sensor.bridge_ble_status', 'bridge'),
+                              ('sensor.bridge_current_limit', sensor_device),
+                              ('sensor.bridge_current_limit_sample', sensor_device)):
+        registry.entities[entity_id] = NS(entity_id=entity_id, unique_id=entity_id, device_id=device,
+                                          platform='esphome', config_entry_id='ble', disabled_by=None)
     setting = NS(entity_id='number.bridge_charging_amps', state='10', attributes={},
                  last_reported=datetime.fromtimestamp(NOW-300, timezone.utc))
     stamp = datetime.fromtimestamp(NOW-20, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')

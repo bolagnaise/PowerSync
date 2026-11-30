@@ -38,7 +38,7 @@ def _seed(hass, entry, *, operation="stop", outcome="sent_unknown", age=SETTLE +
     return runtime, submitted
 
 
-def _bridge_reads(hass, state="Stopped", *, received_age=60):
+def _bridge_reads(hass, state="Stopped", *, received_age=60, device="device-a"):
     now = datetime.now(timezone.utc)
     received = (now - timedelta(seconds=received_age)).replace(microsecond=0)
     values = {
@@ -47,15 +47,16 @@ def _bridge_reads(hass, state="Stopped", *, received_age=60):
             '{"v":1,"t":"%s","x":"%s"}' % (received.strftime("%Y-%m-%dT%H:%M:%SZ"), state),
     }
     for entity_id, value in values.items():
-        hass.entities[entity_id] = _Entity(entity_id, device="device-a")
+        hass.entities[entity_id] = _Entity(entity_id, device=device)
         hass.states_by_id[entity_id] = _State(entity_id, value, now)
 
 
 @pytest.mark.asyncio
-async def test_bridge_reading_stopped_after_the_stop_retires_it(harness):
+@pytest.mark.parametrize("state", ["Stopped", "No Power", "Complete"])
+async def test_bridge_reading_stopped_after_the_stop_retires_it(harness, state):
     hass, entry = harness
     runtime, _ = _seed(hass, entry)
-    _bridge_reads(hass)
+    _bridge_reads(hass, state)
     assert recovery.get_vehicle_route(hass, entry, VIN_A)["reason"] == "native_recovery"
 
     retired, reason = await recovery.async_expire_native_stops_from_bridge(hass, entry, VIN_A)
@@ -70,6 +71,7 @@ async def test_bridge_reading_stopped_after_the_stop_retires_it(harness):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("seed,bridge,expected", [
     ({}, {"state": "Charging"}, "reads the car as charging"),
+    ({}, {"device": "device-b"}, "not from the car's own bridge"),
     ({}, {"received_age": SETTLE + 1200}, "no receipted bridge charging state"),
     ({"age": 30}, {}, "waiting for the stop to settle"),
     ({"operation": "start"}, {}, "not a settled native stop"),

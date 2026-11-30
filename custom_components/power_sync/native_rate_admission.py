@@ -252,8 +252,11 @@ def _setting_fresh_at(hass, registry, state):
     registration = registry.async_get(entity_id) if match else None
     if getattr(registration, "platform", None) != "esphome":
         return at
-    from .tesla_ble import get_tesla_ble_native_sample_time
+    from .tesla_ble import get_tesla_ble_native_sample_time, tesla_ble_states_share_bridge
     reported = hass.states.get(f"sensor.{match.group(1)}_current_limit")
+    # The setting, the reading and its sample must all be this bridge's own.
+    if reported is None or not tesla_ble_states_share_bridge(hass, match.group(1), state, reported):
+        return at
     value = _number(getattr(reported, "state", None))
     if not math.isfinite(value) or value != _number(getattr(state, "state", None)):
         return at

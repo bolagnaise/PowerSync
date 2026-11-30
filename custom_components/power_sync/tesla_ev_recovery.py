@@ -4610,7 +4610,9 @@ def _bridge_stopped_reading(
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Return (None, evidence) when the car's bridge read it not charging."""
     from .const import CONF_EV_PROVIDER, EV_PROVIDER_BOTH
-    from .tesla_ble import get_tesla_ble_charging_state, get_tesla_ble_native_sample_time
+    from .tesla_ble import (
+        get_tesla_ble_charging_state, get_tesla_ble_native_sample_time, tesla_ble_states_share_bridge,
+    )
     from .tesla_ble_mapping import resolve_ble_prefixes, vehicle_ble_prefix
 
     # Only Fleet + BLE pairs a cloud producer with a bridge for the same car,
@@ -4623,7 +4625,10 @@ def _bridge_stopped_reading(
     if not prefix:
         return "the car has no paired BLE bridge", None
     charging = get_tesla_ble_charging_state(hass, prefix)
-    state = str(getattr(charging, "state", "") or "").strip().lower()
+    if charging is None or not tesla_ble_states_share_bridge(hass, prefix, charging):
+        return "the charging state is not from the car's own bridge", None
+    # The bridge publishes "No Power"; compare without spaces or underscores.
+    state = str(getattr(charging, "state", "") or "").strip().lower().replace(" ", "").replace("_", "")
     sampled = get_tesla_ble_native_sample_time(hass, charging)
     if sampled is None or sampled.timestamp() <= settle_at:
         return "no receipted bridge charging state since the stop settled", None
