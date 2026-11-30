@@ -574,3 +574,49 @@ def test_bridge_current_limit_sample_counts_as_a_fresh_ble_setting(admission, mo
     monkeypatch.setattr(a.hass.states, 'get', states.get, raising=False)
 
     assert a.m._setting_fresh_at(a.hass, registry, setting) == (NOW-20 if fresh else NOW-300)
+
+
+@pytest.mark.asyncio
+async def test_ble_start_admits_on_bridge_sample_through_final_validity_check(admission, monkeypatch):
+    """Live 2026-12-01 06:22: a W3RT1E Boost was refused "Waiting for shared
+    site charging headroom" with the site nearly idle.
+
+    The setting counted as fresh from the bridge's current_limit sample, but
+    the final validity check still read the number's own (stale) timestamp.
+    """
+    a = qualify(admission)
+    a.budget.armed_sites.clear()
+    assert await a.budget.claim_native_max('one', 'site', 'native-generation', NOW+60,
+                                           direction='charge', ev_coexistence=True)
+    a.runtime['powerwall_native_max_charge'] = _native_session(a)
+    ticket, local, registry = await ble_attempt(a, monkeypatch)
+    assert local.last_reported.timestamp() == NOW-300
+    ble = importlib.import_module(a.m.__package__ + '.tesla_ble')
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(NOW, tz)
+
+    monkeypatch.setattr(ble, 'datetime', _Clock)
+    for entity_id in ('sensor.bridge_current_limit', 'sensor.bridge_current_limit_sample'):
+        registry.entities[entity_id] = NS(entity_id=entity_id, unique_id=entity_id, device_id='bridge',
+                                          platform='esphome', config_entry_id='ble', disabled_by=None)
+    stamp = datetime.fromtimestamp(NOW-20, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    extra = {
+        'sensor.bridge_current_limit': NS(entity_id='sensor.bridge_current_limit', state='10', attributes={},
+                                          last_reported=None, last_updated=datetime.fromtimestamp(NOW-300, timezone.utc)),
+        'sensor.bridge_current_limit_sample': NS(entity_id='sensor.bridge_current_limit_sample',
+                                                 state='{"v":1,"t":"%s","x":10}' % stamp, attributes={},
+                                                 last_reported=None, last_updated=datetime.fromtimestamp(NOW-20, timezone.utc)),
+    }
+    previous = a.hass.states.get
+    a.hass.states.get = lambda entity_id: extra.get(entity_id) or previous(entity_id)
+
+    async def no_cloud(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(telemetry(), 'async_refresh_native_charge_setting', no_cloud)
+    monkeypatch.setattr(telemetry(), 'native_charge_setting', lambda *_args, **_kwargs: None)
+    assert await a.m.prepare_ev_submission(a.hass, 'switch.bridge_charger', operation='start')
+    assert a.budget.managed[VIN]['target_amps'] == 10

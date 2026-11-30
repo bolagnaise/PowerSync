@@ -818,3 +818,50 @@ async def test_captured_authority_cannot_bypass_whole_entry_recovery(monkeypatch
     cleanup = actions._tesla_transport_authority(hass,entry,{"vehicle_vin":VIN},cleanup=True)
     assert cleanup()
     assert runtime[ACTIVE_KEY]["interrupted"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["admission", "withheld"])
+async def test_boost_start_refused_before_any_write_is_not_submitted(monkeypatch, refusal):
+    """Live 2026-12-01 06:22: a refused Boost start blocked every retry.
+
+    The journal attempt finished not_sent, but the Boost result kept the
+    submitted mark from when the attempt opened, so Boost treated the refusal
+    as an unknown Start ("Previous Boost start recovery remains pending").
+    """
+    hass = _ble_hass()
+    runtime = hass.data["power_sync"]["entry-1"]
+    runtime.update({"setup_generation": 1, "runtime_generation": 1})
+    import importlib
+
+    recovery = importlib.import_module("power_sync.tesla_ev_recovery")
+    monkeypatch.setattr(recovery, "_registry", lambda _hass: hass.entity_registry)
+    _patch_ble_scope(monkeypatch)
+    start_result = {}
+
+    sent = []
+
+    async def send():
+        sent.append(True)
+        if refusal == "admission":
+            error = RuntimeError("Waiting for shared site charging headroom")
+            error.site_import_admission_denied = True
+            raise error
+        return False
+
+    params = {"vehicle_vin": VIN, "_boost_start_result": start_result}
+    if refusal == "admission":
+        with pytest.raises(RuntimeError, match="headroom"):
+            await actions._run_ble_transport_command(
+                hass, _Entry(), params, "bridge", "start", send)
+    else:
+        assert await actions._run_ble_transport_command(
+            hass, _Entry(), params, "bridge", "start", send) == (False, False)
+
+    assert sent
+    attempts = runtime[recovery.RECOVERY_KEY]["vehicles"][VIN].get("attempts", {})
+    assert not any(a.get("outcome") in ("pending", "sent_unknown") for a in attempts.values())
+    assert recovery.get_vehicle_route(hass, _Entry(), VIN) is None or \
+        recovery.get_vehicle_route(hass, _Entry(), VIN).get("kind") != "blocked"
+    assert "submitted" not in start_result
+    assert start_result["not_submitted"]

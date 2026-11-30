@@ -514,7 +514,8 @@ async def refresh_managed_records(hass, budget, *, vins=None, site=None, native_
                     state = None
                 else:
                     setting_entity_id, setting_identity = state.entity_id, _identity(recovered)
-            setting_amps, setting_at = _number(getattr(state, "state", None)), _fresh_at(state)
+            setting_amps = _number(getattr(state, "state", None))
+            setting_at = _setting_fresh_at(hass, registry, state) if state is not None else 0.0
             charge = _section(vehicle_report_for_entry(hass, entry, vin) or {}, "charge_state")
         current = _number(charge.get("charger_actual_current"))
         unit = charging_unit_w(charge, {})
@@ -555,7 +556,7 @@ async def refresh_managed_records(hass, budget, *, vins=None, site=None, native_
                     and _current_setting(hass, registry, registration, record["entity_id"],
                                          record.get("operation", "start")) is state
                     and _number(getattr(state, "state", None)) == setting_amps
-                    and _fresh_at(state) >= setting_at))
+                    and _setting_fresh_at(hass, registry, state) >= setting_at))
             )
 
         await budget.reconcile_managed(vin, {"identity": record["identity"],
@@ -1093,7 +1094,8 @@ async def _prepare_ev_submission(hass, entity_id, *, operation, amps, committed)
                      and _number(projected_live.state) == projected)
                 and (native is not None or not known_setting
                      or (live := hass.states.get(state.entity_id)) is not None
-                     and _number(live.state) == current and 0 <= time.time()-_fresh_at(live) <= 90))
+                     and _number(live.state) == current
+                     and 0 <= time.time()-_setting_fresh_at(hass, registry, live) <= 90))
 
     ticket = await budget.admit_managed(vin, record, evidence, valid)
     if ticket is not None:
