@@ -7573,15 +7573,16 @@ class AutoScheduleExecutor:
                 )
                 return
 
-        # Grid after the floor: at or below it (0 = the battery's own reserve)
-        # the car may use grid under the normal rules; above it, no grid.
+        # Grid after the floor: at or below it (never below the battery's own
+        # reserve, where it stops discharging) the car may use grid under the
+        # normal rules; above it, no grid.
         grid_after_floor_now = bool(
             effective_limit_grid
             and not effective_stop_at_floor
             and not effective_preserve_home_battery
             and home_battery_floor_reached(
                 known_battery_soc,
-                effective_consume_level or self._home_battery_reserve_percent(),
+                max(effective_consume_level, self._home_battery_reserve_percent()),
                 True,
             )
         )

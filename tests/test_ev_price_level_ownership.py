@@ -12057,6 +12057,8 @@ def test_smart_schedule_unknown_battery_never_stops_a_running_session(monkeypatc
     (30, None, 30, 45),
     # Floor 0 is the battery's own reserve.
     (0, 0.2, 18, 40),
+    # A floor below the reserve: the battery stops at its 20% reserve.
+    (10, 0.2, 19, 40),
 ])
 def test_smart_schedule_grid_after_floor_lifts_no_grid_only_at_the_floor(
     monkeypatch, fake_actions, consume, reserve, at_floor, above_floor,

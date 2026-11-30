@@ -5450,7 +5450,7 @@ def test_no_grid_import_paused_switch_only_charger_retries_at_full_rate_within_i
     monkeypatch.setattr(actions, "_get_tesla_live_status", live_status)
     monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
 
-    def ticks(home_load_w):
+    def ticks(home_load_w, inverter_kw=10.0):
         nonlocal home_w
         home_w = home_load_w
         calls.clear()
@@ -5458,7 +5458,7 @@ def test_no_grid_import_paused_switch_only_charger_retries_at_full_rate_within_i
                  "params": {"dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
                             "charger_type": "generic", "charger_switch_entity": "switch.ev",
                             "target_battery_charge_kw": 0, "max_grid_import_kw": 14.9,
-                            "max_inverter_kw": 10.0, "no_grid_import": True,
+                            "max_inverter_kw": inverter_kw, "no_grid_import": True,
                             "home_battery_floor": 30, "min_charge_amps": 5,
                             "max_charge_amps": 32, "voltage": 240, "phases": 1}}
         actions._dynamic_ev_state.clear()
@@ -5471,6 +5471,9 @@ def test_no_grid_import_paused_switch_only_charger_retries_at_full_rate_within_i
 
     assert ticks(500) == ([], [32])  # 9.5 kW inverter headroom.
     assert ticks(3000) == ([], [])  # 7.0 kW headroom cannot carry 7.68 kW.
+    # A 5 kW inverter caps the controller at 20 A (4.8 kW), but the switch
+    # still runs the charger at its full 7.68 kW: never retry it.
+    assert ticks(0, inverter_kw=5.0) == ([], [])
 
 
 @pytest.mark.parametrize(

@@ -19465,6 +19465,7 @@ async def _dynamic_ev_update(
         return
 
     # Hard inverter cap: even if reactive logic miscalculates, amps never exceed inverter capacity
+    configured_max_amps = max_amps  # a switch-only charger always runs at this rate
     if no_grid_import:
         inverter_max_amps = int((max_inverter_kw * 1000) / (voltage * phases))
         if max_amps > inverter_max_amps:
@@ -19730,7 +19731,7 @@ async def _dynamic_ev_update(
                 if switch_only_charger:
                     # A switch runs only at its full rate: restart it only
                     # when the inverter can carry that rate.
-                    full_rate_kw = max_amps * voltage * phases / 1000
+                    full_rate_kw = configured_max_amps * voltage * phases / 1000
                     new_amps = max_amps if full_rate_kw <= inverter_headroom_kw else 0
                 state["no_grid_battery_retry_at"] = retry_now
 
