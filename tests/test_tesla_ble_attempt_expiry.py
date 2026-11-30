@@ -398,7 +398,7 @@ async def test_worker_retires_a_lost_rate_without_reading(harness, monkeypatch):
 _LIMIT = {"kind": "limit", "min_percent": 50, "max_percent": 50}
 
 
-def _limit_bridge(hass, *, limit="50", received_age=60, paired=True, device="device-a"):
+def _limit_bridge(hass, *, limit="50", received_age=60, paired=True, device="device-a", limit_age=0):
     """bridge_a with companion firmware: a charge limit and a paired receipt.
 
     The charging-state ``_sample`` is the bridge-stamped receipt of one raw
@@ -421,7 +421,8 @@ def _limit_bridge(hass, *, limit="50", received_age=60, paired=True, device="dev
         )
     for entity_id, (value, owner) in values.items():
         hass.entities[entity_id] = _Entity(entity_id, device=owner)
-        hass.states_by_id[entity_id] = _State(entity_id, value, now)
+        stamp = now - timedelta(seconds=limit_age) if entity_id.endswith("_charge_limit") else now
+        hass.states_by_id[entity_id] = _State(entity_id, value, stamp)
 
 
 @pytest.mark.asyncio
@@ -461,6 +462,9 @@ async def test_limit_the_bridge_has_read_since_is_retired_without_a_report(harne
     ({"paired": False}, "no receipted bridge reading since the limit was sent"),
     ({"device": "device-b"}, "has no charge-limit reading"),
     (None, "has no charge-limit reading"),
+    # Codex review on #247: a fresh charging-state receipt with a limit value
+    # last received before the write does not prove the limit was read.
+    ({"limit_age": 31 * 3600}, "no charge-limit reading since the limit was sent"),
 ])
 async def test_limit_without_a_matching_receipted_reading_stays_held(harness, bridge, expected):
     hass, entry = harness

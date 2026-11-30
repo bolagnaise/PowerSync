@@ -4338,9 +4338,13 @@ def _ble_limit_reading(
     if (not 0 <= value <= 100 or charging is None or current is None
             or any(current.get(key) != recorded.get(key)
                    for key in ("platform", "config_entry_id", "device_id"))
-            or not tesla_ble_states_share_bridge(hass, prefix, limit, charging)
-            or get_tesla_ble_observed_at(hass, limit) is None):
+            or not tesla_ble_states_share_bridge(hass, prefix, limit, charging)):
         return "the attempt's bridge has no charge-limit reading", None
+    limit_at = get_tesla_ble_observed_at(hass, limit)
+    if limit_at is None or limit_at.timestamp() <= submitted:
+        # The limit itself must have been received after the write; a fresh
+        # charging-state response does not guarantee a limit update.
+        return "no charge-limit reading since the limit was sent", None
     sampled = get_tesla_ble_native_sample_time(hass, charging)
     if sampled is None or sampled.timestamp() <= submitted:
         return "no receipted bridge reading since the limit was sent", None
