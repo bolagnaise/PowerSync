@@ -9534,6 +9534,16 @@ def _can_stop_owned_loadpoint(
     )
 
 
+def _boost_start_in_flight(hass: "HomeAssistant", config_entry: "ConfigEntry", vehicle_id: Optional[str]) -> bool:
+    """Whether a Boost start for this car is being dispatched right now."""
+    from ..const import DOMAIN
+
+    runtime = hass.data.get(DOMAIN, {}).get(getattr(config_entry, "entry_id", None), {})
+    sessions = runtime.get("ev_boost_sessions") if isinstance(runtime, dict) else None
+    record = sessions.get(str(vehicle_id or "")) if isinstance(sessions, dict) else None
+    return isinstance(record, dict) and record.get("start_in_flight") is True
+
+
 def _can_stop_loadpoint_for_mode(
     hass: "HomeAssistant",
     config_entry: "ConfigEntry",
@@ -9569,6 +9579,12 @@ def _can_stop_loadpoint_for_mode(
                 active_mode,
             )
             active_mode = None
+        if not active_mode and allow_unowned and _boost_start_in_flight(
+                hass, config_entry, vehicle_id):
+            # A Boost owns the car from its dispatch, before its lease exists.
+            # Stopping "untracked" charging in that gap ended the Boost a few
+            # seconds after it started (live 2026-12-01).
+            active_mode = "boost"
         if not active_mode and (allow_unowned or allow_no_owner):
             return True
 
