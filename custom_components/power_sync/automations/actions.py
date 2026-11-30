@@ -4854,6 +4854,22 @@ def _mark_boost_start_submitted(params: Dict[str, Any], operation: str, ticket: 
     result = params.get("_boost_start_result")
     if isinstance(result, dict) and operation == "start" and ticket is not None:
         result["submitted"] = True
+        # A later writer (Both mode falls back to the cloud) supersedes an
+        # earlier BLE refusal.
+        result.pop("not_submitted", None)
+
+
+def _unmark_boost_start_submitted(params: Dict[str, Any], operation: str, reason: str) -> None:
+    """A Start whose journal attempt finished not_sent never reached the car.
+
+    Leaving the submitted mark made Boost treat an admission refusal as an
+    unknown Start and refuse every retry ("Previous Boost start recovery
+    remains pending", live 2026-12-01).
+    """
+    result = params.get("_boost_start_result")
+    if isinstance(result, dict) and operation == "start":
+        result.pop("submitted", None)
+        result["not_submitted"] = reason
 
 
 def _tesla_cleanup_persistence_marker(ticket: Any) -> bool:
@@ -6888,6 +6904,11 @@ async def _run_ble_transport_command(
                 else "sent_unknown"
             )
             await async_finish_attempt(ticket, outcome)
+            if outcome == "not_sent":
+                _unmark_boost_start_submitted(
+                    params, operation,
+                    str(err) if getattr(err, "site_import_admission_denied", False)
+                    else "Start was refused before reaching the car")
             raise
         if result is False and handoff["handed_off"]:
             # A helper may return False after a prior service handoff (for
@@ -6909,6 +6930,9 @@ async def _run_ble_transport_command(
             if result is False
             else "sent_unknown",
         )
+        if result is False:
+            _unmark_boost_start_submitted(
+                params, operation, "Start was refused before reaching the car")
     finally:
         _tesla_submission_handoff.reset(handoff_token)
         _tesla_submission_tracker.reset(tracker_token)
