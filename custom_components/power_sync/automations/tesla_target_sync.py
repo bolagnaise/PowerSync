@@ -299,7 +299,7 @@ class TeslaTargetSync:
                 journal = asdict(link)
                 def patch(data):
                     profiles = dict(data.get("auto_schedule_settings") or {})
-                    profiles[vin] = {**profile.to_dict(), "target_soc": target, "_tesla_target_link": journal}
+                    profiles[vin] = {**profile.to_storage_dict(), "target_soc": target, "_tesla_target_link": journal}
                     return {"auto_schedule_settings": profiles}
                 if not await _update_powerwall_store(self.store, patch):
                     return

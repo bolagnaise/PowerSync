@@ -20737,30 +20737,16 @@ class ChargingScheduleView(HomeAssistantView):
 
         return configured_power_kw
 
-    def _get_effective_max_grid_price(
-        self,
-        vehicle_id: str,
-        target_time: Optional[datetime],
-    ) -> Optional[float]:
+    def _get_saved_max_grid_price(self, vehicle_id: str) -> Optional[float]:
         """Return the saved Smart Schedule price ceiling for a preview."""
-        from .automations.ev_charging_planner import (
-            _as_ha_local_naive,
-            _ha_local_now_naive,
-            get_auto_schedule_executor,
-        )
+        from .automations.ev_charging_planner import get_auto_schedule_executor
 
         executor = get_auto_schedule_executor()
         if executor is None or getattr(executor, "hass", None) is not self._hass:
             return None
 
         try:
-            settings = executor.get_settings(vehicle_id)
-            policy_time = (
-                _as_ha_local_naive(target_time)
-                if target_time is not None
-                else _ha_local_now_naive()
-            )
-            return settings.get_effective_max_grid_price(policy_time.weekday())
+            return executor.get_settings(vehicle_id).max_grid_price_cents
         except (AttributeError, TypeError, ValueError):
             # A display-only preview must remain available for legacy or
             # partially initialized loadpoints without an executor profile.
@@ -20984,10 +20970,7 @@ class ChargingScheduleView(HomeAssistantView):
                 except ValueError:
                     pass
 
-            max_grid_price_cents = self._get_effective_max_grid_price(
-                vehicle_id,
-                target_time,
-            )
+            max_grid_price_cents = self._get_saved_max_grid_price(vehicle_id)
 
             # Parse priority
             from .automations.ev_charging_planner import ChargingPriority
@@ -23543,49 +23526,7 @@ class AutoScheduleStatusView(HomeAssistantView):
                     vehicle_settings,
                 )
                 executor.resolve_vehicle_capacity(vehicle_id, vehicle_settings)
-                # Derive legacy fields from departure_times for backward compat
-                legacy_departure_time = None
-                legacy_departure_days = []
-                if vehicle_settings.departure_times:
-                    legacy_departure_days = sorted(vehicle_settings.departure_times.keys())
-                    legacy_departure_time = next(iter(vehicle_settings.departure_times.values()), None)
-                settings[vehicle_id] = {
-                    "enabled": vehicle_settings.enabled,
-                    "display_name": vehicle_settings.display_name,
-                    "priority": vehicle_settings.priority.value,
-                    "target_soc": vehicle_settings.target_soc,
-                    "battery_capacity_kwh": vehicle_settings.battery_capacity_kwh,
-                    "effective_battery_capacity_kwh": vehicle_settings.effective_battery_capacity_kwh,
-                    "battery_capacity_source": vehicle_settings.battery_capacity_source,
-                    "departure_time": legacy_departure_time,
-                    "departure_days": legacy_departure_days,
-                    "departure_times": {str(k): v for k, v in vehicle_settings.departure_times.items()},
-                    "shared_charger_profile_id": vehicle_settings.shared_charger_profile_id,
-                    "settings_precondition_supported": True,
-                    "max_grid_price_cents": vehicle_settings.max_grid_price_cents,
-                    "departure_max_grid_price_cents": {str(k): v for k, v in vehicle_settings.departure_max_grid_price_cents.items()},
-                    "departure_priorities": {str(k): v for k, v in vehicle_settings.departure_priorities.items()},
-                    # New per-day constraint fields
-                    "departure_min_battery_to_start": {str(k): v for k, v in vehicle_settings.departure_min_battery_to_start.items()},
-                    "departure_consume_battery_level": {str(k): v for k, v in vehicle_settings.departure_consume_battery_level.items()},
-                    "departure_stop_at_battery_floor": {str(k): v for k, v in vehicle_settings.departure_stop_at_battery_floor.items()},
-                    "departure_limit_grid_import": {str(k): v for k, v in vehicle_settings.departure_limit_grid_import.items()},
-                    "departure_preserve_home_battery": {str(k): v for k, v in vehicle_settings.departure_preserve_home_battery.items()},
-                    # New field names
-                    "min_battery_to_start": vehicle_settings.min_battery_to_start,
-                    "consume_battery_level": vehicle_settings.consume_battery_level,
-                    "stop_at_battery_floor": vehicle_settings.stop_at_battery_floor,
-                    "limit_grid_import": vehicle_settings.limit_grid_import,
-                    "preserve_home_battery": vehicle_settings.preserve_home_battery,
-                    "auto_apply_suggestions": vehicle_settings.auto_apply_suggestions,
-                    "charge_source": vehicle_settings.to_dict()["charge_source"],
-                    "home_battery_floor": vehicle_settings.consume_battery_level,
-                    # Backward compat aliases for older mobile clients
-                    "home_battery_minimum": vehicle_settings.min_battery_to_start,
-                    "no_grid_import": vehicle_settings.limit_grid_import,
-                    "departure_no_grid_import": {str(k): v for k, v in vehicle_settings.departure_limit_grid_import.items()},
-                    "departure_home_battery_min": {str(k): v for k, v in vehicle_settings.departure_min_battery_to_start.items()},
-                }
+                settings[vehicle_id] = {**vehicle_settings.to_dict(), "settings_precondition_supported": True}
 
             states = executor.get_all_states()
             if target_sync:
@@ -23749,8 +23690,6 @@ class AutoScheduleToggleView(HomeAssistantView):
             from .ev_mode_settings import SmartScheduleSettingsConflict
 
             data = await request.json()
-            if not isinstance(data, dict):
-                return web.json_response({"success": False, "error": "EV settings must be an object"}, status=400)
             if not isinstance(data, dict):
                 return web.json_response({"success": False, "error": "EV settings must be an object"}, status=400)
             vehicle_id = data.get("vehicle_id", "_default")

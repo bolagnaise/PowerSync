@@ -53,9 +53,9 @@ def _settings(**overrides):
     base = {
         "target_soc": 80,
         "departure_times": {str(d): "06:00" for d in range(7)},
-        "limit_grid_import": False,
-        "stop_at_battery_floor": True,
-        "consume_battery_level": 0,
+        "charge_from": "cheapest",
+        "home_battery_floor": 0,
+        "grid_after_floor": False,
     }
     base.update(overrides)
     return base
@@ -119,12 +119,11 @@ def test_away_charging_trips_do_not_count_as_daily_use():
 
 
 def test_w3rt1e_conflict_target_unreachable_without_grid():
-    """Limit grid import + stop at 30% floor; plug-in ~33%, 86 kWh car, 46 kWh home."""
+    """Solar + home battery, 30% floor; plug-in ~33%, 86 kWh car, 46 kWh home."""
     points = _commutes(start_soc=70.0, use=37.0)
     result = advisor.suggest_settings(
         points,
-        _settings(target_soc=70, limit_grid_import=True, stop_at_battery_floor=True,
-                  consume_battery_level=30),
+        _settings(target_soc=70, charge_from="solar_battery", home_battery_floor=30),
         tz=BRISBANE, car_capacity_kwh=86, home_battery_capacity_kwh=46,
         charge_efficiency=0.9,
     )
@@ -135,35 +134,25 @@ def test_w3rt1e_conflict_target_unreachable_without_grid():
     reachable = next(o for o in conflict["options"] if o["action"] == "set_target_soc")
     # 33% + 0.7 * 46 kWh * 0.9 / 86 kWh = 66.7% -> rounded down to 65%.
     assert reachable["target_soc"] == 65
-    assert {"action": "allow_grid_after_floor", "stop_at_battery_floor": False} in conflict["options"]
+    assert {"action": "allow_grid_after_floor", "grid_after_floor": True} in conflict["options"]
+    assert conflict["weekdays"] == list(range(7))
 
 
 @pytest.mark.parametrize("overrides", [
-    {"limit_grid_import": False},          # grid allowed
-    {"stop_at_battery_floor": False},      # grid fallback after the floor
+    {"charge_from": "cheapest"},           # grid allowed
+    {"charge_from": "solar_only"},         # no home battery to run out
+    {"grid_after_floor": True},            # grid fallback after the floor
     {"target_soc": 60},                    # reachable from the home battery
+    {"departure_times": {}},               # no departure to miss
 ])
 def test_no_conflict_when_grid_is_allowed_or_target_is_reachable(overrides):
-    settings = _settings(target_soc=70, limit_grid_import=True,
-                         stop_at_battery_floor=True, consume_battery_level=30)
+    settings = _settings(target_soc=70, charge_from="solar_battery", home_battery_floor=30)
     settings.update(overrides)
     result = advisor.suggest_settings(
         _commutes(use=37.0), settings, tz=BRISBANE, car_capacity_kwh=86,
         home_battery_capacity_kwh=46, charge_efficiency=0.9,
     )
     assert result["conflicts"] == []
-
-
-def test_per_day_policy_override_decides_the_conflict():
-    settings = _settings(target_soc=70, limit_grid_import=False,
-                         stop_at_battery_floor=True, consume_battery_level=30,
-                         departure_limit_grid_import={"2": True})
-    result = advisor.suggest_settings(
-        _commutes(use=37.0), settings, tz=BRISBANE, car_capacity_kwh=86,
-        home_battery_capacity_kwh=46, charge_efficiency=0.9,
-    )
-    [conflict] = result["conflicts"]
-    assert conflict["weekdays"] == [2]
 
 
 def test_apply_builds_an_update_without_touching_saved_settings():
@@ -179,7 +168,7 @@ def test_apply_builds_an_update_without_touching_saved_settings():
 
 
 def test_conflicts_are_never_applied():
-    settings = _settings(target_soc=70, limit_grid_import=True, consume_battery_level=30,
+    settings = _settings(target_soc=70, charge_from="solar_battery", home_battery_floor=30,
                          departure_times={str(d): "07:30" for d in range(5)})
     result = advisor.suggest_settings(
         _commutes(use=37.0), settings, tz=BRISBANE, car_capacity_kwh=86,
@@ -187,8 +176,7 @@ def test_conflicts_are_never_applied():
     )
     assert result["conflicts"]
     update = advisor.apply_suggestions(settings, result)
-    assert "stop_at_battery_floor" not in update
-    assert "limit_grid_import" not in update
+    assert set(update) <= {"departure_times", "target_soc"}
 
 
 def test_bad_inputs_are_ignored():
@@ -215,11 +203,10 @@ def test_tesla_conflict_does_not_offer_an_unsettable_target():
     points = _commutes(start_soc=40.0, use=37.0)  # plug-in ~3%: reachable well below 50%
     result = advisor.suggest_settings(
         points,
-        _settings(target_soc=70, limit_grid_import=True, stop_at_battery_floor=True,
-                  consume_battery_level=30),
+        _settings(target_soc=70, charge_from="solar_battery", home_battery_floor=30),
         tz=BRISBANE, car_capacity_kwh=86, home_battery_capacity_kwh=46,
         charge_efficiency=0.9, min_target_soc=50,
     )
     [conflict] = result["conflicts"]
     assert all(option["action"] != "set_target_soc" for option in conflict["options"])
-    assert {"action": "allow_grid_after_floor", "stop_at_battery_floor": False} in conflict["options"]
+    assert {"action": "allow_grid_after_floor", "grid_after_floor": True} in conflict["options"]

@@ -143,25 +143,6 @@ def own_registry_and_event_bindings(monkeypatch):
         yield
 
 
-@pytest.mark.parametrize(
-    ("target_time", "fallback_weekday", "expected_weekday"),
-    (
-        ("2026-10-05T02:30:00", 6, 0),  # Sunday night evaluates Monday's plan
-        ("2026-10-04T23:30:00", 0, 6),  # Monday morning evaluates Sunday's plan
-        (None, 6, 6),  # no deadline keeps the current-day fallback
-    ),
-)
-def test_runtime_policy_uses_current_plan_departure_weekday(
-    target_time,
-    fallback_weekday,
-    expected_weekday,
-):
-    """A plan's strategy and price gates follow its departure day across midnight."""
-    plan = SimpleNamespace(target_time=target_time)
-
-    assert ev_planner._plan_policy_weekday(plan, fallback_weekday) == expected_weekday
-
-
 VIN = "5YJTEST0000000001"
 SECONDARY_VIN = "5YJTEST0000000002"
 BRISBANE_TZ = timezone(timedelta(hours=10))
@@ -258,7 +239,7 @@ def test_legacy_vehicle_index_deduplicates_fleet_and_teslemetry_devices():
 
 
 def test_regenerate_plan_selects_ha_local_weekday_not_os_weekday(monkeypatch):
-    """OB-15: departure_times/priority must be chosen by HA-local weekday."""
+    """OB-15: departure_times must be chosen by HA-local weekday."""
     real_datetime = datetime
 
     # OS-local (container) clock: Thursday 2026-07-02 23:00, naive -- e.g. a
@@ -292,10 +273,6 @@ def test_regenerate_plan_selects_ha_local_weekday_not_os_weekday(monkeypatch):
             3: "23:30",  # Thursday deadline -- what the OS-local bug would pick
             4: "17:00",  # Friday deadline -- the correct HA-local "today"
         },
-        departure_priorities={
-            3: "solar_only",
-            4: "time_critical",
-        },
     )
 
     planner = _RecordingPlanner()
@@ -307,11 +284,9 @@ def test_regenerate_plan_selects_ha_local_weekday_not_os_weekday(monkeypatch):
     assert len(planner.calls) == 1
     call = planner.calls[0]
 
-    # HA-local "today" is Friday: the plan must target Friday 17:00 with
-    # Friday's priority, not Thursday 23:30 / Thursday's priority (which is
-    # what walking forward from the OS-local weekday selects).
+    # HA-local "today" is Friday: the plan must target Friday 17:00, not
+    # Thursday 23:30 (what walking forward from the OS-local weekday selects).
     assert call["target_time"] == real_datetime(2026, 7, 3, 17, 0)
-    assert call["priority"] == ev_planner.ChargingPriority.TIME_CRITICAL
 
     # last_plan_update must be stamped from the same HA-local clock used to
     # pick the weekday (feeds OB-31 below).

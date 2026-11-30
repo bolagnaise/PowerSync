@@ -823,8 +823,8 @@ def test_internal_ev_forecast_suppresses_price_blocked_plan_but_keeps_deadline()
         max_charge_amps=10,
         voltage=230,
         phases=1,
-        get_effective_priority=lambda _weekday: priority,
-        get_effective_max_grid_price=lambda _weekday: 25.0,
+        priority=priority,
+        max_grid_price_cents=25.0,
         )
     executor = SimpleNamespace(
         _state={
@@ -859,68 +859,6 @@ def test_internal_ev_forecast_suppresses_price_blocked_plan_but_keeps_deadline()
 
     assert set(components) == {"tessy"}
     assert components["tessy"] == pytest.approx([2300.0] * 12)
-
-
-@pytest.mark.parametrize(
-    ("deadline", "expected_before"),
-    [(None, 2300.0), ("2026-08-18T07:00:00", 0.0)],
-)
-def test_internal_ev_forecast_applies_per_day_policy_across_midnight(deadline, expected_before):
-    """Use the departure weekday when set, else the local weekday of each slot."""
-    now = datetime(2026, 8, 17, 23, 30, tzinfo=timezone(LOCAL_OFFSET))
-    old_now = _ha_dt.now
-    old_executor = ev_planner.get_auto_schedule_executor()
-    _ha_dt.now = lambda: now
-
-    plan = ev_planner.ChargingPlan(
-        vehicle_id="ev",
-        current_soc=60,
-        target_soc=80,
-        target_time=deadline,
-        energy_needed_kwh=2.3,
-        windows=[
-            ev_planner.PlannedChargingWindow(
-                start_time=now.isoformat(),
-                end_time=(now + timedelta(hours=1)).isoformat(),
-                source="grid_peak",
-                estimated_power_kw=2.3,
-                estimated_energy_kwh=2.3,
-                price_cents_kwh=30.0,
-                reason="cross_midnight",
-            )
-        ],
-        priority="cost_optimized",
-    )
-    settings = SimpleNamespace(
-        enabled=True,
-        max_charge_amps=10,
-        voltage=230,
-        phases=1,
-        get_effective_priority=lambda _weekday: "cost_optimized",
-        get_effective_max_grid_price=lambda weekday: 40.0 if weekday == 0 else 20.0,
-    )
-    executor = SimpleNamespace(
-        _state={"ev": SimpleNamespace(current_plan=plan)},
-        _settings={"ev": settings},
-        _sync_charger_params_from_vehicle_configs=lambda *_args: None,
-    )
-    ev_planner.set_auto_schedule_executor(executor)
-
-    try:
-        coordinator = SimpleNamespace(
-            _config=SimpleNamespace(interval_minutes=5),
-            _price_timestamps=lambda count: [
-                now + timedelta(minutes=5 * index) for index in range(count)
-            ],
-        )
-        components = _extract_coordinator_method(
-            "_get_ev_planned_load_components"
-        )(coordinator, 12)
-    finally:
-        _ha_dt.now = old_now
-        ev_planner.set_auto_schedule_executor(old_executor)
-
-    assert components.get("ev", [0.0] * 12) == pytest.approx([expected_before] * 6 + [0.0] * 6)
 
 
 def test_internal_ev_forecast_suppresses_grid_slots_blocked_by_demand_window():
