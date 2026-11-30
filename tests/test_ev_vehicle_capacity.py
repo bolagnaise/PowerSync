@@ -528,7 +528,7 @@ def test_schedule_view_preview_uses_saved_grid_price_ceiling(monkeypatch):
         for item in node.body
         if (
             isinstance(item, ast.FunctionDef)
-            and item.name == "_get_effective_max_grid_price"
+            and item.name == "_get_saved_max_grid_price"
         )
     )
     namespace = {
@@ -542,12 +542,9 @@ def test_schedule_view_preview_uses_saved_grid_price_ceiling(monkeypatch):
     )
 
     hass = SimpleNamespace()
-    calls = []
 
     class _Settings:
-        def get_effective_max_grid_price(self, weekday):
-            calls.append(weekday)
-            return 25.0
+        max_grid_price_cents = 25.0
 
     executor = SimpleNamespace(
         hass=hass,
@@ -556,14 +553,9 @@ def test_schedule_view_preview_uses_saved_grid_price_ceiling(monkeypatch):
     monkeypatch.setattr(ev_planner, "_auto_schedule_executor", executor)
 
     view = SimpleNamespace(_hass=hass)
-    ceiling = namespace["_get_effective_max_grid_price"](
-        view,
-        "5YJTEST0000000001",
-        datetime(2026, 10, 5, 7, 30),  # Monday departure policy
-    )
+    ceiling = namespace["_get_saved_max_grid_price"](view, "5YJTEST0000000001")
 
     assert ceiling == 25.0
-    assert calls == [0]
 
 
 def test_schedule_view_preview_keeps_configured_power_without_live_capability(
@@ -824,8 +816,20 @@ def _executor_with_options(options=None):
     return executor
 
 
-def test_regeneration_passes_the_battery_and_grid_policy():
-    """"Solar + home battery" with grid after the floor reaches the planner."""
+@pytest.mark.parametrize("charge_from,options,expected", [
+    ("cheapest", {"must_reach_by_departure": True},
+     ("time_critical", False, False, 0, False)),
+    ("solar_battery", {"grid_after_floor": True},
+     ("cost_optimized", True, True, 30, False)),
+    ("solar_battery", {"grid_after_floor": True, "must_reach_by_departure": True},
+     ("time_critical", True, True, 30, False)),
+    ("solar_battery", {"must_reach_by_departure": True},
+     ("cost_optimized", True, False, 30, False)),
+    ("solar_only", {"grid_after_floor": True, "must_reach_by_departure": True},
+     ("solar_only", True, False, 0, True)),
+])
+def test_regeneration_passes_the_battery_and_grid_policy(charge_from, options, expected):
+    """Each "Charge from" reaches the planner as the stage-1 internal policy."""
     executor = AutoScheduleExecutor(
         SimpleNamespace(data={}),
         SimpleNamespace(entry_id="entry", data={}, options={}),
@@ -837,9 +841,10 @@ def test_regeneration_passes_the_battery_and_grid_policy():
         vehicle_id="byd_device-123",
         target_soc=80,
         battery_capacity_kwh=29.6,
-        limit_grid_import=True,
-        consume_battery_level=30,
-        stop_at_battery_floor=False,
+        charge_from=charge_from,
+        home_battery_floor=30,
+        max_grid_price_cents=12.5,
+        **options,
     )
     state = SimpleNamespace(current_plan=None, last_plan_update=None)
 
@@ -848,9 +853,12 @@ def test_regeneration_passes_the_battery_and_grid_policy():
     )
 
     call = executor.planner.calls[0]
+    priority, no_grid, grid_after_floor, floor, preserve = expected
     assert {
         key: call[key]
         for key in (
+            "priority",
+            "max_grid_price_cents",
             "no_grid",
             "grid_after_floor",
             "home_battery_floor_pct",
@@ -858,10 +866,12 @@ def test_regeneration_passes_the_battery_and_grid_policy():
             "home_battery_soc",
         )
     } == {
-        "no_grid": True,
-        "grid_after_floor": True,
-        "home_battery_floor_pct": 30,
-        "preserve_home_battery": False,
+        "priority": ChargingPriority(priority),
+        "max_grid_price_cents": 12.5,
+        "no_grid": no_grid,
+        "grid_after_floor": grid_after_floor,
+        "home_battery_floor_pct": floor,
+        "preserve_home_battery": preserve,
         "home_battery_soc": 64.0,
     }
 

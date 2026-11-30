@@ -35,21 +35,24 @@ def env(monkeypatch):
     shared = importlib.import_module("power_sync.automations.shared_generic_charger")
     tree = ast.parse((ROOT / "automations/ev_charging_planner.py").read_text())
     # Seed the real Smart Schedule settings plus the helpers and constants its
-    # serialization uses ("Charge from" presets), never hand-written stubs.
+    # serialization uses ("Charge from"), never hand-written stubs.
     nodes = [
         n for n in tree.body
         if (isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in (
-            "_departure_grid_prices", "_safe_int", "ChargingPriority",
-            "charge_source_updates", "derive_charge_source", "AutoScheduleSettings",
+            "_safe_int", "ChargingPriority", "_charge_from_legacy",
+            "_warn_dropped_legacy_settings", "AutoScheduleSettings",
         )) or (isinstance(n, ast.Assign) and any(
-            isinstance(t, ast.Name) and (t.id.startswith("CHARGE_SOURCE")
-                                         or t.id in ("DEFAULT_SOLAR_BATTERY_FLOOR", "_CHARGE_SOURCE_DAY_OVERRIDES"))
+            isinstance(t, ast.Name) and (t.id.startswith("CHARGE_FROM") or t.id == "_WEEKDAYS")
             for t in n.targets))
     ]
+    mode_settings = importlib.import_module("power_sync.ev_mode_settings")
     planner = types.ModuleType("power_sync.automations.ev_charging_planner")
     planner.__dict__.update(dataclass=dataclass, field=field, Enum=Enum,
-                            Optional=Optional, List=List, Dict=Dict, Any=Any,
-                            finite_price_cents=importlib.import_module("power_sync.ev_mode_settings").finite_price_cents,
+                            Optional=Optional, List=List, Dict=Dict, Any=Any, Mapping=dict,
+                            day_abbr=("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
+                            _LOGGER=logging.getLogger(__name__),
+                            LEGACY_DAY_POLICY_FIELDS=mode_settings.LEGACY_DAY_POLICY_FIELDS,
+                            finite_price_cents=mode_settings.finite_price_cents,
                             DEFAULT_MAX_GRID_PRICE_CENTS=25.0,
                             CAPACITY_SOURCE_DEFAULT_ESTIMATE="default_estimate")
     monkeypatch.setitem(sys.modules, planner.__name__, planner)

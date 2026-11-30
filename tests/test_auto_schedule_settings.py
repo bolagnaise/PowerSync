@@ -135,28 +135,11 @@ def test_legacy_departure_edit_round_trips_and_empty_weekdays_clear_the_deadline
     executor = object.__new__(ev_planner.AutoScheduleExecutor)
     executor._settings, executor._state = {}, {}
     current = executor.update_settings("car", {"departure_time": "06:30", "departure_days": [1, 5]})
-    restored = ev_planner.AutoScheduleSettings.from_dict(current.to_dict())
+    restored = ev_planner.AutoScheduleSettings.from_dict(current.to_storage_dict())
     assert restored.departure_times == {1: "06:30", 5: "06:30"}
     current = executor.update_settings("car", {"departure_days": []})
-    assert current.departure_time is None and current.to_dict()["departure_times"] == {}
-
-
-def test_empty_per_day_overrides_clear_legacy_aliases():
-    settings = ev_planner.AutoScheduleSettings.from_dict({
-        "departure_priorities": {},
-        "departure_min_battery_to_start": {},
-        "departure_home_battery_min": {"0": 80},
-        "departure_limit_grid_import": {},
-        "departure_no_grid_import": {"0": True},
-        "departure_consume_battery_level": {},
-        "departure_stop_at_battery_floor": {},
-    })
-
-    assert settings.departure_priorities == {}
-    assert settings.departure_min_battery_to_start == {}
-    assert settings.departure_limit_grid_import == {}
-    assert settings.departure_consume_battery_level == {}
-    assert settings.departure_stop_at_battery_floor == {}
+    assert current.to_dict()["departure_time"] is None and current.to_dict()["departure_times"] == {}
+    assert "departure_time" not in current.to_storage_dict()
 
 
 def test_generic_status_entity_round_trips_with_auto_schedule_settings():
@@ -172,43 +155,28 @@ def test_generic_status_entity_round_trips_with_auto_schedule_settings():
 
 
 @pytest.mark.parametrize("invalid", [None, True, False, "5", [], {}, float("nan"), float("inf"), -float("inf"), 10**500])
-@pytest.mark.parametrize("field", ["max_grid_price_cents", "departure_max_grid_price_cents"])
-def test_smart_schedule_rejects_invalid_grid_caps_without_partial_update(invalid, field):
+def test_smart_schedule_rejects_invalid_grid_caps_without_partial_update(invalid):
     executor = object.__new__(ev_planner.AutoScheduleExecutor)
     executor._settings, executor._state = {}, {}
     settings = executor.update_settings("car", {"target_soc": 77, "max_grid_price_cents": -3})
-    value = {"0": invalid} if field.startswith("departure_") else invalid
     with pytest.raises(ValueError, match="grid_price"):
-        executor.update_settings("car", {"target_soc": 90, field: value})
+        executor.update_settings("car", {"target_soc": 90, "max_grid_price_cents": invalid})
     assert settings.target_soc == 77
     assert settings.max_grid_price_cents == -3
 
 
-@pytest.mark.parametrize("invalid", [None, [], {"7": 4}, {"-1": 4}, {"1.2": 4}, {True: 4}])
-def test_smart_schedule_rejects_malformed_grid_cap_weekday_map(invalid):
-    executor = object.__new__(ev_planner.AutoScheduleExecutor)
-    executor._settings, executor._state = {}, {}
-    with pytest.raises(ValueError, match="departure_max_grid_price"):
-        executor.update_settings("car", {"departure_max_grid_price_cents": invalid})
-
-
-def test_smart_schedule_caps_round_trip_per_vehicle_weekday_and_clear():
+def test_smart_schedule_caps_round_trip_per_vehicle_and_restore():
     executor = object.__new__(ev_planner.AutoScheduleExecutor)
     executor._settings, executor._state = {}, {}
     settings = executor.update_settings("car", {
         "max_grid_price_cents": -2.25,
-        "departure_max_grid_price_cents": {"0": 0, "4": 1.125},
         "charger_power_entity": "sensor.garage_charge_power",
     })
     executor.update_settings("car", {"target_soc": 89})
-    assert executor.get_settings("other").get_effective_max_grid_price(0) == 25
-    saved = settings.to_dict()
-    assert saved["departure_max_grid_price_cents"] == {"0": 0, "4": 1.125}
-    restored = ev_planner.AutoScheduleSettings.from_dict(saved)
+    assert executor.get_settings("other").max_grid_price_cents == 25
+    restored = ev_planner.AutoScheduleSettings.from_dict(settings.to_storage_dict())
     assert restored.charger_power_entity == "sensor.garage_charge_power"
-    assert [restored.get_effective_max_grid_price(d) for d in (0, 3, 4)] == [0, -2.25, 1.125]
-    executor.update_settings("car", {"departure_max_grid_price_cents": {}})
-    assert settings.get_effective_max_grid_price(0) == -2.25
+    assert restored.max_grid_price_cents == -2.25
 
 
 def test_smart_schedule_restores_legacy_caps_with_a_finite_non_paid_fallback():
@@ -216,11 +184,7 @@ def test_smart_schedule_restores_legacy_caps_with_a_finite_non_paid_fallback():
     assert restore({}).max_grid_price_cents == 25
     assert restore({"max_grid_price_cents": "-3.5"}).max_grid_price_cents == -3.5
     for invalid in (None, True, "no", float("inf"), float("nan")):
-        settings = restore({"max_grid_price_cents": invalid})
-        assert settings.get_effective_max_grid_price(0) == 0
-    settings = restore({"max_grid_price_cents": -3, "departure_max_grid_price_cents": {"1": "bad", "3": 8}})
-    assert settings.get_effective_max_grid_price(1) == -3
-    assert settings.get_effective_max_grid_price(3) == 8
+        assert restore({"max_grid_price_cents": invalid}).max_grid_price_cents == 0
 
 
 @pytest.fixture
@@ -261,15 +225,18 @@ def smart_schedule_routes(monkeypatch):
 async def test_smart_schedule_api_saves_per_vehicle_and_returns_durable_caps(smart_schedule_routes):
     executor, runtime, saved, storage, get_post, status, toggle, request = smart_schedule_routes
     hass, entry = executor.hass, executor.config_entry
-    code, response = await get_post.post(request({"max_grid_price_cents": 0, "departure_max_grid_price_cents": {"0": -2.5}}))
+    code, response = await get_post.post(request({
+        "max_grid_price_cents": 0, "charge_from": "solar_battery", "home_battery_floor": 30,
+    }))
     assert code == 200 and response["settings"]["max_grid_price_cents"] == 0
     assert saved["auto_schedule_settings"]["other"] == {"max_grid_price_cents": 8}
-    assert saved["auto_schedule_settings"]["car"]["departure_max_grid_price_cents"] == {"0": -2.5}
+    assert saved["auto_schedule_settings"]["car"]["home_battery_floor"] == 30
     for route in (get_post, status):
         code, response = await route.get(None)
         assert code == 200
         assert response["settings"]["car"]["max_grid_price_cents"] == 0
-        assert response["settings"]["car"]["departure_max_grid_price_cents"] == {"0": -2.5}
+        assert response["settings"]["car"]["charge_from"] == "solar_battery"
+        assert response["settings"]["car"]["home_battery_floor"] == 30
     assert (await get_post.post(request({"max_grid_price_cents": True})))[0] == 400
     assert storage.await_count == 1
     assert (await toggle.post(request({"enabled": True})))[0] == 200
@@ -337,8 +304,8 @@ async def test_smart_schedule_api_saves_per_vehicle_and_returns_durable_caps(sma
 @pytest.mark.asyncio
 async def test_weekday_map_precondition_serializes_overlapping_edits_and_retries(smart_schedule_routes):
     executor, _, saved, storage, editor, _, _, req = smart_schedule_routes
-    key = "departure_max_grid_price_cents"
-    await editor.post(req({key: {"2": 0}}))
+    key = "departure_times"
+    await editor.post(req({key: {"2": "07:00"}}))
     opened_a = (await editor.get(None))[1]["settings"]["car"][key]
     opened_b = (await editor.get(None))[1]["settings"]["car"][key]
     entered, release = asyncio.Event(), asyncio.Event()
@@ -350,8 +317,8 @@ async def test_weekday_map_precondition_serializes_overlapping_edits_and_retries
         return await original_save(store, merge)
 
     storage.side_effect = delayed_save
-    first = {"expected_settings": {key: opened_a}, key: {**opened_a, "0": -2.125}}
-    second = {"expected_settings": {key: opened_b}, key: {**opened_b, "1": 0}}
+    first = {"expected_settings": {key: opened_a}, key: {**opened_a, "0": "06:15"}}
+    second = {"expected_settings": {key: opened_b}, key: {**opened_b, "1": "08:00"}}
     writer_a = asyncio.create_task(editor.post(req(first)))
     await asyncio.wait_for(entered.wait(), 3)
     writer_b = asyncio.create_task(editor.post(req(second)))
@@ -364,19 +331,19 @@ async def test_weekday_map_precondition_serializes_overlapping_edits_and_retries
     assert result_b[1]["code"] == "settings_conflict"
     assert storage.await_count == 2
     latest = saved["auto_schedule_settings"]["car"][key]
-    assert latest == {"2": 0, "0": -2.125}
+    assert latest == {"2": "07:00", "0": "06:15"}
     assert executor.get_settings("car").to_dict()[key] == latest
-    refreshed = {"expected_settings": {key: latest}, key: {**latest, "1": 0}}
+    refreshed = {"expected_settings": {key: latest}, key: {**latest, "1": "08:00"}}
     assert (await editor.post(req(refreshed)))[0] == 200
     assert (await editor.post(req(refreshed)))[0] == 200
     assert storage.await_count == 3
-    assert saved["auto_schedule_settings"]["car"][key] == {"0": -2.125, "1": 0, "2": 0}
+    assert saved["auto_schedule_settings"]["car"][key] == {"0": "06:15", "1": "08:00", "2": "07:00"}
 
-    # A stale request for a different value fails, even if the value is zero;
-    # an independently selected car can use its own baseline.
-    assert (await editor.post(req({"expected_settings": {key: {}}, key: {"1": 0}})))[0] == 409
-    assert (await editor.post(req({"vehicle_id": "different", "expected_settings": {key: {}}, key: {"1": 0}})))[0] == 200
-    assert saved["auto_schedule_settings"]["different"][key] == {"1": 0}
+    # A stale request for a different value fails; an independently selected
+    # car can use its own baseline.
+    assert (await editor.post(req({"expected_settings": {key: {}}, key: {"1": "05:00"}})))[0] == 409
+    assert (await editor.post(req({"vehicle_id": "different", "expected_settings": {key: {}}, key: {"1": "05:00"}})))[0] == 200
+    assert saved["auto_schedule_settings"]["different"][key] == {"1": "05:00"}
 
 
 @pytest.mark.asyncio
@@ -391,11 +358,16 @@ async def test_smart_schedule_guard_types_capability_toggle_and_rollback(smart_s
     for expected in (None, {}, [], {key: True}, {key: "0"}, {key: float("nan")}, {key: float("inf")},
                      {"vehicle_id": "car"}, {"unknown": 0}, {"priority": "cost_optimized"}):
         assert (await editor.post(req({key: -0.25, "expected_settings": expected})))[0] == 400
-    for bad in ({"00": 0}, {"7": 0}, {"0": False}, {"4": float("nan")}, {"5": None}, []):
-        day = "departure_max_grid_price_cents"
+    for bad in ({"00": "07:00"}, {"7": "07:00"}, {"0": False}, {"0": "25:00"}, {"5": None}, []):
+        day = "departure_times"
         assert (await editor.post(req({day: {}, "expected_settings": {day: bad}})))[0] == 400
-    assert (await editor.post(req({"departure_times": {}, "expected_settings": {"departure_times": {"0": "25:00"}}})))[0] == 400
-    assert (await editor.post(req({"departure_preserve_home_battery": {"0": "false"}, "expected_settings": {"departure_preserve_home_battery": {}}})))[0] == 400
+    for bad in ({"charge_from": "grid"}, {"grid_after_floor": "yes"}, {"home_battery_floor": 101}):
+        [(field, value)] = bad.items()
+        assert (await editor.post(req({field: value, "expected_settings": {field: value}})))[0] == 400
+    legacy_map = await editor.post(req({
+        "departure_preserve_home_battery": {"0": True}, "expected_settings": {"departure_preserve_home_battery": {}},
+    }))
+    assert legacy_map[0] == 400 and legacy_map[1]["error"] == ev_planner.LEGACY_POLICY_UNSUPPORTED
     assert (await toggle.post(req({"expected_settings": {"enabled": False}})))[0] == 400
     assert storage.await_count == 1
     good = {"enabled": True, "expected_settings": {"enabled": False}}
@@ -416,153 +388,326 @@ async def test_smart_schedule_guard_types_capability_toggle_and_rollback(smart_s
     assert saved["auto_schedule_settings"]["car"][key] == 7
 
 
-def test_preserve_home_battery_round_trips_with_auto_schedule_settings():
-    settings = ev_planner.AutoScheduleSettings.from_dict({
-        "preserve_home_battery": True,
-    })
+# --- "Charge from" -------------------------------------------------------------
 
-    assert settings.preserve_home_battery is True
-    assert settings.to_dict()["preserve_home_battery"] is True
-
-
-def test_preserve_home_battery_disables_consume_battery_level_on_load():
-    settings = ev_planner.AutoScheduleSettings.from_dict({
-        "preserve_home_battery": True,
-        "consume_battery_level": 50,
-    })
-
-    assert settings.preserve_home_battery is True
-    assert settings.consume_battery_level == 0
+_POLICY_KEYS = (
+    "priority", "limit_grid_import", "consume_battery_level", "stop_at_battery_floor",
+    "preserve_home_battery",
+)
 
 
-def test_departure_preserve_home_battery_round_trips_and_overrides_default():
-    settings = ev_planner.AutoScheduleSettings.from_dict({
-        "preserve_home_battery": True,
-        "departure_preserve_home_battery": {"0": False, "1": True},
-    })
+@pytest.mark.parametrize("canonical,policy", [
+    ({"charge_from": "cheapest"}, ("cost_optimized", False, 0, True, False)),
+    ({"charge_from": "cheapest", "must_reach_by_departure": True}, ("time_critical", False, 0, True, False)),
+    # Options of another "Charge from" are kept but do nothing here.
+    ({"charge_from": "cheapest", "home_battery_floor": 30, "grid_after_floor": True},
+     ("cost_optimized", False, 0, True, False)),
+    ({"charge_from": "solar_battery", "home_battery_floor": 30}, ("cost_optimized", True, 30, True, False)),
+    # Without grid after the floor there is no grid for must-reach to use.
+    ({"charge_from": "solar_battery", "home_battery_floor": 30, "must_reach_by_departure": True},
+     ("cost_optimized", True, 30, True, False)),
+    ({"charge_from": "solar_battery", "home_battery_floor": 30, "grid_after_floor": True},
+     ("cost_optimized", True, 30, False, False)),
+    ({"charge_from": "solar_battery", "home_battery_floor": 0, "grid_after_floor": True,
+      "must_reach_by_departure": True}, ("time_critical", True, 0, False, False)),
+    ({"charge_from": "solar_only", "home_battery_floor": 30, "grid_after_floor": True,
+      "must_reach_by_departure": True}, ("solar_only", True, 0, True, True)),
+])
+def test_charge_from_maps_onto_the_engine_policy(canonical, policy):
+    settings = ev_planner.AutoScheduleSettings(vehicle_id="car", **canonical)
+    expected = dict(zip(_POLICY_KEYS, policy))
+    expected["priority"] = ev_planner.ChargingPriority(expected["priority"])
+    assert settings.policy() == expected
+    assert {key: getattr(settings, key) for key in _POLICY_KEYS} == expected
+    stored = settings.to_storage_dict()
+    assert not set(_POLICY_KEYS) & set(stored)
+    assert ev_planner.AutoScheduleSettings.from_dict(stored).policy() == expected
+    with pytest.raises(AttributeError):
+        settings.limit_grid_import = not expected["limit_grid_import"]
 
-    assert settings.departure_preserve_home_battery == {0: False, 1: True}
-    assert settings.get_effective_preserve_home_battery(0) is False
-    assert settings.get_effective_preserve_home_battery(1) is True
-    assert settings.get_effective_preserve_home_battery(2) is True
-    assert settings.to_dict()["departure_preserve_home_battery"] == {
-        "0": False,
-        "1": True,
+
+def test_settings_store_only_the_canonical_fields_and_serve_legacy_keys():
+    settings = ev_planner.AutoScheduleSettings(
+        vehicle_id="car", charge_from="solar_battery", home_battery_floor=30,
+        grid_after_floor=True, must_reach_by_departure=True, max_grid_price_cents=12.5,
+        departure_times={0: "07:30", 4: "08:00"},
+    )
+    stored = settings.to_storage_dict()
+    for key in ("charge_from", "home_battery_floor", "grid_after_floor", "must_reach_by_departure",
+                "max_grid_price_cents", "target_soc", "auto_apply_suggestions"):
+        assert key in stored, key
+    assert stored["departure_times"] == {"0": "07:30", "4": "08:00"}
+    for key in ("charge_source", "priority", "no_grid_import", "min_battery_to_start", "departure_time",
+                "departure_days", "departure_priorities", "departure_max_grid_price_cents"):
+        assert key not in stored, key
+    data = settings.to_dict()
+    assert {key: data[key] for key in (
+        "charge_source", "priority", "limit_grid_import", "no_grid_import", "consume_battery_level",
+        "stop_at_battery_floor", "preserve_home_battery", "min_battery_to_start", "departure_time",
+        "departure_days",
+    )} == {
+        "charge_source": "solar_battery", "priority": "time_critical", "limit_grid_import": True,
+        "no_grid_import": True, "consume_battery_level": 30, "stop_at_battery_floor": False,
+        "preserve_home_battery": False, "min_battery_to_start": 0, "departure_time": "07:30",
+        "departure_days": [0, 4],
     }
+    for name in ev_planner.LEGACY_DAY_POLICY_FIELDS:
+        assert data[name] == {}, name
 
 
-def test_departure_preserve_home_battery_disables_day_consume_on_load():
-    settings = ev_planner.AutoScheduleSettings.from_dict({
-        "departure_consume_battery_level": {"0": 45, "1": 35},
-        "departure_preserve_home_battery": {"0": True, "1": False},
-    })
+# The owner's two cars as saved before "Charge from".
+_TESSY_STORED = {
+    "enabled": True, "vehicle_id": "LRWTESSY000000001", "display_name": "TESSY", "target_soc": 80,
+    "limit_grid_import": True, "no_grid_import": True, "consume_battery_level": 30,
+    "stop_at_battery_floor": True, "preserve_home_battery": False, "priority": "cost_optimized",
+    "max_grid_price_cents": 0, "departure_max_grid_price_cents": {"5": 0, "6": 0},
+    "departure_min_battery_to_start": {"5": 0, "6": 0},
+    "departure_times": {str(day): "05:00" for day in range(7)},
+    "departure_time": "05:00", "departure_days": list(range(7)),
+    "charge_source": "solar_battery", "home_battery_floor": 30,
+}
+_W3RT1E_STORED = {
+    "enabled": True, "vehicle_id": "5YJW3RT1E00000001", "display_name": "W3RT1E", "target_soc": 70,
+    "limit_grid_import": False, "consume_battery_level": 0, "stop_at_battery_floor": True,
+    "priority": "cost_optimized", "charge_source": "cheapest", "max_grid_price_cents": 25,
+    "min_battery_to_start": 20, "departure_max_grid_price_cents": {"5": 0, "6": 0},
+    "departure_times": {str(day): "07:30" for day in range(5)},
+}
 
-    assert settings.departure_consume_battery_level == {0: 0, 1: 35}
-    assert settings.departure_preserve_home_battery == {0: True, 1: False}
+
+@pytest.mark.parametrize("stored,canonical,warning", [
+    (_TESSY_STORED, {"charge_from": "solar_battery", "home_battery_floor": 30,
+                     "grid_after_floor": False, "must_reach_by_departure": False, "max_grid_price_cents": 0}, None),
+    (_W3RT1E_STORED, {"charge_from": "cheapest", "home_battery_floor": 0, "grid_after_floor": False,
+                      "must_reach_by_departure": False, "max_grid_price_cents": 25},
+     "Smart Schedule for W3RT1E: dropped per-day max grid price (Sat/Sun 0c) and min battery to start 20%"),
+    ({"display_name": "Kona", "limit_grid_import": True, "preserve_home_battery": True,
+      "priority": "time_critical"},
+     {"charge_from": "solar_only", "must_reach_by_departure": True}, None),
+    ({"display_name": "Leaf", "priority": "solar_only", "preserve_home_battery": True},
+     {"charge_from": "solar_only", "must_reach_by_departure": False}, None),
+    # Codex review on #244: Solar Only with no grid never used the home battery,
+    # so it must not become Solar + home battery.
+    ({"display_name": "Model3", "priority": "solar_only", "limit_grid_import": True,
+      "preserve_home_battery": False, "consume_battery_level": 30, "stop_at_battery_floor": True},
+     {"charge_from": "solar_only", "must_reach_by_departure": False}, None),
+    ({"display_name": "Ioniq", "no_grid_import": True, "consume_battery_level": 40,
+      "stop_at_battery_floor": False, "priority": "time_critical"},
+     {"charge_from": "solar_battery", "home_battery_floor": 40, "grid_after_floor": True,
+      "must_reach_by_departure": True}, None),
+    ({"display_name": "Zoe", "priority": "solar_preferred", "preserve_home_battery": True,
+      "departure_priorities": {"0": "time_critical", "1": "solar_preferred"},
+      "departure_limit_grid_import": {"2": True}},
+     {"charge_from": "cheapest", "must_reach_by_departure": False},
+     "Smart Schedule for Zoe: dropped per-day strategy (Mon time_critical, Tue solar_preferred), "
+     "per-day no grid (Wed on), "
+     "solar-preferred strategy and keep the home battery for the house"),
+    # The oldest form: one clock for a set of weekdays.
+    ({"display_name": "Old", "departure_time": "06:45", "departure_days": [1, 3]},
+     {"charge_from": "cheapest", "departure_times": {1: "06:45", 3: "06:45"}}, None),
+])
+def test_stored_settings_migrate_to_charge_from_with_one_warning(caplog, stored, canonical, warning):
+    with caplog.at_level(logging.WARNING, logger=ev_planner._LOGGER.name):
+        settings = ev_planner.AutoScheduleSettings.from_dict(stored)
+    for key, value in canonical.items():
+        assert getattr(settings, key) == value, key
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert warnings == ([warning] if warning else [])
+    caplog.clear()
+    # The migrated form is canonical: loading it again changes and logs nothing.
+    with caplog.at_level(logging.WARNING, logger=ev_planner._LOGGER.name):
+        again = ev_planner.AutoScheduleSettings.from_dict(settings.to_storage_dict())
+    assert again.to_storage_dict() == settings.to_storage_dict()
+    assert not caplog.records
 
 
-def test_auto_schedule_preserve_and_consume_settings_are_mutually_exclusive():
-    executor = object.__new__(ev_planner.AutoScheduleExecutor)
-    executor._settings = {}
-    executor._state = {}
+def test_load_persists_the_migrated_settings_once(monkeypatch):
+    saves = []
 
-    settings = executor.update_settings(
-        "ev-1",
-        {
-            "consume_battery_level": 40,
-            "preserve_home_battery": True,
-        },
+    async def update_store(store, merge):
+        saves.append(merge if isinstance(merge, dict) else merge({}))
+        return True
+
+    async def no_fleet_vehicles(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(sys.modules["power_sync"], "_update_powerwall_store", update_store, raising=False)
+    monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", no_fleet_vehicles)
+
+    def load(stored):
+        class Store:
+            async def async_load(self):
+                return stored
+
+            async def async_save(self, data):
+                pass
+
+        executor = object.__new__(ev_planner.AutoScheduleExecutor)
+        executor.hass = types.SimpleNamespace(data={})
+        executor.config_entry = types.SimpleNamespace(data={}, options={}, entry_id="entry-1")
+        executor._settings, executor._state = {}, {}
+        asyncio.run(executor.load_settings(Store()))
+        return executor
+
+    executor = load({"auto_schedule_settings": {
+        "LRWTESSY000000001": dict(_TESSY_STORED), "5YJW3RT1E00000001": dict(_W3RT1E_STORED),
+    }})
+    assert executor._settings["LRWTESSY000000001"].charge_from == "solar_battery"
+    [saved] = saves
+    stored = saved["auto_schedule_settings"]
+    assert stored["LRWTESSY000000001"]["home_battery_floor"] == 30
+    assert stored["5YJW3RT1E00000001"]["charge_from"] == "cheapest"
+    assert all("departure_max_grid_price_cents" not in car and "priority" not in car for car in stored.values())
+    load({"auto_schedule_settings": stored})
+    assert len(saves) == 1
+
+
+@pytest.mark.parametrize("bad", [
+    {"charge_from": "grid_only"},
+    {"charge_from": "custom"},
+    {"home_battery_floor": 101},
+    {"home_battery_floor": -1},
+    {"home_battery_floor": 12.5},
+    {"home_battery_floor": "30"},
+    {"home_battery_floor": True},
+    {"grid_after_floor": "true"},
+    {"must_reach_by_departure": 1},
+    {"target_soc": 0},
+    {"target_soc": 101},
+    {"target_soc": "80"},
+    {"max_grid_price_cents": float("nan")},
+])
+def test_invalid_settings_are_rejected_without_partial_update(bad):
+    settings = ev_planner.AutoScheduleSettings.from_dict({"vehicle_id": "car", "charge_from": "cheapest", "target_soc": 60})
+    before = settings.to_dict()
+    with pytest.raises(ValueError):
+        _apply(settings, {"target_soc": 90, **bad})
+    assert settings.to_dict() == before
+
+
+@pytest.mark.parametrize("legacy", [
+    {"departure_priorities": {"5": "solar_only"}},
+    {"departure_max_grid_price_cents": {"5": 0}},
+    {"departure_min_battery_to_start": {"0": 20}},
+    {"departure_home_battery_min": {"0": 20}},
+    {"departure_consume_battery_level": {"0": 30}},
+    {"departure_stop_at_battery_floor": {"0": False}},
+    {"departure_limit_grid_import": {"0": True}},
+    {"departure_no_grid_import": {"0": True}},
+    {"departure_preserve_home_battery": {"0": True}},
+    {"min_battery_to_start": 20},
+    {"home_battery_minimum": 20},
+])
+def test_per_day_rules_and_min_to_start_are_refused(legacy):
+    settings = ev_planner.AutoScheduleSettings.from_dict({"vehicle_id": "car", "charge_from": "cheapest"})
+    before = settings.to_dict()
+    with pytest.raises(ValueError, match="no longer supported. Update the PowerSync app"):
+        _apply(settings, {**legacy, "target_soc": 90})
+    assert settings.to_dict() == before
+
+
+@pytest.mark.parametrize("canonical,legacy,expected", [
+    # Mobile 1.0.11 posts every legacy key; only the edited ones count.
+    ({"charge_from": "cheapest", "home_battery_floor": 30}, {"limit_grid_import": True},
+     {"charge_from": "solar_battery", "home_battery_floor": 30, "grid_after_floor": False}),
+    ({"charge_from": "cheapest"}, {"limit_grid_import": True, "consume_battery_level": 40,
+                                   "stop_at_battery_floor": False},
+     {"charge_from": "solar_battery", "home_battery_floor": 40, "grid_after_floor": True}),
+    ({"charge_from": "cheapest"}, {"no_grid_import": True}, {"charge_from": "solar_battery"}),
+    ({"charge_from": "cheapest"}, {"priority": "time_critical"},
+     {"charge_from": "cheapest", "must_reach_by_departure": True}),
+    ({"charge_from": "cheapest", "must_reach_by_departure": True}, {"priority": "solar_only"},
+     {"charge_from": "solar_only", "must_reach_by_departure": False}),
+    ({"charge_from": "solar_battery", "home_battery_floor": 30}, {"preserve_home_battery": True},
+     {"charge_from": "solar_only"}),
+    ({"charge_from": "solar_battery", "home_battery_floor": 30, "must_reach_by_departure": True},
+     {"stop_at_battery_floor": False},
+     {"charge_from": "solar_battery", "grid_after_floor": True, "must_reach_by_departure": True}),
+    ({"charge_from": "solar_battery", "home_battery_floor": 30}, {"limit_grid_import": False},
+     {"charge_from": "cheapest", "home_battery_floor": 30}),
+    # The stage-1 dashboard's "Charge from" name.
+    ({"charge_from": "cheapest"}, {"charge_source": "solar_battery", "home_battery_floor": 25},
+     {"charge_from": "solar_battery", "home_battery_floor": 25}),
+    ({"charge_from": "solar_only"}, {"charge_source": "custom"}, {"charge_from": "solar_only"}),
+])
+def test_legacy_keys_from_older_clients_map_onto_charge_from(canonical, legacy, expected):
+    settings = ev_planner.AutoScheduleSettings(vehicle_id="car", **canonical)
+    echoed = {key: value for key, value in settings.to_dict().items() if key in (
+        *_POLICY_KEYS, "no_grid_import", "charge_source", "min_battery_to_start",
+        *ev_planner.LEGACY_DAY_POLICY_FIELDS)}
+    updated = _apply(settings, {**echoed, **legacy})
+    for key, value in expected.items():
+        assert getattr(updated, key) == value, key
+
+
+def test_echoing_the_whole_settings_dict_changes_nothing():
+    settings = ev_planner.AutoScheduleSettings(
+        vehicle_id="car", charge_from="solar_battery", home_battery_floor=30, must_reach_by_departure=True,
+        departure_times={0: "07:30"},
     )
-
-    assert settings.preserve_home_battery is True
-    assert settings.consume_battery_level == 0
-
-    settings = executor.update_settings(
-        "ev-1",
-        {"consume_battery_level": 30},
-    )
-
-    assert settings.consume_battery_level == 30
-    assert settings.preserve_home_battery is False
-
-
-def test_auto_schedule_departure_preserve_and_consume_settings_are_mutually_exclusive():
-    executor = object.__new__(ev_planner.AutoScheduleExecutor)
-    executor._settings = {}
-    executor._state = {}
-
-    settings = executor.update_settings(
-        "ev-1",
-        {
-            "departure_consume_battery_level": {0: 40},
-            "departure_preserve_home_battery": {0: True},
-        },
-    )
-
-    assert settings.departure_preserve_home_battery == {0: True}
-    assert settings.departure_consume_battery_level == {0: 0}
-
-    settings = executor.update_settings(
-        "ev-1",
-        {"departure_consume_battery_level": {0: 30}},
-    )
-
-    assert settings.departure_consume_battery_level == {0: 30}
-    assert settings.departure_preserve_home_battery == {0: False}
+    before = settings.to_dict()
+    after = _apply(copy_settings := ev_planner.AutoScheduleSettings.from_dict(settings.to_storage_dict()), dict(before))
+    assert after.to_dict() == before
+    assert copy_settings is after
 
 
 @pytest.mark.asyncio
-async def test_battery_rule_inheritance_cannot_enable_preserve_and_consume_together(smart_schedule_routes):
-    executor, _, saved, storage, route, _, _, request = smart_schedule_routes
-    # Either single-setting edit remains supported. The positive weekday floor
-    # deliberately overrides the vehicle's preserve setting on Monday.
-    await route.post(request({"preserve_home_battery": True}))
-    code, reply = await route.post(request({"departure_consume_battery_level": {"0": 30}}))
+async def test_older_app_reads_and_writes_legacy_keys_through_the_api(smart_schedule_routes):
+    """Mobile 1.0.11 posts every key it read; the API maps them onto "Charge from"."""
+    executor, _, saved, storage, editor, status, _, req = smart_schedule_routes
+    mobile = {
+        "target_soc": 80, "departure_times": {"0": "07:30"},
+        "departure_priorities": {}, "departure_min_battery_to_start": {},
+        "departure_consume_battery_level": {}, "departure_stop_at_battery_floor": {},
+        "departure_limit_grid_import": {}, "departure_preserve_home_battery": {},
+        "priority": "cost_optimized", "min_battery_to_start": 0, "consume_battery_level": 30,
+        "stop_at_battery_floor": True, "limit_grid_import": True, "preserve_home_battery": False,
+    }
+    code, reply = await editor.post(req(mobile))
     assert code == 200
-    assert reply["settings"]["departure_preserve_home_battery"] == {"0": False}
-    before = executor.get_settings("car").to_dict()
+    assert {key: reply["settings"][key] for key in ("charge_from", "home_battery_floor", "grid_after_floor")} == {
+        "charge_from": "solar_battery", "home_battery_floor": 30, "grid_after_floor": False,
+    }
+    stored = saved["auto_schedule_settings"]["car"]
+    assert stored["charge_from"] == "solar_battery" and "priority" not in stored
+    for route in (editor, status):
+        car = (await route.get(None))[1]["settings"]["car"]
+        assert {key: car[key] for key in (
+            "charge_source", "priority", "limit_grid_import", "no_grid_import", "consume_battery_level",
+            "stop_at_battery_floor", "preserve_home_battery", "min_battery_to_start", "departure_time",
+            "departure_days", "departure_max_grid_price_cents",
+        )} == {
+            "charge_source": "solar_battery", "priority": "cost_optimized", "limit_grid_import": True,
+            "no_grid_import": True, "consume_battery_level": 30, "stop_at_battery_floor": True,
+            "preserve_home_battery": False, "min_battery_to_start": 0, "departure_time": "07:30",
+            "departure_days": [0], "departure_max_grid_price_cents": {},
+        }
+
     writes = storage.await_count
-
-    # Removing only the synthesized Off would reinstate default Preserve On
-    # while the car still has an explicit Monday consume floor.
-    patch = {"departure_preserve_home_battery": {}, "max_grid_price_cents": -2}
-    code, reply = await route.post(request(patch))
-    assert code == 400 and "Monday" in reply["error"]
+    for refused in ({"departure_priorities": {"5": "solar_only"}}, {"min_battery_to_start": 20}):
+        code, reply = await editor.post(req({**mobile, **refused}))
+        assert code == 400
+        assert reply["error"] == (
+            "Per-day battery and grid rules are no longer supported. Update the PowerSync app."
+        )
     assert storage.await_count == writes
-    assert executor.get_settings("car").to_dict() == before
-    assert saved["auto_schedule_settings"]["car"] == before
-    with pytest.raises(ValueError, match="Monday"):
-        executor.update_settings("car", patch)
-    assert executor.get_settings("car").to_dict() == before
 
-    # Clearing both overrides restores the vehicle defaults.
-    code, _ = await route.post(request({**patch, "departure_consume_battery_level": {}}))
-    assert code == 200
-    assert executor.get_settings("car").get_effective_consume_battery_level(0) == 0
 
-    # A client editing Tuesday sends a whole replacement map. Monday's
-    # unchanged positive floor must not manufacture a new Preserve Off there.
-    assert (await route.post(request({"preserve_home_battery": False})))[0] == 200
-    assert (await route.post(request({"departure_consume_battery_level": {"0": 30}})))[0] == 200
-    assert (await route.post(request({"departure_preserve_home_battery": {}})))[0] == 200
-    code, reply = await route.post(request({"departure_consume_battery_level": {"0": 30, "1": 25}}))
-    assert code == 200 and reply["settings"]["departure_preserve_home_battery"] == {"1": False}
-    # The vehicle default also cannot introduce a mixed Monday policy.
-    assert (await route.post(request({"preserve_home_battery": True})))[0] == 400
-
-    # A pre-existing mixed record retains its raw settings for repair, but
-    # never permits battery use on a preserved day or blocks an unrelated price edit.
-    legacy = ev_planner.AutoScheduleSettings.from_dict({
-        "vehicle_id": "car", "preserve_home_battery": True,
-        "departure_consume_battery_level": {"0": 30, "1": 40},
-        "departure_preserve_home_battery": {"1": False},
-    })
-    executor._settings["car"] = legacy
-    assert legacy.get_effective_consume_battery_level(0) == 0
-    assert legacy.get_effective_consume_battery_level(1) == 40
-    code, _ = await route.post(request({"max_grid_price_cents": -1}))
-    assert code == 200
-    assert saved["auto_schedule_settings"]["car"]["departure_consume_battery_level"] == {"0": 30, "1": 40}
+@pytest.mark.asyncio
+async def test_guarded_edits_check_canonical_and_legacy_keys(smart_schedule_routes):
+    executor, _, saved, storage, editor, _, _, req = smart_schedule_routes
+    code, reply = await editor.post(req({"charge_from": "solar_battery", "expected_settings": {"charge_from": "cheapest"}}))
+    assert code == 200 and reply["settings"]["charge_from"] == "solar_battery"
+    code, reply = await editor.post(req({"charge_from": "solar_only", "expected_settings": {"charge_from": "cheapest"}}))
+    assert code == 409 and reply["field"] == "charge_from"
+    code, reply = await editor.post(req({"grid_after_floor": True, "expected_settings": {"grid_after_floor": False}}))
+    assert code == 200 and executor.get_settings("car").grid_after_floor is True
+    # Older editors guard the derived names they read back.
+    code, _ = await editor.post(req({"stop_at_battery_floor": True, "expected_settings": {"stop_at_battery_floor": False}}))
+    assert code == 200 and executor.get_settings("car").grid_after_floor is False
+    code, reply = await editor.post(req({"limit_grid_import": False, "expected_settings": {"limit_grid_import": False}}))
+    assert code == 409 and reply["field"] == "limit_grid_import"
+    assert executor.get_settings("car").charge_from == saved["auto_schedule_settings"]["car"]["charge_from"] == "solar_battery"
 
 
 def test_vehicle_charger_config_syncs_generic_status_entity():
@@ -1912,8 +2057,7 @@ def _w3rt1e_settings(**overrides):
         "enabled": True, "vehicle_id": "VIN8420", "target_soc": 70,
         "battery_capacity_kwh": 86,
         "departure_times": {str(d): "07:30" for d in range(7)},
-        "limit_grid_import": True, "stop_at_battery_floor": True,
-        "consume_battery_level": 30,
+        "charge_from": "solar_battery", "home_battery_floor": 30,
     }
     data.update(overrides)
     settings = ev_planner.AutoScheduleSettings.from_dict(data)
@@ -1960,7 +2104,7 @@ def test_accepting_suggestions_saves_only_what_was_accepted(monkeypatch):
     assert outcome["applied"] == saved[0][1]
     # The policy was not touched.
     settings = executor._settings["VIN8420"]
-    assert settings.limit_grid_import is True and settings.stop_at_battery_floor is True
+    assert settings.charge_from == "solar_battery" and settings.grid_after_floor is False
 
 
 def test_conflict_options_must_match_the_current_suggestion(monkeypatch):
@@ -1973,8 +2117,9 @@ def test_conflict_options_must_match_the_current_suggestion(monkeypatch):
     assert saved == []
     asyncio.run(executor.async_apply_setting_suggestions(
         object(), "VIN8420",
-        option={"action": "allow_grid_after_floor", "stop_at_battery_floor": False}))
-    assert saved == [("VIN8420", {"stop_at_battery_floor": False})]
+        option={"action": "allow_grid_after_floor", "grid_after_floor": True}))
+    assert saved == [("VIN8420", {"grid_after_floor": True})]
+    assert executor._settings["VIN8420"].stop_at_battery_floor is False
 
 
 @pytest.mark.parametrize("opted_in", [False, True])
@@ -1991,7 +2136,6 @@ def test_auto_apply_runs_once_a_day_only_when_opted_in(monkeypatch, opted_in):
     _vehicle, update = saved[0]
     # Departures/target only; never the battery or grid policy.
     assert set(update) <= {"departure_times", "target_soc"}
-    assert "stop_at_battery_floor" not in update and "limit_grid_import" not in update
 
 
 def _suggestions_view(hass, entry):
@@ -2017,8 +2161,7 @@ async def test_suggestions_api_lists_and_applies_through_the_saved_settings(
     code, _ = await get_post.post(request({
         "enabled": True, "target_soc": 70, "battery_capacity_kwh": 86,
         "departure_times": {str(d): "07:30" for d in range(7)},
-        "limit_grid_import": True, "stop_at_battery_floor": True,
-        "consume_battery_level": 30,
+        "charge_from": "solar_battery", "home_battery_floor": 30,
     }))
     assert code == 200
     runtime["optimization_coordinator"] = types.SimpleNamespace(
@@ -2039,6 +2182,7 @@ async def test_suggestions_api_lists_and_applies_through_the_saved_settings(
     assert status_body["states"]["car"]["setting_suggestions"]["status"] == "ready"
     # A car new to Smart Schedule learns from its trips by default.
     assert status_body["settings"]["car"]["auto_apply_suggestions"] is True
+    assert status_body["settings"]["car"]["charge_from"] == "solar_battery"
     assert status_body["settings"]["car"]["charge_source"] == "solar_battery"
 
     code, bad = await view.post(types.SimpleNamespace(
@@ -2054,10 +2198,8 @@ async def test_suggestions_api_lists_and_applies_through_the_saved_settings(
     assert applied["applied"]["departure_times"] == {str(d): "07:30" for d in range(5)}
     durable = saved["auto_schedule_settings"]["car"]
     assert set(durable["departure_times"]) == {str(d) for d in range(5)}
-    assert durable["limit_grid_import"] is True and durable["stop_at_battery_floor"] is True
+    assert durable["charge_from"] == "solar_battery" and durable["grid_after_floor"] is False
 
-
-# --- "Charge from" presets ---------------------------------------------------
 
 def _apply(settings, updates):
     executor = object.__new__(ev_planner.AutoScheduleExecutor)
@@ -2069,74 +2211,6 @@ def _apply(settings, updates):
 def test_new_cars_learn_from_trips_but_saved_cars_keep_their_settings():
     assert ev_planner.AutoScheduleSettings(vehicle_id="new").auto_apply_suggestions is True
     assert ev_planner.AutoScheduleSettings.from_dict({"vehicle_id": "old"}).auto_apply_suggestions is False
-
-
-@pytest.mark.parametrize("source,expected", [
-    ("cheapest", {"priority": "cost_optimized", "limit_grid_import": False,
-                  "consume_battery_level": 0, "preserve_home_battery": False}),
-    ("solar_battery", {"limit_grid_import": True, "stop_at_battery_floor": True,
-                       "consume_battery_level": 30, "preserve_home_battery": False}),
-    ("solar_only", {"priority": "solar_only", "limit_grid_import": False,
-                    "consume_battery_level": 0, "preserve_home_battery": True}),
-])
-def test_charge_source_preset_writes_fields_and_reads_back(source, expected):
-    settings = ev_planner.AutoScheduleSettings.from_dict({
-        "vehicle_id": "car", "priority": "time_critical",
-        "departure_limit_grid_import": {"2": True},
-        "departure_consume_battery_level": {"3": 50},
-    })
-    assert settings.to_dict()["charge_source"] == "custom"
-    updated = _apply(settings, {"charge_source": source})
-    data = updated.to_dict()
-    for key, value in expected.items():
-        assert data[key] == value, key
-    assert data["departure_limit_grid_import"] == {}
-    assert data["departure_consume_battery_level"] == {}
-    assert data["charge_source"] == source
-    assert "charge_source" not in vars(updated)
-
-
-def test_solar_battery_floor_is_one_setting():
-    settings = ev_planner.AutoScheduleSettings.from_dict({"vehicle_id": "car"})
-    updated = _apply(settings, {"charge_source": "solar_battery", "home_battery_floor": 40})
-    assert updated.consume_battery_level == 40
-    assert updated.to_dict()["home_battery_floor"] == 40
-    moved = _apply(updated, {"charge_source": "solar_battery", "home_battery_floor": 25})
-    assert moved.consume_battery_level == 25
-
-
-def test_w3rt1e_settings_read_as_solar_and_battery():
-    settings = ev_planner.AutoScheduleSettings.from_dict({
-        "vehicle_id": "VIN8420", "priority": "time_critical", "target_soc": 70,
-        "limit_grid_import": True, "stop_at_battery_floor": True,
-        "consume_battery_level": 30,
-    })
-    assert settings.to_dict()["charge_source"] == "solar_battery"
-
-
-def test_echoing_the_whole_settings_dict_changes_nothing():
-    settings = ev_planner.AutoScheduleSettings.from_dict({
-        "vehicle_id": "car", "priority": "time_critical",
-        "departure_limit_grid_import": {"2": True}, "consume_battery_level": 20,
-    })
-    before = settings.to_dict()
-    assert before["charge_source"] == "custom"
-    after = _apply(copy_settings := ev_planner.AutoScheduleSettings.from_dict(before), dict(before))
-    assert after.to_dict() == before
-    assert copy_settings is after
-
-
-@pytest.mark.parametrize("bad", [
-    {"charge_source": "grid_only"},
-    {"charge_source": "solar_battery", "home_battery_floor": 0},
-    {"charge_source": "solar_battery", "home_battery_floor": "x"},
-])
-def test_invalid_charge_source_is_rejected_without_partial_update(bad):
-    settings = ev_planner.AutoScheduleSettings.from_dict({"vehicle_id": "car", "target_soc": 60})
-    before = settings.to_dict()
-    with pytest.raises(ValueError):
-        _apply(settings, {**bad, "target_soc": 90})
-    assert settings.to_dict() == before
 
 
 def test_tesla_target_suggestion_respects_the_50_percent_charge_limit_floor(monkeypatch):
