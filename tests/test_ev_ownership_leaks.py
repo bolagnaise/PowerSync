@@ -408,7 +408,9 @@ def test_managed_ev_requests_planned_rate_from_battery_only_with_coordinated_adm
         'battery_power':-10000, 'grid_power':14900, 'ev_power':2400, 'battery_soc':50}))
     monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *args: 5.5)
     monkeypatch.setattr(actions, '_optimizer_planned_battery_charge_kw', lambda *args: 4.0)
-    for lendable, no_grid, expected in ((0, False, []), (10000, False, [22]), (10000, True, [])):
+    # A no-grid car never borrows; this one is drawing grid (no solar, the
+    # battery is grid-charging), so it pauses instead.
+    for lendable, no_grid, expected in ((0, False, []), (10000, False, [22]), (10000, True, [0])):
         monkeypatch.setattr(actions, 'managed_borrowable_w', lambda *args: lendable)
         setter = AsyncMock(return_value=True)
         monkeypatch.setattr(actions, '_set_vehicle_amps', setter)

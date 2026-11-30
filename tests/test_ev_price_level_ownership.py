@@ -11863,6 +11863,55 @@ def test_smart_schedule_unknown_battery_never_stops_a_running_session(monkeypatc
     executor._stop_external_charging_if_needed.assert_not_awaited()
 
 
+@pytest.mark.parametrize(("consume", "reserve", "at_floor", "above_floor"), [
+    (30, None, 30, 45),
+    # Floor 0 is the battery's own reserve.
+    (0, 0.2, 18, 40),
+])
+def test_smart_schedule_grid_after_floor_lifts_no_grid_only_at_the_floor(
+    monkeypatch, fake_actions, consume, reserve, at_floor, above_floor,
+):
+    ev_ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    now = datetime(2026, 7, 31, 10, 0, tzinfo=timezone(timedelta(hours=10)))
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    monkeypatch.setattr(ev_planner.AutoScheduleExecutor, "_get_vehicle_soc", AsyncMock(return_value=60))
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda *args, **kwargs: now)
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    if reserve is not None:
+        hass.data["power_sync"][entry.entry_id]["optimization_coordinator"] = SimpleNamespace(
+            _hardware_reserve_ratio=lambda: reserve)
+    planner = SimpleNamespace(
+        should_charge_now=AsyncMock(return_value=(True, "Planned grid window", "grid_planned")),
+        _is_grid_charging_blocked_at=lambda *_: False,
+    )
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=planner)
+    executor._start_charging = AsyncMock(return_value=True)
+    executor._stop_charging = AsyncMock(return_value=True)
+    settings = ev_planner.AutoScheduleSettings(
+        enabled=True, vehicle_id=VIN, target_soc=80, limit_grid_import=True,
+        consume_battery_level=consume, stop_at_battery_floor=False, max_grid_price_cents=50,
+    )
+    state = ev_planner.AutoScheduleState(vehicle_id=VIN)
+    state.is_charging = True
+    state.current_plan = SimpleNamespace(windows=[])
+    state.last_plan_update = ev_planner._ha_local_now_naive()
+    executor._settings[VIN] = settings
+    executor._state[VIN] = state
+    ev_ownership.claim_ev_ownership(hass, entry, VIN, owner_mode="smart_schedule")
+    session = {"owner_mode": "smart_schedule", "dynamic_mode": "battery_target", "no_grid_import": True}
+    fake_actions._dynamic_ev_state[entry.entry_id] = {VIN: {"active": True, "params": session}}
+
+    for battery_soc, no_grid in ((at_floor, False), (above_floor, True)):
+        asyncio.run(executor._evaluate_vehicle(
+            VIN, settings,
+            {"battery_soc": battery_soc, "solar_power": 0, "load_power": 1000, "grid_power": 1000},
+            current_price_cents=10,
+        ))
+        assert session["no_grid_import"] is no_grid
+    executor._stop_charging.assert_not_awaited()
+
+
 @pytest.mark.parametrize("stop_settling", [True, False])
 def test_scheduled_guard_names_powersync_unconfirmed_stop_not_external(
     monkeypatch,

@@ -5343,11 +5343,43 @@ def test_dynamic_switch_only_charger_cannot_claim_reduced_current(monkeypatch, a
                         "charger_switch_entity": "switch.ev",
                         "charger_amps_entity": amps_entity,
                         "target_battery_charge_kw": 14.7, "max_grid_import_kw": 16.0,
-                        "no_grid_import": True, "min_charge_amps": 5,
+                        "min_charge_amps": 5,
                         "max_charge_amps": 32, "voltage": 240, "phases": 1}}
     actions._dynamic_ev_state.clear()
     actions._dynamic_ev_state["entry-1"] = {"generic_ev": state}
     asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "generic_ev"))
+    assert calls == [expected]
+    assert state["current_amps"] == expected
+
+
+@pytest.mark.parametrize(("solar_w", "expected"), [(0, 0), (2000, 6)])
+def test_no_grid_import_car_stays_off_grid_while_home_battery_is_idle(monkeypatch, solar_w, expected):
+    # The home battery is idle: at its floor or reserve, or held by the
+    # optimizer or by preserve. No grid means the car keeps only the spare
+    # solar (2.0 kW solar - 0.5 kW home = 6 A); it never moves onto grid.
+    calls = []
+
+    async def live_status(*args, **kwargs):
+        return {"battery_power": 0, "grid_power": 500 + 3840 - solar_w,
+                "solar_power": solar_w, "load_power": 500 + 3840,
+                "ev_power": 3840, "battery_soc": 30}
+
+    async def set_amps(hass, entry, vehicle_id, amps, params):
+        calls.append(amps)
+        return True
+
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_get_tesla_live_status", live_status)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+    state = {"active": True, "current_amps": 16, "target_amps": 16,
+             "params": {"dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
+                        "charger_type": "tesla", "target_battery_charge_kw": 0,
+                        "max_grid_import_kw": 14.9, "max_inverter_kw": 10.0,
+                        "no_grid_import": True, "min_charge_amps": 5,
+                        "max_charge_amps": 32, "voltage": 240, "phases": 1}}
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {"VIN123": state}
+    asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "VIN123"))
     assert calls == [expected]
     assert state["current_amps"] == expected
 
@@ -5444,7 +5476,12 @@ def test_price_level_switch_only_uses_site_import_while_charger_draw_lags(monkey
     assert state["current_amps"] == 0
 
 
-def test_dynamic_battery_target_uses_solar_and_home_load_to_preserve_grid_charge(monkeypatch):
+# With no grid the battery-target budget is capped too: all 7.1 kW of this
+# car's draw is grid (solar 3.0 kW < home 3.6 kW, battery grid-charging).
+@pytest.mark.parametrize(("no_grid_import", "expected"), [(False, 5), (True, 0)])
+def test_dynamic_battery_target_uses_solar_and_home_load_to_preserve_grid_charge(
+    monkeypatch, no_grid_import, expected,
+):
     set_amps_calls: list[int] = []
 
     async def not_unplugged(*args, **kwargs):
@@ -5479,7 +5516,7 @@ def test_dynamic_battery_target_uses_solar_and_home_load_to_preserve_grid_charge
                 "charger_type": "tesla",
                 "target_battery_charge_kw": 14.7,
                 "max_grid_import_kw": 16.0,
-                "no_grid_import": True,
+                "no_grid_import": no_grid_import,
                 "min_charge_amps": 5,
                 "max_charge_amps": 32,
                 "voltage": 240,
@@ -5490,8 +5527,8 @@ def test_dynamic_battery_target_uses_solar_and_home_load_to_preserve_grid_charge
 
     asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "VIN123"))
 
-    assert set_amps_calls == [5]
-    assert actions._dynamic_ev_state["entry-1"]["VIN123"]["current_amps"] == 5
+    assert set_amps_calls == [expected]
+    assert actions._dynamic_ev_state["entry-1"]["VIN123"]["current_amps"] == expected
 
 
 def test_non_ev_home_load_uses_site_balance_when_load_power_is_already_adjusted():

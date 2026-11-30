@@ -7432,6 +7432,20 @@ class AutoScheduleExecutor:
                 )
                 return
 
+        # Grid after the floor: at or below it (0 = the battery's own reserve)
+        # the car may use grid under the normal rules; above it, no grid.
+        if (
+            effective_limit_grid
+            and not effective_stop_at_floor
+            and not effective_preserve_home_battery
+            and home_battery_floor_reached(
+                known_battery_soc,
+                effective_consume_level or self._home_battery_reserve_percent(),
+                True,
+            )
+        ):
+            effective_limit_grid = False
+
         # Use planner's should_charge_now logic
         from .ev_pricing import get_current_export_price
 
@@ -7940,12 +7954,47 @@ class AutoScheduleExecutor:
         else:
             state.last_decision = "charging"
             state.last_decision_reason = reason
+        if state.is_charging:
+            self._apply_session_no_grid_import(
+                vehicle_vin or vehicle_id, effective_limit_grid,
+            )
         self._sync_active_charging_preserve_intent(
             vehicle_id,
             effective_preserve_home_battery,
             state,
             reason,
         )
+
+    def _home_battery_reserve_percent(self) -> float:
+        """Return the battery's own backup reserve, or 0 when it is unknown."""
+        from ..const import DOMAIN
+
+        optimizer = self.hass.data.get(DOMAIN, {}).get(
+            self.config_entry.entry_id, {},
+        ).get("optimization_coordinator")
+        reserve_ratio = getattr(optimizer, "_hardware_reserve_ratio", None)
+        return reserve_ratio() * 100 if callable(reserve_ratio) else 0.0
+
+    def _apply_session_no_grid_import(
+        self, vehicle_id: str, no_grid_import: bool,
+    ) -> None:
+        """Keep the running Smart Schedule controller on this interval's grid rule."""
+        from .actions import _dynamic_ev_state
+        from .ev_ownership import get_ev_ownership
+
+        loadpoint_id, _lease = get_ev_ownership(
+            self.hass, self.config_entry, vehicle_id,
+        )
+        session = _dynamic_ev_state.get(self.config_entry.entry_id, {}).get(
+            loadpoint_id,
+        ) or {}
+        params = session.get("params")
+        if (
+            session.get("active")
+            and params
+            and params.get("owner_mode") == "smart_schedule"
+        ):
+            params["no_grid_import"] = no_grid_import
 
     def _other_planned_ev_power_schedule(
         self,
