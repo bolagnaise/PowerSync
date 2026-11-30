@@ -10191,13 +10191,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 charger_power_kw,
                                 planned_power_kw if is_solar else charger_power_kw,
                             )
+                        # A home battery window draws no grid, whatever the price.
+                        is_battery = source == "home_battery"
                         power_values.append(window_power_kw)
-                        grid_values.append(active_window is not None and not is_solar)
+                        grid_values.append(
+                            active_window is not None and not is_solar and not is_battery
+                        )
                         solar_values.append(active_window is not None)
                         battery_values.append(
                             active_window is not None
                             and not is_solar
-                            and (consume_floor > 0.0 or limit_grid)
+                            and (is_battery or consume_floor > 0.0 or limit_grid)
                             and not preserve
                         )
                         start_values.append(minimum_start)

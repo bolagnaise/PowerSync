@@ -1327,6 +1327,144 @@ def test_cost_optimized_respects_max_grid_price_and_waits_for_free_window(
     assert should_charge is False
 
 
+def _no_grid_plan(monkeypatch, priority, **policy):
+    """Solar + home battery site: 13.5 kWh / 5 kW battery at 80%, 30% floor.
+
+    05:00 is the cheapest grid hour, 10:00-12:00 has 4 kW spare solar and the
+    car needs 20 kWh by 17:00.
+    """
+    brisbane_tz = timezone(timedelta(hours=10))
+    monkeypatch.setattr(
+        ev_planner.dt_util, "now", lambda: datetime(2026, 8, 19, 5, 0, tzinfo=brisbane_tz),
+    )
+    monkeypatch.setattr(
+        ev_planner.dt_util, "as_local", lambda value: value.astimezone(brisbane_tz), raising=False,
+    )
+    hass = _FakeHass()
+    hass.data["power_sync"]["entry-1"]["optimization_coordinator"] = SimpleNamespace(
+        _config=SimpleNamespace(battery_capacity_wh=13500, max_discharge_w=5000, backup_reserve=0.2),
+    )
+    planner = ev_planner.ChargingPlanner(hass, _FakeConfigEntry())
+    hours = range(5, 17)
+    planner.surplus_forecaster.forecast_surplus = AsyncMock(return_value=[
+        ev_planner.SurplusForecast(
+            hour=f"2026-08-19T{hour:02d}:00:00",
+            solar_kw=5.0 if hour in (10, 11) else 0.0,
+            load_kw=1.0,
+            surplus_kw=4.0 if hour in (10, 11) else 0.0,
+            confidence=0.8,
+        )
+        for hour in hours
+    ])
+    planner.price_forecaster.get_price_forecast = AsyncMock(return_value=[
+        ev_planner.PriceForecast(
+            hour=f"2026-08-19T{hour:02d}:00:00",
+            import_cents=5.0 if hour == 5 else 15.0,
+            export_cents=0.0,
+            period="offpeak",
+        )
+        for hour in hours
+    ])
+    return asyncio.run(planner.plan_charging(
+        vehicle_id=VIN,
+        current_soc=50,
+        target_soc=80,
+        target_time=datetime(2026, 8, 19, 17, 0, tzinfo=brisbane_tz),
+        resolved_capacity=ev_capacity.resolve_ev_battery_capacity(manual_capacity_kwh=60),
+        charger_power_kw=7.36,
+        priority=priority,
+        minimum_charging_power_kw=1.15,
+        charging_power_step_kw=0.23,
+        no_grid=True,
+        home_battery_soc=80.0,
+        home_battery_floor_pct=30,
+        **policy,
+    ))
+
+
+def _energy(windows, source):
+    return sum(w.estimated_energy_kwh for w in windows if w.source == source)
+
+
+@pytest.mark.parametrize("priority", [
+    ev_planner.ChargingPriority.TIME_CRITICAL,
+    ev_planner.ChargingPriority.COST_OPTIMIZED,
+    ev_planner.ChargingPriority.SOLAR_PREFERRED,
+])
+def test_no_grid_plans_home_battery_above_floor_and_never_grid(monkeypatch, priority):
+    """Charge from solar + home battery: no grid for the car, any priority or cap."""
+    plan = _no_grid_plan(monkeypatch, priority, max_grid_price_cents=0.0)
+
+    assert {w.source for w in plan.windows} == {"home_battery", "solar_surplus"}
+    assert plan.estimated_grid_kwh == 0
+    assert plan.estimated_cost_cents == 0
+    # (80% - 30%) of 13.5 kWh, at the 5 kW limit stepped to 0.23 kW, from now.
+    battery = [w for w in plan.windows if w.source == "home_battery"]
+    assert _energy(battery, "home_battery") == pytest.approx(6.75)
+    assert [(w.start_time, w.estimated_power_kw) for w in battery][0] == (
+        "2026-08-19T05:00:00", pytest.approx(4.83),
+    )
+    assert all(w.price_cents_kwh == 0 for w in battery)
+    assert _energy(plan.windows, "solar_surplus") == pytest.approx(7.82)
+    assert plan.can_meet_target is False
+    assert plan.warning == "Solar and home battery can provide 14.6 of 20.0 kWh needed without grid"
+    assert plan.to_dict()["planned_windows"][0]["source"] == "home_battery"
+
+
+def test_no_grid_grid_after_floor_uses_grid_only_after_battery_energy(monkeypatch):
+    plan = _no_grid_plan(
+        monkeypatch, ev_planner.ChargingPriority.COST_OPTIMIZED,
+        max_grid_price_cents=25.0, grid_after_floor=True,
+    )
+
+    battery = [w for w in plan.windows if w.source == "home_battery"]
+    grid = [w for w in plan.windows if w.source.startswith("grid")]
+    assert _energy(battery, "home_battery") == pytest.approx(6.75)
+    assert grid
+    # The cheaper 05:00 grid hour is battery time: grid starts at the floor.
+    assert min(w.start_time for w in grid) == max(w.end_time for w in battery)
+    assert sum(w.estimated_energy_kwh for w in plan.windows) == pytest.approx(plan.energy_needed_kwh)
+    assert plan.can_meet_target is True
+
+
+def test_no_grid_with_preserved_home_battery_plans_spare_solar_only(monkeypatch):
+    plan = _no_grid_plan(
+        monkeypatch, ev_planner.ChargingPriority.TIME_CRITICAL,
+        preserve_home_battery=True, grid_after_floor=True,
+    )
+
+    assert {w.source for w in plan.windows} == {"solar_surplus"}
+    assert plan.warning == "Spare solar can provide 7.8 of 20.0 kWh needed without grid"
+
+
+def test_time_critical_feasibility_applies_charging_efficiency_once(monkeypatch):
+    """7 kWh at 7.36 kW fits one hour; a second 0.85 factor called it 1.1h."""
+    brisbane_tz = timezone(timedelta(hours=10))
+    monkeypatch.setattr(
+        ev_planner.dt_util, "now", lambda: datetime(2026, 8, 19, 5, 0, tzinfo=brisbane_tz),
+    )
+    monkeypatch.setattr(
+        ev_planner.dt_util, "as_local", lambda value: value.astimezone(brisbane_tz), raising=False,
+    )
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry())
+
+    plan = asyncio.run(planner._plan_time_critical(
+        vehicle_id=VIN,
+        current_soc=70,
+        target_soc=80,
+        target_time=datetime(2026, 8, 19, 6, 0, tzinfo=brisbane_tz),
+        energy_needed_kwh=7.0,
+        charger_power_kw=7.36,
+        surplus_forecast=[],
+        price_forecast=[ev_planner.PriceForecast(
+            hour="2026-08-19T05:00:00", import_cents=40.0, export_cents=0.0, period="peak",
+        )],
+    ))
+
+    assert plan.can_meet_target is True
+    assert plan.warning is None
+
+
 def test_available_ev_power_uses_vehicle_minimum_and_other_ev_reservations():
     hass = _FakeHass()
     hass.data["power_sync"]["entry-1"]["automation_store"]._data[
@@ -10346,7 +10484,8 @@ def test_planning_shares_only_concurrent_ev_window_power(
         return (utc_start + timedelta(minutes=minutes)).astimezone(eastern).isoformat()
     def reserve(vehicle, windows):
         executor._settings[vehicle] = SimpleNamespace(enabled=True)
-        selected = [SimpleNamespace(start_time=stamp(a), end_time=stamp(b), estimated_power_kw=power)
+        selected = [SimpleNamespace(start_time=stamp(a), end_time=stamp(b), estimated_power_kw=power,
+                                    source="grid_offpeak")
                     for a, b, power in windows]
         executor._state[vehicle] = SimpleNamespace(last_decision="charging", current_plan=SimpleNamespace(windows=selected))
 
@@ -10376,6 +10515,32 @@ def test_planning_shares_only_concurrent_ev_window_power(
                 - (other_simultaneous_kw if 10 <= minute < 20 else 0) for minute in range(60)]
     assert draws == pytest.approx(expected)
     assert plan.estimated_grid_kwh + plan.estimated_solar_kwh == pytest.approx(sum(expected) / 60)
+
+
+def test_other_car_home_battery_window_reserves_no_site_power():
+    """Another car on the home battery takes neither site import nor solar."""
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry())
+    executor = ev_planner.AutoScheduleExecutor(planner.hass, planner.config_entry, planner)
+    executor._settings["car-a"] = SimpleNamespace(enabled=True)
+    executor._state["car-a"] = SimpleNamespace(
+        last_decision="charging",
+        current_plan=SimpleNamespace(windows=[
+            SimpleNamespace(
+                start_time="2026-08-19T05:00:00+10:00", end_time="2026-08-19T06:00:00+10:00",
+                estimated_power_kw=4.83, source="home_battery",
+            ),
+            SimpleNamespace(
+                start_time="2026-08-19T06:00:00+10:00", end_time="2026-08-19T07:00:00+10:00",
+                estimated_power_kw=7.0, source="grid_offpeak",
+            ),
+        ]),
+    )
+
+    reservations = executor._other_planned_ev_power_schedule("car-b")
+
+    brisbane_tz = timezone(timedelta(hours=10))
+    assert reservations.power_at(datetime(2026, 8, 19, 5, 30, tzinfo=brisbane_tz)) == 0
+    assert reservations.power_at(datetime(2026, 8, 19, 6, 30, tzinfo=brisbane_tz)) == 7.0
 
 
 @pytest.mark.parametrize("strategy", ["cost_optimized", "solar_preferred", "time_critical"])

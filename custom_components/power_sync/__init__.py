@@ -20954,6 +20954,28 @@ class ChargingScheduleView(HomeAssistantView):
                         status=400,
                     )
 
+            # Show what the executor runs: its current plan for this target,
+            # else one built from the same inputs on a detached state.
+            from .automations.ev_charging_planner import (
+                AutoScheduleState,
+                get_auto_schedule_executor,
+            )
+
+            executor = get_auto_schedule_executor()
+            if executor is not None and getattr(executor, "hass", None) is self._hass:
+                settings = executor.get_settings(vehicle_id)
+                if settings.target_soc == target_soc:
+                    plan = executor.get_state(vehicle_id).current_plan
+                    if plan is None or plan.target_soc != target_soc:
+                        executor._sync_charger_params_from_vehicle_configs(vehicle_id, settings)
+                        detached = AutoScheduleState(vehicle_id=vehicle_id)
+                        await executor._regenerate_plan(
+                            vehicle_id, settings, detached, current_soc=current_soc,
+                        )
+                        plan = detached.current_plan
+                    if plan is not None:
+                        return web.json_response({"success": True, "schedule": plan.to_dict()})
+
             # Parse target time
             target_time = None
             if target_time_str:

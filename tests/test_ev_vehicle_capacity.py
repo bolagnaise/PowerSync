@@ -646,6 +646,95 @@ def test_schedule_view_get_routes_preview_through_live_charger_capability():
     )
 
 
+@pytest.mark.parametrize("executor_has_plan", [True, False])
+def test_schedule_view_returns_the_executor_plan(monkeypatch, executor_has_plan):
+    """The app must draw the plan Smart Schedule executes, not a default preview."""
+    tree = ast.parse(INIT_PATH.read_text())
+    method = next(
+        item
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "ChargingScheduleView"
+        for item in node.body
+        if isinstance(item, ast.AsyncFunctionDef) and item.name == "get"
+    )
+    namespace = {
+        "__package__": "power_sync",
+        "web": SimpleNamespace(json_response=lambda data, status=200: (status, data)),
+        "_LOGGER": ev_planner._LOGGER,
+    }
+    exec(
+        compile(ast.Module(body=[method], type_ignores=[]), str(INIT_PATH), "exec"),
+        namespace,
+    )
+
+    hass = SimpleNamespace()
+    executed = ChargingPlan(
+        vehicle_id="5YJTEST0000000001",
+        current_soc=50,
+        target_soc=80,
+        target_time="2026-08-19T17:00:00",
+        energy_needed_kwh=20.0,
+        windows=[
+            ev_planner.PlannedChargingWindow(
+                start_time="2026-08-19T05:00:00",
+                end_time="2026-08-19T06:00:00",
+                source="home_battery",
+                estimated_power_kw=4.83,
+                estimated_energy_kwh=4.83,
+                price_cents_kwh=0.0,
+                reason="home_battery",
+            )
+        ],
+        priority="cost_optimized",
+    )
+    settings = AutoScheduleSettings(vehicle_id="5YJTEST0000000001", target_soc=80)
+    live_state = SimpleNamespace(current_plan=executed if executor_has_plan else None)
+    regenerated = []
+
+    async def regenerate(vehicle_id, cfg, state, current_soc=None):
+        regenerated.append((vehicle_id, cfg, state, current_soc))
+        state.current_plan = executed
+
+    executor = SimpleNamespace(
+        hass=hass,
+        get_settings=lambda _vehicle_id: settings,
+        get_state=lambda _vehicle_id: live_state,
+        _sync_charger_params_from_vehicle_configs=lambda _vehicle_id, _cfg: None,
+        _regenerate_plan=regenerate,
+    )
+    monkeypatch.setattr(ev_planner, "_auto_schedule_executor", executor)
+
+    async def soc(_vehicle_id):
+        return 50
+
+    preview_planner = _RecordingPlanner()
+    view = SimpleNamespace(
+        _hass=hass, _get_planner=lambda: preview_planner, _get_vehicle_soc=soc,
+    )
+    request = SimpleNamespace(query={
+        "vehicle_id": "5YJTEST0000000001",
+        "current_soc": "0",
+        "target_soc": "80",
+        "priority": "solar_preferred",
+    })
+
+    status, body = asyncio.run(namespace["get"](view, request))
+
+    assert status == 200
+    assert body == {"success": True, "schedule": executed.to_dict()}
+    assert body["schedule"]["planned_windows"][0]["source"] == "home_battery"
+    assert preview_planner.calls == []
+    if executor_has_plan:
+        assert regenerated == []
+    else:
+        # Same inputs as execution, on a detached state: the executor's own
+        # state is not replaced by a display request.
+        [(vehicle_id, cfg, state, current_soc)] = regenerated
+        assert (vehicle_id, cfg, current_soc) == ("5YJTEST0000000001", settings, 50)
+        assert state is not live_state
+        assert live_state.current_plan is None
+
+
 def test_two_identified_vehicles_keep_independent_capacity_and_energy():
     planner = _planner()
     async def build_plans():
@@ -733,6 +822,48 @@ def _executor_with_options(options=None):
     executor._settings = {}
     executor._state = {}
     return executor
+
+
+def test_regeneration_passes_the_battery_and_grid_policy():
+    """"Solar + home battery" with grid after the floor reaches the planner."""
+    executor = AutoScheduleExecutor(
+        SimpleNamespace(data={}),
+        SimpleNamespace(entry_id="entry", data={}, options={}),
+        _RecordingPlanner(),
+    )
+    asyncio.run(executor.evaluate({"battery_soc": 64.0}))
+    asyncio.run(executor.evaluate({}))  # An unknown level keeps the last known one.
+    settings = AutoScheduleSettings(
+        vehicle_id="byd_device-123",
+        target_soc=80,
+        battery_capacity_kwh=29.6,
+        limit_grid_import=True,
+        consume_battery_level=30,
+        stop_at_battery_floor=False,
+    )
+    state = SimpleNamespace(current_plan=None, last_plan_update=None)
+
+    asyncio.run(
+        executor._regenerate_plan(settings.vehicle_id, settings, state, current_soc=50)
+    )
+
+    call = executor.planner.calls[0]
+    assert {
+        key: call[key]
+        for key in (
+            "no_grid",
+            "grid_after_floor",
+            "home_battery_floor_pct",
+            "preserve_home_battery",
+            "home_battery_soc",
+        )
+    } == {
+        "no_grid": True,
+        "grid_after_floor": True,
+        "home_battery_floor_pct": 30,
+        "preserve_home_battery": False,
+        "home_battery_soc": 64.0,
+    }
 
 
 def test_regeneration_passes_resolved_capacity_and_serializes_settings(monkeypatch):
