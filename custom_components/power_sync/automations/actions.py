@@ -3373,6 +3373,38 @@ _tesla_ble_cleanup_without_session: ContextVar[bool] = ContextVar(
 )
 
 
+async def _await_fresh_ble_charge_setting(
+    hass: HomeAssistant, ble_prefix: str, timeout: float = 20.0
+) -> bool:
+    """Ask the bridge for fresh data and wait for the car's next settings reading.
+
+    Uses the bridge's read-only force-update button, then waits for a
+    receipted current-limit sample newer than the request. Sends no command
+    to the car.
+    """
+    from ..tesla_ble import get_tesla_ble_native_sample_time
+
+    requested = datetime.now(dt_timezone.utc)
+    button = _TESLA_BLE_BUTTON_FORCE_DATA_UPDATE.format(prefix=ble_prefix)
+    if hass.states.get(button) is not None:
+        try:
+            await hass.services.async_call(
+                "button", "press", {"entity_id": button}, blocking=True
+            )
+        except Exception:  # noqa: BLE001 - an optional read-only nudge
+            pass
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        sampled = get_tesla_ble_native_sample_time(
+            hass, hass.states.get(f"sensor.{ble_prefix}_current_limit")
+        )
+        if sampled is not None and sampled >= requested - timedelta(seconds=1):
+            return True
+        if asyncio.get_running_loop().time() >= deadline:
+            return False
+        await asyncio.sleep(1)
+
+
 def _ble_state_observed_after(
     state: Any, since: datetime, *, hass: HomeAssistant | None = None
 ) -> bool:
@@ -5316,7 +5348,20 @@ async def _start_ev_charging_ble(
             ):
                 _LOGGER.info("Tesla BLE %s: vehicle charge complete; start not sent", ble_prefix)
                 return False
-        if not await prepare_ev_submission(hass, charger_entity, operation="start"):
+        admitted = await prepare_ev_submission(hass, charger_entity, operation="start")
+        if (
+            not admitted
+            and (last_ev_submission_refusal() or "").startswith("no fresh charge-current reading")
+            and await _await_fresh_ble_charge_setting(hass, ble_prefix)
+            and await _tesla_ble_scope_current(
+                hass, charger_entity, expected_identity, authorize, stock_token
+            )
+        ):
+            # A car that has just woken has not reported its settings yet.
+            # Wait for its first reading instead of refusing the start (live
+            # 2026-12-01: the first Boost after the car slept always failed).
+            admitted = await prepare_ev_submission(hass, charger_entity, operation="start")
+        if not admitted:
             _tesla_ble_start_withheld(
                 hass,
                 ble_prefix,
