@@ -3337,6 +3337,37 @@ class ChargingPlanner:
             pass
         return self._grid_capacity_kw
 
+    def _home_battery_supply(self, soc: Optional[float], floor_pct: float) -> tuple[float, float]:
+        """Return the home battery kWh above the floor and its discharge limit in kW.
+
+        An unknown capacity or discharge limit is no bound (inf): the live
+        controller enforces the floor and the no-grid ceiling anyway.
+        """
+        from ..const import CONF_OPTIMIZATION_BATTERY_CAPACITY_WH, CONF_OPTIMIZATION_MAX_DISCHARGE_W
+        from ..home_battery_floor import valid_home_battery_soc
+
+        entry = self.config_entry
+        entry_data = self.hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        config = getattr(entry_data.get("optimization_coordinator"), "_config", None)
+        # The optimizer is optional; the battery spec is also saved on the entry.
+        saved = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
+
+        def spec_kilo(attr: str, key: str) -> float:
+            try:
+                value = float(getattr(config, attr, None) or saved.get(key) or 0) / 1000.0
+            except (TypeError, ValueError):
+                return math.inf
+            return value if math.isfinite(value) and value > 0 else math.inf
+
+        soc = valid_home_battery_soc(soc)
+        if soc is None:
+            return 0.0, 0.0
+        # The battery cannot discharge below its backup reserve either.
+        floor = max(float(floor_pct or 0), float(getattr(config, "backup_reserve", 0) or 0) * 100)
+        capacity_kwh = spec_kilo("battery_capacity_wh", CONF_OPTIMIZATION_BATTERY_CAPACITY_WH)
+        energy_kwh = (soc - floor) / 100.0 * capacity_kwh if soc > floor else 0.0
+        return energy_kwh, spec_kilo("max_discharge_w", CONF_OPTIMIZATION_MAX_DISCHARGE_W)
+
     def _get_available_ev_power(
         self,
         hour: str,
@@ -3431,6 +3462,11 @@ class ChargingPlanner:
         charging_power_step_kw: Optional[float] = None,
         available_from: Optional[datetime] = None,
         reserved_ev_power_schedule: Optional[Dict[str, float] | _EVPowerReservations] = None,
+        no_grid: bool = False,
+        grid_after_floor: bool = False,
+        home_battery_floor_pct: float = 0.0,
+        preserve_home_battery: bool = False,
+        home_battery_soc: Optional[float] = None,
     ) -> ChargingPlan:
         """
         Create optimal charging plan.
@@ -3443,6 +3479,13 @@ class ChargingPlanner:
             resolved_capacity: Explicit shared capacity-resolution result
             charger_power_kw: Maximum charger power
             priority: Charging priority strategy
+            no_grid: The car never draws grid for its own charging; it may use
+                solar and the home battery energy above the floor
+            grid_after_floor: With no_grid, grid is allowed under the normal
+                priority/price rules once that battery energy is used
+            home_battery_floor_pct: Home battery floor for EV use (%)
+            preserve_home_battery: The car may not use the home battery
+            home_battery_soc: Current home battery level (%), None if unknown
 
         Returns:
             ChargingPlan with optimal windows
@@ -3499,59 +3542,146 @@ class ChargingPlanner:
                 f"(max {self._get_grid_capacity_kw():.1f}kW)"
             )
 
-        # Create plan based on priority
-        if priority == ChargingPriority.SOLAR_ONLY:
-            plan = await self._plan_solar_only(
+        common = {
+            "battery_power_schedule": battery_power_schedule,
+            "reserved_ev_power_schedule": reserved_ev_power_schedule,
+            "minimum_charging_power_kw": minimum_charging_power_kw,
+            "charging_power_step_kw": charging_power_step_kw,
+        }
+
+        async def plan_by_priority(energy_kwh: float, start: Optional[datetime]) -> ChargingPlan:
+            args = (
                 vehicle_id, current_soc, target_soc, target_time,
-                energy_needed_kwh, charger_power_kw,
-                surplus_forecast,
-                price_forecast=price_forecast,
-                battery_power_schedule=battery_power_schedule,
-                reserved_ev_power_schedule=reserved_ev_power_schedule,
-                minimum_charging_power_kw=minimum_charging_power_kw,
-                charging_power_step_kw=charging_power_step_kw,
-                available_from=available_from,
+                energy_kwh, charger_power_kw, surplus_forecast,
             )
-        elif (
-            priority == ChargingPriority.SOLAR_PREFERRED
-            and target_time is not None
-        ):
-            plan = await self._plan_solar_preferred(
-                vehicle_id, current_soc, target_soc, target_time,
-                energy_needed_kwh, charger_power_kw,
-                surplus_forecast, price_forecast,
-                battery_power_schedule=battery_power_schedule,
-                max_grid_price_cents=max_grid_price_cents,
-                reserved_ev_power_schedule=reserved_ev_power_schedule,
-                minimum_charging_power_kw=minimum_charging_power_kw,
-                charging_power_step_kw=charging_power_step_kw,
-                available_from=available_from,
+            if priority == ChargingPriority.SOLAR_ONLY:
+                return await self._plan_solar_only(
+                    *args, price_forecast=price_forecast, available_from=start, **common,
+                )
+            if priority == ChargingPriority.SOLAR_PREFERRED and target_time is not None:
+                return await self._plan_solar_preferred(
+                    *args, price_forecast, max_grid_price_cents=max_grid_price_cents,
+                    available_from=start, **common,
+                )
+            if priority in (ChargingPriority.COST_OPTIMIZED, ChargingPriority.SOLAR_PREFERRED):
+                return await self._plan_cost_optimized(
+                    *args, price_forecast, max_grid_price_cents=max_grid_price_cents,
+                    available_from=start, **common,
+                )
+            return await self._plan_time_critical(
+                *args, price_forecast, available_from=start, **common,
             )
-        elif priority in (
-            ChargingPriority.COST_OPTIMIZED,
-            ChargingPriority.SOLAR_PREFERRED,
-        ):
-            plan = await self._plan_cost_optimized(
+
+        if not no_grid or priority == ChargingPriority.SOLAR_ONLY:
+            plan = await plan_by_priority(energy_needed_kwh, available_from)
+        else:
+            # Solar + home battery: spare solar first, then the battery energy
+            # above the floor in the other intervals. Battery windows cost
+            # nothing and are not subject to the grid price cap. Grid follows
+            # the normal rules only once that energy is used, if allowed.
+            solar = await self._plan_solar_only(
                 vehicle_id, current_soc, target_soc, target_time,
-                energy_needed_kwh, charger_power_kw,
-                surplus_forecast, price_forecast,
-                battery_power_schedule=battery_power_schedule,
-                max_grid_price_cents=max_grid_price_cents,
-                reserved_ev_power_schedule=reserved_ev_power_schedule,
-                minimum_charging_power_kw=minimum_charging_power_kw,
-                charging_power_step_kw=charging_power_step_kw,
-                available_from=available_from,
+                energy_needed_kwh, charger_power_kw, surplus_forecast,
+                price_forecast=price_forecast, available_from=available_from, **common,
             )
-        else:  # TIME_CRITICAL
-            plan = await self._plan_time_critical(
-                vehicle_id, current_soc, target_soc, target_time,
-                energy_needed_kwh, charger_power_kw,
-                surplus_forecast, price_forecast,
-                battery_power_schedule=battery_power_schedule,
-                reserved_ev_power_schedule=reserved_ev_power_schedule,
+            windows = list(solar.windows)
+            remaining = energy_needed_kwh - solar.estimated_solar_kwh
+            battery_left, battery_kw = (
+                (0.0, 0.0) if preserve_home_battery
+                else self._home_battery_supply(home_battery_soc, home_battery_floor_pct)
+            )
+            # Same charger cap, amp step and minimum as the other sources.
+            battery_power = self._get_available_ev_power(
+                "", charger_power_kw, {}, solar_surplus_kw=battery_kw,
                 minimum_charging_power_kw=minimum_charging_power_kw,
                 charging_power_step_kw=charging_power_step_kw,
-                available_from=available_from,
+                allow_grid_import=False,
+            )
+            solar_spans = [
+                (_forecast_instant(w.start_time), _forecast_instant(w.end_time)) for w in windows
+            ]
+            now = _ha_local_now_naive()
+            if available_from is not None:
+                now = max(now, _as_ha_local_naive(available_from))
+            deadline = _as_ha_local_naive(target_time) if target_time is not None else None
+            prices = self._planning_price_intervals(price_forecast, reserved_ev_power_schedule)
+            repeated_hours = _repeated_forecast_local_hours([price.hour for price in prices])
+            floor_at = None
+            for index, price in enumerate(prices):
+                if battery_power <= 0 or remaining <= 1e-9 or battery_left <= 1e-9:
+                    break
+                bounds = _bounded_price_interval(prices, index, now, deadline)
+                if bounds is None:
+                    continue
+                start, end = bounds
+                hours = (end - start).total_seconds() / 3600
+                native = bool(price.end_time) or price.period == "epex"
+                if not native and hours < 0.1:
+                    continue
+                start_utc = _forecast_instant(start.isoformat())
+                end_utc = _forecast_instant(end.isoformat())
+                if any(start_utc < s_end and s_start < end_utc for s_start, s_end in solar_spans):
+                    continue
+                energy = min(battery_power * hours, remaining, battery_left)
+                end = start + timedelta(hours=energy / battery_power)
+                local_hour = _parse_forecast_hour_local_naive(price.hour).replace(
+                    minute=0, second=0, microsecond=0,
+                ).isoformat()
+                display_start, floor_at = _price_window_times(
+                    start, end, native or local_hour in repeated_hours,
+                )
+                windows.append(PlannedChargingWindow(
+                    start_time=display_start, end_time=floor_at, source="home_battery",
+                    estimated_power_kw=battery_power, estimated_energy_kwh=energy,
+                    price_cents_kwh=0.0, reason="home_battery",
+                ))
+                remaining -= energy
+                battery_left -= energy
+
+            grid_allowed = grid_after_floor and not preserve_home_battery
+            if remaining > 1e-9 and grid_allowed and battery_left <= 1e-9:
+                # The floor is reached: normal priority/price rules from then on.
+                floor_instant = _forecast_instant(floor_at) if floor_at else None
+                windows = [
+                    w for w in windows
+                    if floor_instant is not None and _forecast_instant(w.start_time) < floor_instant
+                ]
+                after_floor = await plan_by_priority(
+                    energy_needed_kwh - sum(w.estimated_energy_kwh for w in windows),
+                    floor_instant or available_from,
+                )
+                windows += after_floor.windows
+            windows.sort(key=lambda w: _forecast_instant(w.start_time))
+
+            planned_kwh = sum(w.estimated_energy_kwh for w in windows)
+            grid_windows = [w for w in windows if w.source.startswith("grid")]
+            can_meet = planned_kwh >= energy_needed_kwh * 0.9
+            warning = None
+            if not can_meet and grid_allowed:
+                warning = f"Planned {planned_kwh:.1f}kWh but need {energy_needed_kwh:.1f}kWh"
+            elif not can_meet:
+                sources = "Spare solar" if preserve_home_battery else "Solar and home battery"
+                warning = (
+                    f"{sources} can provide {planned_kwh:.1f} of "
+                    f"{energy_needed_kwh:.1f} kWh needed without grid"
+                )
+            plan = ChargingPlan(
+                vehicle_id=vehicle_id,
+                current_soc=current_soc,
+                target_soc=target_soc,
+                target_time=target_time.isoformat() if target_time else None,
+                energy_needed_kwh=energy_needed_kwh,
+                windows=windows,
+                estimated_solar_kwh=sum(
+                    w.estimated_energy_kwh for w in windows if w.source == "solar_surplus"
+                ),
+                estimated_grid_kwh=sum(w.estimated_energy_kwh for w in grid_windows),
+                estimated_cost_cents=sum(
+                    w.estimated_energy_kwh * w.price_cents_kwh for w in grid_windows
+                ),
+                confidence=0.8 if can_meet else 0.5,
+                can_meet_target=can_meet,
+                warning=warning,
             )
 
         plan.battery_capacity_kwh = resolved_capacity.battery_capacity_kwh
@@ -4235,8 +4365,8 @@ class ChargingPlanner:
                 window.reason = "target_deadline_free_grid"
             return cost_plan
 
-        # Calculate minimum hours needed (0.85 efficiency: AC-DC losses, ramp-up, thermal)
-        hours_needed = energy_needed_kwh / (charger_power_kw * 0.85)
+        # energy_needed_kwh already includes CHARGING_EFFICIENCY.
+        hours_needed = energy_needed_kwh / charger_power_kw
         now = _ha_local_now_naive()
         if available_from is not None:
             now = max(now, _as_ha_local_naive(available_from))
@@ -4390,9 +4520,13 @@ class ChargingPlanner:
         is_time_critical: bool = False,
         priority: ChargingPriority = ChargingPriority.COST_OPTIMIZED,
         solar_session_active: bool = False,
+        no_grid: bool = False,
     ) -> Tuple[bool, str, str]:
         """
         Real-time decision: should we charge right now?
+
+        ``no_grid`` (the car may not import grid now) disables every
+        unplanned grid start: free, cheap, better-than-planned and negative.
 
         Strategy:
         1. If grid energy is currently free, charge under site/battery control
@@ -4480,7 +4614,8 @@ class ChargingPlanner:
                 target_time_local is not None and now < target_time_local
             )
         if (
-            current_price_cents is not None
+            not no_grid
+            and current_price_cents is not None
             and current_price_cents <= FREE_GRID_PRICE_EPSILON_CENTS
             and free_grid_deadline_pending
         ):
@@ -4562,7 +4697,7 @@ class ChargingPlanner:
 
         # Opportunistic: if current price is better than our best planned window, charge now
         # This handles the case where prices dropped since we made the plan
-        if current_price_cents <= min_planned_price and current_price_cents < 20:
+        if not no_grid and current_price_cents <= min_planned_price and current_price_cents < 20:
             if plan.windows:
                 _LOGGER.info(
                     f"Opportunistic charging: current {current_price_cents:.1f}c <= "
@@ -4576,11 +4711,11 @@ class ChargingPlanner:
             return True, f"Better than planned ({current_price_cents:.0f}c ≤ {min_planned_price:.0f}c)", "grid_opportunistic"
 
         # Opportunistic: very cheap power (< 10c) - always charge
-        if current_price_cents < 10:
+        if not no_grid and current_price_cents < 10:
             return True, f"Very cheap power ({current_price_cents:.0f}c/kWh)", "grid_offpeak"
 
         # Opportunistic: negative pricing (getting paid to use power)
-        if current_price_cents < 0:
+        if not no_grid and current_price_cents < 0:
             return True, f"Negative pricing ({current_price_cents:.0f}c/kWh) - getting paid!", "grid_negative"
 
         # Check how far away the next planned window is
@@ -6685,6 +6820,8 @@ class AutoScheduleExecutor:
             tz=dt_util.now().tzinfo,
             car_capacity_kwh=settings.effective_battery_capacity_kwh,
             home_battery_capacity_kwh=home_capacity_kwh,
+            # Tesla charge limits are whole percentages from 50 to 100.
+            **({"min_target_soc": 50} if settings.charger_type == "tesla" else {}),
         )
         return {**empty, **result, "status": "ready"}
 
@@ -6771,6 +6908,10 @@ class AutoScheduleExecutor:
             current_price_cents: Current import price (from Amber/tariff)
         """
         self._load_curtailment_recovery()
+        # Plans bound home battery supply with the last known level.
+        battery_soc = known_home_battery_soc(live_status)
+        if battery_soc is not None:
+            self._home_battery_soc = battery_soc
         for vehicle_id, settings in self._settings.items():
             if not self._is_effective_shared_loadpoint_profile(vehicle_id):
                 # Do not call a stop path here: an unselected profile must
@@ -7432,6 +7573,22 @@ class AutoScheduleExecutor:
                 )
                 return
 
+        # Grid after the floor: at or below it (never below the battery's own
+        # reserve, where it stops discharging) the car may use grid under the
+        # normal rules; above it, no grid.
+        grid_after_floor_now = bool(
+            effective_limit_grid
+            and not effective_stop_at_floor
+            and not effective_preserve_home_battery
+            and home_battery_floor_reached(
+                known_battery_soc,
+                max(effective_consume_level, self._home_battery_reserve_percent()),
+                True,
+            )
+        )
+        if grid_after_floor_now:
+            effective_limit_grid = False
+
         # Use planner's should_charge_now logic
         from .ev_pricing import get_current_export_price
 
@@ -7462,6 +7619,7 @@ class AutoScheduleExecutor:
             is_time_critical=is_time_critical,
             priority=effective_priority,
             solar_session_active=solar_session_active,
+            no_grid=effective_limit_grid,
         )
         if state.is_charging:
             # Phase 2: the planner itself refuses on a missing retail or
@@ -7482,6 +7640,15 @@ class AutoScheduleExecutor:
                 and _hold_running_charge_through_gap(state, missing_price_key, reason)
             ):
                 should_charge, reason, source = True, state.last_decision_reason, held_source
+
+        if grid_after_floor_now and should_charge and source == "home_battery":
+            # The battery window's energy is used. Grid needs a planned grid
+            # window under the normal price/demand rules: keep the no-grid
+            # ceiling, wait, and replan on the next evaluation.
+            effective_limit_grid = True
+            should_charge = False
+            reason = "Home battery at its floor; replanning grid under the normal rules"
+            state.last_plan_update = None
 
         # An active free-grid period is used by every Smart Schedule strategy.
         # Solar-first plans can store that period as a forecast solar window;
@@ -7940,12 +8107,59 @@ class AutoScheduleExecutor:
         else:
             state.last_decision = "charging"
             state.last_decision_reason = reason
+        if state.is_charging:
+            self._apply_session_grid_rules(
+                vehicle_vin or vehicle_id,
+                effective_limit_grid,
+                None if effective_preserve_home_battery else max(
+                    effective_consume_level, self._home_battery_reserve_percent(),
+                ),
+            )
         self._sync_active_charging_preserve_intent(
             vehicle_id,
             effective_preserve_home_battery,
             state,
             reason,
         )
+
+    def _home_battery_reserve_percent(self) -> float:
+        """Return the battery's own backup reserve, or 0 when it is unknown."""
+        from ..const import DOMAIN
+
+        optimizer = self.hass.data.get(DOMAIN, {}).get(
+            self.config_entry.entry_id, {},
+        ).get("optimization_coordinator")
+        reserve_ratio = getattr(optimizer, "_hardware_reserve_ratio", None)
+        return reserve_ratio() * 100 if callable(reserve_ratio) else 0.0
+
+    def _apply_session_grid_rules(
+        self,
+        vehicle_id: str,
+        no_grid_import: bool,
+        home_battery_floor: float | None,
+    ) -> None:
+        """Keep the running Smart Schedule controller on this interval's rules.
+
+        ``home_battery_floor`` is the level the car may use the home battery
+        down to, or None when it may not use the battery (preserve).
+        """
+        from .actions import _dynamic_ev_state
+        from .ev_ownership import get_ev_ownership
+
+        loadpoint_id, _lease = get_ev_ownership(
+            self.hass, self.config_entry, vehicle_id,
+        )
+        session = _dynamic_ev_state.get(self.config_entry.entry_id, {}).get(
+            loadpoint_id,
+        ) or {}
+        params = session.get("params")
+        if (
+            session.get("active")
+            and params
+            and params.get("owner_mode") == "smart_schedule"
+        ):
+            params["no_grid_import"] = no_grid_import
+            params["home_battery_floor"] = home_battery_floor
 
     def _other_planned_ev_power_schedule(
         self,
@@ -7971,6 +8185,10 @@ class AutoScheduleExecutor:
                 continue
 
             for window in other_plan.windows:
+                # Home battery draw uses neither the site import nor the
+                # solar surplus this budget shares between cars.
+                if window.source == "home_battery":
+                    continue
                 try:
                     start = _forecast_instant(window.start_time)
                     end = _forecast_instant(window.end_time)
@@ -8104,6 +8322,7 @@ class AutoScheduleExecutor:
             charging_power_step_kw = (
                 charger_voltage * charger_phases / 1000.0
             )
+            no_grid = settings.get_effective_limit_grid_import(planning_weekday)
             plan = await self.planner.plan_charging(
                 vehicle_id=vehicle_id,
                 current_soc=current_soc,
@@ -8123,6 +8342,18 @@ class AutoScheduleExecutor:
                 reserved_ev_power_schedule=(
                     self._other_planned_ev_power_schedule(vehicle_id)
                 ),
+                no_grid=no_grid,
+                grid_after_floor=(
+                    no_grid
+                    and not settings.get_effective_stop_at_battery_floor(planning_weekday)
+                ),
+                home_battery_floor_pct=settings.get_effective_consume_battery_level(
+                    planning_weekday
+                ),
+                preserve_home_battery=settings.get_effective_preserve_home_battery(
+                    planning_weekday
+                ),
+                home_battery_soc=getattr(self, "_home_battery_soc", None),
             )
 
             plan.charger_power_kw = charger_power_kw

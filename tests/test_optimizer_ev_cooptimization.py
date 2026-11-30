@@ -1103,6 +1103,66 @@ def test_optimizer_rejects_a_stale_grid_window_above_current_price_cap(
     )
 
 
+def test_home_battery_window_allows_battery_not_grid_under_zero_price_cap(
+    build_ev_charge_plan,
+):
+    """Charge from solar + home battery: a 0c grid cap must not block it."""
+    method, holder, warnings = build_ev_charge_plan
+    charging_plan = types.SimpleNamespace(
+        target_time="2026-08-20T15:00:00+08:00",
+        energy_needed_kwh=7.0,
+        priority="cost_optimized",
+        max_grid_price_cents=0.0,
+        windows=[
+            types.SimpleNamespace(
+                start_time="2026-08-20T06:00:00+08:00",
+                end_time="2026-08-20T10:00:00+08:00",
+                source="home_battery",
+                estimated_power_kw=4.83,
+                price_cents_kwh=0.0,
+            )
+        ],
+    )
+    settings = types.SimpleNamespace(
+        enabled=True,
+        max_charge_amps=32,
+        voltage=240,
+        phases=1,
+        min_charge_amps=6,
+        get_effective_max_grid_price=lambda _weekday: 0.0,
+        get_effective_priority=lambda _weekday: "cost_optimized",
+        get_effective_consume_battery_level=lambda _weekday: 30,
+        get_effective_limit_grid_import=lambda _weekday: True,
+        get_effective_preserve_home_battery=lambda _weekday: False,
+    )
+    holder["executor"] = types.SimpleNamespace(
+        config_entry=_ENTRY,
+        _state={
+            "veh-1": types.SimpleNamespace(
+                current_plan=charging_plan,
+                is_charging=False,
+            )
+        },
+        _settings={"veh-1": settings},
+    )
+
+    plan = method(
+        types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True),
+        _solve_timestamps(),
+    )[0]
+
+    battery_slots = [
+        index
+        for index, source in enumerate(plan.window_source)
+        if source == "home_battery"
+    ]
+    assert warnings == []
+    assert battery_slots
+    assert all(plan.max_power_kw[index] > 0 for index in battery_slots)
+    assert all(plan.allow_battery[index] for index in battery_slots)
+    assert not any(plan.allow_grid[index] for index in battery_slots)
+
+
 @pytest.mark.parametrize("decision", ["away", "unplugged"])
 def test_unavailable_vehicle_keeps_future_demand_but_zeros_current_slot(
     build_ev_charge_plan,

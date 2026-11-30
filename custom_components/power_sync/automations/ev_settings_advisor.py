@@ -193,8 +193,13 @@ def suggest_settings(
     car_capacity_kwh: float | None,
     home_battery_capacity_kwh: float | None = None,
     charge_efficiency: float = 0.9,
+    min_target_soc: int = MIN_TARGET_SOC,
 ) -> dict[str, Any]:
-    """Return per-vehicle suggestions; never mutates ``settings``."""
+    """Return per-vehicle suggestions; never mutates ``settings``.
+
+    ``min_target_soc`` is the lowest target the car accepts (Tesla charge
+    limits start at 50%); no suggestion or conflict option goes below it.
+    """
     routine = learn_routine(points, tz)
     saved = _saved_departures(settings)
     suggestions: list[dict[str, Any]] = []
@@ -242,7 +247,7 @@ def suggest_settings(
         saved_target = None
     if len(uses) >= MIN_USE_SAMPLES:
         need = _percentile(uses, 0.8) + RESERVE_SOC
-        target = int(min(100, max(MIN_TARGET_SOC, math.ceil(need / 5) * 5)))
+        target = int(min(100, max(min_target_soc, math.ceil(need / 5) * 5)))
         if saved_target is None or abs(target - saved_target) >= MIN_TARGET_CHANGE:
             suggestions.append({
                 "kind": "target_soc",
@@ -297,7 +302,8 @@ def suggest_settings(
                     f"{round(plug_in_soc)}% to about {best_reachable}%."
                 ),
                 "options": [
-                    {"action": "set_target_soc", "target_soc": best_reachable},
+                    *([{"action": "set_target_soc", "target_soc": best_reachable}]
+                      if best_reachable >= min_target_soc else []),
                     {"action": "allow_grid_after_floor",
                      "stop_at_battery_floor": False},
                 ],
