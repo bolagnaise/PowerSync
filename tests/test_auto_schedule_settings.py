@@ -2137,3 +2137,12 @@ def test_invalid_charge_source_is_rejected_without_partial_update(bad):
     with pytest.raises(ValueError):
         _apply(settings, {**bad, "target_soc": 90})
     assert settings.to_dict() == before
+
+
+def test_tesla_target_suggestion_respects_the_50_percent_charge_limit_floor(monkeypatch):
+    executor, _saved = _suggestion_executor(
+        monkeypatch, points=_commute_points(use=15.0), settings=_w3rt1e_settings(target_soc=100))
+    result = executor.setting_suggestions("VIN8420")
+    # 15% daily use + 15% reserve would be 30%, below what a Tesla accepts.
+    targets = [s["suggested"] for s in result["suggestions"] if s["kind"] == "target_soc"]
+    assert targets == [50]

@@ -198,3 +198,28 @@ def test_bad_inputs_are_ignored():
     result = advisor.suggest_settings(points, {"target_soc": "x"}, tz=BRISBANE,
                                       car_capacity_kwh=None)
     assert result["suggestions"] == [] and result["conflicts"] == []
+
+
+def test_tesla_target_suggestion_never_goes_below_its_50_percent_limit():
+    """Live 2026-11-30: a 35% suggestion failed every day on both Teslas."""
+    result = advisor.suggest_settings(
+        _commutes(use=20.0), _settings(target_soc=90), tz=BRISBANE,
+        car_capacity_kwh=86, min_target_soc=50,
+    )
+    target = next(s for s in result["suggestions"] if s["kind"] == "target_soc")
+    assert target["suggested"] == 50
+    assert advisor.apply_suggestions(_settings(target_soc=90), result)["target_soc"] == 50
+
+
+def test_tesla_conflict_does_not_offer_an_unsettable_target():
+    points = _commutes(start_soc=40.0, use=37.0)  # plug-in ~3%: reachable well below 50%
+    result = advisor.suggest_settings(
+        points,
+        _settings(target_soc=70, limit_grid_import=True, stop_at_battery_floor=True,
+                  consume_battery_level=30),
+        tz=BRISBANE, car_capacity_kwh=86, home_battery_capacity_kwh=46,
+        charge_efficiency=0.9, min_target_soc=50,
+    )
+    [conflict] = result["conflicts"]
+    assert all(option["action"] != "set_target_soc" for option in conflict["options"])
+    assert {"action": "allow_grid_after_floor", "stop_at_battery_floor": False} in conflict["options"]

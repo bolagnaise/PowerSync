@@ -6800,6 +6800,8 @@ class AutoScheduleExecutor:
             tz=dt_util.now().tzinfo,
             car_capacity_kwh=settings.effective_battery_capacity_kwh,
             home_battery_capacity_kwh=home_capacity_kwh,
+            # Tesla charge limits are whole percentages from 50 to 100.
+            **({"min_target_soc": 50} if settings.charger_type == "tesla" else {}),
         )
         return {**empty, **result, "status": "ready"}
 
