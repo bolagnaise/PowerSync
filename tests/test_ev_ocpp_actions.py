@@ -19476,6 +19476,11 @@ def test_ble_start_reports_admission_refusal_before_dispatch(monkeypatch, caplog
         actions, "_tesla_ble_charge_data_binding",
         lambda *_args, **_kwargs: (("sensor.car_charging_state", ()),),
     )
+
+    async def no_fresh_reading(*_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(actions, "_await_fresh_ble_charge_setting", no_fresh_reading)
     with caplog.at_level(logging.WARNING):
         result = asyncio.run(actions._start_ev_charging_ble(hass, "car"))
 
@@ -19485,6 +19490,70 @@ def test_ble_start_reports_admission_refusal_before_dispatch(monkeypatch, caplog
         "start not sent - site charging admission refused: no fresh "
         "charge-current reading from switch.car_charger"
     ) in caplog.text
+
+
+def test_ble_start_waits_for_a_woken_car_reading_then_retries_admission(monkeypatch):
+    """Live 2026-12-01: the first Boost after the car slept always failed.
+
+    The car had just woken and not reported its settings, so admission said
+    "no fresh charge-current reading". The start now waits for that reading
+    and asks admission once more.
+    """
+    now = datetime.now(timezone.utc)
+    hass = _Hass([
+        _State("switch.car_charger", "off"),
+        _State("sensor.car_charging_state", "Stopped", last_updated=now),
+        _State("sensor.car_charge_current", "0", {"unit_of_measurement": "A"}, last_updated=now),
+    ])
+    _add_ble_charge_registry(hass)
+
+    async def prepared(*_args, charge_binding_holder=None, **_kwargs):
+        charge_binding_holder[:] = [(("sensor.car_charging_state", ()),)]
+        return True
+
+    monkeypatch.setattr(actions, "_tesla_ble_prepare_mutation", prepared)
+    calls = []
+    reasons = ["no fresh charge-current reading from switch.car_charger", "another refusal"]
+
+    async def prepare(*_args, **_kwargs):
+        calls.append("prepare")
+        return False
+
+    monkeypatch.setattr(actions, "prepare_ev_submission", prepare)
+    monkeypatch.setattr(actions, "last_ev_submission_refusal", lambda: reasons[len(calls) - 1])
+    monkeypatch.setattr(
+        actions, "_tesla_ble_charge_data_binding",
+        lambda *_args, **_kwargs: (("sensor.car_charging_state", ()),),
+    )
+
+    async def fresh_reading(*_args, **_kwargs):
+        calls.append("wait")
+        return True
+
+    monkeypatch.setattr(actions, "_await_fresh_ble_charge_setting", fresh_reading)
+    assert asyncio.run(actions._start_ev_charging_ble(hass, "car")) is False
+    assert calls == ["prepare", "wait", "prepare"]
+
+
+def test_await_fresh_ble_charge_setting_needs_a_reading_after_the_request(monkeypatch):
+    now = datetime.now(timezone.utc)
+    stale = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    hass = _Hass([
+        _State("button.car_force_data_update", "unknown"),
+        _State("sensor.car_current_limit", "16", last_updated=now),
+        _State("sensor.car_current_limit_sample", '{"v":1,"t":"%s","x":16}' % stale, last_updated=now),
+    ])
+
+    async def press(domain, service, data, **_kwargs):
+        hass.services.calls.append((domain, service, data))
+        fresh = (datetime.now(timezone.utc) + timedelta(seconds=1)).replace(microsecond=0)
+        hass.states._states["sensor.car_current_limit_sample"] = _State(
+            "sensor.car_current_limit_sample",
+            '{"v":1,"t":"%s","x":16}' % fresh.strftime("%Y-%m-%dT%H:%M:%SZ"), last_updated=now)
+
+    hass.services.async_call = press
+    assert asyncio.run(actions._await_fresh_ble_charge_setting(hass, "car", timeout=3))
+    assert hass.services.calls == [("button", "press", {"entity_id": "button.car_force_data_update"})]
 
 
 def test_ble_probe_cutoff_floors_only_to_the_whole_second():
