@@ -4714,6 +4714,36 @@ def test_scheduled_preserve_home_battery_sets_optimizer_intent(fake_actions, mon
     assert preserve_state["active"] is False
 
 
+def test_scheduled_charge_complete_car_does_not_pulse_preserve(fake_actions, monkeypatch):
+    """Ticket 206: a Complete car made every cycle request then clear preserve."""
+    fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
+    fake_actions._scheduled_tesla_charge_complete = AsyncMock(return_value=True)
+
+    hass = _FakeHass()
+    runtime = hass.data["power_sync"]["entry-1"]
+    runtime["automation_store"]._data["scheduled_charging"] = {"preserve_home_battery": True}
+    published = []
+    state = runtime.setdefault("scheduled_ev_preserve_state", {})
+    runtime["optimization_coordinator"] = SimpleNamespace(
+        request_ev_preservation_refresh=lambda: published.append(bool(state.get("active"))),
+    )
+    monkeypatch.setattr(
+        ev_planner,
+        "discover_all_tesla_vehicles",
+        AsyncMock(return_value=[{"vin": VIN, "source": "fleet_api"}]),
+    )
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+
+    executor = ev_planner.ScheduledChargingExecutor(hass, _FakeConfigEntry())
+    for _ in range(3):
+        assert asyncio.run(executor._start_charging("Scheduled window")) is False
+
+    fake_actions._action_start_ev_charging_dynamic.assert_not_awaited()
+    assert published == []
+    assert state.get("active") is False
+
+
 def test_scheduled_no_grid_import_passes_dynamic_start_param(fake_actions, monkeypatch):
     fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
 

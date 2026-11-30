@@ -13740,9 +13740,12 @@ class ScheduledChargingExecutor:
 
     async def _start_charging(self, reason: str) -> bool:
         """Acquire Scheduled control, then publish only the accepted outcome."""
-        await self.apply_preserve_home_battery(True, reason)
+        # Preserve is requested just before a start command, not before
+        # reconciliation: a car already at its limit must not pulse the
+        # optimizer's no-discharge hold on and off every cycle.
         success = await self._start_scheduled_tesla_vehicles(reason)
         if success is None:
+            await self.apply_preserve_home_battery(True, reason)
             success = await _start_coordinated_charging(
                 self.hass, self._domain, self.config_entry,
                 owner_mode="scheduled", reason=reason,
@@ -13843,6 +13846,7 @@ class ScheduledChargingExecutor:
                     # not yet charging waits for the retail price.
                     results[vin]["reason"] = "Retail price unavailable; not starting another vehicle"
                     continue
+                await self.apply_preserve_home_battery(True, reason)
                 success = await _start_coordinated_charging(
                     self.hass, self._domain, self.config_entry,
                     owner_mode="scheduled", reason=reason, vehicle_vin=vin,
