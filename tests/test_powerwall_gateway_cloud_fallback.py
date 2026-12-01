@@ -1,0 +1,89 @@
+"""Native Powerwall force falls back to cloud tariff control when the gateway
+cannot be read before any native write (live 2026-12-01: two optimizer
+exports were lost while the gateway's Wi-Fi dropped)."""
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+
+def _routing(start_error=None, guard=True, guard_error=None, reason=None, pending=False):
+    from test_powerwall_battery_dispatch import load_routing
+    ns, local, client, _ = load_routing(tesla_control_method='auto')
+    # A stale local poll makes Auto select the native tariff route.
+    ns['_local_powerwall_runtime']['powerwall_local']['coordinator'].last_success_monotonic = 0
+    adapter = SimpleNamespace(guard_denial_reason=reason, direction=None,
+                              guard=AsyncMock(return_value=guard, side_effect=guard_error))
+    session = SimpleNamespace(pending=False, record=None, adapter=adapter)
+
+    async def start(*_args, **_kwargs):
+        if pending:
+            session.pending = True
+        raise start_error
+
+    session.start = AsyncMock(side_effect=start)
+    ns.update(_native_max_context={'call': None},
+              _get_tesla_site_configs=lambda *_: [('site', 'token', 'provider')],
+              _get_native_max_charge=AsyncMock(return_value=session),
+              _create_discharge_tariff=lambda _: ({'code': 'temporary'}, None),
+              _create_charge_tariff=lambda _: ({'code': 'temporary'}, None))
+    ns['_local_powerwall_runtime']['powerwall_native_max_charge'] = session
+    return ns, local, client, session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('direction', ['charge', 'discharge'])
+async def test_unreadable_baseline_uses_cloud_tariff(direction):
+    from test_powerwall_battery_dispatch import call
+    ns, local, client, session = _routing()
+    session.start.side_effect = ns['NativeMaxChargeError']('Exact native Max restoration baseline is unavailable')
+    request = call(source='optimizer', power_w=0)
+    assert await ns['_try_local_powerwall_force'](direction, request, 5, 0) is None
+    session.start.assert_awaited_once()
+    client.dispatch_battery_power.assert_not_awaited()
+    assert 'gateway_unreadable_cloud_call' not in ns['_local_powerwall_runtime']
+    # The fallback applies to that request only.
+    assert ns['_cloud_tariff_control_requested'](request) is False
+    assert not local.pending
+
+
+@pytest.mark.asyncio
+async def test_unreachable_gateway_during_admission_uses_cloud_tariff():
+    from test_powerwall_battery_dispatch import call
+    ns, _, client, session = _routing()
+    session.adapter.guard.side_effect = ns['PowerwallUnreachableError']('Timed out')
+    assert await ns['_try_local_powerwall_force']('discharge', call(source='optimizer', power_w=0), 5, 0) is None
+    session.start.assert_not_awaited()
+    client.dispatch_battery_power.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stale_gateway_evidence_denial_uses_cloud_tariff():
+    from test_powerwall_battery_dispatch import call
+    ns, _, _, session = _routing(guard=False, reason='native_limit_evidence_unavailable')
+    assert await ns['_try_local_powerwall_force']('discharge', call(source='optimizer', power_w=0), 5, 0) is None
+    session.start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_policy_denial_still_refuses():
+    from test_powerwall_battery_dispatch import call
+    ns, _, _, _ = _routing(guard=False, reason='native_max_license_denied')
+    with pytest.raises(RuntimeError, match='native_max_license_denied'):
+        await ns['_try_local_powerwall_force']('discharge', call(source='optimizer', power_w=0), 5, 0)
+
+
+@pytest.mark.asyncio
+async def test_failure_after_a_native_write_keeps_native_cleanup():
+    from test_powerwall_battery_dispatch import call
+    ns, _, _, session = _routing(pending=True)
+    session.start.side_effect = None
+    error = ns['NativeMaxChargeError']('Native Max restore was not confirmed')
+
+    async def start(*_args, **_kwargs):
+        session.pending = True
+        raise error
+    session.start.side_effect = start
+    with pytest.raises(RuntimeError, match='restore was not confirmed'):
+        await ns['_try_local_powerwall_force']('discharge', call(source='optimizer', power_w=0), 5, 0)
+    assert 'gateway_unreadable_cloud_call' not in ns['_local_powerwall_runtime']

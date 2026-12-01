@@ -37575,10 +37575,39 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         return (
             active_battery_system == BATTERY_SYSTEM_TESLA
-            and (method == "tariff" or cloud_handoff)
+            and (method == "tariff" or cloud_handoff
+                 or _local_powerwall_runtime.get("gateway_unreadable_cloud_call") is call)
             and type(power) in (int, float) and power == 0
             and call.data.get("grid_import_target_w") is None
         )
+
+    def _native_gateway_unreadable(error):
+        """Whether native control failed only because the gateway was unreadable.
+
+        Live 2026-12-01: two optimizer exports were lost while the gateway's
+        Wi-Fi dropped. Only a failure with no native session left (so no
+        native write can be in effect) qualifies; a pending native restore
+        keeps its own cleanup and is not overwritten from the cloud.
+        """
+        from .powerwall_local.exceptions import PowerwallUnreachableError
+        from .powerwall_local.native_max_charge import NativeMaxChargeError
+        controller = _local_powerwall_runtime.get("powerwall_native_max_charge")
+        if controller is not None and controller.pending:
+            return False
+        reason = getattr(getattr(controller, "adapter", None), "guard_denial_reason", None)
+        if reason in ("native_limit_evidence_unavailable", "native_snapshot_stale"):
+            return True
+        seen = set()
+        while error is not None and id(error) not in seen:
+            seen.add(id(error))
+            if isinstance(error, (PowerwallUnreachableError, asyncio.TimeoutError)):
+                return True
+            if isinstance(error, NativeMaxChargeError) and str(error) in (
+                    "Exact native Max restoration baseline is unavailable",
+                    "Native Max restore baseline is unavailable"):
+                return True
+            error = error.__cause__ or error.__context__
+        return False
 
     async def _cloud_tariff_charge_headroom_blocked(power_w, grid_import_target_w=None):
         """Check a known charge refusal before changing an active battery hold."""
@@ -37891,8 +37920,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 and not local_battery_dispatch_configured(entry.data)):
             raise HomeAssistantError("Local V1R requires a paired Powerwall gateway")
         requested_at = _local_powerwall_runtime.get("battery_route_requested_at") or dt_util.utcnow().timestamp()
-        native = (await _try_native_powerwall_force(mode, call, duration, requested_at + duration * 60)
-                  if fixed_output is None else None)
+        native = None
+        if fixed_output is None:
+            try:
+                native = await _try_native_powerwall_force(mode, call, duration, requested_at + duration * 60)
+            except Exception as error:
+                if not _native_gateway_unreadable(error):
+                    raise
+                _LOGGER.warning(
+                    "Powerwall gateway could not be read for native %s (%s); using Tesla cloud tariff control",
+                    mode, type(error).__name__)
+                # This one request uses the cloud tariff path.
+                _local_powerwall_runtime["gateway_unreadable_cloud_call"] = call
+                try:
+                    if await _prepare_cloud_tariff_control(mode, call):
+                        return None
+                finally:
+                    if _local_powerwall_runtime.get("gateway_unreadable_cloud_call") is call:
+                        _local_powerwall_runtime.pop("gateway_unreadable_cloud_call", None)
+                raise
         if native is not None:
             return native
         await _stop_native_max_charge()
