@@ -26,8 +26,7 @@ the original communication failure will not recur.
 
 A charge-limit write is confirmed, and an earlier unconfirmed one clears on its
 own, once a bridge reply after the write shows the requested limit, even when
-the value did not change. A provider refusal for lack of credits never reached
-the car, so it is not kept as an unknown command.
+the value did not change.
 
 PowerSync checks supported stock ESPHome bridge holds automatically when the
 same vehicle has a fresh stopped reading with zero current and zero power.

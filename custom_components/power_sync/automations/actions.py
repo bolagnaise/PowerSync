@@ -1173,16 +1173,7 @@ async def _get_tesla_ev_entity(
         if entity.device_id in entities_by_device:
             entities_by_device[entity.device_id].append(entity.entity_id)
 
-    # A provider that has refused commands for lack of credits cannot carry
-    # one; prefer another integration exposing the same car (live 2026-12-01:
-    # stops went to a credit-less Teslemetry device beside a usable Fleet one).
-    # Only command lookups: credit exhaustion does not invalidate telemetry.
-    command_lookup = entity_pattern.lstrip("^").startswith(("switch", "number", "button"))
-    credit_less_domains = (
-        set() if not command_lookup or _is_api_credit_available("teslemetry") else {"teslemetry"}
-    )
-    device_domains = {_device_id(device): domain for device, domain, _ in all_tesla_domain_devices}
-    candidates: list[tuple[int, int, int, int, int, Any, str]] = []
+    candidates: list[tuple[int, int, int, int, Any, str]] = []
     for registry_index, device in enumerate(tesla_devices):
         device_id = _device_id(device)
         device_entities = entities_by_device.get(device_id or "", [])
@@ -1229,7 +1220,6 @@ async def _get_tesla_ev_entity(
         )
         candidates.append(
             (
-                int(device_domains.get(device_id) not in credit_less_domains),
                 matching_active,
                 matching_usable,
                 health_score,
@@ -1241,7 +1231,6 @@ async def _get_tesla_ev_entity(
 
     if candidates:
         (
-            _credit_ok,
             _matching_active,
             _matching_usable,
             health_score,
@@ -1249,7 +1238,7 @@ async def _get_tesla_ev_entity(
             target_device,
             matching_entity,
         ) = max(
-            candidates, key=lambda candidate: candidate[:5]
+            candidates, key=lambda candidate: candidate[:4]
         )
         if len(candidates) > 1:
             _LOGGER.info(
@@ -8163,13 +8152,6 @@ async def _run_native_tesla_service_command(
             # charging until Fleet data arrived (live 2026-11-30).
             await asyncio.shield(async_finish_attempt(ticket, "not_sent"))
             return _TeslaNativeMutationResult("not_sent", err)
-        if _is_api_credit_error(str(err)):
-            # The provider refused the command for lack of credits before it
-            # reached the car. Live 2026-12-01: two "Insufficient credits"
-            # stops were journalled as unknown and held the car's charging.
-            _mark_api_credits_exhausted("teslemetry")
-            await asyncio.shield(async_finish_attempt(ticket, "not_sent"))
-            return _TeslaNativeMutationResult("not_sent", err)
         _mark_tesla_native_unknown(params, operation)
         await asyncio.shield(async_finish_attempt(ticket, "sent_unknown"))
         _record_tesla_manual_key_failure(params, err)
@@ -11971,6 +11953,11 @@ async def _action_stop_ev_charging(
 
         # Use Fleet API
         if ev_provider in (EV_PROVIDER_FLEET_API, EV_PROVIDER_BOTH):
+            # Check API credits before attempting
+            if not _is_api_credit_available("teslemetry"):
+                _LOGGER.warning("Skipping EV charging stop - API credits exhausted, in cooldown period")
+                return False
+
             # Tesla Fleet uses switch.X_charge, not button.X_charge_stop
             try:
                 charge_switch_entity = await _tesla_ha_command_entity(
@@ -11981,14 +11968,6 @@ async def _action_stop_ev_charging(
 
             if not charge_switch_entity:
                 _LOGGER.error("Could not find Tesla charge switch entity (switch.*charge)")
-                return False
-
-            # Credits only gate a Teslemetry producer; the official Fleet
-            # integration has none and remains a valid stop route.
-            stop_registration = er.async_get(hass).entities.get(charge_switch_entity)
-            if (getattr(stop_registration, "platform", None) == "teslemetry"
-                    and not _is_api_credit_available("teslemetry")):
-                _LOGGER.warning("Skipping EV charging stop - API credits exhausted, in cooldown period")
                 return False
 
             mutation = None

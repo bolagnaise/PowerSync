@@ -22982,34 +22982,6 @@ def test_ble_equal_limit_with_a_recent_reply_is_still_written_and_confirmed(monk
     assert len([c for c in hass.services.calls if c[0] == "number"]) == 1
 
 
-def test_tesla_entity_lookup_skips_credit_less_teslemetry_for_fleet(monkeypatch):
-    """Live 2026-12-01: stops went to a Teslemetry device with no credits while
-    the same car's official Fleet controls were usable."""
-    vin = "LRW3F7FS1NC484342"
-    fleet = SimpleNamespace(id="fleet-device", name="EV Fleet", identifiers={("tesla_fleet", vin)})
-    teslemetry = SimpleNamespace(id="teslemetry-device", name="EV Teslemetry",
-                                 identifiers={("teslemetry", vin)})
-    entities = {
-        "f-charge": SimpleNamespace(entity_id="switch.ev_charge", device_id=fleet.id),
-        "t-charge": SimpleNamespace(entity_id="switch.ev_charge_2", device_id=teslemetry.id),
-        "t-status": SimpleNamespace(entity_id="binary_sensor.ev_status_2", device_id=teslemetry.id),
-        "t-cable": SimpleNamespace(entity_id="binary_sensor.ev_charge_cable_2", device_id=teslemetry.id),
-    }
-    hass = _Hass(
-        [_State("switch.ev_charge", "off"), _State("switch.ev_charge_2", "off"),
-         _State("binary_sensor.ev_status_2", "on"), _State("binary_sensor.ev_charge_cable_2", "on")],
-        registry_entities=entities,
-        registry_devices={teslemetry.id: teslemetry, fleet.id: fleet},
-    )
-    pattern = r"switch\..*(?<!dis)charge(?:_\d+)?$"
-    monkeypatch.setattr(actions, "_api_credit_exhausted", {})
-    assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == "switch.ev_charge_2"
-    monkeypatch.setattr(actions, "_api_credit_exhausted", {"teslemetry": datetime.now()})
-    assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == "switch.ev_charge"
-    # Telemetry lookups keep availability-based selection (Codex review on #262).
-    assert asyncio.run(actions._get_tesla_ev_entity(
-        hass, r"binary_sensor\..*_status(?:_\d+)?$", vin)) == "binary_sensor.ev_status_2"
-
 
 @pytest.mark.parametrize(("vehicles", "vehicle", "independent"), [
     (("LRWYHCEK3PC907290",), "LRWYHCEK8TC828420", True),

@@ -2401,29 +2401,6 @@ async def test_recovered_request_captures_new_generation_before_real_native_disp
 
 
 @pytest.mark.asyncio
-async def test_credit_refusal_is_not_sent_and_marks_credits(monkeypatch):
-    """Live 2026-12-01: two Teslemetry stops refused with "Insufficient
-    credits. Balance: 0" were journalled as unknown and held the car. The
-    provider refuses before forwarding, so nothing reached the car."""
-    hass = _native_hass(monkeypatch, "tesla_fleet", AMPS_ENTITY)
-    finished = _journal_mocks(monkeypatch)
-    monkeypatch.setattr(actions, "_api_credit_exhausted", {})
-
-    async def refused(*_args, **_kwargs):
-        raise RuntimeError("Command returned exception: Insufficient credits. Balance: 0")
-
-    hass.services.async_call = refused
-    result = await actions._run_native_tesla_service_command(
-        hass, _Entry(), {"vehicle_vin": VIN}, "rate", AMPS_ENTITY, "number", "set_value",
-        {"entity_id": AMPS_ENTITY, "value": 16}, lambda: True,
-    )
-
-    assert result.outcome == "not_sent"
-    assert finished == ["not_sent"]
-    assert actions._is_api_credit_available("teslemetry") is False
-
-
-@pytest.mark.asyncio
 async def test_fleet_vehicle_offline_rejection_is_not_sent(monkeypatch):
     """Live 2026-11-30: "The vehicle is not 'online'" held W3RT1E's charging.
 
