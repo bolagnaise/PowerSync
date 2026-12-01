@@ -41,6 +41,10 @@ These actions change the mode's saved eligibility, not the physical charger dire
 
 When Smart Schedule is enabled for a vehicle, standalone Solar Surplus stops at that vehicle’s Smart Schedule target. For a Tesla, the lower of that target and the charge limit reported by the car applies. With Smart Schedule off, Solar Surplus uses the Tesla charge limit. A vehicle at its ceiling is skipped so another eligible vehicle can use the surplus.
 
+With two or more cars in Solar Surplus, only a car that can take power shares the surplus: not one reading No Power or Disconnected, and not one whose Tesla commands are held. A car left out that is still drawing keeps its draw reserved. With **Even**, when the surplus cannot give every car at least 6 A, it goes to cars in priority order instead of being split into trickles; the next car gets the remainder only when that meets its minimum. Splitting again needs about 10% more than the cars' combined minimums. A car dropped from the split keeps its draw reserved until it stops.
+
+An automated Tesla stop is not sent when the car's own BLE bridge has just read it Stopped, Complete or Disconnected at 0 kW after PowerSync's last command; No Power still gets the stop, because charging can resume when the charger's power returns. When a car clamps a BLE charge-rate write (for example reports 5 A for a 1 A request), PowerSync counts the write as received and keeps the rate the car reports.
+
 When Smart Schedule is on for a Tesla, its target and the car’s charge limit are linked. An edit in PowerSync updates the car, and a new limit reported by the car updates the schedule. When the link starts with different values, the lower one wins. Turning Smart Schedule off stops synchronization. An offline car can show a pending update until it reports again. Tesla accepts targets from 50% to 100%.
 
 ## Using EV charging with or without Smart Optimization
