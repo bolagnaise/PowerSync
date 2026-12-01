@@ -11263,6 +11263,8 @@ async def _action_start_ev_charging(
                 hass, config_entry, vehicle_vin, authorize=request_authority
             ):
                 # The car's own bridge says it is stopped; start over BLE.
+                # The released route's wake anchor no longer applies.
+                tessie_wake_anchor = None
                 route = await _tesla_transport_route(hass, config_entry, params, "start")
                 if route and route.get("kind") == "blocked":
                     route_blocked = True
