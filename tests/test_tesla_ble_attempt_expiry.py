@@ -463,8 +463,9 @@ async def test_limit_the_bridge_has_read_since_is_retired_without_a_report(harne
     ({"device": "device-b"}, "has no charge-limit reading"),
     (None, "has no charge-limit reading"),
     # Codex review on #247: a fresh charging-state receipt with a limit value
-    # last received before the write does not prove the limit was read.
-    ({"limit_age": 31 * 3600}, "no charge-limit reading since the limit was sent"),
+    # last received before the write does not prove the limit was read when
+    # that value differs from the write.
+    ({"limit_age": 31 * 3600, "limit": "80"}, "no charge-limit reading since the limit was sent"),
 ])
 async def test_limit_without_a_matching_receipted_reading_stays_held(harness, bridge, expected):
     hass, entry = harness
@@ -478,6 +479,23 @@ async def test_limit_without_a_matching_receipted_reading_stays_held(harness, br
     assert not retired and expected in reason, reason
     assert runtime["_tesla_ev_recovery_sidecar"] == before
     assert recovery.get_vehicle_route(hass, entry, VIN_A)["reason"] == "ble_recovery"
+
+
+@pytest.mark.asyncio
+async def test_unchanged_limit_with_a_receipted_reading_is_retired(harness):
+    """Live 2026-12-01: Boost wrote TESSY's 80% limit while the car was already
+    at 80%. An unchanged value is never republished, so the limit state stays
+    older than the write. A receipted charging-state reply after the write with
+    the bridge still reading the requested limit ends the uncertainty."""
+    hass, entry = harness
+    runtime, _ = _seed(hass, entry, operation="limit", age=30 * 3600, bound=_LIMIT)
+    _limit_bridge(hass, limit="50", limit_age=31 * 3600)
+
+    retired, reason = await recovery.async_expire_settled_ble_attempts(hass, entry, VIN_A, None)
+
+    assert retired, reason
+    assert _attempt(runtime)["recovery_retired"]
+    assert not recovery.ble_quarantined(hass, "bridge_a")
 
 
 @pytest.mark.asyncio

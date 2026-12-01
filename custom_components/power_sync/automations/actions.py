@@ -1173,7 +1173,12 @@ async def _get_tesla_ev_entity(
         if entity.device_id in entities_by_device:
             entities_by_device[entity.device_id].append(entity.entity_id)
 
-    candidates: list[tuple[int, int, int, int, Any, str]] = []
+    # A provider that has refused commands for lack of credits cannot carry
+    # one; prefer another integration exposing the same car (live 2026-12-01:
+    # stops went to a credit-less Teslemetry device beside a usable Fleet one).
+    credit_less_domains = set() if _is_api_credit_available("teslemetry") else {"teslemetry"}
+    device_domains = {_device_id(device): domain for device, domain, _ in all_tesla_domain_devices}
+    candidates: list[tuple[int, int, int, int, int, Any, str]] = []
     for registry_index, device in enumerate(tesla_devices):
         device_id = _device_id(device)
         device_entities = entities_by_device.get(device_id or "", [])
@@ -1220,6 +1225,7 @@ async def _get_tesla_ev_entity(
         )
         candidates.append(
             (
+                int(device_domains.get(device_id) not in credit_less_domains),
                 matching_active,
                 matching_usable,
                 health_score,
@@ -1231,6 +1237,7 @@ async def _get_tesla_ev_entity(
 
     if candidates:
         (
+            _credit_ok,
             _matching_active,
             _matching_usable,
             health_score,
@@ -1238,7 +1245,7 @@ async def _get_tesla_ev_entity(
             target_device,
             matching_entity,
         ) = max(
-            candidates, key=lambda candidate: candidate[:4]
+            candidates, key=lambda candidate: candidate[:5]
         )
         if len(candidates) > 1:
             _LOGGER.info(
@@ -4107,6 +4114,11 @@ async def _wait_for_ble_command_readback(
                         <= max(native_before, expected) + 0.1) else None
                 except (TypeError, ValueError):
                     pass
+        if (charge_binding_prefix and isinstance(expected, (int, float))
+                and charge_binding_target == TESLA_BLE_NUMBER_CHARGING_LIMIT.format(
+                    prefix=charge_binding_prefix)
+                and _ble_limit_receipted(hass, charge_binding_prefix, expected, command_started_at)):
+            return True
         remaining = deadline - loop.time()
         if remaining <= 0:
             break
@@ -5649,6 +5661,37 @@ async def _stop_ev_charging_ble(
         return None if command_dispatched else False
 
 
+def _ble_limit_receipted(hass: HomeAssistant, ble_prefix: str, percent: float,
+                         after: datetime) -> bool:
+    """Whether the bridge reads ``percent`` with a receipted reply after ``after``.
+
+    The car's limit sensor is only republished when it changes, so an
+    unchanged limit has no newer state of its own. A bridge-stamped
+    charging-state reply from the same bridge after ``after`` while the limit
+    sensor reads ``percent`` shows the car's limit is that value.
+    """
+    from ..const import TESLA_BLE_SENSOR_CHARGE_LIMIT
+    from ..tesla_ble import (
+        get_tesla_ble_charging_state, get_tesla_ble_native_sample_time,
+        tesla_ble_states_share_bridge,
+    )
+
+    limit = hass.states.get(TESLA_BLE_SENSOR_CHARGE_LIMIT.format(prefix=ble_prefix))
+    charging = get_tesla_ble_charging_state(hass, ble_prefix)
+    if limit is None or charging is None:
+        return False
+    try:
+        value = float(limit.state)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(value) or abs(value - float(percent)) >= 0.5:
+        return False
+    if not tesla_ble_states_share_bridge(hass, ble_prefix, limit, charging):
+        return False
+    sampled = get_tesla_ble_native_sample_time(hass, charging)
+    return sampled is not None and sampled > after
+
+
 async def _set_ev_charge_limit_ble(
     hass: HomeAssistant,
     ble_prefix: str,
@@ -5702,6 +5745,12 @@ async def _set_ev_charge_limit_ble(
             return False
         if not _tesla_ble_effect_bound_allows_submission("limit", int(percent)):
             return False
+        if _ble_limit_receipted(hass, ble_prefix, percent,
+                                datetime.now(dt_timezone.utc) - timedelta(seconds=60)):
+            # Writing the limit the car already has cannot be confirmed (the
+            # bridge never republishes an unchanged value) and changes nothing.
+            _LOGGER.info("Tesla BLE %s: charge limit already %s%%; not sent", ble_prefix, percent)
+            return True
         command_started_at = datetime.now(dt_timezone.utc)
         confirmation_deadline = (asyncio.get_running_loop().time()
                                  + _TESLA_BLE_COMMAND_CONFIRMATION_SECONDS)
@@ -6603,6 +6652,8 @@ def _tesla_transport_authority(
         if sync_current is not None and (not callable(sync_current) or not sync_current()):
             return False
         active_recovery = runtime.get(ACTIVE_KEY) if isinstance(runtime, dict) else None
+        if _other_car_ble_recovery(active_recovery, vehicle):
+            active_recovery = None
         if isinstance(active_recovery, dict):
             # Whole-entry recovery covers legacy aliases as well as physical
             # VINs. An already-created closure must respect it too, including
@@ -6632,6 +6683,21 @@ def _tesla_transport_authority(
     return current
 
 
+def _other_car_ble_recovery(active_recovery: Any, vehicle: Any) -> bool:
+    """Whether an active bridge recovery belongs only to other physical cars.
+
+    Recovery covers legacy aliases as well as VINs, so only a request for a
+    real VIN outside a VIN-only recovery scope is independent of it.
+    """
+    vehicles = active_recovery.get("vehicles") if isinstance(active_recovery, dict) else None
+    if not isinstance(vehicles, (tuple, list, set, frozenset)) or not vehicles:
+        return False
+    vin = re.compile(r"[A-HJ-NPR-Z0-9]{17}")
+    scope = {str(item) for item in vehicles}
+    return (bool(vin.fullmatch(str(vehicle or ""))) and all(vin.fullmatch(item) for item in scope)
+            and str(vehicle) not in scope)
+
+
 async def _tesla_transport_route(hass, entry, params, operation):
     """Resolve inherited uncertainty before selecting another command writer."""
     from ..tesla_ev_recovery import (
@@ -6652,6 +6718,11 @@ async def _tesla_transport_route(hass, entry, params, operation):
     from ..tesla_ble_stop_recovery import ACTIVE_KEY
     recovery_runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     active_recovery = recovery_runtime.get(ACTIVE_KEY) if isinstance(recovery_runtime, dict) else None
+    if _other_car_ble_recovery(active_recovery, vehicle):
+        # Another car's bridge recovery: this car's commands neither wait for
+        # it nor interrupt it (live 2026-12-01: the second car's commands
+        # aborted every TESSY recovery).
+        active_recovery = None
     if isinstance(active_recovery, dict):
         params["_tesla_transport_recovery_pending"] = True
         if operation == "stop":
@@ -8092,6 +8163,13 @@ async def _run_native_tesla_service_command(
             # Tesla refused the command because the car is not connected, so
             # nothing reached it. Treating this as unknown held the car's
             # charging until Fleet data arrived (live 2026-11-30).
+            await asyncio.shield(async_finish_attempt(ticket, "not_sent"))
+            return _TeslaNativeMutationResult("not_sent", err)
+        if _is_api_credit_error(str(err)):
+            # The provider refused the command for lack of credits before it
+            # reached the car. Live 2026-12-01: two "Insufficient credits"
+            # stops were journalled as unknown and held the car's charging.
+            _mark_api_credits_exhausted("teslemetry")
             await asyncio.shield(async_finish_attempt(ticket, "not_sent"))
             return _TeslaNativeMutationResult("not_sent", err)
         _mark_tesla_native_unknown(params, operation)
@@ -11895,11 +11973,6 @@ async def _action_stop_ev_charging(
 
         # Use Fleet API
         if ev_provider in (EV_PROVIDER_FLEET_API, EV_PROVIDER_BOTH):
-            # Check API credits before attempting
-            if not _is_api_credit_available("teslemetry"):
-                _LOGGER.warning("Skipping EV charging stop - API credits exhausted, in cooldown period")
-                return False
-
             # Tesla Fleet uses switch.X_charge, not button.X_charge_stop
             try:
                 charge_switch_entity = await _tesla_ha_command_entity(
@@ -11910,6 +11983,14 @@ async def _action_stop_ev_charging(
 
             if not charge_switch_entity:
                 _LOGGER.error("Could not find Tesla charge switch entity (switch.*charge)")
+                return False
+
+            # Credits only gate a Teslemetry producer; the official Fleet
+            # integration has none and remains a valid stop route.
+            stop_registration = er.async_get(hass).entities.get(charge_switch_entity)
+            if (getattr(stop_registration, "platform", None) == "teslemetry"
+                    and not _is_api_credit_available("teslemetry")):
+                _LOGGER.warning("Skipping EV charging stop - API credits exhausted, in cooldown period")
                 return False
 
             mutation = None
