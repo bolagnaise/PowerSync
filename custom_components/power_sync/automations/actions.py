@@ -11250,6 +11250,24 @@ async def _action_start_ev_charging(
             params["_tesla_start_observation"] = observation
             return True
         route_blocked = bool(route and route.get("kind") == "blocked")
+        if (
+            not route_blocked
+            and observed != "stopped"
+            and route
+            and route.get("kind") == "ha"
+            and ev_provider == EV_PROVIDER_BOTH
+        ):
+            from ..tesla_ev_recovery import async_release_native_route_bridge_stopped
+
+            if await async_release_native_route_bridge_stopped(
+                hass, config_entry, vehicle_vin, authorize=request_authority
+            ):
+                # The car's own bridge says it is stopped; start over BLE.
+                route = await _tesla_transport_route(hass, config_entry, params, "start")
+                if route and route.get("kind") == "blocked":
+                    route_blocked = True
+                elif not route or route.get("kind") != "ha":
+                    observed = "stopped"
         if route_blocked or observed != "stopped":
             if route_blocked:
                 reason = f"route_blocked ({route.get('reason') or 'unspecified'})"
