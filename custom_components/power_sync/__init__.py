@@ -37581,6 +37581,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             and call.data.get("grid_import_target_w") is None
         )
 
+    def _cloud_renewal_while_gateway_unread(direction, call):
+        """A targetless cloud force is renewing while the gateway poll is stale.
+
+        Renew it from the cloud instead of restoring it only to fail the
+        native attempt again.
+        """
+        state = force_charge_state if direction == "charge" else force_discharge_state
+        native_session = _local_powerwall_runtime.get("powerwall_native_max_charge")
+        coordinator = _local_powerwall_runtime.get("powerwall_local", {}).get("coordinator")
+        polled = getattr(coordinator, "last_success_monotonic", None)
+        power = call.data.get("power_w", 0)
+        return bool(
+            type(power) in (int, float) and power == 0
+            and call.data.get("grid_import_target_w") is None
+            and state.get("active") and not state.get("native_max_charge")
+            and not state.get("native_tariff_force")
+            and not state.get("powerwall_local_dispatch")
+            and not (native_session is not None and native_session.pending)
+            and not (type(polled) in (int, float) and 0 <= time.monotonic() - polled <= 90))
+
     def _native_gateway_unreadable(error):
         """Whether native control failed only because the gateway was unreadable.
 
@@ -37767,6 +37787,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def _try_native_max_charge(call, duration, deadline):
         if _cloud_tariff_control_requested(call):
             return None
+        if _cloud_renewal_while_gateway_unread("charge", call):
+            _local_powerwall_runtime["gateway_unreadable_cloud_call"] = call
+            return None
         try:
             return await _try_native_powerwall_force("charge", call, duration, deadline)
         except Exception as error:
@@ -37937,19 +37960,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         native = None
         if fixed_output is None:
             from .powerwall_local.exceptions import PowerwallUnreachableError
-            state = force_charge_state if mode == "charge" else force_discharge_state
-            native_session = _local_powerwall_runtime.get("powerwall_native_max_charge")
-            coordinator = _local_powerwall_runtime.get("powerwall_local", {}).get("coordinator")
-            polled = getattr(coordinator, "last_success_monotonic", None)
             try:
-                if (state.get("active") and not state.get("native_max_charge")
-                        and not state.get("native_tariff_force")
-                        and not state.get("powerwall_local_dispatch")
-                        and not (native_session is not None and native_session.pending)
-                        and not (type(polled) in (int, float) and 0 <= time.monotonic() - polled <= 90)):
-                    # A cloud fallback force is renewing while the gateway is
-                    # still unread: renew it from the cloud instead of
-                    # restoring it only to fail the native attempt again.
+                if _cloud_renewal_while_gateway_unread(mode, call):
                     raise PowerwallUnreachableError("gateway poll is still stale")
                 native = await _try_native_powerwall_force(mode, call, duration, requested_at + duration * 60)
             except Exception as error:

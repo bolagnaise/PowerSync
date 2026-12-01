@@ -140,3 +140,32 @@ async def test_public_charge_handler_reaches_cloud_after_one_native_attempt():
     session.start.assert_awaited_once()
     client.dispatch_battery_power.assert_not_awaited()
     assert 'gateway_unreadable_cloud_call' not in ns['_local_powerwall_runtime']
+
+
+@pytest.mark.asyncio
+async def test_public_charge_handler_renews_cloud_charge_without_restoring_it():
+    from test_powerwall_battery_dispatch import call
+    ns, _, _, session = _routing()
+    ns['force_charge_state'].update(active=True, source='optimizer')
+    ns['handle_restore_normal'] = AsyncMock(side_effect=AssertionError('must not restore the cloud charge'))
+    prepare = ns['_prepare_cloud_tariff_control']
+    reached = []
+
+    async def prepare_then_stop(direction, request):
+        reached.append(await prepare(direction, request))
+        raise LookupError('cloud tariff path reached')
+
+    ns['_prepare_cloud_tariff_control'] = prepare_then_stop
+    with pytest.raises(LookupError, match='cloud tariff path reached'):
+        await ns['handle_force_charge'](call(source='optimizer', power_w=0, duration=5))
+    assert reached == [True]
+    ns['_get_native_max_charge'].assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_explicit_watt_request_keeps_fresh_local_admission_during_cloud_force():
+    from test_powerwall_battery_dispatch import call
+    ns, local, client, _ = _routing()
+    ns['force_discharge_state'].update(active=True, source='optimizer')
+    assert ns['_cloud_renewal_while_gateway_unread']('discharge', call(source='user', power_w=500)) is False
+    assert ns['_cloud_renewal_while_gateway_unread']('discharge', call(source='optimizer', power_w=0)) is True
