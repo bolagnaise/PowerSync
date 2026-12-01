@@ -2889,6 +2889,67 @@ def test_smart_schedule_uses_only_fresh_soc_from_its_paired_ble_bridge(
     assert bool(executor._cached_soc) is (expected_soc == 65)
 
 
+@pytest.mark.parametrize(
+    ("paired", "elapsed_seconds", "link", "expected_soc"),
+    (
+        (True, 30, None, 80),
+        (True, 120, None, None),
+        (False, 30, None, None),
+        # A steady level stays current while the bridge's BLE link is up.
+        (True, 1800, ("on", 7200), 80),
+        (True, 1800, ("on", 60), None),
+        (True, 1800, ("off", 7200), None),
+    ),
+)
+def test_price_level_and_dynamic_soc_use_current_soc_from_paired_ble_bridge(
+    paired, elapsed_seconds, link, expected_soc,
+):
+    """Ticket 480: a mapped Both-mode VIN reads its own bridge's battery sensor."""
+    vin = "LRWYTEST000003639"
+    other_vin = "LRWYTEST000005058"
+    mapping = f"{vin}=snoopy_ble,{other_vin}=comet_ble" if paired else ""
+    entry = SimpleNamespace(
+        entry_id="entry-1",
+        data={},
+        options={
+            "ev_provider": "both",
+            "tesla_ble_entity_prefix": "comet_ble,snoopy_ble",
+            "tesla_ble_vehicle_mapping": mapping,
+        },
+    )
+    states = {"sensor.snoopy_ble_battery": "80", "sensor.comet_ble_battery": "55"}
+    if link is not None:
+        states["binary_sensor.snoopy_ble_ble_status"] = link[0]
+    hass = _FakeHass(states=states, entries=[entry])
+    now = datetime.now(timezone.utc)
+    hass.states.get("sensor.snoopy_ble_battery").last_reported = now - timedelta(
+        seconds=elapsed_seconds
+    )
+    if link is not None:
+        hass.states.get("binary_sensor.snoopy_ble_ble_status").last_changed = (
+            now - timedelta(seconds=link[1])
+        )
+    # The other car's fresh reading is never borrowed.
+    hass.states.get("sensor.comet_ble_battery").last_reported = now
+    price = ev_planner.PriceLevelChargingExecutor(hass, entry)
+
+    assert asyncio.run(price._get_ev_soc(vin)) == expected_soc
+    assert asyncio.run(ev_planner.get_ev_battery_level(hass, entry, vin)) == expected_soc
+
+
+@pytest.mark.parametrize(
+    "entity_id",
+    ("sensor.snoopy_ble_battery", "sensor.snoopy_ble_charge_level", "sensor.snoopy_ble_battery_level"),
+)
+def test_dynamic_ble_vehicle_soc_reads_bridge_battery_entities(entity_id):
+    """A BLE-only car's SoC comes from the bridge's own battery entity."""
+    hass = _FakeHass(states={entity_id: "80"})
+
+    assert asyncio.run(
+        ev_planner.get_ev_battery_level(hass, _FakeConfigEntry(), "ble_snoopy_ble")
+    ) == 80
+
+
 def test_ble_discovery_accepts_connection_status_without_optional_node_status():
     """Configured BLE vehicles remain discoverable when ESPHome node status is omitted."""
     hass = _FakeHass(

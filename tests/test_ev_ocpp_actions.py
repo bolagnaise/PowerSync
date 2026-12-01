@@ -2346,6 +2346,156 @@ def test_pending_tesla_restart_respects_backoff_then_retries(monkeypatch):
     assert "transport_recovery_pending" not in state
 
 
+@pytest.mark.parametrize(
+    ("case", "expect_command"),
+    (
+        # Ticket 480: the mapped car finished at its own limit.
+        ("complete", False),
+        ("complete_without_start_stamp", False),
+        ("complete_default_session", False),
+        # The existing pending-restart recovery is unchanged otherwise.
+        ("stopped", True),
+        ("ble_draw", True),
+        ("site_draw", True),
+        ("complete_before_start", True),
+        ("link_down", True),
+        ("complete_before_link", True),
+    ),
+)
+def test_dynamic_ev_holds_mapped_ble_car_at_charge_complete(monkeypatch, case, expect_command):
+    """A Both-mode car whose paired bridge reports Complete is not retried."""
+    vin = "LRWYTEST000003639"
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={
+        "ev_provider": "both",
+        "tesla_ble_entity_prefix": "comet_ble,snoopy_ble",
+        "tesla_ble_vehicle_mapping": f"{vin}=snoopy_ble,LRWYTEST000005058=comet_ble",
+    })
+    now = datetime.now(timezone.utc)
+    started_at = now - timedelta(hours=4)
+    linked_at = now - timedelta(hours=5)
+    reported_at = now - timedelta(minutes=30)
+    if case == "complete_before_start":
+        reported_at = started_at - timedelta(minutes=5)
+    if case == "complete_before_link":
+        linked_at = now - timedelta(minutes=10)
+    charge_power = "7.4" if case == "ble_draw" else "0"
+    set_calls: list[int] = []
+    start_calls: list[int] = []
+
+    async def keep_session(*args, **kwargs):
+        return False
+
+    async def keep_capability(*args, **kwargs):
+        return True
+
+    async def live_status(*args, **kwargs):
+        return {
+            "battery_power": 0,
+            "grid_power": 7700 if case == "site_draw" else 300,
+            "solar_power": 0,
+            "load_power": 7700 if case == "site_draw" else 300,
+            "ev_power": 7400 if case == "site_draw" else 0,
+            "battery_soc": 60,
+        }
+
+    async def import_limit(*args, **kwargs):
+        return 12.5
+
+    async def failed_rate(_hass, _entry, selected_vin, amps, params):
+        set_calls.append(amps)
+        return False
+
+    async def start(_hass, _entry, params, context=None):
+        start_calls.append(params["amps"])
+        return True
+
+    monkeypatch.setattr(actions, "_release_dynamic_tesla_if_away", keep_session)
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", keep_session)
+    monkeypatch.setattr(actions, "_refresh_dynamic_tesla_charger_capability", keep_capability)
+    monkeypatch.setattr(actions, "_get_tesla_live_status", live_status)
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", import_limit)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", failed_rate)
+    monkeypatch.setattr(actions, "_action_start_ev_charging", start)
+
+    hass = _Hass([
+        _State(
+            "binary_sensor.snoopy_ble_ble_status",
+            "off" if case == "link_down" else "on",
+            last_changed=linked_at,
+        ),
+        _State(
+            "sensor.snoopy_ble_charging_state",
+            "Stopped" if case == "stopped" else "Complete",
+            last_changed=reported_at, last_reported=reported_at,
+        ),
+        _State("sensor.snoopy_ble_charge_power", charge_power, last_changed=reported_at),
+        _State(
+            "sensor.snoopy_ble_charge_current",
+            "0" if charge_power == "0" else "31",
+            last_changed=reported_at,
+        ),
+    ])
+    # The state a failed recovery leaves: current reserved at the target,
+    # waiting for a fresh confirmation, restart due again.
+    state = {
+        "active": True,
+        "charging_started": False,
+        "current_amps": 32,
+        "target_amps": 32,
+        "transport_recovery_pending": True,
+        "physical_restart_required": True,
+        "last_physical_restart_attempt_at": now - timedelta(
+            seconds=actions._TESLA_DYNAMIC_RESTART_RETRY_SECONDS + 1
+        ),
+        "reason": "Charging plan waiting for transport recovery and fresh vehicle confirmation",
+        "ownership": {"lease": vin},
+        "params": {
+            "vehicle_vin": vin,
+            "dynamic_mode": "battery_target",
+            "owner_mode": "price_level",
+            "charger_type": "tesla",
+            "min_charge_amps": 5,
+            "max_charge_amps": 32,
+            "voltage": 240,
+            "phases": 1,
+            "target_battery_charge_kw": 0,
+            "reserve_battery_charge": False,
+        },
+    }
+    if case != "complete_without_start_stamp":
+        state["last_start_command_at"] = started_at.astimezone()
+    session_id = actions.DEFAULT_VEHICLE_ID if case == "complete_default_session" else vin
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {session_id: state}
+
+    asyncio.run(actions._dynamic_ev_update(hass, entry, "entry-1", session_id))
+
+    if expect_command:
+        assert set_calls == [32]
+        assert "charge_complete_hold" not in state
+        return
+    assert set_calls == []
+    assert start_calls == []
+    assert state["reason"] == actions._CHARGE_COMPLETE_HOLD_REASON
+    assert state["transport_recovery_pending"] is True
+
+    # Repeated ticks while Complete stay silent.
+    asyncio.run(actions._dynamic_ev_update(hass, entry, "entry-1", session_id))
+    assert set_calls == []
+
+    # Raising the limit makes the car charge again: the hold lifts, the prior
+    # status returns and the pending recovery resumes through the normal path.
+    resumed_at = datetime.now(timezone.utc)
+    hass.states._states["sensor.snoopy_ble_charging_state"] = _State(
+        "sensor.snoopy_ble_charging_state", "Charging",
+        last_changed=resumed_at, last_reported=resumed_at,
+    )
+    asyncio.run(actions._dynamic_ev_update(hass, entry, "entry-1", session_id))
+    assert set_calls == [32]
+    assert "charge_complete_hold" not in state
+    assert state["reason"] != actions._CHARGE_COMPLETE_HOLD_REASON
+
+
 def test_expired_tesla_pending_plan_stops_before_restart(monkeypatch):
     """A finite Boost deadline turns pending recovery into a stop, never a retry."""
     vin = "5YJTEST00000000A1"

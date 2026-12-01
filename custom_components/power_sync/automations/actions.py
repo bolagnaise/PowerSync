@@ -1814,6 +1814,87 @@ def _scheduled_tesla_last_known_stopped(
     )))
 
 
+_CHARGE_COMPLETE_HOLD_REASON = "Vehicle reports charge complete; no charging commands sent"
+
+
+def _dynamic_tesla_charge_complete_hold(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    vehicle_id: str,
+    state: Dict[str, Any],
+    live_status: Optional[Dict[str, Any]],
+) -> bool:
+    """Whether this car's own BLE bridge reports Complete with no draw anywhere.
+
+    A car that finished at its own charge limit draws nothing until the limit
+    is raised, so rate and restart commands cannot change site load. While it
+    sleeps the BLE write fails, and in Both mode each failure fell through to
+    a billed Fleet wake, retried every few minutes until the session ended.
+
+    Complete must have been received during the bridge's current BLE link (a
+    dropped link leaves stale readings) and after this session's last
+    confirmed Start. No measured BLE current or power reading of any age, and
+    no measured site EV power, may show draw.
+    """
+    from ..tesla_ble import (
+        get_tesla_ble_charge_current_state, get_tesla_ble_charge_power_state,
+        get_tesla_ble_charging_state, get_tesla_ble_connected_at,
+        get_tesla_ble_observed_at,
+    )
+
+    params = state.get("params") or {}
+    if params.get("charger_type", "tesla") != "tesla" or not isinstance(live_status, dict):
+        return False
+    if _live_status_power_kw(live_status, "ev_power") > _ACTIVE_EV_POWER_EPSILON_KW:
+        return False
+    target_vehicle_id = (
+        params.get("vehicle_vin")
+        if vehicle_id == DEFAULT_VEHICLE_ID and params.get("vehicle_vin")
+        else vehicle_id
+    )
+    prefix = _scheduled_ble_prefix(hass, config_entry, target_vehicle_id)
+    if not prefix:
+        return False
+    charging = get_tesla_ble_charging_state(hass, prefix)
+    if str(getattr(charging, "state", "")).strip().lower() != "complete":
+        return False
+    observed_at = get_tesla_ble_observed_at(hass, charging)
+    connected_at = get_tesla_ble_connected_at(hass, prefix)
+    if connected_at is None or not _datetime_is_after(observed_at, connected_at):
+        return False
+    started_at = state.get("last_start_command_at")
+    if started_at is not None and not _datetime_is_after(observed_at, started_at):
+        return False
+    return not any(map(_reading_shows_draw, (
+        get_tesla_ble_charge_power_state(hass, prefix),
+        get_tesla_ble_charge_current_state(hass, prefix),
+    )))
+
+
+def _hold_dynamic_tesla_at_charge_complete(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    vehicle_id: str,
+    state: Dict[str, Any],
+    live_status: Optional[Dict[str, Any]],
+) -> bool:
+    """Withhold rate/restart commands while the car reports Complete."""
+    if _dynamic_tesla_charge_complete_hold(hass, config_entry, vehicle_id, state, live_status):
+        if "charge_complete_hold" not in state:
+            state["charge_complete_hold"] = {"prior_reason": state.get("reason")}
+            _LOGGER.info(
+                "Dynamic EV: %s reports charge complete with no draw; "
+                "holding without charging commands",
+                vehicle_id,
+            )
+        state["reason"] = _CHARGE_COMPLETE_HOLD_REASON
+        return True
+    hold = state.pop("charge_complete_hold", None)
+    if hold is not None and state.get("reason") == _CHARGE_COMPLETE_HOLD_REASON:
+        state["reason"] = (hold or {}).get("prior_reason") or ""
+    return False
+
+
 async def _release_stopped_scheduled_tesla(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -19530,6 +19611,11 @@ async def _dynamic_ev_update(
             "skipping stale rate update",
             vehicle_id,
         )
+        return
+
+    if _hold_dynamic_tesla_at_charge_complete(
+        hass, config_entry, vehicle_id, state, live_status
+    ):
         return
 
     # Battery-target and Smart Schedule sessions need the same live EVSE cap

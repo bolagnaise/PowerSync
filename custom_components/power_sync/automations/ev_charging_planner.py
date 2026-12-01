@@ -517,6 +517,53 @@ def _configured_ble_prefixes(
     return prefixes
 
 
+def _paired_ble_vehicle_soc(
+    hass: Optional["HomeAssistant"],
+    config_entry: Optional["ConfigEntry"],
+    vehicle_vin: Optional[str],
+) -> Optional[float]:
+    """Return a current SoC from the BLE bridge paired with an exact VIN.
+
+    In Both mode a mapped car is looked up by its VIN, so the ``ble_*``
+    lookups never saw its bridge and its SoC read as missing whenever the
+    native reading was unavailable. Callers check native VIN readings first.
+    A paired-bridge reading is current when it is fresh or arrived during the
+    bridge's present BLE link: Home Assistant drops repeated equal ESPHome
+    values, so a steady level can only age while the link stays up.
+    """
+    from ..const import CONF_EV_PROVIDER, EV_PROVIDER_BOTH
+    from ..tesla_ble import get_tesla_ble_connected_at
+    from .generic_charger_soc import ev_soc_from_state
+
+    if (
+        hass is None
+        or config_entry is None
+        or not vehicle_vin
+        or not re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(vehicle_vin).upper())
+    ):
+        return None
+    opts = {**config_entry.data, **config_entry.options}
+    if opts.get(CONF_EV_PROVIDER) != EV_PROVIDER_BOTH:
+        return None
+    for prefix in _configured_ble_prefixes(config_entry, vehicle_vin, hass=hass):
+        state = get_tesla_ble_battery_state(hass, prefix)
+        observed_at = get_tesla_ble_observed_at(hass, state)
+        connected_at = get_tesla_ble_connected_at(hass, prefix)
+        if not (
+            is_current_ev_power_observation(observed_at)
+            or (
+                observed_at is not None
+                and connected_at is not None
+                and observed_at > connected_at
+            )
+        ):
+            continue
+        level = ev_soc_from_state(state)
+        if level is not None:
+            return level
+    return None
+
+
 def _valid_state(state: Any) -> bool:
     return bool(state and state.state not in ("unavailable", "unknown", "None", None))
 
@@ -1766,8 +1813,13 @@ async def get_ev_battery_level(
 
     # Method 1: Tesla BLE
     if vehicle_vin and vehicle_vin.startswith("ble_"):
-        # Vehicle-specific BLE — extract prefix from BLE identifier
+        # Vehicle-specific BLE — extract prefix from BLE identifier. ESPHome
+        # bridges publish ``_battery`` (or legacy ``_charge_level``); keep the
+        # older ``_battery_level`` name as a fallback.
         ble_prefix = vehicle_vin[4:]
+        level = ev_soc_from_state(get_tesla_ble_battery_state(hass, ble_prefix))
+        if level is not None:
+            return level
         ble_battery_entity = f"sensor.{ble_prefix}_battery_level"
         ble_state = hass.states.get(ble_battery_entity)
         return ev_soc_from_state(ble_state)
@@ -1815,7 +1867,11 @@ async def get_ev_battery_level(
                     _LOGGER.debug("Found EV battery level from %s (VIN: %s): %s%%", entity_id, device_vin, level)
                     return level
 
-    return None
+    try:
+        return _paired_ble_vehicle_soc(hass, config_entry, vehicle_vin)
+    except Exception as err:
+        _LOGGER.debug("Error reading paired Tesla BLE battery level: %s", err)
+        return None
 
 
 class LoadProfileEstimator:
@@ -11451,6 +11507,18 @@ class PriceLevelChargingExecutor:
 
         except Exception as e:
             _LOGGER.debug(f"Error searching for EV battery sensor: {e}")
+
+        # The exact VIN's paired BLE bridge, after its native readings.
+        try:
+            paired_soc = _paired_ble_vehicle_soc(
+                self.hass, getattr(self, "config_entry", None), vehicle_vin
+            )
+        except Exception as e:
+            _LOGGER.debug(f"Error reading paired Tesla BLE battery level: {e}")
+            paired_soc = None
+        if paired_soc is not None:
+            _LOGGER.debug("Found EV battery level from paired Tesla BLE bridge: %s%%", paired_soc)
+            return int(paired_soc)
 
         # Method 3: Search known EV integration platforms for battery sensors
         # Uses entity registry platform field to only match real EV integrations
