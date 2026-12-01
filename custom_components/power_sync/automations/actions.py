@@ -12415,6 +12415,13 @@ _ACTIVE_EV_POWER_EPSILON_KW = 0.05
 _BATTERY_FLOOR_STOP_RETRY_SECONDS = 30
 _NO_GRID_BATTERY_RETRY_SECONDS = 300
 _NO_GRID_BATTERY_RETRY_MARGIN_PCT = 2.0
+# A Tesla integration accepts a charge-current write without confirming that
+# the car applied it. Readback is compared only after the car and cloud have
+# had time to report, and only when the mismatch persists while it charges.
+_TESLA_RATE_READBACK_SETTLE_SECONDS = 60
+_TESLA_RATE_READBACK_CONFIRM_SECONDS = 60
+_TESLA_RATE_READBACK_RETRY_SECONDS = 300
+_TESLA_RATE_READBACK_MAX_RETRY_SECONDS = 1800
 
 # Lock to prevent duplicate dynamic EV charging sessions from concurrent triggers
 _start_dynamic_lock = asyncio.Lock()
@@ -13958,6 +13965,17 @@ def _refuse_rate(params: Any, reason: str, result: Optional[bool] = False) -> Op
     return result
 
 
+def _stamp_dynamic_rate_command(
+    config_entry: ConfigEntry | None, vehicle_id: str, result: Any
+) -> Any:
+    """Record that a rate was submitted, so readback waits for it to settle."""
+    if result is not False and config_entry is not None:
+        active_state = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id)
+        if isinstance(active_state, dict):
+            active_state["rate_command_at"] = time.time()
+    return result
+
+
 @guard_ev_control
 async def _set_vehicle_amps(
     hass: HomeAssistant,
@@ -14156,10 +14174,14 @@ async def _set_vehicle_amps_unchecked(
                             and get_ev_ownership(hass, config_entry, vehicle_id)[1] is owner)
 
                 command_params["_tesla_scheduled_rate_recovery_current"] = still_owns_scheduled_retry
-        success = await _action_set_ev_charging_amps(
-            hass,
+        success = _stamp_dynamic_rate_command(
             config_entry,
-            command_params,
+            vehicle_id,
+            await _action_set_ev_charging_amps(
+                hass,
+                config_entry,
+                command_params,
+            ),
         )
         params["max_charge_amps"] = command_params.get("max_charge_amps")
         for key in (
@@ -19462,6 +19484,161 @@ async def _dynamic_ev_update_sigenergy_evdc_native_solar(
         state["native_solar_grid_import_logged"] = False
 
 
+def _tesla_rate_readback_amps(
+    reading_state: Any, commanded_at: Optional[float]
+) -> Optional[float]:
+    """Return a charge-current reading usable for rate reconciliation.
+
+    A fresh reading always counts.  Streaming integrations report only
+    changes, so an older reading also counts when the car reported it after
+    PowerSync's last rate command.  A pre-command value that was never
+    re-reported proves nothing about that command.
+    """
+    amps, error, _age = _phase_current_state_amps(reading_state)
+    if amps is not None:
+        return amps
+    if not str(error or "").startswith("reading is stale") or commanded_at is None:
+        return None
+    observed_at = (
+        getattr(reading_state, "last_reported", None)
+        or getattr(reading_state, "last_updated", None)
+    )
+    attributes = getattr(reading_state, "attributes", {}) or {}
+    unit = str(attributes.get("unit_of_measurement") or "").strip().lower()
+    try:
+        if observed_at.timestamp() <= commanded_at or unit not in ("a", "amp", "amps"):
+            return None
+        return abs(float(str(reading_state.state).strip()))
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+async def _reconcile_dynamic_tesla_rate_readback(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    vehicle_id: str,
+    state: Dict[str, Any],
+    params: Mapping[str, Any],
+    current_amps: int,
+) -> int:
+    """Return the car's reported rate when it persistently ignores ours.
+
+    Tessie, Tesla Fleet and Teslemetry accept a charge-current write without
+    confirming that the car applied it.  If the car keeps reporting another
+    setting while it charges, the controller would otherwise trust its own
+    rate for hours and never resend it (Discord #410).  The caller uses the
+    returned rate for this cycle only, so the normal adjustment resends the
+    target; a refused resend keeps the commanded rate and waits for the
+    backed-off retry instead of repeating every cycle.
+    """
+    if (
+        params.get("charger_type", "tesla") != "tesla"
+        or vehicle_id == DEFAULT_VEHICLE_ID
+        or vehicle_id.startswith("ble_")
+        or current_amps <= 0
+        or state.get("transport_recovery_pending")
+        or state.get("physical_restart_required")
+    ):
+        state.pop("rate_readback_mismatch", None)
+        return current_amps
+
+    now = time.time()
+    commanded_at = state.get("rate_command_at")
+    if not isinstance(commanded_at, (int, float)):
+        commanded_at = None
+    references = [commanded_at]
+    started_at = state.get("last_start_command_at")
+    if isinstance(started_at, datetime):
+        try:
+            references.append(started_at.timestamp())
+        except (OverflowError, OSError, ValueError):
+            pass
+    if any(
+        reference is not None
+        and now - reference < _TESLA_RATE_READBACK_SETTLE_SECONDS
+        for reference in references
+    ):
+        state.pop("rate_readback_mismatch", None)
+        return current_amps
+
+    power_kw, power_available = await _get_observed_ev_power_reading_kw(
+        hass, vehicle_id, dict(params)
+    )
+    if not power_available or power_kw <= _ACTIVE_EV_POWER_EPSILON_KW:
+        # Not charging: the setting cannot be judged against the session.
+        state.pop("rate_readback_mismatch", None)
+        return current_amps
+    entity_id = await _get_tesla_ev_number_entity(
+        hass, vehicle_id, warn_on_missing=False, config_entry=config_entry
+    )
+    reading = _tesla_rate_readback_amps(
+        hass.states.get(entity_id) if entity_id else None, commanded_at
+    )
+    if reading is None:
+        # No usable reading this cycle; keep any pending observation.
+        return current_amps
+
+    reported_amps = int(round(reading))
+    if reported_amps <= 0 or abs(reported_amps - current_amps) < 1:
+        state.pop("rate_readback_mismatch", None)
+        if reported_amps > 0:
+            state.pop("rate_readback_corrections", None)
+        return current_amps
+    try:
+        measured_amps = power_kw * 1000 / (
+            max(1.0, float(params.get("voltage", 240) or 240))
+            * (3 if int(params.get("phases", 1) or 1) == 3 else 1)
+        )
+    except (TypeError, ValueError):
+        return current_amps
+    if abs(measured_amps - reported_amps) >= abs(measured_amps - current_amps):
+        # The measured draw fits the commanded rate better than the reading,
+        # so the reading may predate the car applying the command.
+        state.pop("rate_readback_mismatch", None)
+        return current_amps
+
+    mismatch = state.get("rate_readback_mismatch")
+    if (
+        not isinstance(mismatch, dict)
+        or mismatch.get("commanded") != current_amps
+        or mismatch.get("reported") != reported_amps
+    ):
+        state["rate_readback_mismatch"] = {
+            "commanded": current_amps,
+            "reported": reported_amps,
+            "since": now,
+        }
+        return current_amps
+    if now - mismatch.get("since", now) < _TESLA_RATE_READBACK_CONFIRM_SECONDS:
+        return current_amps
+
+    corrections = int(state.get("rate_readback_corrections", 0) or 0)
+    corrected_at = state.get("rate_readback_corrected_at")
+    retry_seconds = min(
+        _TESLA_RATE_READBACK_MAX_RETRY_SECONDS,
+        _TESLA_RATE_READBACK_RETRY_SECONDS * (2 ** max(0, corrections - 1)),
+    )
+    if (
+        corrections
+        and isinstance(corrected_at, (int, float))
+        and now - corrected_at < retry_seconds
+    ):
+        return current_amps
+
+    state.pop("rate_readback_mismatch", None)
+    state["rate_readback_corrections"] = corrections + 1
+    state["rate_readback_corrected_at"] = now
+    _LOGGER.warning(
+        "Dynamic EV: %s reports %sA on %s while charging, but PowerSync set "
+        "%sA; the car did not apply it, resending the charge rate",
+        vehicle_id,
+        reported_amps,
+        entity_id,
+        current_amps,
+    )
+    return reported_amps
+
+
 @guard_ev_control
 async def _dynamic_ev_update(
     hass: HomeAssistant,
@@ -19797,6 +19974,14 @@ async def _dynamic_ev_update(
             _LOGGER.debug("Dynamic EV: No valid grid power for switch-only Price Level adjustment")
             return
 
+    reconciled_amps = await _reconcile_dynamic_tesla_rate_readback(
+        hass, config_entry, vehicle_id, state, params, current_amps
+    )
+    if not _session_is_current():
+        return
+    readback_adopted = reconciled_amps != current_amps
+    current_amps = reconciled_amps
+
     # Convert to kW for cleaner math (matching HA automation)
     # battery_power: Positive = discharging, Negative = charging
     battery_power_kw = (live_status.get("battery_power", 0) or 0) / 1000
@@ -20114,6 +20299,10 @@ async def _dynamic_ev_update(
                 state.pop("physical_restart_required", None)
         elif not amps_set:
             _LOGGER.warning(f"Dynamic EV: Failed to set amps to {new_amps}A")
+    elif readback_adopted:
+        # The car's own rate already matches the target; no command needed.
+        state["current_amps"] = current_amps
+        state["target_amps"] = current_amps
 
     # Update session tracking (battery target mode)
     try:
@@ -22089,6 +22278,8 @@ async def _action_start_ev_charging_dynamic_locked(
         ),
         "vehicle_name": full_params.get("vehicle_name"),
         "session_id": None,  # Will be set when session tracking starts
+        # Start-time rate writes are still settling at the first ticks.
+        "rate_command_at": time.time(),
     }
     if transport_pending:
         _mark_tesla_plan_pending(_dynamic_ev_state[entry_id][vehicle_id], start_amps)

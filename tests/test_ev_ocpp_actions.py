@@ -4410,6 +4410,255 @@ def test_dynamic_battery_target_uses_immediate_near_full_taper(monkeypatch):
     assert set_amps_calls == [22]
 
 
+_TESSIE_RATE_ENTITY = "number.n3bula_charge_current"
+
+
+def _tessie_rate_readback_session(monkeypatch, *, reported_amps, power_kw=5.0,
+                                  owner_mode="price_level_opportunity",
+                                  reported_age=None, set_result=True,
+                                  grid_power=1600, **state_extra):
+    """Discord #410: a Price Level session that believes it holds 32 A."""
+    set_amps_calls: list[int] = []
+    now = datetime.now(timezone.utc)
+    reported_at = now - reported_age if reported_age is not None else now
+    hass = _Hass([
+        _State(
+            _TESSIE_RATE_ENTITY,
+            str(reported_amps),
+            {"unit_of_measurement": "A", "min": 0, "max": 32},
+            last_updated=min(reported_at, now - timedelta(hours=2)),
+            last_reported=reported_at,
+        ),
+    ])
+
+    async def not_unplugged(*args, **kwargs):
+        return False
+
+    async def fake_live_status(*args, **kwargs):
+        # Price Level at 3c with plenty of site headroom: the target is 32 A.
+        return {"battery_power": 0, "grid_power": grid_power, "solar_power": 6200,
+                "battery_soc": 77.0}
+
+    async def fake_set_ev_charging_amps(hass, config_entry, params):
+        set_amps_calls.append(params["amps"])
+        return set_result
+
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", not_unplugged)
+    monkeypatch.setattr(actions, "_get_tesla_live_status", fake_live_status)
+    # The real rate wrappers run, so they stamp the command time.
+    monkeypatch.setattr(actions, "_action_set_ev_charging_amps", fake_set_ev_charging_amps)
+    monkeypatch.setattr(actions, "_tesla_vehicle_away_location", AsyncMock(return_value=None))
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+    monkeypatch.setattr(
+        actions, "_get_tesla_ev_number_entity", AsyncMock(return_value=_TESSIE_RATE_ENTITY)
+    )
+    monkeypatch.setattr(
+        actions,
+        "_get_observed_ev_power_reading_kw",
+        AsyncMock(return_value=(power_kw, power_kw is not None)),
+    )
+    # A private session table, so these sessions never leak into later tests.
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
+    actions._dynamic_ev_state["entry-1"] = {
+        "VIN123": {
+            "active": True,
+            "current_amps": 32,
+            "target_amps": 32,
+            "charging_started": True,
+            "rate_command_at": time.time() - 3600,
+            "params": {
+                "dynamic_mode": "battery_target",
+                "owner_mode": owner_mode,
+                "charger_type": "tesla",
+                "vehicle_vin": "VIN123",
+                "target_battery_charge_kw": 0.0,
+                "reserve_battery_charge": False,
+                "max_grid_import_kw": 12.5,
+                "min_charge_amps": 5,
+                "max_charge_amps": 32,
+                "voltage": 240,
+                "phases": 1,
+            },
+            **state_extra,
+        }
+    }
+    return hass, set_amps_calls, actions._dynamic_ev_state["entry-1"]["VIN123"]
+
+
+def _age_rate_readback_mismatch(state, seconds):
+    mismatch = state.get("rate_readback_mismatch")
+    if mismatch:
+        mismatch["since"] -= seconds
+
+
+def _run_rate_readback_ticks(hass, state, ticks=2):
+    for _ in range(ticks):
+        asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", "VIN123"))
+        _age_rate_readback_mismatch(state, 61)
+
+
+def test_dynamic_ev_update_keeps_the_ev_control_guard():
+    assert hasattr(actions._dynamic_ev_update, "__wrapped__")
+    assert hasattr(actions._set_vehicle_amps, "__wrapped__")
+    assert not hasattr(actions._reconcile_dynamic_tesla_rate_readback, "__wrapped__")
+    assert not hasattr(actions._stamp_dynamic_rate_command, "__wrapped__")
+
+
+def test_dynamic_battery_target_resends_rate_the_car_did_not_apply(monkeypatch):
+    """Discord #410: Tessie accepted 32 A but the car stayed at 20 A for hours."""
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=20
+    )
+
+    # One fresh disagreeing sample is not enough: cloud readback can lag.
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", "VIN123"))
+    assert set_amps_calls == []
+    assert state["current_amps"] == 32
+
+    # The car still reports 20 A a minute later while drawing power.
+    _age_rate_readback_mismatch(state, 61)
+    before = time.time()
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", "VIN123"))
+
+    assert set_amps_calls == [32]
+    assert state["current_amps"] == 32
+    assert state["rate_command_at"] >= before
+    assert "rate_readback_mismatch" not in state
+
+
+def test_dynamic_rate_readback_backs_off_when_the_car_keeps_ignoring_it(monkeypatch):
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=20
+    )
+    _run_rate_readback_ticks(hass, state)
+    assert set_amps_calls == [32]
+
+    # The car ignores the resend too. After it settles, the mismatch is seen
+    # again, but the next resend waits for the retry interval.
+    state["rate_command_at"] -= 120
+    _run_rate_readback_ticks(hass, state)
+    assert set_amps_calls == [32]
+
+    state["rate_readback_corrected_at"] -= 300
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", "VIN123"))
+    assert set_amps_calls == [32, 32]
+    assert state["rate_readback_corrections"] == 2
+
+
+def test_refused_rate_resend_waits_for_the_backoff(monkeypatch):
+    """A refused resend must not turn into a command every control cycle."""
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=20, set_result=False
+    )
+    _run_rate_readback_ticks(hass, state)
+    assert set_amps_calls == [32]
+    assert state["current_amps"] == 32
+
+    _run_rate_readback_ticks(hass, state, ticks=4)
+    assert set_amps_calls == [32]
+    assert state["rate_readback_corrections"] == 1
+
+    state["rate_readback_corrected_at"] -= 300
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", "VIN123"))
+    assert set_amps_calls == [32, 32]
+
+
+def test_streamed_rate_reported_after_the_command_counts_when_old(monkeypatch):
+    """Streaming integrations report only changes, so the reading ages."""
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=20, reported_age=timedelta(minutes=10),
+        rate_command_at=time.time() - 900,
+    )
+    _run_rate_readback_ticks(hass, state)
+    assert set_amps_calls == [32]
+
+
+def test_adopted_rate_matching_the_target_needs_no_command(monkeypatch):
+    # The site is at its import limit, so the target is whatever the car draws.
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=20, grid_power=12500
+    )
+    _run_rate_readback_ticks(hass, state)
+    assert set_amps_calls == []
+    assert state["current_amps"] == 20
+
+
+def test_superseded_post_command_reading_is_not_adopted(monkeypatch):
+    """A slow poll can catch the old rate just after a reduction to 20 A."""
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=32, power_kw=4.8, grid_power=12500,
+        reported_age=timedelta(seconds=897), rate_command_at=time.time() - 900,
+    )
+    state["current_amps"] = state["target_amps"] = 20
+    _run_rate_readback_ticks(hass, state, ticks=3)
+    assert set_amps_calls == []
+    assert state["current_amps"] == 20
+    assert "rate_readback_mismatch" not in state
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "matching_readback",
+        "recent_command",
+        "recent_start",
+        "no_measured_draw",
+        "stale_pre_command_reading",
+        "manual_fixed_rate",
+        "transport_recovery",
+        "ble_loadpoint",
+    ],
+)
+def test_dynamic_rate_readback_does_not_resend_without_persistent_evidence(
+    monkeypatch, case
+):
+    extra = {}
+    reported = 20
+    power_kw = 5.0
+    reported_age = None
+    if case == "matching_readback":
+        reported = 32
+    elif case == "recent_command":
+        extra["rate_command_at"] = time.time() - 10
+    elif case == "recent_start":
+        extra["last_start_command_at"] = datetime.now().astimezone() - timedelta(seconds=10)
+    elif case == "no_measured_draw":
+        power_kw = 0.0
+    elif case == "stale_pre_command_reading":
+        reported_age = timedelta(hours=2)
+    elif case == "transport_recovery":
+        extra["transport_recovery_pending"] = True
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=reported, power_kw=power_kw,
+        reported_age=reported_age, **extra,
+    )
+    if case == "manual_fixed_rate":
+        # A user-started fixed rate keeps its existing hold semantics.
+        state["params"].update(
+            {"owner_mode": "manual", "dynamic_mode": "manual", "fixed_charge_amps": 32}
+        )
+    if case in ("recent_command", "recent_start"):
+        _run_rate_readback_ticks(hass, state)
+        assert "rate_readback_mismatch" not in state
+        assert set_amps_calls == []
+        return
+    if case in ("ble_loadpoint", "transport_recovery"):
+        # Recovery has its own resend path; reconciliation stays out of it.
+        state["rate_readback_mismatch"] = {"commanded": 32, "reported": 20, "since": 0}
+        result = asyncio.run(actions._reconcile_dynamic_tesla_rate_readback(
+            hass, _Entry(), "ble_car" if case == "ble_loadpoint" else "VIN123",
+            state, state["params"], 32,
+        ))
+        assert result == 32
+        assert "rate_readback_mismatch" not in state
+        return
+
+    _run_rate_readback_ticks(hass, state)
+
+    assert set_amps_calls == []
+    assert state["current_amps"] == 32
+
+
 def test_battery_acceptance_learner_rejects_a_single_transient_sample():
     learner: dict = {}
 
