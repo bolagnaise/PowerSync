@@ -104,3 +104,44 @@ async def test_bridge_must_be_paired_with_this_car(harness, options):
     retired, reason = await recovery.async_expire_native_stops_from_bridge(hass, entry, VIN_A)
 
     assert not retired and "no paired BLE bridge" in reason
+
+
+def _seed_native_pin(hass, entry):
+    runtime = hass.data["power_sync"][entry.entry_id]
+    sidecar = runtime["_tesla_ev_recovery_sidecar"]
+    sidecar["recovery"]["vehicles"] = {VIN_A: {"attempts": {}, "hazards": {}, "route": {
+        "kind": "ha", "entity_id": "switch.car_a_charge", "vehicle_id": VIN_A,
+        "session_scope": {"owner_mode": "smart_schedule", "session_id": "s1"}}}}
+    runtime[recovery.RECOVERY_KEY] = deepcopy(sidecar["recovery"])
+    return runtime
+
+
+def _bridge_power(hass, power="0", *, received_age=5):
+    now = datetime.now(timezone.utc)
+    received = (now - timedelta(seconds=received_age)).replace(microsecond=0)
+    for entity_id, value in (
+        ("sensor.bridge_a_charge_power", power),
+        ("sensor.bridge_a_charge_power_sample",
+         '{"v":1,"t":"%s","x":%s}' % (received.strftime("%Y-%m-%dT%H:%M:%SZ"), power)),
+    ):
+        hass.entities[entity_id] = _Entity(entity_id, device="device-a")
+        hass.states_by_id[entity_id] = _State(entity_id, value, now)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state,power,released", [
+    ("Stopped", "0", True), ("No Power", "0", True), ("Charging", "7", False)])
+async def test_bridge_stopped_report_releases_a_settled_cloud_pin(harness, state, power, released):
+    """Live 2026-12-01: W3RT1E's session was pinned to Fleet with no fresh
+    Fleet data, so every Start was withheld while the bridge read Stopped."""
+    hass, entry = harness
+    runtime = _seed_native_pin(hass, entry)
+    _bridge_reads(hass, state, received_age=5)
+    _bridge_power(hass, power)
+
+    result = await recovery.async_release_native_route_bridge_stopped(
+        hass, entry, VIN_A, authorize=lambda: True)
+
+    assert result is released
+    route = runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]["route"]
+    assert (route is None) is released

@@ -7683,15 +7683,18 @@ class AutoScheduleExecutor:
                 and active_owner_mode != desired_owner_mode
             )
 
-            if should_charge and source == "solar_surplus" and active_owner_mode is None:
+            if should_charge and active_owner_mode is None:
                 # Dynamic cleanup can release the controller and ownership
                 # lease independently of this executor. Reconcile the cached
                 # flag before evaluating the start gate, otherwise an eligible
                 # vehicle remains permanently marked as charging with no
-                # controller to rearm it.
+                # controller to rearm it. This applies to every source: a
+                # Boost that replaced a grid-window session and then ended
+                # left W3RT1E unstarted in its free window (live 2026-12-01).
                 _LOGGER.info(
-                    "Auto-schedule: Reconciled stale solar charging state for %s "
+                    "Auto-schedule: Reconciled stale %s charging state for %s "
                     "after its controller was released",
+                    source or "planned",
                     vehicle_id,
                 )
                 await self._restore_curtailment(state)

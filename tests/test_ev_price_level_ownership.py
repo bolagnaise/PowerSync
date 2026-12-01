@@ -368,6 +368,82 @@ def test_auto_schedule_rearms_after_dynamic_solar_owner_cleanup(monkeypatch):
     assert state.is_charging is True
 
 
+
+def test_auto_schedule_rearms_a_grid_window_after_another_owner_ended(monkeypatch):
+    """Live 2026-12-01: a Boost replaced W3RT1E's free-grid session, then ended.
+
+    Smart Schedule kept its own charging flag and never restarted the car in
+    its 12:00-14:00 free window. Any source rearms once no controller owns it.
+    """
+    now = datetime(2026, 10, 11, 9, 47, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+
+    class _SolarPlanner:
+        def _is_grid_charging_blocked_at(self, _now):
+            return False
+
+        async def should_charge_now(self, **kwargs):
+            return True, "In planned grid_offpeak window (0c)", "grid_offpeak"
+
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=_SolarPlanner())
+    executor._get_vehicle_soc = AsyncMock(return_value=53)
+    executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+
+    settings = ev_planner.AutoScheduleSettings(
+        enabled=True,
+        vehicle_id=VIN,
+        target_soc=85,
+        charge_from="cheapest",
+        max_grid_price_cents=0,
+    )
+    state = executor.get_state(VIN)
+    state.current_plan = SimpleNamespace(
+        windows=[
+            SimpleNamespace(
+                start_time="2026-10-11T09:00:00",
+                end_time="2026-10-11T10:00:00",
+                source="grid_offpeak",
+                estimated_power_kw=7.0,
+            )
+        ],
+        target_time="2026-10-11T13:15:00",
+    )
+    state.last_plan_update = now.replace(tzinfo=None)
+    state.is_charging = True
+
+    async def rearm(*_args, **_kwargs):
+        state.is_charging = True
+        return True
+
+    executor._start_charging = AsyncMock(side_effect=rearm)
+    executor._restore_curtailment = AsyncMock()
+
+    from power_sync.automations import ev_ownership
+
+    monkeypatch.setattr(ev_ownership, "get_active_ev_owner_mode", lambda *args: None)
+
+    asyncio.run(
+        executor._evaluate_vehicle(
+            VIN,
+            settings,
+            {
+                "battery_soc": 53,
+                "solar_power": 8000,
+                "load_power": 700,
+                "grid_power": -2300,
+            },
+            current_price_cents=0.0,
+        )
+    )
+
+    executor._start_charging.assert_awaited_once()
+    assert state.is_charging is True
+
+
 def test_price_log_value_formats_unknown_without_cents_suffix():
     assert ev_planner._format_price_log_value(None) == "unknown"
     assert ev_planner._format_price_log_value(12) == "12.0c"

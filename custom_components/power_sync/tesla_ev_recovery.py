@@ -3824,7 +3824,8 @@ async def async_release_ended_native_route(hass, entry, vehicle_id, *, authorize
     return True
 
 
-async def _async_release_settled_route(hass, entry, vehicle_id, *, authorize, stale, label):
+async def _async_release_settled_route(hass, entry, vehicle_id, *, authorize, stale, label,
+                                       why="after its pairing changed"):
     """Release a settled pin that ``stale`` says the pairing change made dead.
 
     Shared by the BLE and native releases below. The route must belong to
@@ -3874,10 +3875,34 @@ async def _async_release_settled_route(hass, entry, vehicle_id, *, authorize, st
     import logging
 
     logging.getLogger(__name__).info(
-        "EV recovery: released the settled %s route for vehicle ...%s after its "
-        "pairing changed; nothing was unresolved", label, vid[-4:],
+        "EV recovery: released the settled %s route for vehicle ...%s %s; "
+        "nothing was unresolved", label, vid[-4:], why,
     )
     return True
+
+
+async def async_release_native_route_bridge_stopped(hass, entry, vehicle_id, *, authorize):
+    """Release a settled Fleet/Teslemetry pin when the car's own bridge proves it stopped.
+
+    In Both mode a session that once fell back to the cloud stays pinned to
+    it. When the cloud then has no fresh reading, every later Start was
+    withheld while the paired BLE bridge reported the car stopped (live
+    2026-12-01: W3RT1E could not charge on Boost, solar or free grid). A
+    receipted stopped, zero-draw report from the explicitly mapped bridge
+    settles the session's physical state, so the pin may go and the next
+    command selects BLE. Nothing unresolved may remain, as for the other
+    settled-route releases.
+    """
+    def stale(runtime, vid, route):
+        if route.get("kind") != "ha":
+            return False
+        reason, _ = _bridge_stopped_reading(
+            hass, entry, vid, time.time() - BLE_ATTEMPT_SETTLE_SECONDS)
+        return reason is None
+
+    return await _async_release_settled_route(
+        hass, entry, vehicle_id, authorize=authorize, stale=stale, label="native",
+        why="because its BLE bridge reports it stopped and the cloud has no fresh reading")
 
 
 async def async_release_stale_ble_route(hass, entry, vehicle_id, *, authorize):
