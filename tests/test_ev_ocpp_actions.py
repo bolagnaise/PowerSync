@@ -22747,7 +22747,7 @@ def _idle_bridge_hass(state="Stopped", power="0", age_seconds=5):
 
 
 @pytest.mark.parametrize("scenario,expected", [
-    ("stopped", "stopped"), ("no_power", "nopower"), ("charging", None), ("drawing", None),
+    ("stopped", "stopped"), ("no_power", None), ("charging", None), ("drawing", None),
     ("stale", None), ("after_command", None), ("before_command", "stopped"),
 ])
 def test_ble_stop_skipped_only_for_fresh_idle_bridge_reading(scenario, expected):

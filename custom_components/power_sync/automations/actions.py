@@ -11594,13 +11594,15 @@ async def _action_start_ev_charging(
     return True
 
 
-_BLE_STOP_SKIP_STATES = frozenset({"stopped", "complete", "disconnected", "nopower"})
+# "No Power" is not here: charging can still be enabled and resume when the
+# charger's power returns, so that Stop must still be sent.
+_BLE_STOP_SKIP_STATES = frozenset({"stopped", "complete", "disconnected"})
 _BLE_STOP_SKIP_MAX_AGE_SECONDS = 60
 _BLE_STOP_SKIP_SETTLE_SECONDS = 5
 
 
 def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | None:
-    """Return the car's state when its bridge freshly reads it not charging.
+    """Return the car's state when its bridge freshly reads it stopped.
 
     The charging state and a 0 kW power packet must both come from the car's
     own bridge, be under a minute old and be newer than PowerSync's last
@@ -11755,8 +11757,8 @@ async def _action_stop_ev_charging(
     )
     if (not force_tesla_stop_request and not user_initiated
             and not params.get("stop_untracked") and params.get("_ev_cleanup_only") is not True):
-        # Live 2026-12-01: Stops sent to an already stopped/unpowered car came
-        # back unconfirmed and held its commands. Nothing to stop: done.
+        # Live 2026-12-01: Stops sent to an already stopped car came back
+        # unconfirmed and held its commands. Nothing to stop: done.
         idle_state = _ble_reads_not_charging(
             hass, config_entry, ble_prefix, vehicle_vin or params.get("vehicle_id"))
         if idle_state:
