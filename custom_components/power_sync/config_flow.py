@@ -10848,10 +10848,13 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     )),
                     # Optional gateway LAN IP for direct local features.
                     # Pairing is cloud-based; gateway control uses RSA
-                    # signing — no password required.
+                    # signing — no password required. Prefill with
+                    # suggested_value, not default: the HA frontend omits an
+                    # emptied optional field on submit, and a default would
+                    # silently restore the old IP so clearing never worked.
                     vol.Optional(
                         CONF_POWERWALL_LOCAL_IP,
-                        default=current_gateway_ip,
+                        description={"suggested_value": current_gateway_ip},
                     ): str,
                 }
             ),
