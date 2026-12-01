@@ -766,3 +766,102 @@ def test_controlled_calibration_plans_drain_and_refill_for_request(opt_module):
     coordinator.hass.data["power_sync"]["entry-1"]["calibration_suspected"] = True
     assert _controlled_calibration_call(opt_module, coordinator) == (None, None)
     assert coordinator._controlled_calibration_state.phase == "idle"
+
+
+def test_controlled_calibration_drain_lowers_optimizer_reserve(opt_module):
+    """Owner choice 2026-12-01: the 25% optimiser reserve drops to the 10%
+    drain target while draining, then returns. Live, the drain target sat
+    below the reserve and every cycle's first solve was infeasible."""
+    coordinator = _controlled_calibration_coordinator(
+        opt_module, {"calibration_request_raised": True}
+    )
+    coordinator._config.backup_reserve = 0.25
+    coordinator._optimizer = SimpleNamespace(
+        hardware_reserve_known=True, hardware_reserve=0.0, efficiency=0.9
+    )
+    ceilings, _ = _controlled_calibration_call(opt_module, coordinator, soc=0.77)
+    assert min(v for v in ceilings if v is not None) == pytest.approx(0.10)
+    status = coordinator._last_controlled_calibration
+    assert status["reserve_override_active"] is True
+    assert status["override_reserve_percent"] == 10
+    assert status["normal_reserve_percent"] == 25
+    assert status["drain_target_percent"] == 10
+    assert status["refill_start"] and status["refill_end"]
+    assert coordinator._calibration_capped_reserve(None) == pytest.approx(0.10)
+    assert coordinator._calibration_capped_reserve(0.30) == pytest.approx(0.10)
+    assert coordinator._calibration_capped_reserve(0.05) == pytest.approx(0.05)
+
+    # Drained: the normal reserve applies again.
+    coordinator._controlled_calibration_state.drained_at = opt_module.dt_util.now()
+    _controlled_calibration_call(opt_module, coordinator, soc=0.10)
+    status = coordinator._last_controlled_calibration
+    assert status["reserve_override_active"] is False
+    assert coordinator._calibration_capped_reserve(None) is None
+    assert coordinator._calibration_capped_reserve(0.25) == pytest.approx(0.25)
+
+
+def test_controlled_calibration_never_raises_a_lower_reserve(opt_module):
+    coordinator = _controlled_calibration_coordinator(
+        opt_module, {"calibration_request_raised": True}
+    )
+    coordinator._config.backup_reserve = 0.05
+    _controlled_calibration_call(opt_module, coordinator, soc=0.77)
+    assert coordinator._last_controlled_calibration["reserve_override_active"] is False
+    assert coordinator._calibration_capped_reserve(None) is None
+
+
+def test_controlled_calibration_reserve_notice_once_per_transition(opt_module, monkeypatch):
+    coordinator = _controlled_calibration_coordinator(
+        opt_module, {"calibration_request_raised": True}
+    )
+    coordinator._config.backup_reserve = 0.25
+    coordinator._optimizer = SimpleNamespace(
+        hardware_reserve_known=True, hardware_reserve=0.0, efficiency=0.9
+    )
+    sent, saved, tasks = [], {}, []
+
+    class FakeStore:
+        def __init__(self, _hass, _version, key):
+            self.key = key
+
+        async def async_load(self):
+            return saved.get(self.key)
+
+        async def async_save(self, data):
+            saved[self.key] = dict(data)
+
+    async def fake_push(_hass, title, message, **kwargs):
+        sent.append((title, message, kwargs.get("notification_type")))
+
+    storage = types.ModuleType("homeassistant.helpers.storage")
+    storage.Store = FakeStore
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.storage", storage)
+    actions = types.ModuleType("power_sync.automations.actions")
+    actions._send_expo_push = fake_push
+    monkeypatch.setitem(sys.modules, "power_sync.automations.actions", actions)
+    monkeypatch.setitem(sys.modules, "power_sync.automations", types.ModuleType("power_sync.automations"))
+    coordinator.hass.async_create_task = lambda coro: tasks.append(coro)
+    monkeypatch.setattr(opt_module.dt_util, "as_local", lambda value: value, raising=False)
+
+    def run_tasks():
+        while tasks:
+            asyncio.run(tasks.pop(0))
+
+    _controlled_calibration_call(opt_module, coordinator, soc=0.77)
+    run_tasks()
+    _controlled_calibration_call(opt_module, coordinator, soc=0.76)
+    run_tasks()
+    assert len(sent) == 1
+    assert "Reserve lowered to 10%" in sent[0][1]
+    assert sent[0][2] == "controlled_calibration"
+
+    # A restart keeps the persisted transition: no repeat.
+    coordinator._calibration_reserve_notice_state = None
+    _controlled_calibration_call(opt_module, coordinator, soc=0.75)
+    run_tasks()
+    assert len(sent) == 1
+
+    coordinator.hass.data["power_sync"]["entry-1"]["calibration_request_raised"] = False
+    _controlled_calibration_call(opt_module, coordinator, soc=0.40)
+    run_tasks()
+    assert len(sent) == 2 and "back to 25%" in sent[1][1]
