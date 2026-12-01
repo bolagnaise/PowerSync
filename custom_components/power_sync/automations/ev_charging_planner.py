@@ -9154,10 +9154,24 @@ class AutoScheduleExecutor:
                 if charger_type == "tesla":
                     state.current_plan = None
                     state.current_window = None
-                count, delay = self._record_start_failure(vehicle_id)
                 from .ev_ownership import latest_ev_refusal
 
                 refusal = latest_ev_refusal(self.hass, self.config_entry, vehicle_id)
+                reason = str((refusal or {}).get("reason") or "")
+                if (
+                    "already owns this loadpoint" in reason
+                    or reason == "Awaiting telemetry confirmation of PowerSync stop"
+                ):
+                    # Another PowerSync mode (Boost, a probe) holds the car or
+                    # its own Stop is settling. That is not a failed start:
+                    # counting it built up an 8-minute wait, so solar charging
+                    # did not resume when a Boost ended (live 2026-12-01).
+                    # Check again on the next cycle.
+                    _LOGGER.info(
+                        "Auto-schedule: start for %s deferred: %s", vehicle_id, reason
+                    )
+                    return False
+                count, delay = self._record_start_failure(vehicle_id)
                 _LOGGER.warning(
                     "Auto-schedule: Failed to start charging for %s "
                     "(attempt %d; retry in %ds): %s",
