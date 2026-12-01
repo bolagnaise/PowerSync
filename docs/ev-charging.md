@@ -112,6 +112,12 @@ After you change the EV provider, BLE prefix or vehicle mapping (for example fro
 
 The same applies to a Fleet API or Teslemetry route after you change the Tesla control method (for example from Both back to Fleet API only). PowerSync releases the old route on the next Start, current change or Stop when the same vehicle entities are still installed, no earlier command is unconfirmed and no Boost or other timed session is still waiting for its Stop. If one is, switch the control method back until that session has stopped. Without this, Solar Surplus kept waiting for fresh charging-state confirmation and current changes were refused with `route_identity_changed`. Boost and a timed Start from the dashboard or app release the old route before they record their own timed session, so their own session no longer blocks the release; before this, they were refused with "Tesla finite EV producer binding changed before dispatch" or waited for Tesla command recovery and never woke the car.
 
+## Tesla Fleet and Teslemetry for the same car
+
+When a car is exposed by both the Tesla Fleet integration and the Teslemetry integration, PowerSync sends its cloud commands and wake-ups through Tesla Fleet, which does not use Teslemetry command credits. Teslemetry is used for that car only when its Fleet controls are unavailable. Telemetry such as charging state and cable status is still read from whichever integration reports it more reliably. A paired Tesla BLE bridge stays first when it is available.
+
+If Teslemetry reports that the account is out of command credits, PowerSync records the refused command as not sent (Teslemetry checks credits before it contacts the car) and stops using Teslemetry for a cooldown. Tesla Fleet commands for the same car continue normally. Before this, one Teslemetry credit refusal also paused Fleet commands, and the refused command was held as an unconfirmed command until recovery.
+
 ## Zaptec Price Level charging
 
 With Price Level enabled and **PowerSync controls charging** selected, PowerSync applies your price limit even when charging begins after authentication in Zaptec. **Allow hands-off external charging** leaves that session under external control until a fresh charger reading confirms it was unplugged. Manual and Boost ownership remain separate.
