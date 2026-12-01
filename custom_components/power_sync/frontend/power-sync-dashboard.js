@@ -1977,6 +1977,21 @@ function psCommandFailureChip(failure) {
 // costNeutral, chargeByTime }, rows: [settings-card rows, with `group`:
 // 'main' | 'goal' | 'tuning' | 'updates'] }. Every control calls the same
 // switch services as before; only the presentation is grouped.
+// Controlled Calibration lowers the optimiser reserve while it drains the
+// Powerwall. Say so on its row, with the drain target and refill window.
+function psCalibrationReserveNote(state) {
+  const a = state?.attributes;
+  if (!a || a.reserve_override_active !== true) return '';
+  const when = v => {
+    const d = v ? new Date(v) : null;
+    return d && !isNaN(d) ? d.toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+  };
+  const start = when(a.refill_start), end = when(a.refill_end);
+  const normal = Number.isFinite(a.normal_reserve_percent) ? ` (normally ${a.normal_reserve_percent}%)` : '';
+  const window = start ? `, then refill ${start}${end ? `–${end}` : ''}` : '';
+  return `Reserve temporarily ${a.override_reserve_percent}%${normal}: draining to ${a.drain_target_percent}%${window}`;
+}
+
 class PsOptimizerCard extends PsSettingsCard {
   _signature() {
     const data = psApiPeek('power_sync/optimization');
@@ -2005,7 +2020,7 @@ class PsOptimizerCard extends PsSettingsCard {
       : r.entity === en.monitoring ? { locked: psMonitoringLock(psState(hass, en.monitoring)) } : {})).join('');
     const goals = this._goalsHtml(data);
     const goalRows = group('goal').map(r => this._rowHtml(r, r.entity === en.chargeByTime ? { note: this._chargeByTimeNote(data) } : {})).join('');
-    const tuning = this._rowsHtml(group('tuning'));
+    const tuning = group('tuning').map(r => this._rowHtml(r, { note: psCalibrationReserveNote(psState(hass, r.entity)) })).join('');
     const updates = this._rowsHtml(group('updates'));
     const optimiserOn = psOptimizerOn(hass, en, data);
     const section = (key, title, body, hint = '') => (body

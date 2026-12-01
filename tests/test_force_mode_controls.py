@@ -1766,18 +1766,30 @@ def test_tesla_hold_soc_reserve_readback_waits_for_exact_target():
             return FakeResponse(next(self.observed))
 
     class FakeLogger:
+        def __init__(self):
+            self.warnings = []
+
         def info(self, *_args):
             pass
 
-        def warning(self, *_args):
+        def debug(self, *_args):
             pass
 
+        def warning(self, *args):
+            self.warnings.append(args)
+
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    logger = FakeLogger()
     namespace = {
         "aiohttp": SimpleNamespace(
             ClientTimeout=lambda *, total: total,
         ),
-        "asyncio": asyncio,
-        "_LOGGER": FakeLogger(),
+        "asyncio": SimpleNamespace(sleep=fake_sleep),
+        "_LOGGER": logger,
     }
     extracted = ast.Module(
         body=[
@@ -1819,6 +1831,35 @@ def test_tesla_hold_soc_reserve_readback_waits_for_exact_target():
             delay_seconds=0,
         )
     )
+
+    # Live 2026-12-01: Tesla site_info kept the previous reserve for more
+    # than the old 8 s window. The default schedule waits about a minute and
+    # only the final miss is a warning.
+    sleeps.clear()
+    logger.warnings.clear()
+    assert asyncio.run(
+        confirm(
+            FakeSession([1, 1, 1, 1, 1, 1, 0]),
+            "https://example.invalid",
+            "site",
+            {"Authorization": "redacted"},
+            0,
+        )
+    )
+    assert sleeps == [2.0, 3.0, 4.5, 6.75, 10.125, 12.0]
+    assert logger.warnings == []
+    sleeps.clear()
+    assert not asyncio.run(
+        confirm(
+            FakeSession([1] * 9),
+            "https://example.invalid",
+            "site",
+            {"Authorization": "redacted"},
+            0,
+        )
+    )
+    assert 55 <= sum(sleeps) <= 65
+    assert len(logger.warnings) == 1
 
     current = [True]
 

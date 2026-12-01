@@ -36063,11 +36063,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         headers: dict[str, str],
         expected_percent: int,
         *,
-        attempts: int = 4,
+        attempts: int = 9,
         delay_seconds: float = 2.0,
         is_current: Callable[[], bool] | None = None,
     ) -> bool:
-        """Confirm an accepted Tesla reserve write reached site_info."""
+        """Confirm an accepted Tesla reserve write reached site_info.
+
+        Tesla's cloud site_info lags an accepted write: live 2026-12-01 it
+        kept returning the previous reserve for more than the old 8 s window,
+        so correct writes were reported as unverified. Back off over about a
+        minute (2, 3, 4.5, 6.75, 10, then 12 s) before giving up.
+        """
         for attempt in range(1, attempts + 1):
             if is_current is not None and not is_current():
                 _LOGGER.info(
@@ -36076,7 +36082,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
                 return False
             if attempt > 1:
-                await asyncio.sleep(delay_seconds)
+                await asyncio.sleep(min(12.0, delay_seconds * 1.5 ** (attempt - 2)))
                 if is_current is not None and not is_current():
                     _LOGGER.info(
                         "Tesla backup-reserve readback for site %s was "
@@ -36110,7 +36116,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     attempts,
                 )
                 return True
-            _LOGGER.warning(
+            (_LOGGER.warning if attempt == attempts else _LOGGER.debug)(
                 "Tesla backup-reserve readback for site %s is %s, expected %d%% "
                 "(attempt %d/%d)",
                 site_id,

@@ -227,7 +227,7 @@ def _board_script(body: str) -> str:
         + r"""
   vm.createContext(context);
   const src = fs.readFileSync(process.argv[1], 'utf8').replace(/^export \{[^}]*\};?\s*$/m, '');
-  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, PsSettingsCard, PsTodayCard, PsNowCard, PsTariffCard, psExportOffer, PsPlanCard, PsControlsCard, PsInverterControlsCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsLoadForecastCard, PsSolarLoadCard, PsBatteryPlanCard, psApiCache, psPlannedRunEnd, psBatteryControl, PsOptimizerCard, psOptimizerStatus, psOptimizerAccess, psCommandFailureChip, psForecastSeries, psShownCars, PsDetailDialog, psRollingRange, psShiftDate };', context);
+  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, PsSettingsCard, PsTodayCard, PsNowCard, PsTariffCard, psExportOffer, PsPlanCard, PsControlsCard, PsInverterControlsCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsLoadForecastCard, PsSolarLoadCard, PsBatteryPlanCard, psApiCache, psPlannedRunEnd, psBatteryControl, PsOptimizerCard, psOptimizerStatus, psOptimizerAccess, psCommandFailureChip, psForecastSeries, psShownCars, PsDetailDialog, psRollingRange, psShiftDate, psCalibrationReserveNote };', context);
   const T = context.__t;
 """
         + body
@@ -3721,3 +3721,16 @@ def test_detail_marks_limited_calendar_history_incomplete():
     assert out["bars"] == 1 and out["home"] == 12
     assert out["dayLimited"]
     assert "History is limited" in out["html"] and "Totals (incomplete)" in out["html"]
+
+
+def test_controlled_calibration_row_shows_temporary_reserve():
+    out = _run_board(r"""
+  const on = { attributes: { reserve_override_active: true, override_reserve_percent: 10,
+    normal_reserve_percent: 25, drain_target_percent: 10,
+    refill_start: '2026-12-03T10:00:00+10:00', refill_end: '2026-12-03T13:25:00+10:00' } };
+  const off = { attributes: { reserve_override_active: false } };
+  console.log(JSON.stringify({ on: T.psCalibrationReserveNote(on), off: T.psCalibrationReserveNote(off),
+    none: T.psCalibrationReserveNote(undefined) }));
+""")
+    assert out["on"].startswith("Reserve temporarily 10% (normally 25%): draining to 10%, then refill ")
+    assert out["off"] == "" and out["none"] == ""

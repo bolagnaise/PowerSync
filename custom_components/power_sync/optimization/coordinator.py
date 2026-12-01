@@ -75,6 +75,7 @@ from .manual_control import (
 from .controlled_calibration import (
     ControlledCalibrationInputs,
     ControlledCalibrationState,
+    PHASE_DRAINING as CONTROLLED_CALIBRATION_DRAINING,
     PHASE_IDLE as CONTROLLED_CALIBRATION_IDLE,
     plan_controlled_calibration,
 )
@@ -503,6 +504,15 @@ class CostFunction:
     def __init__(self, value: str = "cost"):
         # Always use cost minimization (self-consumption is the battery's native mode)
         self.value = "cost"
+
+
+def _calibration_reserve_cap(coordinator: Any, reserve: float | None) -> float | None:
+    """Lower a reserve floor to an active Controlled Calibration drain target."""
+    override = getattr(coordinator, "_calibration_reserve_override", None)
+    if override is None:
+        return reserve
+    base = coordinator._config.backup_reserve if reserve is None else reserve
+    return override if base > override else reserve
 
 
 class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -1770,11 +1780,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             or not self.controlled_calibration_enabled
         ):
             state.reset()
+            self._calibration_reserve_override = None
             self._last_controlled_calibration = {
                 "enabled": self.controlled_calibration_enabled,
                 "active": False,
                 "phase": CONTROLLED_CALIBRATION_IDLE,
+                **self._calibration_reserve_fields(None, None, None),
             }
+            self._schedule_calibration_reserve_notice(
+                None, self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0, state,
+            )
             return None, None
         from ..const import DOMAIN as _CAL_DOMAIN
 
@@ -1801,7 +1816,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "tesla_calibration_running" if tesla_running
                     else "no_calibration_request"
                 ),
+                **self._calibration_reserve_fields(None, None, None),
             }
+            self._calibration_reserve_override = None
+            self._schedule_calibration_reserve_notice(
+                None, self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0, state,
+            )
             return None, None
         n = min(
             len(schedule_timestamps),
@@ -1849,12 +1869,104 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 state.refill_start,
                 state.refill_end,
             )
+        # Owner choice 2026-12-01: while draining, the optimiser reserve is
+        # lowered to the drain target so the plan can actually reach it. The
+        # normal reserve returns once the battery is drained or the cycle ends.
+        drain_target = max(natural_floor, float(plan.status.get("drain_soc") or 0.0))
+        normal_reserve = self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
+        # Only with a scheduled refill (targets planned); without one the
+        # protected energy stays protected (Codex P2).
+        override = (
+            drain_target
+            if state.phase == CONTROLLED_CALIBRATION_DRAINING
+            and state.drained_at is None
+            and plan.soc_ceiling_slots is not None
+            and normal_reserve > drain_target + 1e-6
+            else None
+        )
+        self._calibration_reserve_override = override
         self._last_controlled_calibration = {
             "enabled": True,
             "request_raised": True,
             **plan.status,
+            **self._calibration_reserve_fields(override, normal_reserve, drain_target),
         }
+        self._schedule_calibration_reserve_notice(override, normal_reserve, state)
         return plan.soc_ceiling_slots, plan.soc_floor_slots
+
+    @staticmethod
+    def _calibration_reserve_fields(
+        override: float | None, normal_reserve: float | None, drain_target: float | None,
+    ) -> dict[str, Any]:
+        """Status fields for dashboards and the mobile app."""
+        pct = lambda v: None if v is None else int(round(v * 100))  # noqa: E731
+        return {
+            "reserve_override_active": override is not None,
+            "override_reserve_percent": pct(override),
+            "normal_reserve_percent": pct(normal_reserve),
+            "drain_target_percent": pct(drain_target),
+        }
+
+    def _calibration_capped_reserve(self, reserve: float | None) -> float | None:
+        """Apply the Controlled Calibration drain reserve to a solve floor."""
+        return _calibration_reserve_cap(self, reserve)
+
+    def _schedule_calibration_reserve_notice(
+        self, override: float | None, normal_reserve: float, state: Any,
+    ) -> None:
+        """Push once per lower/restore transition, surviving restarts."""
+        hass = getattr(self, "hass", None)
+        if (hass is None or not getattr(self, "entry_id", None)
+                or not hasattr(hass, "async_create_task")):
+            return
+        wanted = "lowered" if override is not None else "restored"
+        last = getattr(self, "_calibration_reserve_notice_state", None)
+        if last == wanted:
+            return
+        if getattr(self, "_calibration_reserve_notice_task", None) is not None:
+            return
+
+        async def _notify() -> None:
+            try:
+                from homeassistant.helpers.storage import Store
+
+                store = Store(hass, 1, f"power_sync.calibration_reserve_notice.{self.entry_id}")
+                saved = (await store.async_load() or {}).get("state")
+                if saved == wanted or (saved is None and wanted == "restored"):
+                    self._calibration_reserve_notice_state = wanted
+                    if saved is None:
+                        await store.async_save({"state": wanted})
+                    return
+                if wanted == "lowered":
+                    refill = state.refill_start
+                    when = (
+                        dt_util.as_local(refill).strftime("%a %H:%M")
+                        if refill is not None else "the next charging window"
+                    )
+                    title = "Controlled calibration started"
+                    message = (
+                        f"Reserve lowered to {int(round(override * 100))}% — aiming to "
+                        f"discharge to {int(round(override * 100))}% before the next "
+                        f"charging window at {when}."
+                    )
+                else:
+                    title = "Controlled calibration: reserve restored"
+                    message = (
+                        f"Battery reserve is back to {int(round(normal_reserve * 100))}%."
+                    )
+                from ..automations.actions import _send_expo_push
+
+                await _send_expo_push(
+                    hass, title, message, notification_type="controlled_calibration",
+                )
+                await store.async_save({"state": wanted})
+                self._calibration_reserve_notice_state = wanted
+            except Exception as err:  # a notice never blocks planning
+                _LOGGER.debug("Controlled calibration reserve notice failed: %s", err)
+            finally:
+                self._calibration_reserve_notice_task = None
+
+        self._calibration_reserve_notice_task = hass.async_create_task(_notify())
 
     @property
     def battery_efficiency_learning_enabled(self) -> bool:
@@ -2396,6 +2508,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # no second hidden home-load bridge floor. Runtime export protection
         # therefore uses the same active reserve the solver modeled.
         floor = self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
+        # A Controlled Calibration drain lowers the modelled reserve; the
+        # runtime export guard must allow the same drain.
+        calibration_floor = getattr(self, "_calibration_reserve_override", None)
+        if calibration_floor is not None and floor > calibration_floor:
+            floor = calibration_floor
         return max(0.0, min(1.0, floor))
 
     def _auto_export_reserve_floor(
@@ -8636,6 +8753,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 load_override: list[float] | None = None,
             ) -> OptimizerResult:
                 run.check_current()
+                # Controlled Calibration drain: solve against the lowered reserve.
+                calibration_floor = getattr(self, "_calibration_reserve_override", None)
+                if calibration_floor is not None and (
+                    self._config.backup_reserve if reserve_floor is None else reserve_floor
+                ) > calibration_floor:
+                    reserve_floor = calibration_floor
                 if reserve_floor is not None:
                     self._optimizer.update_config(backup_reserve=reserve_floor)
                 try:
@@ -8910,6 +9033,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # operation. Economic overlays cannot add commands to it.
                 if getattr(result, "degraded", False):
                     return result, []
+                calibration_floor = getattr(self, "_calibration_reserve_override", None)
+                if calibration_floor is not None and reserve_floor > calibration_floor:
+                    reserve_floor = calibration_floor
                 schedule = result.schedule
                 preserve_ev_sources = (
                     result.lp_stats.get("ev_sources_reconciled_to_schedule") is True
