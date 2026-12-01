@@ -130,7 +130,7 @@ class NativeRecoveryWorker:
         return self.current() and _no_writers(recovery, self.hass, vin)
 
     async def _expire_settled_ble(self, vin):
-        """Retire BLE attempts whose effect an independent cloud report shows."""
+        """Retire BLE attempts whose effect the car's bridge or a cloud report shows."""
         from .tesla_ev_observation import async_read_independent_tesla_vehicle
 
         retired, reason = False, None
@@ -140,35 +140,35 @@ class NativeRecoveryWorker:
             reason = "a charging command is in flight"
         elif reason is None and now < cutoff:
             reason = f"waiting {int(cutoff - now)} s for the unconfirmed command to settle"
-        elif reason is None and not recovery.ble_attempt_expiry_needs_report(
-                self.hass, self.entry, vin):
-            # A lost rate write cannot start or stop charging: retire it now,
-            # without a cloud read.
+        if reason is None:
+            # A lost rate write cannot start or stop charging, and the car's
+            # own bridge can show a Start or Stop settled: no cloud read.
+            needs_report = recovery.ble_attempt_expiry_needs_report(self.hass, self.entry, vin)
             retired, reason = await recovery.async_expire_settled_ble_attempts(
                 self.hass, self.entry, vin, None,
                 authorize=lambda: self._writers_free(vin),
             )
-        elif reason is None and now - self.expiry_read_at.get(vin, 0) < EXPIRY_READ_INTERVAL_SECONDS:
-            reason = "waiting before the next independent vehicle read"
-        elif reason is None:
-            # One explicit cloud charge_state read: no wake, no paid refresh,
-            # newer than the settle window, abandoned if authority changes.
-            self.expiry_read_at[vin] = now
-            try:
-                observation = await async_read_independent_tesla_vehicle(
-                    self.hass, vin, updated_after=cutoff, allow_paid_refresh=False,
-                    authorize=lambda: self._writers_free(vin),
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as err:  # the bridge recovery below still runs
-                observation = None
-                reason = f"independent vehicle read failed ({type(err).__name__})"
-            if reason is None:
-                retired, reason = await recovery.async_expire_settled_ble_attempts(
-                    self.hass, self.entry, vin, observation,
-                    authorize=lambda: self._writers_free(vin),
-                )
+            if not retired and needs_report:
+                if now - self.expiry_read_at.get(vin, 0) < EXPIRY_READ_INTERVAL_SECONDS:
+                    reason = "waiting before the next independent vehicle read"
+                else:
+                    # One explicit cloud charge_state read: no wake, no paid
+                    # refresh, newer than the settle window.
+                    self.expiry_read_at[vin] = now
+                    try:
+                        observation = await async_read_independent_tesla_vehicle(
+                            self.hass, vin, updated_after=cutoff, allow_paid_refresh=False,
+                            authorize=lambda: self._writers_free(vin),
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as err:  # the bridge recovery below still runs
+                        reason = f"independent vehicle read failed ({type(err).__name__})"
+                    else:
+                        retired, reason = await recovery.async_expire_settled_ble_attempts(
+                            self.hass, self.entry, vin, observation,
+                            authorize=lambda: self._writers_free(vin),
+                        )
         if retired:
             self.held_logged.pop(vin, None)
             _LOGGER.info(
@@ -291,9 +291,13 @@ class NativeRecoveryWorker:
 
 
 def start(hass, entry):
-    """Attach only after entry setup, including sidecar hydration, is complete."""
+    """Attach after entry setup; each tick waits until the sidecar is ready.
+
+    Starting only when the sidecar was already ready at that instant could
+    leave the entry without a worker for its whole lifetime.
+    """
     runtime = recovery._runtime(hass, entry)
-    if runtime is None or runtime.get(WORKER_KEY) is not None or not recovery._sidecar_ready(runtime):
+    if runtime is None or runtime.get(WORKER_KEY) is not None:
         return
     from homeassistant.helpers.event import async_track_time_interval
 
