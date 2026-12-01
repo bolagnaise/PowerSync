@@ -106,6 +106,84 @@ def test_target_soc_follows_real_daily_use_with_reserve():
     assert target["sample_trips"] >= 5
 
 
+def test_several_trips_in_one_day_are_one_days_use():
+    """Live 2026-12-01: errands split a day into short trips (median 1-3.5%).
+
+    The owner's cars use about 20% a day, but each home -> away -> home leg
+    was counted as a separate "day", so the suggestion said 3.5%.
+    """
+    points = []
+    monday = datetime(2026, 11, 2, tzinfo=BRISBANE)
+    for offset in range(10):
+        day = monday + timedelta(days=offset)
+        soc = 80.0
+        points.append(Point(day.replace(hour=6), soc, True))
+        for leave, back, use in ((7, 8, 6.0), (12, 13, 4.0), (17, 19, 10.0)):
+            points.append(Point(day.replace(hour=leave), soc - 1, False))
+            soc -= use
+            points.append(Point(day.replace(hour=back), soc, True))
+
+    result = advisor.suggest_settings(
+        points, _settings(target_soc=90), tz=BRISBANE, car_capacity_kwh=86,
+    )
+
+    target = next(s for s in result["suggestions"] if s["kind"] == "target_soc")
+    assert target["typical_daily_use_soc"] == pytest.approx(20.0)
+    assert target["sample_days"] == 10
+    assert target["sample_trips"] == 30
+    # 20% daily use + 15% reserve = 35%.
+    assert target["suggested"] == 35
+
+
+def test_departure_after_unknown_overnight_location_counts_with_charged_soc():
+    """A sleeping car reports no location overnight, then leaves charged.
+
+    The home -> unknown -> away sequence is still that morning's departure,
+    and the trip starts from the overnight-charged level, not the previous
+    evening's reading.
+    """
+    points = []
+    monday = datetime(2026, 11, 2, tzinfo=BRISBANE)
+    for offset in range(7):
+        day = monday + timedelta(days=offset)
+        points += [
+            Point(day.replace(hour=20), 60.0, True),
+            Point(day.replace(hour=23), None, None),
+            Point(day.replace(hour=5, minute=40) + timedelta(days=1), 80.0, False),
+            Point(day.replace(hour=11) + timedelta(days=1), 72.0, False),
+            Point(day.replace(hour=15, minute=30) + timedelta(days=1), 63.0, True),
+        ]
+
+    routine = advisor.learn_routine(points, BRISBANE)
+
+    assert routine["daily_use_soc"] == [pytest.approx(17.0)] * 7
+    departures = [len(dates) for dates in routine["departures"].values()]
+    assert sum(departures) == 7
+    assert all(
+        minute == pytest.approx(5 * 60 + 40)
+        for dates in routine["departures"].values()
+        for minute in dates.values()
+    )
+
+
+def test_a_day_with_an_unmeasurable_trip_is_not_undercounted():
+    """A missing return for one leg must not leave the day's other legs."""
+    monday = datetime(2026, 11, 2, tzinfo=BRISBANE)
+    points = [
+        Point(monday.replace(hour=6), 80.0, True),
+        Point(monday.replace(hour=7), 79.0, False),
+        Point(monday.replace(hour=8), 77.0, True),
+        Point(monday.replace(hour=9), 77.0, False),
+        Point(monday.replace(hour=10), 70.0, False),
+        Point(monday.replace(hour=12), None, True),
+    ]
+
+    routine = advisor.learn_routine(points, BRISBANE)
+
+    assert routine["daily_use_soc"] == []
+    assert routine["trip_use_soc"] == [pytest.approx(3.0)]
+
+
 def test_away_charging_trips_do_not_count_as_daily_use():
     points = _commutes(weeks=2)
     # Insert a top-up while away into every trip: SOC rises before return.

@@ -112,6 +112,12 @@ After you change the EV provider, BLE prefix or vehicle mapping (for example fro
 
 The same applies to a Fleet API or Teslemetry route after you change the Tesla control method (for example from Both back to Fleet API only). PowerSync releases the old route on the next Start, current change or Stop when the same vehicle entities are still installed, no earlier command is unconfirmed and no Boost or other timed session is still waiting for its Stop. If one is, switch the control method back until that session has stopped. Without this, Solar Surplus kept waiting for fresh charging-state confirmation and current changes were refused with `route_identity_changed`. Boost and a timed Start from the dashboard or app release the old route before they record their own timed session, so their own session no longer blocks the release; before this, they were refused with "Tesla finite EV producer binding changed before dispatch" or waited for Tesla command recovery and never woke the car.
 
+## Learn from my trips: daily use
+
+Smart Schedule's **Suggested from this car's trips** card shows how much battery the car uses on a typical day. Each trip's use is the battery level when the car left home minus the level when it came back. All trips that start on the same day are added together, so a commute plus errands counts as one day's use. A day is left out when any of its trips can't be measured (no return, missing battery reading, or charging while away), rather than being counted too low.
+
+A sleeping car often reports no location overnight. A departure after that still counts. If the car charged overnight, the trip starts from the first battery reading after it left. Before this, each trip was treated as a separate day, and overnight departures were missed, so a car using about 20% a day could show 3.5%. The suggested target is still the higher daily use plus a 15% reserve, and never below the car's minimum (50% for Tesla).
+
 ## Tesla Fleet and Teslemetry for the same car
 
 When a car is exposed by both the Tesla Fleet integration and the Teslemetry integration, PowerSync sends its cloud commands and wake-ups through Tesla Fleet, which does not use Teslemetry command credits. Teslemetry is used for that car only when its Fleet controls are unavailable. Telemetry such as charging state and cable status is still read from whichever integration reports it more reliably. A paired Tesla BLE bridge stays first when it is available.

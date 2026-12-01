@@ -7,18 +7,25 @@ decide whether to show a suggestion or apply it (only on explicit opt-in).
 
 Rules
 -----
-* Departure: the first home -> away transition of each local day. A weekday
+* Departure: the first home -> away transition of each local day. Unknown
+  home readings between them (a sleeping car often reports no location
+  overnight) do not hide the departure when the last known state was home
+  within ``MAX_TRIP_HOURS``. A weekday
   gets a suggestion from at least ``MIN_DEPARTURE_DAYS`` matching days whose
   median absolute spread is at most ``MAX_SPREAD_MINUTES``. The median time is
   rounded down to 15 minutes so the car is ready a little early. It is only
   suggested when it differs from the saved time by ``MIN_CHANGE_MINUTES``.
 * No regular departure: a weekday observed on at least ``MIN_DEPARTURE_DAYS``
   dates with no departure at all is suggested for removal when one is saved.
-* Target SOC: daily use is the departure SOC minus the SOC on the next return
-  (trips with charging while away are ignored). The suggestion is the 80th
-  percentile of daily use plus ``RESERVE_SOC``, rounded up to 5 and clamped to
-  [``MIN_TARGET_SOC``, 100], from at least ``MIN_USE_SAMPLES`` trips, and only
-  when it differs from the saved target by ``MIN_TARGET_CHANGE``.
+* Target SOC: a trip's use is the departure SOC minus the SOC on the next
+  return. When the car charged after its last home reading, the first reading
+  after leaving is the departure SOC. Daily use is the total of all trips that
+  started on one local day; a day with any trip that cannot be measured (no
+  return, unknown SOC, charging while away) is left out rather than
+  undercounted. The suggestion is the 80th percentile of daily use plus
+  ``RESERVE_SOC``, rounded up to 5 and clamped to [``MIN_TARGET_SOC``, 100],
+  from at least ``MIN_USE_SAMPLES`` days, and only when it differs from the
+  saved target by ``MIN_TARGET_CHANGE``.
 * Policy conflict: "Solar + home battery" without grid after the floor has no
   grid fallback. When even a full home battery above its floor cannot lift
   the car from its typical plug-in SOC to the target, the conflict is
@@ -104,15 +111,22 @@ def learn_routine(points: Iterable[Any], tz: tzinfo) -> dict[str, Any]:
     history = _points(points)
     departures: dict[int, dict[str, float]] = {day: {} for day in range(7)}
     observed: dict[int, set[str]] = {day: set() for day in range(7)}
-    uses: list[float] = []
+    trip_uses: list[float] = []
+    day_uses: dict[str, float] = {}
+    unmeasured_days: set[str] = set()
     arrival_socs: list[float] = []
     for point in history:
         if point.home is not None:
             local = point.at.astimezone(tz)
             observed[local.weekday()].add(local.date().isoformat())
-    for index in range(1, len(history)):
-        previous, point = history[index - 1], history[index]
-        if previous.home is not True or point.home is not False:
+    last_known: int | None = None
+    for index, point in enumerate(history):
+        if point.home is None:
+            continue
+        previous_index, last_known = last_known, index
+        if (point.home is not False or previous_index is None
+                or history[previous_index].home is not True
+                or point.at - history[previous_index].at > timedelta(hours=MAX_TRIP_HOURS)):
             continue
         local = point.at.astimezone(tz)
         key = local.date().isoformat()
@@ -126,6 +140,11 @@ def learn_routine(points: Iterable[Any], tz: tzinfo) -> dict[str, Any]:
              and point.at - p.at <= MAX_SOC_AGE),
             None,
         )
+        if point.soc is not None and (start_soc is None or point.soc > start_soc + 1):
+            # Charged after the last home reading (typically overnight while
+            # the sleeping car reported no location): the first reading after
+            # leaving is the level the trip started from.
+            start_soc = point.soc
         # Next return within the trip window, with every SOC known and no rise.
         trip_socs: list[float] = []
         returned: _Point | None = None
@@ -138,18 +157,27 @@ def learn_routine(points: Iterable[Any], tz: tzinfo) -> dict[str, Any]:
             if later.soc is not None:
                 trip_socs.append(later.soc)
         if returned is None or returned.soc is None:
+            unmeasured_days.add(key)
             continue
         arrival_socs.append(returned.soc)
         if start_soc is None:
+            unmeasured_days.add(key)
             continue
         chain = [start_soc, *trip_socs, returned.soc]
         if any(b > a + 1 for a, b in zip(chain, chain[1:])):
+            unmeasured_days.add(key)
             continue  # charged while away: not the car's daily use
-        uses.append(max(0.0, start_soc - returned.soc))
+        use = max(0.0, start_soc - returned.soc)
+        trip_uses.append(use)
+        day_uses[key] = day_uses.get(key, 0.0) + use
     return {
         "departures": departures,
         "observed_days": {day: len(dates) for day, dates in observed.items()},
-        "daily_use_soc": uses,
+        # One total per local day: several short trips are one day's use.
+        "daily_use_soc": [
+            day_uses[key] for key in sorted(day_uses) if key not in unmeasured_days
+        ],
+        "trip_use_soc": trip_uses,
         "arrival_socs": arrival_socs,
     }
 
@@ -238,7 +266,8 @@ def suggest_settings(
                 "suggested": target,
                 "typical_daily_use_soc": round(median(uses), 1),
                 "high_daily_use_soc": round(_percentile(uses, 0.8), 1),
-                "sample_trips": len(uses),
+                "sample_days": len(uses),
+                "sample_trips": len(routine["trip_use_soc"]),
                 "auto_applicable": True,
             })
 

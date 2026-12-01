@@ -1258,13 +1258,11 @@ async def _get_tesla_ev_entity(
         # cannot execute a command, so its controls are not usable either.
         cost_rank = 1
         if matching_entity.split(".", 1)[0] in {"switch", "number", "button"}:
-            metered = (
-                _tesla_device_platforms(device) & TESLA_METERED_COMMAND_PLATFORMS
-            )
-            if metered:
+            platforms = _tesla_device_platforms(device)
+            if platforms & TESLA_METERED_COMMAND_PLATFORMS:
                 cost_rank = 0
-                if any(not _is_api_credit_available(name) for name in metered):
-                    matching_usable = 0
+            if any(not _is_api_credit_available(name) for name in platforms):
+                matching_usable = 0
         matching_active = int(
             str(getattr(hass.states.get(matching_entity), "state", "") or "")
             .strip()

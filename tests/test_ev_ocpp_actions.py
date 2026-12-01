@@ -4097,6 +4097,18 @@ def test_tesla_control_lookup_skips_credit_exhausted_teslemetry(monkeypatch):
     )
 
 
+def test_tesla_control_lookup_skips_any_provider_in_credit_cooldown(monkeypatch):
+    """A Fleet payment cooldown must hand commands to usable Teslemetry."""
+    hass, vin = _free_and_metered_tesla_hass()
+    pattern = r"switch\..*(?<!dis)charge(?:_\d+)?$"
+
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {"tesla_fleet": datetime.now()})
+
+    assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == (
+        "switch.tessy_charge_2"
+    )
+
+
 def test_tesla_telemetry_lookup_keeps_health_selection_across_providers(monkeypatch):
     """The free-provider preference applies to controls, not to telemetry reads."""
     monkeypatch.setattr(actions, "_api_credit_exhausted", {})
