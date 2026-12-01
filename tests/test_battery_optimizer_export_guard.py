@@ -6194,3 +6194,85 @@ def test_free_import_credit_does_not_create_grid_passthrough_on_flat_tariff(
         assert not (
             result.grid_import_w[idx] > 1.0 and result.grid_export_w[idx] > 1.0
         ), idx
+
+
+def _free_window_day(module, tiebreak=None, monkeypatch=None):
+    """Owner report 2026-11-30 (GloBird FOUR4FREE): 0c import and 0c export
+    from 10:00 to 14:00, 31c/0c around it. Battery fills early, then ~8 kW of
+    spare solar has nowhere to go but the grid."""
+    if tiebreak is not None:
+        monkeypatch.setattr(module, "SOLAR_DISPOSAL_TIEBREAK_PER_KWH", tiebreak)
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=54_000, max_charge_w=15_700, max_discharge_w=12_000,
+        backup_reserve=0.05, hardware_reserve=0.0,
+        interval_minutes=5, horizon_hours=6,
+    )
+    n = 72  # 09:00-15:00 in 5-minute slots
+    hours = [9 + i / 12 for i in range(n)]
+    free = [10 <= h < 14 for h in hours]
+    return optimizer.optimize(
+        import_prices=[0.0 if f else 0.31 for f in free],
+        export_prices=[0.0] * n,
+        solar_forecast=[12.0] * n,
+        load_forecast=[4.0] * n,
+        current_soc=0.9,
+        allow_grid_charge=True,
+    )
+
+
+def test_zero_value_export_is_not_reported_as_curtailment(battery_optimizer_module):
+    result = _free_window_day(battery_optimizer_module)
+
+    assert result.solver_used == "highs"
+    # Exporting at 0c and curtailing cost the same; automatic curtailment only
+    # acts on negative export, so the plan must export rather than report
+    # arbitrary curtailed slots.
+    assert max(result.solar_curtailment_w) == pytest.approx(0.0, abs=1.0)
+
+
+def test_disposal_tiebreak_leaves_battery_and_grid_decisions_unchanged(
+    battery_optimizer_module, monkeypatch,
+):
+    module = battery_optimizer_module
+    with_tiebreak = _free_window_day(module)
+    without = _free_window_day(module, tiebreak=0.0, monkeypatch=monkeypatch)
+
+    kwh = lambda series: sum(series) * 5 / 60 / 1000
+    # Without the tie-break this day reports tens of kWh of arbitrary
+    # "curtailment"; with it, none.
+    assert kwh(with_tiebreak.solar_curtailment_w) == pytest.approx(0.0, abs=0.01)
+    # Reported grid flows are derived from the battery schedule, so equal
+    # flows and battery energy mean no decision moved.
+    for name in ("grid_import_w", "grid_export_w", "battery_to_grid_w"):
+        assert kwh(getattr(with_tiebreak, name)) == pytest.approx(kwh(getattr(without, name)), abs=0.05), name
+    charge = lambda r: kwh(a.battery_charge_w for a in r.schedule.actions)
+    discharge = lambda r: kwh(a.battery_discharge_w for a in r.schedule.actions)
+    assert charge(with_tiebreak) == pytest.approx(charge(without), abs=0.05)
+    assert discharge(with_tiebreak) == pytest.approx(discharge(without), abs=0.05)
+    # The objective moves only by the tie-break itself on exported surplus.
+    surplus_kwh = (12.0 - 4.0) * 6
+    assert abs(with_tiebreak.objective_value - without.objective_value) <= (
+        module.SOLAR_DISPOSAL_TIEBREAK_PER_KWH * surplus_kwh + 1e-6
+    )
+
+
+def test_negative_export_still_prefers_curtailment(battery_optimizer_module):
+    optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=10_000, max_charge_w=5_000, max_discharge_w=5_000,
+        backup_reserve=0.0, hardware_reserve=0.0,
+        interval_minutes=60, horizon_hours=2, terminal_weight=0.0,
+    )
+
+    result = optimizer.optimize(
+        import_prices=[0.20, 0.20],
+        export_prices=[-0.05, -0.05],
+        solar_forecast=[5.0, 5.0],
+        load_forecast=[1.0, 1.0],
+        current_soc=1.0,
+        allow_grid_charge=True,
+    )
+
+    assert result.solver_used == "highs"
+    # Automatic curtailment acts on negative export, so the plan curtails the
+    # whole surplus rather than exporting it.
+    assert result.solar_curtailment_w == pytest.approx([4000.0, 4000.0], abs=1.0)
