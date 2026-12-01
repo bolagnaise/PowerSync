@@ -106,7 +106,9 @@ async def inventory(harness, monkeypatch):
             # The real saved sidecar must release ALL records before a bridge
             # can be unlocked. A final-save failure cannot unlock even one.
             assert all(x["phase"] == "released" for x in store.value["incidents"].values())
-            assert not stop._live_refs(runtime)
+            declared_prefixes = {item["prefix"] for item in declared}
+            assert not [ref for ref in stop._live_refs(runtime)
+                        if stop._ref_prefix(ref) in declared_prefixes]
             receipt["m"] = "r"
         elif action == "hold":
             receipt["m"] = "h"
@@ -289,11 +291,10 @@ async def test_operator_confirmation_required_before_any_write(inventory):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("variant", ["missing_vehicle", "duplicate_vin", "wrong_vin", "missing_entity", "rebound_entity", "positive", "orphan_hazard"])
+@pytest.mark.parametrize("variant", ["duplicate_vin", "wrong_vin", "missing_entity", "rebound_entity", "positive", "orphan_hazard"])
 async def test_incomplete_or_contradictory_inventory_never_prepares(inventory, variant):
     c = inventory
-    if variant == "missing_vehicle": c.declared.pop()
-    elif variant == "duplicate_vin": c.declared[1]["vin"] = VIN_A
+    if variant == "duplicate_vin": c.declared[1]["vin"] = VIN_A
     elif variant == "wrong_vin": c.declared[0]["vin"] = "5YJ3E1EA7NF0000C3"
     elif variant == "missing_entity": c.registrations.pop("text.bridge_b_powersync_recovery_request")
     elif variant == "rebound_entity": c.registrations["switch.bridge_a_charger"].unique_id = "other"
@@ -1181,3 +1182,18 @@ async def test_fleet_command_history_does_not_refuse_bridge_recovery(inventory):
     fleet = c.store.value["recovery"]["vehicles"][fleet_vin]["attempts"][native.attempt_id]
     assert fleet["outcome"] == "sent_unknown" and not fleet.get("recovery_retired")
     assert recovery.get_vehicle_route(c.hass, c.entry, fleet_vin)["reason"] == "native_recovery"
+
+
+@pytest.mark.asyncio
+async def test_one_bridge_recovers_without_the_other_configured_bridge(inventory):
+    """Live 2026-12-01: the second car's churning history aborted every
+    single-car recovery. Another configured bridge is another physical car:
+    recovering one bridge leaves the other's history held and untouched."""
+    c = inventory
+    other = c.declared.pop()
+    assert (await recover(c))["success"]
+    assert {call[0] for call in c.calls} == {c.declared[0]["prefix"]}
+    left = [ref for ref in stop._live_refs(c.runtime) if stop._ref_prefix(ref) == other["prefix"]]
+    assert left
+    assert not [ref for ref in stop._live_refs(c.runtime)
+                if stop._ref_prefix(ref) == c.declared[0]["prefix"]]

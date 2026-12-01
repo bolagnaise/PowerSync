@@ -4365,15 +4365,25 @@ def _ble_limit_reading(
                    for key in ("platform", "config_entry_id", "device_id"))
             or not tesla_ble_states_share_bridge(hass, prefix, limit, charging)):
         return "the attempt's bridge has no charge-limit reading", None
+    bound = route.get("effect_bound")
+    requested = None
+    if (isinstance(bound, Mapping) and bound.get("kind") == "limit"
+            and bound.get("min_percent") == bound.get("max_percent")):
+        requested = bound.get("max_percent")
     limit_at = get_tesla_ble_observed_at(hass, limit)
-    if limit_at is None or limit_at.timestamp() <= submitted:
+    # An unchanged value is never republished, so a write of the limit the
+    # car already had has no newer limit state. A receipted charging-state
+    # response after the write, with the bridge still reading the requested
+    # limit, shows the car's limit is that value whether or not it landed.
+    # Live 2026-12-01: an 80% -> 80% Boost write held TESSY's commands.
+    unchanged_match = (type(requested) in (int, float) and abs(value - requested) < 0.5)
+    if (limit_at is None or limit_at.timestamp() <= submitted) and not unchanged_match:
         # The limit itself must have been received after the write; a fresh
         # charging-state response does not guarantee a limit update.
         return "no charge-limit reading since the limit was sent", None
     sampled = get_tesla_ble_native_sample_time(hass, charging)
     if sampled is None or sampled.timestamp() <= submitted:
         return "no receipted bridge reading since the limit was sent", None
-    bound = route.get("effect_bound")
     return None, {"prefix": prefix, "charge_limit": value,
                   "requested": bound.get("max_percent") if isinstance(bound, Mapping) else None,
                   "receipt_entity": charging.entity_id, "received_at": sampled.timestamp()}

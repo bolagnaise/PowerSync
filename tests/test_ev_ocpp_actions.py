@@ -23013,3 +23013,114 @@ def test_ble_clamp_follows_latest_native_sample(monkeypatch, samples, expected):
     params = {}
     assert asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 1, params=params)) is expected
     assert params.get("_tesla_ble_applied_amps") == (5 if expected else None)
+
+
+def _equal_limit_hass(*, sample_age=None):
+    """Bridge already at 80%: HA keeps the unchanged limit states old."""
+    old = datetime.now(timezone.utc) - timedelta(minutes=5)
+    hass = _Hass([_State("number.car_charging_limit", "80", {"min": 50, "max": 100}, last_updated=old),
+                  _State("button.car_force_data_update", "unknown")])
+    _add_ble_session_snapshot(hass, charging_state="Stopped", current="0")
+    hass.states._states["switch.car_charger"] = _State("switch.car_charger", "off")
+    hass.states._states["binary_sensor.car_ble_status"] = _State("binary_sensor.car_ble_status", "on")
+    for entity in ("sensor.car_charge_limit", "sensor.car_charging_state_sample",
+                   "sensor.car_charging_state", "switch.car_charger", "binary_sensor.car_ble_status"):
+        hass.entity_registry.entities[entity] = SimpleNamespace(
+            entity_id=entity, platform="esphome", config_entry_id="ble-test-entry",
+            device_id="ble-test-device", unique_id=entity, disabled_by=None)
+    hass.states._states["sensor.car_charge_limit"] = _State("sensor.car_charge_limit", "80", last_updated=old)
+    stamp = old if sample_age is None else datetime.now(timezone.utc) - timedelta(seconds=sample_age)
+    hass.states._states["sensor.car_charging_state_sample"] = _State(
+        "sensor.car_charging_state_sample",
+        json.dumps({"v": 1, "x": "Stopped", "t": stamp.isoformat()}), last_updated=stamp)
+    return hass, old
+
+
+@pytest.mark.parametrize("published", ["fresh", "none", "other_value"])
+def test_ble_equal_limit_write_confirms_from_a_receipted_reply(monkeypatch, published):
+    """Live 2026-12-01: Boost wrote TESSY's 80% limit while the car was at 80%.
+
+    HA never republishes the unchanged limit, so the write held all BLE
+    charging. A receipted charging-state reply after the write while the
+    bridge reads the requested limit confirms it."""
+    hass, old = _equal_limit_hass()
+    if published == "other_value":
+        hass.states._states["sensor.car_charge_limit"] = _State("sensor.car_charge_limit", "70", last_updated=old)
+    clock = [0.0]
+    original = hass.services.async_call
+
+    async def call(domain, service, data, **kwargs):
+        await original(domain, service, data, **kwargs)
+        if domain in ("button", "number") and published != "none":
+            now = datetime.now(timezone.utc)
+            hass.states._states["sensor.car_charging_state_sample"] = _State(
+                "sensor.car_charging_state_sample",
+                json.dumps({"v": 1, "x": "Stopped", "t": now.isoformat()}), last_updated=now)
+
+    async def sleep(seconds):
+        clock[0] += seconds
+
+    hass.services.async_call = call
+    monkeypatch.setattr(actions, "_wake_tesla_ble", AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: SimpleNamespace(time=lambda: clock[0]), sleep=sleep, timeout=asyncio.timeout))
+    result = asyncio.run(actions._set_ev_charge_limit_ble(hass, "car", 80))
+    writes = [c for c in hass.services.calls if c[0] == "number"]
+    if published == "fresh":
+        # Equal value: HA never republishes it, a receipted reply confirms it.
+        assert result is True and len(writes) == 1
+    elif published == "none":
+        # No fresh reply at all still refuses before any write.
+        assert result is False and writes == []
+    else:
+        # A different limit is written and needs its own new reading.
+        assert result is None and len(writes) == 1
+
+
+def test_ble_equal_limit_with_a_recent_reply_is_still_written_and_confirmed(monkeypatch):
+    """Codex review on #262: the bridge has no limit-specific receipt, so a
+    cached limit is never trusted to skip the write; the reply after the
+    write confirms it."""
+    hass, _ = _equal_limit_hass(sample_age=5)
+    clock = [0.0]
+    original = hass.services.async_call
+
+    async def call(domain, service, data, **kwargs):
+        await original(domain, service, data, **kwargs)
+        if domain in ("button", "number"):
+            now = datetime.now(timezone.utc)
+            hass.states._states["sensor.car_charging_state_sample"] = _State(
+                "sensor.car_charging_state_sample",
+                json.dumps({"v": 1, "x": "Stopped", "t": now.isoformat()}), last_updated=now)
+
+    async def sleep(seconds):
+        clock[0] += seconds
+
+    hass.services.async_call = call
+    monkeypatch.setattr(actions, "_wake_tesla_ble", AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: SimpleNamespace(time=lambda: clock[0]), sleep=sleep, timeout=asyncio.timeout))
+    assert asyncio.run(actions._set_ev_charge_limit_ble(hass, "car", 80)) is True
+    assert len([c for c in hass.services.calls if c[0] == "number"]) == 1
+
+
+
+@pytest.mark.parametrize(("vehicles", "vehicle", "independent"), [
+    (("LRWYHCEK3PC907290",), "LRWYHCEK8TC828420", True),
+    (("LRWYHCEK3PC907290",), "LRWYHCEK3PC907290", False),
+    (("ble_teslable",), "LRWYHCEK8TC828420", False),
+])
+def test_other_car_stop_neither_waits_for_nor_interrupts_a_bridge_recovery(vehicles, vehicle, independent):
+    """Live 2026-12-01: W3RT1E's commands aborted every TESSY bridge recovery.
+    Only a real VIN outside a VIN-only recovery is independent of it."""
+    from power_sync.tesla_ble_stop_recovery import ACTIVE_KEY
+
+    active = {"token": "t", "vehicles": vehicles}
+    entry = SimpleNamespace(entry_id="entry", data={}, options={})
+    hass = SimpleNamespace(data={"power_sync": {"entry": {ACTIVE_KEY: active}}})
+    route = asyncio.run(actions._tesla_transport_route(hass, entry, {"vehicle_vin": vehicle}, "stop"))
+    if independent:
+        assert not active.get("interrupted")
+        assert route != {"kind": "ha"} or route is None
+    else:
+        assert active.get("interrupted") is True and route == {"kind": "ha"}

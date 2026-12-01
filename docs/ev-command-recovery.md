@@ -24,6 +24,10 @@ alone does not clear a held command.
 It does not establish why an earlier Stop went unconfirmed or guarantee that
 the original communication failure will not recur.
 
+A charge-limit write is confirmed, and an earlier unconfirmed one clears on its
+own, once a bridge reply after the write shows the requested limit, even when
+the value did not change.
+
 PowerSync checks supported stock ESPHome bridge holds automatically when the
 same vehicle has a fresh stopped reading with zero current and zero power.
 It restarts only the matched bridge and checks new readings from the linked
@@ -143,6 +147,11 @@ data:
     - prefix: tesla_yf88
       vin: YOUR_SECOND_17_CHARACTER_VIN
 ```
+
+Each configured bridge is a separate car, so you can also recover one bridge on
+its own: another configured bridge's held history stays held, and that car's
+commands neither wait for nor interrupt this recovery. A record from a bridge
+prefix that is no longer configured still has to be included.
 
 Only set `confirm_complete_history: true` when you can confirm those same
 physical vehicles account for the entire held history. One bridge used for

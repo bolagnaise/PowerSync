@@ -4161,6 +4161,11 @@ async def _wait_for_ble_command_readback(
                         <= max(native_before, expected) + 0.1) else None
                 except (TypeError, ValueError):
                     pass
+        if (charge_binding_prefix and isinstance(expected, (int, float))
+                and charge_binding_target == TESLA_BLE_NUMBER_CHARGING_LIMIT.format(
+                    prefix=charge_binding_prefix)
+                and _ble_limit_receipted(hass, charge_binding_prefix, expected, command_started_at)):
+            return True
         remaining = deadline - loop.time()
         if remaining <= 0:
             break
@@ -5703,6 +5708,37 @@ async def _stop_ev_charging_ble(
         return None if command_dispatched else False
 
 
+def _ble_limit_receipted(hass: HomeAssistant, ble_prefix: str, percent: float,
+                         after: datetime) -> bool:
+    """Whether the bridge reads ``percent`` with a receipted reply after ``after``.
+
+    The car's limit sensor is only republished when it changes, so an
+    unchanged limit has no newer state of its own. A bridge-stamped
+    charging-state reply from the same bridge after ``after`` while the limit
+    sensor reads ``percent`` shows the car's limit is that value.
+    """
+    from ..const import TESLA_BLE_SENSOR_CHARGE_LIMIT
+    from ..tesla_ble import (
+        get_tesla_ble_charging_state, get_tesla_ble_native_sample_time,
+        tesla_ble_states_share_bridge,
+    )
+
+    limit = hass.states.get(TESLA_BLE_SENSOR_CHARGE_LIMIT.format(prefix=ble_prefix))
+    charging = get_tesla_ble_charging_state(hass, ble_prefix)
+    if limit is None or charging is None:
+        return False
+    try:
+        value = float(limit.state)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(value) or abs(value - float(percent)) >= 0.5:
+        return False
+    if not tesla_ble_states_share_bridge(hass, ble_prefix, limit, charging):
+        return False
+    sampled = get_tesla_ble_native_sample_time(hass, charging)
+    return sampled is not None and sampled > after
+
+
 async def _set_ev_charge_limit_ble(
     hass: HomeAssistant,
     ble_prefix: str,
@@ -6626,6 +6662,7 @@ def _tesla_transport_authority(
     ignore_recovery_gate=False,
 ):
     """Bind provider recovery to this request without extending its deadline."""
+    import re
     from ..teslemetry_solar import ev_owner_snapshot
     from ..tesla_ev_recovery import current_vehicle_generation, recovery_control_allowed
     from ..tesla_ble_stop_recovery import ACTIVE_KEY
@@ -6657,6 +6694,14 @@ def _tesla_transport_authority(
         if sync_current is not None and (not callable(sync_current) or not sync_current()):
             return False
         active_recovery = runtime.get(ACTIVE_KEY) if isinstance(runtime, dict) else None
+        if (isinstance(active_recovery, dict)
+                and isinstance(active_recovery.get("vehicles"), (tuple, list, set, frozenset))
+                and bool(active_recovery["vehicles"])
+                and all(re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(item)) for item in active_recovery["vehicles"])
+                and re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(vehicle or "")) is not None
+                and str(vehicle) not in {str(item) for item in active_recovery["vehicles"]}):
+            # Another car's bridge recovery is independent of this car.
+            active_recovery = None
         if isinstance(active_recovery, dict):
             # Whole-entry recovery covers legacy aliases as well as physical
             # VINs. An already-created closure must respect it too, including
@@ -6688,6 +6733,7 @@ def _tesla_transport_authority(
 
 async def _tesla_transport_route(hass, entry, params, operation):
     """Resolve inherited uncertainty before selecting another command writer."""
+    import re
     from ..tesla_ev_recovery import (
         get_vehicle_route,
         pending_ble_attempt,
@@ -6706,6 +6752,18 @@ async def _tesla_transport_route(hass, entry, params, operation):
     from ..tesla_ble_stop_recovery import ACTIVE_KEY
     recovery_runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     active_recovery = recovery_runtime.get(ACTIVE_KEY) if isinstance(recovery_runtime, dict) else None
+    # Recovery covers legacy aliases as well as VINs: only a real VIN outside
+    # a VIN-only recovery scope is independent of it.
+    if (isinstance(active_recovery, dict)
+            and isinstance(active_recovery.get("vehicles"), (tuple, list, set, frozenset))
+            and bool(active_recovery["vehicles"])
+            and all(re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(item)) for item in active_recovery["vehicles"])
+            and re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(vehicle or "")) is not None
+            and str(vehicle) not in {str(item) for item in active_recovery["vehicles"]}):
+        # Another car's bridge recovery: this car's commands neither wait for
+        # it nor interrupt it (live 2026-12-01: the second car's commands
+        # aborted every TESSY recovery).
+        active_recovery = None
     if isinstance(active_recovery, dict):
         params["_tesla_transport_recovery_pending"] = True
         if operation == "stop":

@@ -107,6 +107,26 @@ def _live_refs(runtime):
     return result
 
 
+def _ref_prefix(ref):
+    from . import tesla_ev_recovery as manager
+
+    route = ref.get("route")
+    return route.get("prefix") if isinstance(route, Mapping) and route.get("kind") == "ble" else ref.get("prefix")
+
+
+def _scoped_refs(refs, bridges, configured=()):
+    """Refs covered by these bridges' recovery.
+
+    Another configured bridge is a different physical car with its own
+    history; its commands must not abort or widen this recovery (live
+    2026-12-01: a second car's churning Stop records aborted every TESSY
+    recovery with recovery_scope_changed). Refs of an unknown or removed
+    prefix stay in scope so they still refuse.
+    """
+    return [ref for ref in refs
+            if _ref_prefix(ref) in bridges or _ref_prefix(ref) not in configured]
+
+
 def _proven_terminal_attempt(ref, retained_root, terminal_removals, *, allow_confirmed_stop=False):
     if not isinstance(ref, Mapping):
         return False
@@ -292,6 +312,15 @@ class Bridge:
         raise StopRecoveryRefused("bridge_unlock_unconfirmed")
 
 
+def _configured_prefixes(hass, entry):
+    from .tesla_ble_mapping import resolve_ble_prefixes
+
+    try:
+        return frozenset(resolve_ble_prefixes(hass, _configuration(entry)))
+    except Exception:  # an unresolvable configuration scopes nothing out
+        return frozenset()
+
+
 def _inventory_bridges(hass, entry, inventory):
     from . import tesla_ev_recovery as manager
     from .tesla_ble_mapping import resolve_ble_prefixes
@@ -325,7 +354,7 @@ def _resolve_inventory(hass, entry, inventory, bridges=None, *, allow_positive=F
     bridges = bridges or _inventory_bridges(hass, entry, inventory)
     runtime = manager._runtime(hass, entry)
     root = _retained_root(runtime)
-    refs = _live_refs(runtime)
+    refs = _scoped_refs(_live_refs(runtime), bridges, _configured_prefixes(hass, entry))
     selected, affected = [], {}
     # The explicit inventory must cover every retained BLE liability in this
     # entry. A stale/removed prefix or a mixed producer cannot be omitted.
@@ -424,7 +453,7 @@ async def async_recover_ble_stops(hass, entry, inventory, *, confirm_complete_hi
                 runtime[manager.RECOVERY_KEY] = deepcopy(_retained_root(runtime))
                 manager._sync_sidecar_projection(runtime, runtime[manager._SIDECAR_STATE_KEY])
         bridges = _inventory_bridges(hass, entry, inventory)
-        live_refs = _live_refs(runtime)
+        live_refs = _scoped_refs(_live_refs(runtime), bridges, _configured_prefixes(hass, entry))
         continuity = None
         if _continuity_step is not None:
             from .tesla_ble_continuity import prepare_challenge, resolve_continuity, verify_challenge
@@ -446,7 +475,7 @@ async def async_recover_ble_stops(hass, entry, inventory, *, confirm_complete_hi
         else:
             continuity_proof = await verify_challenge(runtime, continuity, scope_digest, _continuity_response)
             if (manager._runtime(hass, entry) is not runtime or _configuration(entry) != config
-                    or _live_refs(runtime) != refs
+                    or _scoped_refs(_live_refs(runtime), bridges, _configured_prefixes(hass, entry)) != refs
                     or any(manager._owner_snapshot(hass, entry, vid) != owner for vid, owner in owners.items())):
                 raise StopRecoveryRefused("recovery_scope_changed")
             _check_other_entries(hass, runtime, bridges)
@@ -529,7 +558,7 @@ async def _adopt_held_stock_scope(hass, entry, runtime, candidate, revision,
         selected = state["incidents"].get(incident_id)
         if (state.get("revision") != revision or selected != candidate
                 or not all(item.current() for item in bridges.values())
-                or _live_refs(runtime) != refs):
+                or _scoped_refs(_live_refs(runtime), bridges, _configured_prefixes(hass, entry)) != refs):
             raise StopRecoveryRefused("recovery_scope_changed")
         before = deepcopy(state)
         try:
@@ -677,7 +706,8 @@ async def _run_inventory(hass, entry, runtime, bridges, refs, affected, config, 
                 and _configuration(entry) == config
                 and all(b.current() for b in bridges.values())
                 and all(manager._owner_snapshot(hass, entry, vid) == owner for vid, owner in owners.items())
-                and manager._digest(_live_refs(runtime)) == scope_digest
+                and manager._digest(_scoped_refs(
+                    _live_refs(runtime), bridges, _configured_prefixes(hass, entry))) == scope_digest
                 and manager._digest(incident.get("liability_refs")) == scope_digest
                 and incident.get("scope_closed") is True
                 and incident.get("current_candidate_vehicles") == list(affected.values())
@@ -734,7 +764,14 @@ async def _run_inventory(hass, entry, runtime, bridges, refs, affected, config, 
         await phase("quiescing")
         # This is a complete-entry inventory. Drain every actual submission,
         # including metadata keyed by a physical VIN rather than a legacy alias.
-        if not current() or not await manager.async_drain_submissions(hass, entry) or not current():
+        # Another physical car's commands may now run during this recovery;
+        # with VIN-only scope wait only for this recovery's cars. Aliases keep
+        # the whole-entry drain.
+        vins = list(affected.values())
+        drain_scope = (vins if vins and all(re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(v)) for v in vins)
+                       else None)
+        if (not current() or not await manager.async_drain_submissions(
+                hass, entry, vehicle_ids=drain_scope) or not current()):
             raise StopRecoveryRefused("submission_drain_or_scope_failed")
         await phase("reset_pending")
         for bridge in bridges.values():
@@ -845,7 +882,8 @@ async def _resume_released(hass, entry, runtime, bridges, inventory, *, expected
                 and not runtime.get(manager._RECOVERY_STOPPING_KEY)
                 and runtime.get(ACTIVE_KEY, {}).get("token") == token
                 and not runtime.get(ACTIVE_KEY, {}).get("interrupted")
-                and not _live_refs(runtime) and incident.get("phase") == "released"
+                and not _scoped_refs(_live_refs(runtime), bridges, _configured_prefixes(hass, entry))
+                and incident.get("phase") == "released"
                 and incident.get("phase_token") == phase_token
                 and incident.get("generation") == generations
                 and manager._digest(_configuration(entry)) == binding.get("config_digest")
