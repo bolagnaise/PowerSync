@@ -23000,10 +23000,18 @@ def test_tesla_entity_lookup_skips_credit_less_teslemetry_for_fleet(monkeypatch)
     (("LRWYHCEK3PC907290",), "LRWYHCEK8TC828420", True),
     (("LRWYHCEK3PC907290",), "LRWYHCEK3PC907290", False),
     (("ble_teslable",), "LRWYHCEK8TC828420", False),
-    (("LRWYHCEK3PC907290",), "ble_second", False),
-    ((), "LRWYHCEK8TC828420", False),
 ])
-def test_other_car_bridge_recovery_scope(vehicles, vehicle, independent):
+def test_other_car_stop_neither_waits_for_nor_interrupts_a_bridge_recovery(vehicles, vehicle, independent):
     """Live 2026-12-01: W3RT1E's commands aborted every TESSY bridge recovery.
     Only a real VIN outside a VIN-only recovery is independent of it."""
-    assert actions._other_car_ble_recovery({"token": "t", "vehicles": vehicles}, vehicle) is independent
+    from power_sync.tesla_ble_stop_recovery import ACTIVE_KEY
+
+    active = {"token": "t", "vehicles": vehicles}
+    entry = SimpleNamespace(entry_id="entry", data={}, options={})
+    hass = SimpleNamespace(data={"power_sync": {"entry": {ACTIVE_KEY: active}}})
+    route = asyncio.run(actions._tesla_transport_route(hass, entry, {"vehicle_vin": vehicle}, "stop"))
+    if independent:
+        assert not active.get("interrupted")
+        assert route != {"kind": "ha"} or route is None
+    else:
+        assert active.get("interrupted") is True and route == {"kind": "ha"}

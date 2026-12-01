@@ -6621,6 +6621,7 @@ def _tesla_transport_authority(
     ignore_recovery_gate=False,
 ):
     """Bind provider recovery to this request without extending its deadline."""
+    import re
     from ..teslemetry_solar import ev_owner_snapshot
     from ..tesla_ev_recovery import current_vehicle_generation, recovery_control_allowed
     from ..tesla_ble_stop_recovery import ACTIVE_KEY
@@ -6652,7 +6653,13 @@ def _tesla_transport_authority(
         if sync_current is not None and (not callable(sync_current) or not sync_current()):
             return False
         active_recovery = runtime.get(ACTIVE_KEY) if isinstance(runtime, dict) else None
-        if _other_car_ble_recovery(active_recovery, vehicle):
+        if (isinstance(active_recovery, dict)
+                and isinstance(active_recovery.get("vehicles"), (tuple, list, set, frozenset))
+                and bool(active_recovery["vehicles"])
+                and all(re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(item)) for item in active_recovery["vehicles"])
+                and re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(vehicle or "")) is not None
+                and str(vehicle) not in {str(item) for item in active_recovery["vehicles"]}):
+            # Another car's bridge recovery is independent of this car.
             active_recovery = None
         if isinstance(active_recovery, dict):
             # Whole-entry recovery covers legacy aliases as well as physical
@@ -6683,23 +6690,9 @@ def _tesla_transport_authority(
     return current
 
 
-def _other_car_ble_recovery(active_recovery: Any, vehicle: Any) -> bool:
-    """Whether an active bridge recovery belongs only to other physical cars.
-
-    Recovery covers legacy aliases as well as VINs, so only a request for a
-    real VIN outside a VIN-only recovery scope is independent of it.
-    """
-    vehicles = active_recovery.get("vehicles") if isinstance(active_recovery, dict) else None
-    if not isinstance(vehicles, (tuple, list, set, frozenset)) or not vehicles:
-        return False
-    vin = re.compile(r"[A-HJ-NPR-Z0-9]{17}")
-    scope = {str(item) for item in vehicles}
-    return (bool(vin.fullmatch(str(vehicle or ""))) and all(vin.fullmatch(item) for item in scope)
-            and str(vehicle) not in scope)
-
-
 async def _tesla_transport_route(hass, entry, params, operation):
     """Resolve inherited uncertainty before selecting another command writer."""
+    import re
     from ..tesla_ev_recovery import (
         get_vehicle_route,
         pending_ble_attempt,
@@ -6718,7 +6711,14 @@ async def _tesla_transport_route(hass, entry, params, operation):
     from ..tesla_ble_stop_recovery import ACTIVE_KEY
     recovery_runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     active_recovery = recovery_runtime.get(ACTIVE_KEY) if isinstance(recovery_runtime, dict) else None
-    if _other_car_ble_recovery(active_recovery, vehicle):
+    # Recovery covers legacy aliases as well as VINs: only a real VIN outside
+    # a VIN-only recovery scope is independent of it.
+    if (isinstance(active_recovery, dict)
+            and isinstance(active_recovery.get("vehicles"), (tuple, list, set, frozenset))
+            and bool(active_recovery["vehicles"])
+            and all(re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(item)) for item in active_recovery["vehicles"])
+            and re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(vehicle or "")) is not None
+            and str(vehicle) not in {str(item) for item in active_recovery["vehicles"]}):
         # Another car's bridge recovery: this car's commands neither wait for
         # it nor interrupt it (live 2026-12-01: the second car's commands
         # aborted every TESSY recovery).
