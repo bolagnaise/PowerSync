@@ -506,6 +506,15 @@ class CostFunction:
         self.value = "cost"
 
 
+def _calibration_reserve_cap(coordinator: Any, reserve: float | None) -> float | None:
+    """Lower a reserve floor to an active Controlled Calibration drain target."""
+    override = getattr(coordinator, "_calibration_reserve_override", None)
+    if override is None:
+        return reserve
+    base = coordinator._config.backup_reserve if reserve is None else reserve
+    return override if base > override else reserve
+
+
 class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """
     Coordinator for built-in LP battery optimization.
@@ -1897,11 +1906,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _calibration_capped_reserve(self, reserve: float | None) -> float | None:
         """Apply the Controlled Calibration drain reserve to a solve floor."""
-        override = getattr(self, "_calibration_reserve_override", None)
-        if override is None:
-            return reserve
-        base = self._config.backup_reserve if reserve is None else reserve
-        return override if base > override else reserve
+        return _calibration_reserve_cap(self, reserve)
 
     def _schedule_calibration_reserve_notice(
         self, override: float | None, normal_reserve: float, state: Any,
@@ -8743,7 +8748,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 load_override: list[float] | None = None,
             ) -> OptimizerResult:
                 run.check_current()
-                reserve_floor = self._calibration_capped_reserve(reserve_floor)
+                # Controlled Calibration drain: solve against the lowered reserve.
+                calibration_floor = getattr(self, "_calibration_reserve_override", None)
+                if calibration_floor is not None and (
+                    self._config.backup_reserve if reserve_floor is None else reserve_floor
+                ) > calibration_floor:
+                    reserve_floor = calibration_floor
                 if reserve_floor is not None:
                     self._optimizer.update_config(backup_reserve=reserve_floor)
                 try:
@@ -9018,6 +9028,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # operation. Economic overlays cannot add commands to it.
                 if getattr(result, "degraded", False):
                     return result, []
+                calibration_floor = getattr(self, "_calibration_reserve_override", None)
+                if calibration_floor is not None and reserve_floor > calibration_floor:
+                    reserve_floor = calibration_floor
                 schedule = result.schedule
                 preserve_ev_sources = (
                     result.lp_stats.get("ev_sources_reconciled_to_schedule") is True
@@ -9111,7 +9124,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not self._enabled:
                 return False
             result, reference_export_windows = _prepare_schedule(
-                result, self._calibration_capped_reserve(reference_reserve_floor)
+                result, reference_reserve_floor
             )
             self._set_forecast_bridge_reserve_recommendation(
                 result,
@@ -9176,7 +9189,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # Reconcile against the rerun floor before committing it.
                     self._optimizer.update_config(backup_reserve=applied_reserve_floor)
                     try:
-                        result, _ = _prepare_schedule(result, self._calibration_capped_reserve(applied_reserve_floor))
+                        result, _ = _prepare_schedule(result, applied_reserve_floor)
                     finally:
                         self._optimizer.update_config(backup_reserve=current_reserve_floor)
                     if not getattr(result, "degraded", False):

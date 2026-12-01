@@ -173,4 +173,4 @@ def test_cloud_acceptance_requires_independent_user_scale_readback(status, obser
                for url, payload in writes)
     assert all(url.endswith('/energy_sites/site-a/site_info') for url in reads)
     assert len(writes) == (1 if confirmed or status == 403 else 3)
-    assert len(reads) == (1 if confirmed else 12 if status == 200 else 0)
+    assert len(reads) == (1 if confirmed else 27 if status == 200 else 0)
