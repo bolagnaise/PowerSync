@@ -2500,6 +2500,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # no second hidden home-load bridge floor. Runtime export protection
         # therefore uses the same active reserve the solver modeled.
         floor = self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
+        # A Controlled Calibration drain lowers the modelled reserve; the
+        # runtime export guard must allow the same drain.
+        floor = self._calibration_capped_reserve(floor)
         return max(0.0, min(1.0, floor))
 
     def _auto_export_reserve_floor(

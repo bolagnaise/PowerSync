@@ -790,6 +790,8 @@ def test_controlled_calibration_drain_lowers_optimizer_reserve(opt_module):
     assert coordinator._calibration_capped_reserve(None) == pytest.approx(0.10)
     assert coordinator._calibration_capped_reserve(0.30) == pytest.approx(0.10)
     assert coordinator._calibration_capped_reserve(0.05) == pytest.approx(0.05)
+    # Runtime export guard follows the lowered reserve (Codex P2).
+    assert coordinator._force_discharge_reserve_floor() == pytest.approx(0.10)
 
     # Drained: the normal reserve applies again.
     coordinator._controlled_calibration_state.drained_at = opt_module.dt_util.now()
@@ -798,6 +800,7 @@ def test_controlled_calibration_drain_lowers_optimizer_reserve(opt_module):
     assert status["reserve_override_active"] is False
     assert coordinator._calibration_capped_reserve(None) is None
     assert coordinator._calibration_capped_reserve(0.25) == pytest.approx(0.25)
+    assert coordinator._force_discharge_reserve_floor() == pytest.approx(0.25)
 
 
 def test_controlled_calibration_never_raises_a_lower_reserve(opt_module):
