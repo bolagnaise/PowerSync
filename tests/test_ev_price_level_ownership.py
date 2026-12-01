@@ -1414,6 +1414,7 @@ def _no_grid_plan(monkeypatch, priority, *, saved_spec=None, **policy):
         # Native optimization provider or Smart Optimization off: no optimizer.
         entry = SimpleNamespace(entry_id="entry-1", data={}, options=saved_spec)
     planner = ev_planner.ChargingPlanner(hass, entry)
+    price_fn = policy.pop("price_fn", lambda hour: 5.0 if hour == 5 else 15.0)
     hours = range(5, 17)
     planner.surplus_forecaster.forecast_surplus = AsyncMock(return_value=[
         ev_planner.SurplusForecast(
@@ -1428,7 +1429,7 @@ def _no_grid_plan(monkeypatch, priority, *, saved_spec=None, **policy):
     planner.price_forecaster.get_price_forecast = AsyncMock(return_value=[
         ev_planner.PriceForecast(
             hour=f"2026-08-19T{hour:02d}:00:00",
-            import_cents=5.0 if hour == 5 else 15.0,
+            import_cents=price_fn(hour),
             export_cents=0.0,
             period="offpeak",
         )
@@ -1503,6 +1504,49 @@ def test_no_grid_grid_after_floor_uses_grid_only_after_battery_energy(monkeypatc
     assert grid
     # The cheaper 05:00 grid hour is battery time: grid starts at the floor.
     assert min(w.start_time for w in grid) == max(w.end_time for w in battery)
+    assert sum(w.estimated_energy_kwh for w in plan.windows) == pytest.approx(plan.energy_needed_kwh)
+    assert plan.can_meet_target is True
+
+
+def test_grid_after_floor_with_a_departure_uses_the_battery_late(monkeypatch):
+    """Live 2026-12-01: TESSY (05:00 departure, grid after floor) drained the
+    Powerwall into the car from 15:37. The battery covers the car, so it is
+    used just before departure, as without grid after the floor."""
+    plan = _no_grid_plan(
+        monkeypatch, ev_planner.ChargingPriority.COST_OPTIMIZED,
+        saved_spec={}, max_grid_price_cents=25.0, grid_after_floor=True,
+    )
+
+    battery = [w for w in plan.windows if w.source == "home_battery"]
+    assert battery and battery[-1].end_time == "2026-08-19T17:00:00"
+    assert battery[0].start_time > "2026-08-19T05:00:00"
+    assert plan.estimated_grid_kwh == 0
+
+
+def test_grid_after_floor_leaves_time_for_grid_after_a_late_battery(monkeypatch):
+    plan = _no_grid_plan(
+        monkeypatch, ev_planner.ChargingPriority.COST_OPTIMIZED,
+        max_grid_price_cents=25.0, grid_after_floor=True,
+    )
+
+    battery = [w for w in plan.windows if w.source == "home_battery"]
+    grid = [w for w in plan.windows if w.source.startswith("grid")]
+    # 12.2 kWh after solar, 6.75 from the battery: the battery ends with time
+    # for the 5.4 kWh grid remainder (plus an hour) before 17:00.
+    assert battery[0].start_time > "2026-08-19T12:00:00"
+    assert max(w.end_time for w in battery) < "2026-08-19T17:00:00"
+    assert min(w.start_time for w in grid) >= max(w.end_time for w in battery)
+    assert plan.can_meet_target is True
+
+
+def test_grid_after_floor_keeps_battery_first_when_late_grid_is_over_the_cap(monkeypatch):
+    """Codex P2: grid over the cap after 14:00 must not strand the remainder."""
+    plan = _no_grid_plan(
+        monkeypatch, ev_planner.ChargingPriority.COST_OPTIMIZED,
+        max_grid_price_cents=25.0, grid_after_floor=True,
+        price_fn=lambda hour: 35.0 if hour >= 14 else (5.0 if hour == 5 else 15.0),
+    )
+
     assert sum(w.estimated_energy_kwh for w in plan.windows) == pytest.approx(plan.energy_needed_kwh)
     assert plan.can_meet_target is True
 

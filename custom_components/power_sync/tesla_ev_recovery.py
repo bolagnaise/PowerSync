@@ -4504,6 +4504,38 @@ def _settled_ble_attempt_reason(
     return None
 
 
+# The car's own bridge can settle a BLE Start or Stop when no cloud report
+# comes (an asleep or unplugged car). Live 2026-12-01: a Start sent while the
+# Wall Connector gave no power held the car's charging after it was unplugged.
+# "No Power" does not settle a Start: it could still begin once power returns.
+_BLE_START_SETTLED_STATES = frozenset({"stopped", "complete", "disconnected"})
+
+
+def _ble_attempt_bridge_reading(
+    hass: Any, record: Mapping[str, Any], now: float,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Return (None, evidence) when the attempt's bridge read the car settled."""
+    operation = str(record.get("operation") or "").strip().lower()
+    route = record.get("route")
+    prefix = route.get("prefix") if isinstance(route, Mapping) and route.get("kind") == "ble" else None
+    submitted = _epoch(record.get("submitted_epoch"))
+    recorded = route.get("entity_identity") if isinstance(route, Mapping) else None
+    if operation not in ("start", "stop") or not prefix or submitted is None or not isinstance(recorded, Mapping):
+        return "no bridge evidence applies", None
+    # Only the bridge the command went through speaks for this car.
+    from .tesla_ble import get_tesla_ble_charging_state
+
+    current = _identity(hass, str(getattr(get_tesla_ble_charging_state(hass, str(prefix)), "entity_id", "")))
+    if current is None or any(current.get(key) != recorded.get(key)
+                              for key in ("platform", "config_entry_id", "device_id")):
+        return "the attempt's bridge is not the current bridge", None
+    settle_at = submitted + BLE_ATTEMPT_SETTLE_SECONDS
+    if now < settle_at:
+        return "settling", None
+    accepted = _BLE_START_SETTLED_STATES if operation == "start" else _BLE_STOPPED_STATES
+    return _bridge_charging_reading(hass, str(prefix), settle_at, accepted)
+
+
 def ble_attempt_expiry_needs_report(hass: Any, entry: Any, vehicle_id: Any) -> bool:
     """Whether retiring this vehicle's BLE attempts needs a cloud report.
 
@@ -4551,6 +4583,11 @@ async def async_expire_settled_ble_attempts(
                 bridge_readings.append({"attempt_id": key, **(reading or {})})
             else:
                 reason = _settled_ble_attempt_reason(record, observation, now)
+                if reason:
+                    bridge_reason, reading = _ble_attempt_bridge_reading(hass, record, now)
+                    if bridge_reason is None:
+                        reason = None
+                        bridge_readings.append({"attempt_id": key, **reading})
             if reason:
                 return False, f"{record.get('operation')} attempt {key}: {reason}"
         before = _snapshot_recovery(runtime)
@@ -4635,9 +4672,6 @@ def _bridge_stopped_reading(
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Return (None, evidence) when the car's bridge read it not charging."""
     from .const import CONF_EV_PROVIDER, EV_PROVIDER_BOTH
-    from .tesla_ble import (
-        get_tesla_ble_charging_state, get_tesla_ble_native_sample_time, tesla_ble_states_share_bridge,
-    )
     from .tesla_ble_mapping import resolve_ble_prefixes, vehicle_ble_prefix
 
     # Only Fleet + BLE pairs a cloud producer with a bridge for the same car,
@@ -4649,6 +4683,17 @@ def _bridge_stopped_reading(
     prefix = vehicle_ble_prefix(config, vid, resolved_prefixes=resolve_ble_prefixes(hass, config))
     if not prefix:
         return "the car has no paired BLE bridge", None
+    return _bridge_charging_reading(hass, prefix, settle_at, _BLE_STOPPED_STATES)
+
+
+def _bridge_charging_reading(
+    hass: Any, prefix: str, settle_at: float, accepted: frozenset[str],
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Return (None, evidence) when the bridge receipted an accepted state after settle_at."""
+    from .tesla_ble import (
+        get_tesla_ble_charging_state, get_tesla_ble_native_sample_time, tesla_ble_states_share_bridge,
+    )
+
     charging = get_tesla_ble_charging_state(hass, prefix)
     if charging is None or not tesla_ble_states_share_bridge(hass, prefix, charging):
         return "the charging state is not from the car's own bridge", None
@@ -4657,7 +4702,7 @@ def _bridge_stopped_reading(
     sampled = get_tesla_ble_native_sample_time(hass, charging)
     if sampled is None or sampled.timestamp() <= settle_at:
         return "no receipted bridge charging state since the stop settled", None
-    if state not in _BLE_STOPPED_STATES:
+    if state not in accepted:
         return f"the bridge reads the car as {state or 'unknown'}", None
     return None, {"prefix": prefix, "charging_state": state,
                   "receipt_entity": charging.entity_id, "received_at": sampled.timestamp()}
