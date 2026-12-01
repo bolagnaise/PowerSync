@@ -4019,6 +4019,128 @@ def test_tesla_charging_lookup_prefers_active_duplicate_vin_provider():
     assert charging_state == "sensor.n3bula_charging"
 
 
+def _free_and_metered_tesla_hass(
+    *, fleet_switch: str = "on", teslemetry_switch: str = "off"
+):
+    """Owner layout 2026-12-01: one car exposed by Teslemetry and Tesla Fleet."""
+    vin = "LRWYHCEK3PC907290"
+    # Teslemetry registered first and is the healthier device, so neither the
+    # registry order nor the health score can be what selects Fleet.
+    metered = SimpleNamespace(id="teslemetry-device", identifiers={("teslemetry", vin)})
+    free = SimpleNamespace(id="fleet-device", identifiers={("tesla_fleet", vin)})
+    rows = [
+        ("button.tessy_wake_2", "2026-11-30T12:57:24+00:00", metered),
+        ("binary_sensor.tessy_status_2", "on", metered),
+        ("binary_sensor.tessy_charge_cable_2", "on", metered),
+        ("switch.tessy_charge_2", teslemetry_switch, metered),
+        ("number.tessy_charge_current_2", "32", metered),
+        ("number.tessy_charge_limit_2", "80", metered),
+        ("sensor.tessy_battery_level_2", "66.9", metered),
+        ("button.tessy_wake", "2026-11-23T06:47:06+00:00", free),
+        ("binary_sensor.tessy_status", "on", free),
+        ("switch.tessy_charge", fleet_switch, free),
+        ("number.tessy_charge_current", "20", free),
+        ("number.tessy_charge_limit", "80", free),
+        ("sensor.tessy_battery_level", "66", free),
+    ]
+    platform = {metered.id: "teslemetry", free.id: "tesla_fleet"}
+    hass = _Hass(
+        [_State(entity_id, state) for entity_id, state, _device in rows],
+        registry_entities={
+            entity_id: SimpleNamespace(
+                entity_id=entity_id, device_id=device.id, platform=platform[device.id]
+            )
+            for entity_id, _state, device in rows
+        },
+        registry_devices={metered.id: metered, free.id: free},
+    )
+    return hass, vin
+
+
+@pytest.mark.parametrize(
+    "pattern,expected",
+    [
+        (r"switch\..*(?<!dis)charge(?:_\d+)?$", "switch.tessy_charge"),
+        (r"button\..*wake(_up)?(?:_\d+)?$", "button.tessy_wake"),
+        (r"number\..*(charging_amps|charge_current)(?:_\d+)?$", "number.tessy_charge_current"),
+        (r"number\..*charge_limit(?:_\d+)?$", "number.tessy_charge_limit"),
+    ],
+)
+def test_tesla_control_lookup_prefers_free_fleet_over_teslemetry_credits(
+    monkeypatch, pattern, expected
+):
+    """Live 2026-12-01: TESSY's stop and wakes spent Teslemetry credits.
+
+    Both providers were usable, so the free Tesla Fleet control must win over
+    the Teslemetry control that charges account credits per command and wake.
+    """
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {})
+    hass, vin = _free_and_metered_tesla_hass()
+
+    assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == expected
+
+
+def test_tesla_control_lookup_skips_credit_exhausted_teslemetry(monkeypatch):
+    """A Teslemetry control in credit cooldown cannot execute a command."""
+    hass, vin = _free_and_metered_tesla_hass(fleet_switch="unknown")
+    pattern = r"switch\..*(?<!dis)charge(?:_\d+)?$"
+
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {})
+    # A stale free provider still must not mask usable Teslemetry controls.
+    assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == (
+        "switch.tessy_charge_2"
+    )
+
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {"teslemetry": datetime.now()})
+    assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == (
+        "switch.tessy_charge"
+    )
+
+
+def test_tesla_control_lookup_skips_any_provider_in_credit_cooldown(monkeypatch):
+    """A Fleet payment cooldown must hand commands to usable Teslemetry."""
+    hass, vin = _free_and_metered_tesla_hass()
+    pattern = r"switch\..*(?<!dis)charge(?:_\d+)?$"
+
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {"tesla_fleet": datetime.now()})
+
+    assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == (
+        "switch.tessy_charge_2"
+    )
+
+
+def test_tesla_telemetry_lookup_keeps_health_selection_across_providers(monkeypatch):
+    """The free-provider preference applies to controls, not to telemetry reads."""
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {})
+    hass, vin = _free_and_metered_tesla_hass()
+
+    assert asyncio.run(
+        actions._get_tesla_ev_entity(hass, r"binary_sensor\..*_charge_cable(?:_\d+)?$", vin)
+    ) == "binary_sensor.tessy_charge_cable_2"
+
+
+def test_tesla_credit_cooldown_is_scoped_to_the_command_provider(monkeypatch):
+    """A Teslemetry credit failure must not block Tesla Fleet commands."""
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {})
+    hass, _vin = _free_and_metered_tesla_hass()
+    monkeypatch.setattr(
+        actions, "er", SimpleNamespace(async_get=lambda _hass: hass.entity_registry)
+    )
+
+    actions._mark_api_credits_exhausted(
+        actions._tesla_credit_scope(hass, "switch.tessy_charge_2")
+    )
+
+    assert not actions._is_api_credit_available(
+        actions._tesla_credit_scope(hass, "switch.tessy_charge_2")
+    )
+    assert actions._is_api_credit_available(
+        actions._tesla_credit_scope(hass, "switch.tessy_charge")
+    )
+    # Unregistered entities keep the historical Teslemetry scope.
+    assert actions._tesla_credit_scope(hass, "switch.unknown_charge") == "teslemetry"
+
+
 def test_fleet_friendly_complete_state_is_resolved_for_exact_vin():
     """A Fleet device name must not make a completed vehicle startable."""
     vin = "LRW3F7FS1NC484342"

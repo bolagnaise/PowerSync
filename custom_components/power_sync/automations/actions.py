@@ -768,6 +768,36 @@ def _mark_api_credits_exhausted(api_name: str = "teslemetry") -> None:
     )
 
 
+# Teslemetry spends account credits on every command and wake. Other Tesla
+# providers (the official Fleet integration, Tessie, the owner API) do not, so a
+# usable one of those must win when the same vehicle is exposed by both.
+TESLA_METERED_COMMAND_PLATFORMS = frozenset({"teslemetry"})
+
+
+def _tesla_device_platforms(device: Any) -> set[str]:
+    """Return the Tesla integration domains that registered a device."""
+    platforms: set[str] = set()
+    for identifier in getattr(device, "identifiers", ()) or ():
+        if isinstance(identifier, (tuple, list)) and len(identifier) >= 2:
+            platforms.add(str(identifier[0]))
+    return platforms
+
+
+def _tesla_credit_scope(hass: HomeAssistant, entity_id: Optional[str]) -> str:
+    """Return the credit-cooldown key for the provider owning a command entity.
+
+    Credit exhaustion is a property of one provider account. A Teslemetry
+    "insufficient credits" failure must not block the free Tesla Fleet route
+    for the same vehicle, and vice versa.
+    """
+    try:
+        registration = er.async_get(hass).async_get(str(entity_id or ""))
+    except Exception:
+        registration = None
+    platform = str(getattr(registration, "platform", "") or "").strip()
+    return platform or "teslemetry"
+
+
 def _is_api_credit_available(api_name: str = "teslemetry") -> bool:
     """Check if API credits are available (not in cooldown period)."""
     if api_name not in _api_credit_exhausted:
@@ -1173,7 +1203,9 @@ async def _get_tesla_ev_entity(
         if entity.device_id in entities_by_device:
             entities_by_device[entity.device_id].append(entity.entity_id)
 
-    candidates: list[tuple[int, int, int, int, Any, str]] = []
+    charge_control_pattern = health_patterns[0][0]
+
+    candidates: list[tuple[int, int, int, int, int, Any, str]] = []
     for registry_index, device in enumerate(tesla_devices):
         device_id = _device_id(device)
         device_entities = entities_by_device.get(device_id or "", [])
@@ -1212,6 +1244,25 @@ async def _get_tesla_ev_entity(
             not matching_entity.startswith("button.")
             and _has_usable_state(matching_entity)
         )
+        if matching_entity.startswith("button."):
+            # A button is only as usable as its provider's charge control.
+            matching_usable = int(
+                any(
+                    charge_control_pattern.match(entity_id)
+                    and _has_usable_state(entity_id)
+                    for entity_id in device_entities
+                )
+            )
+        # Prefer a provider that does not spend account credits for control
+        # entities (commands and their readback). A credit-exhausted provider
+        # cannot execute a command, so its controls are not usable either.
+        cost_rank = 1
+        if matching_entity.split(".", 1)[0] in {"switch", "number", "button"}:
+            platforms = _tesla_device_platforms(device)
+            if platforms & TESLA_METERED_COMMAND_PLATFORMS:
+                cost_rank = 0
+            if any(not _is_api_credit_available(name) for name in platforms):
+                matching_usable = 0
         matching_active = int(
             str(getattr(hass.states.get(matching_entity), "state", "") or "")
             .strip()
@@ -1222,6 +1273,7 @@ async def _get_tesla_ev_entity(
             (
                 matching_active,
                 matching_usable,
+                cost_rank,
                 health_score,
                 -registry_index,
                 device,
@@ -1233,12 +1285,13 @@ async def _get_tesla_ev_entity(
         (
             _matching_active,
             _matching_usable,
+            _cost_rank,
             health_score,
             _index,
             target_device,
             matching_entity,
         ) = max(
-            candidates, key=lambda candidate: candidate[:4]
+            candidates, key=lambda candidate: candidate[:5]
         )
         if len(candidates) > 1:
             _LOGGER.info(
@@ -2796,11 +2849,6 @@ async def _wake_tesla_ev(
     """
     import asyncio
 
-    # Check if API credits are exhausted (cooldown period active)
-    if not _is_api_credit_available("teslemetry"):
-        _LOGGER.warning("Skipping Tesla wake - API credits exhausted, in cooldown period")
-        return False
-
     # Generate a lock key (use VIN if available, otherwise generic)
     lock_key = vehicle_vin or "default"
 
@@ -2831,6 +2879,12 @@ async def _wake_tesla_ev(
 
         if not wake_entity:
             _LOGGER.warning("Could not find Tesla wake button entity")
+            return False
+
+        # Credits belong to the provider that owns this wake button.
+        credit_scope = _tesla_credit_scope(hass, wake_entity)
+        if not _is_api_credit_available(credit_scope):
+            _LOGGER.warning("Skipping Tesla wake - API credits exhausted, in cooldown period")
             return False
 
         # Try multiple entity patterns to verify wake status
@@ -2900,7 +2954,7 @@ async def _wake_tesla_ev(
 
                 # Check if this is a credit/payment error - if so, stop retrying
                 if _is_api_credit_error(str(e)):
-                    _mark_api_credits_exhausted("teslemetry")
+                    _mark_api_credits_exhausted(credit_scope)
                     _LOGGER.error(f"Failed to wake Tesla EV - API credits exhausted")
                     return False
 
@@ -7781,6 +7835,17 @@ def _tesla_native_verified_range_rejection(
         return False
 
 
+def _tesla_credit_refusal(error: BaseException) -> bool:
+    """Whether a provider refused a command for lack of account credits."""
+    cause, seen = error, set()
+    while isinstance(cause, BaseException) and id(cause) not in seen:
+        seen.add(id(cause))
+        if _is_api_credit_error(str(cause)):
+            return True
+        cause = cause.__cause__
+    return False
+
+
 def _tesla_vehicle_offline(error: BaseException) -> bool:
     """Whether tesla-fleet-api reported the car offline (HTTP 408)."""
     cause, seen = error, set()
@@ -8092,6 +8157,15 @@ async def _run_native_tesla_service_command(
             # Tesla refused the command because the car is not connected, so
             # nothing reached it. Treating this as unknown held the car's
             # charging until Fleet data arrived (live 2026-11-30).
+            await asyncio.shield(async_finish_attempt(ticket, "not_sent"))
+            return _TeslaNativeMutationResult("not_sent", err)
+        if _tesla_credit_refusal(err):
+            # The provider (Teslemetry) refuses a command it has no account
+            # credits for before forwarding it, so nothing reached the car.
+            # Treating this as unknown retained a recovery hazard on the
+            # owner's TESSY (live 2026-12-01). Cool down only that provider so
+            # the free Fleet route for the same car stays usable.
+            _mark_api_credits_exhausted(_tesla_credit_scope(hass, entity_id))
             await asyncio.shield(async_finish_attempt(ticket, "not_sent"))
             return _TeslaNativeMutationResult("not_sent", err)
         _mark_tesla_native_unknown(params, operation)
@@ -11413,8 +11487,10 @@ async def _action_start_ev_charging(
             return False
 
         try:
-            # Check API credits before attempting
-            if not _is_api_credit_available("teslemetry"):
+            # Check the selected provider's API credits before attempting
+            if not _is_api_credit_available(
+                _tesla_credit_scope(hass, charge_switch_entity)
+            ):
                 _LOGGER.warning("Skipping EV charging start - API credits exhausted, in cooldown period")
                 return False
 
@@ -11502,7 +11578,9 @@ async def _action_start_ev_charging(
 
                 # Check if this is a credit/payment error
                 if _is_api_credit_error(str(e)):
-                    _mark_api_credits_exhausted("teslemetry")
+                    _mark_api_credits_exhausted(
+                        _tesla_credit_scope(hass, charge_switch_entity)
+                    )
 
                 return False
 
@@ -11895,11 +11973,6 @@ async def _action_stop_ev_charging(
 
         # Use Fleet API
         if ev_provider in (EV_PROVIDER_FLEET_API, EV_PROVIDER_BOTH):
-            # Check API credits before attempting
-            if not _is_api_credit_available("teslemetry"):
-                _LOGGER.warning("Skipping EV charging stop - API credits exhausted, in cooldown period")
-                return False
-
             # Tesla Fleet uses switch.X_charge, not button.X_charge_stop
             try:
                 charge_switch_entity = await _tesla_ha_command_entity(
@@ -11910,6 +11983,13 @@ async def _action_stop_ev_charging(
 
             if not charge_switch_entity:
                 _LOGGER.error("Could not find Tesla charge switch entity (switch.*charge)")
+                return False
+
+            # Check the selected provider's API credits before attempting
+            if not _is_api_credit_available(
+                _tesla_credit_scope(hass, charge_switch_entity)
+            ):
+                _LOGGER.warning("Skipping EV charging stop - API credits exhausted, in cooldown period")
                 return False
 
             mutation = None
@@ -11959,7 +12039,9 @@ async def _action_stop_ev_charging(
 
                 # Check if this is a credit/payment error
                 if _is_api_credit_error(str(e)):
-                    _mark_api_credits_exhausted("teslemetry")
+                    _mark_api_credits_exhausted(
+                        _tesla_credit_scope(hass, charge_switch_entity)
+                    )
 
                 return False
 
@@ -12047,15 +12129,17 @@ async def _action_set_ev_charge_limit(
 
     # Legacy Tesla Bluetooth lacks charge-limit control; keep its HA exception.
     if ev_provider in (EV_PROVIDER_FLEET_API, EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):
-        # Check API credits before attempting
-        if not _is_api_credit_available("teslemetry"):
-            _LOGGER.debug("Skipping set EV charge limit - API credits exhausted, in cooldown period")
-            return False
-
         charge_limit_entity = await _tesla_ha_command_entity(hass, config_entry, params, "limit")
 
         if not charge_limit_entity:
             _LOGGER.error("Could not find Tesla charge_limit number entity")
+            return False
+
+        # Check the selected provider's API credits before attempting
+        if not _is_api_credit_available(
+            _tesla_credit_scope(hass, charge_limit_entity)
+        ):
+            _LOGGER.debug("Skipping set EV charge limit - API credits exhausted, in cooldown period")
             return False
 
         try:
@@ -12099,7 +12183,9 @@ async def _action_set_ev_charge_limit(
 
             # Check if this is a credit/payment error
             if _is_api_credit_error(str(e)):
-                _mark_api_credits_exhausted("teslemetry")
+                _mark_api_credits_exhausted(
+                    _tesla_credit_scope(hass, charge_limit_entity)
+                )
 
             return False
 
@@ -12301,16 +12387,18 @@ async def _action_set_ev_charging_amps(
 
     # Use Fleet API
     if ev_provider in (EV_PROVIDER_FLEET_API, EV_PROVIDER_BOTH):
-        # Check API credits before attempting
-        if not _is_api_credit_available("teslemetry"):
-            return _refuse_rate(params, "Tesla API credits exhausted; in cooldown")
-
         # Tesla Fleet uses charge_current, some versions use charging_amps
         charging_amps_entity = await _tesla_ha_command_entity(hass, config_entry, params, "rate")
 
         if not charging_amps_entity:
             _LOGGER.error("Could not find Tesla charge_current/charging_amps number entity")
             return _refuse_rate(params, "no Tesla charge-current entity found for this vehicle")
+
+        # Check the selected provider's API credits before attempting
+        if not _is_api_credit_available(
+            _tesla_credit_scope(hass, charging_amps_entity)
+        ):
+            return _refuse_rate(params, "Tesla API credits exhausted; in cooldown")
 
         entity_min = TESLA_UNKNOWN_CHARGER_SAFE_AMPS
         entity_max = 32
@@ -12486,7 +12574,9 @@ async def _action_set_ev_charging_amps(
 
             # Check if this is a credit/payment error
             if _is_api_credit_error(str(e)):
-                _mark_api_credits_exhausted("teslemetry")
+                _mark_api_credits_exhausted(
+                    _tesla_credit_scope(hass, charging_amps_entity)
+                )
 
             return _refuse_rate(params, f"rate command failed: {e}")
 
