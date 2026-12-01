@@ -2401,6 +2401,67 @@ async def test_recovered_request_captures_new_generation_before_real_native_disp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation,entity,domain,service,data", [
+    ("stop", ENTITY, "switch", "turn_off", {"entity_id": ENTITY}),
+    ("rate", AMPS_ENTITY, "number", "set_value", {"entity_id": AMPS_ENTITY, "value": 16}),
+])
+async def test_teslemetry_credit_refusal_is_not_sent_and_cools_only_teslemetry(
+    monkeypatch, operation, entity, domain, service, data,
+):
+    """Live 2026-12-01: "Insufficient credits. Balance: 0" on TESSY's stop.
+
+    Teslemetry refuses a command it has no account credits for before
+    forwarding it, so nothing reached the car. The refusal must not retain an
+    unknown-outcome hazard, and only Teslemetry may enter credit cooldown so
+    the free Tesla Fleet route for the same car stays usable.
+    """
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {})
+    hass = _native_hass(monkeypatch, "teslemetry", entity)
+    finished = _journal_mocks(monkeypatch)
+
+    async def no_credits(*_args, **_kwargs):
+        try:
+            raise RuntimeError("Insufficient credits. Balance: 0")
+        except RuntimeError as err:
+            raise RuntimeError(
+                "Command returned exception: Insufficient credits. Balance: 0"
+            ) from err
+
+    hass.services.async_call = no_credits
+    result = await actions._run_native_tesla_service_command(
+        hass, _Entry(), {"vehicle_vin": VIN}, operation, entity, domain, service,
+        data, lambda: True,
+    )
+
+    assert result.outcome == "not_sent"
+    assert finished == ["not_sent"]
+    assert not actions._is_api_credit_available("teslemetry")
+    assert actions._is_api_credit_available("tesla_fleet")
+
+
+@pytest.mark.asyncio
+async def test_fleet_credit_refusal_cools_only_tesla_fleet(monkeypatch):
+    """A Fleet payment refusal is scoped to Fleet, never to Teslemetry."""
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {})
+    hass = _native_hass(monkeypatch, "tesla_fleet", AMPS_ENTITY)
+    finished = _journal_mocks(monkeypatch)
+
+    async def payment_required(*_args, **_kwargs):
+        raise RuntimeError("Payment required")
+
+    hass.services.async_call = payment_required
+    result = await actions._run_native_tesla_service_command(
+        hass, _Entry(), {"vehicle_vin": VIN}, "rate", AMPS_ENTITY, "number", "set_value",
+        {"entity_id": AMPS_ENTITY, "value": 16}, lambda: True,
+    )
+
+    assert result.outcome == "not_sent"
+    assert finished == ["not_sent"]
+    assert not actions._is_api_credit_available("tesla_fleet")
+    assert actions._is_api_credit_available("teslemetry")
+
+
+@pytest.mark.asyncio
 async def test_fleet_vehicle_offline_rejection_is_not_sent(monkeypatch):
     """Live 2026-11-30: "The vehicle is not 'online'" held W3RT1E's charging.
 
