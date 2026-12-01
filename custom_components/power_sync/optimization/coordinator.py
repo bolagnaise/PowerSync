@@ -1874,10 +1874,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # normal reserve returns once the battery is drained or the cycle ends.
         drain_target = max(natural_floor, float(plan.status.get("drain_soc") or 0.0))
         normal_reserve = self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
+        # Only with a scheduled refill (targets planned); without one the
+        # protected energy stays protected (Codex P2).
         override = (
             drain_target
             if state.phase == CONTROLLED_CALIBRATION_DRAINING
             and state.drained_at is None
+            and plan.soc_ceiling_slots is not None
             and normal_reserve > drain_target + 1e-6
             else None
         )
@@ -2507,7 +2510,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         floor = self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
         # A Controlled Calibration drain lowers the modelled reserve; the
         # runtime export guard must allow the same drain.
-        floor = self._calibration_capped_reserve(floor)
+        calibration_floor = getattr(self, "_calibration_reserve_override", None)
+        if calibration_floor is not None and floor > calibration_floor:
+            floor = calibration_floor
         return max(0.0, min(1.0, floor))
 
     def _auto_export_reserve_floor(

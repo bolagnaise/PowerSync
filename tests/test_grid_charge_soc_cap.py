@@ -868,3 +868,21 @@ def test_controlled_calibration_reserve_notice_once_per_transition(opt_module, m
     _controlled_calibration_call(opt_module, coordinator, soc=0.40)
     run_tasks()
     assert len(sent) == 2 and "back to 25%" in sent[1][1]
+
+
+def test_controlled_calibration_keeps_reserve_without_a_refill_window(opt_module):
+    """Codex P2: no refill in the forecast means no lowered reserve."""
+    coordinator = _controlled_calibration_coordinator(
+        opt_module, {"calibration_request_raised": True}
+    )
+    coordinator._config.backup_reserve = 0.25
+    coordinator._config.allow_grid_charge = False
+    coordinator._optimizer = SimpleNamespace(
+        hardware_reserve_known=True, hardware_reserve=0.0, efficiency=0.9
+    )
+    ceilings, floors = _controlled_calibration_call(opt_module, coordinator, soc=0.77)
+    assert (ceilings, floors) == (None, None)
+    status = coordinator._last_controlled_calibration
+    assert status["phase"] == "draining"
+    assert status["reserve_override_active"] is False
+    assert coordinator._force_discharge_reserve_floor() == pytest.approx(0.25)
