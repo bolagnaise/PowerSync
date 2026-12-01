@@ -118,3 +118,25 @@ async def test_cloud_fallback_renewal_returns_to_native_once_gateway_polls_again
     result = await ns['_try_local_powerwall_force']('discharge', call(source='optimizer', power_w=0), 5, 0)
     assert result['control_path'] == 'powerwall_native_tariff'
     ns['handle_restore_normal'].assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_public_charge_handler_reaches_cloud_after_one_native_attempt():
+    from test_powerwall_battery_dispatch import call
+    ns, _, client, session = _routing()
+    session.start.side_effect = ns['NativeMaxChargeError']('Exact native Max restoration baseline is unavailable')
+    prepare = ns['_prepare_cloud_tariff_control']
+    reached = []
+
+    async def prepare_then_stop(direction, request):
+        reached.append(await prepare(direction, request))
+        # Stop here: the remaining cloud tariff path is covered elsewhere.
+        raise LookupError('cloud tariff path reached')
+
+    ns['_prepare_cloud_tariff_control'] = prepare_then_stop
+    with pytest.raises(LookupError, match='cloud tariff path reached'):
+        await ns['handle_force_charge'](call(source='optimizer', power_w=0, duration=5))
+    assert reached == [True]
+    session.start.assert_awaited_once()
+    client.dispatch_battery_power.assert_not_awaited()
+    assert 'gateway_unreadable_cloud_call' not in ns['_local_powerwall_runtime']
