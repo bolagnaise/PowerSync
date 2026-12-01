@@ -22929,7 +22929,7 @@ def test_ble_equal_limit_write_confirms_from_a_receipted_reply(monkeypatch, publ
 
     async def call(domain, service, data, **kwargs):
         await original(domain, service, data, **kwargs)
-        if domain == "button" and published != "none":
+        if domain in ("button", "number") and published != "none":
             now = datetime.now(timezone.utc)
             hass.states._states["sensor.car_charging_state_sample"] = _State(
                 "sensor.car_charging_state_sample",
@@ -22945,8 +22945,8 @@ def test_ble_equal_limit_write_confirms_from_a_receipted_reply(monkeypatch, publ
     result = asyncio.run(actions._set_ev_charge_limit_ble(hass, "car", 80))
     writes = [c for c in hass.services.calls if c[0] == "number"]
     if published == "fresh":
-        # The pre-write refresh already shows the car at 80%: nothing to send.
-        assert result is True and writes == []
+        # Equal value: HA never republishes it, a receipted reply confirms it.
+        assert result is True and len(writes) == 1
     elif published == "none":
         # No fresh reply at all still refuses before any write.
         assert result is False and writes == []
@@ -22955,19 +22955,31 @@ def test_ble_equal_limit_write_confirms_from_a_receipted_reply(monkeypatch, publ
         assert result is None and len(writes) == 1
 
 
-def test_ble_limit_already_read_by_the_bridge_is_not_written(monkeypatch):
-    """A limit the car reports in a reply from the last minute is not resent."""
+def test_ble_equal_limit_with_a_recent_reply_is_still_written_and_confirmed(monkeypatch):
+    """Codex review on #262: the bridge has no limit-specific receipt, so a
+    cached limit is never trusted to skip the write; the reply after the
+    write confirms it."""
     hass, _ = _equal_limit_hass(sample_age=5)
     clock = [0.0]
+    original = hass.services.async_call
+
+    async def call(domain, service, data, **kwargs):
+        await original(domain, service, data, **kwargs)
+        if domain in ("button", "number"):
+            now = datetime.now(timezone.utc)
+            hass.states._states["sensor.car_charging_state_sample"] = _State(
+                "sensor.car_charging_state_sample",
+                json.dumps({"v": 1, "x": "Stopped", "t": now.isoformat()}), last_updated=now)
 
     async def sleep(seconds):
         clock[0] += seconds
 
+    hass.services.async_call = call
     monkeypatch.setattr(actions, "_wake_tesla_ble", AsyncMock(return_value=True))
     monkeypatch.setattr(actions, "asyncio", SimpleNamespace(
         get_running_loop=lambda: SimpleNamespace(time=lambda: clock[0]), sleep=sleep, timeout=asyncio.timeout))
     assert asyncio.run(actions._set_ev_charge_limit_ble(hass, "car", 80)) is True
-    assert [c for c in hass.services.calls if c[0] == "number"] == []
+    assert len([c for c in hass.services.calls if c[0] == "number"]) == 1
 
 
 def test_tesla_entity_lookup_skips_credit_less_teslemetry_for_fleet(monkeypatch):
@@ -22994,6 +23006,9 @@ def test_tesla_entity_lookup_skips_credit_less_teslemetry_for_fleet(monkeypatch)
     assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == "switch.ev_charge_2"
     monkeypatch.setattr(actions, "_api_credit_exhausted", {"teslemetry": datetime.now()})
     assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == "switch.ev_charge"
+    # Telemetry lookups keep availability-based selection (Codex review on #262).
+    assert asyncio.run(actions._get_tesla_ev_entity(
+        hass, r"binary_sensor\..*_status(?:_\d+)?$", vin)) == "binary_sensor.ev_status_2"
 
 
 @pytest.mark.parametrize(("vehicles", "vehicle", "independent"), [

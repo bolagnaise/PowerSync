@@ -764,7 +764,14 @@ async def _run_inventory(hass, entry, runtime, bridges, refs, affected, config, 
         await phase("quiescing")
         # This is a complete-entry inventory. Drain every actual submission,
         # including metadata keyed by a physical VIN rather than a legacy alias.
-        if not current() or not await manager.async_drain_submissions(hass, entry) or not current():
+        # Another physical car's commands may now run during this recovery;
+        # with VIN-only scope wait only for this recovery's cars. Aliases keep
+        # the whole-entry drain.
+        vins = list(affected.values())
+        drain_scope = (vins if vins and all(re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(v)) for v in vins)
+                       else None)
+        if (not current() or not await manager.async_drain_submissions(
+                hass, entry, vehicle_ids=drain_scope) or not current()):
             raise StopRecoveryRefused("submission_drain_or_scope_failed")
         await phase("reset_pending")
         for bridge in bridges.values():

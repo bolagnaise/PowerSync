@@ -24,9 +24,8 @@ alone does not clear a held command.
 It does not establish why an earlier Stop went unconfirmed or guarantee that
 the original communication failure will not recur.
 
-A charge-limit write the car already has is not sent: a bridge reply from the
-last minute showing that limit is enough. An earlier unconfirmed limit write
-clears on its own once a newer bridge reply shows the requested limit, even when
+A charge-limit write is confirmed, and an earlier unconfirmed one clears on its
+own, once a bridge reply after the write shows the requested limit, even when
 the value did not change. A provider refusal for lack of credits never reached
 the car, so it is not kept as an unknown command.
 

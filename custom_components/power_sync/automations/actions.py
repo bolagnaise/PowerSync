@@ -1176,7 +1176,11 @@ async def _get_tesla_ev_entity(
     # A provider that has refused commands for lack of credits cannot carry
     # one; prefer another integration exposing the same car (live 2026-12-01:
     # stops went to a credit-less Teslemetry device beside a usable Fleet one).
-    credit_less_domains = set() if _is_api_credit_available("teslemetry") else {"teslemetry"}
+    # Only command lookups: credit exhaustion does not invalidate telemetry.
+    command_lookup = entity_pattern.lstrip("^").startswith(("switch", "number", "button"))
+    credit_less_domains = (
+        set() if not command_lookup or _is_api_credit_available("teslemetry") else {"teslemetry"}
+    )
     device_domains = {_device_id(device): domain for device, domain, _ in all_tesla_domain_devices}
     candidates: list[tuple[int, int, int, int, int, Any, str]] = []
     for registry_index, device in enumerate(tesla_devices):
@@ -5745,12 +5749,6 @@ async def _set_ev_charge_limit_ble(
             return False
         if not _tesla_ble_effect_bound_allows_submission("limit", int(percent)):
             return False
-        if _ble_limit_receipted(hass, ble_prefix, percent,
-                                datetime.now(dt_timezone.utc) - timedelta(seconds=60)):
-            # Writing the limit the car already has cannot be confirmed (the
-            # bridge never republishes an unchanged value) and changes nothing.
-            _LOGGER.info("Tesla BLE %s: charge limit already %s%%; not sent", ble_prefix, percent)
-            return True
         command_started_at = datetime.now(dt_timezone.utc)
         confirmation_deadline = (asyncio.get_running_loop().time()
                                  + _TESLA_BLE_COMMAND_CONFIRMATION_SECONDS)
