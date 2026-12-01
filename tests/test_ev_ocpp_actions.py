@@ -22684,3 +22684,146 @@ def test_smart_schedule_switch_without_live_charging_keeps_stop_then_start(monke
         hass, entry, _smart_schedule_switch_params(vin, "smart_schedule_solar_surplus")))
 
     stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("readback,expected", [(5, True), (9, None), (12, None), (1, True)])
+def test_ble_rate_write_clamped_by_car_counts_as_received(monkeypatch, caplog, readback, expected):
+    """Live 2026-12-01: a 1 A write read back 5 A first; the car got the write."""
+    caplog.set_level(logging.INFO)
+    old = datetime.now(timezone.utc) - timedelta(minutes=5)
+    hass = _Hass([_State("number.car_charging_amps", "9", {"min": 1, "max": 32}, last_updated=old),
+                  _State("button.car_force_data_update", "unknown")])
+    _add_ble_session_snapshot(hass, charging_state="Charging", current="9")
+    native, packet = "sensor.car_current_limit", "sensor.car_current_limit_sample"
+    for entity in (native, packet):
+        hass.entity_registry.entities[entity] = SimpleNamespace(
+            entity_id=entity, platform="esphome", config_entry_id="ble-test-entry",
+            device_id="ble-test-device", unique_id=entity, disabled_by=None)
+    hass.states._states[native] = _State(native, "9", last_updated=old)
+    hass.states._states[packet] = _State(packet, json.dumps({"v": 1, "x": 9, "t": old.isoformat()}))
+    clock = [0.0]
+    original = hass.services.async_call
+
+    async def call(domain, service, data, **kwargs):
+        await original(domain, service, data, **kwargs)
+        if domain == "number":
+            now = datetime.now(timezone.utc)
+            hass.states._states[native] = _State(native, str(readback), last_updated=now)
+            hass.states._states[packet] = _State(packet, json.dumps(
+                {"v": 1, "x": readback, "t": now.isoformat()}))
+
+    async def sleep(seconds):
+        clock[0] += seconds
+
+    hass.services.async_call = call
+    monkeypatch.setattr(actions, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: SimpleNamespace(time=lambda: clock[0]), sleep=sleep, timeout=asyncio.timeout))
+    result = asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 1))
+    assert result is expected
+    assert ("rate write received: the car reports 5" in caplog.text) is (readback == 5)
+
+
+def _idle_bridge_hass(state="Stopped", power="0", age_seconds=5):
+    stamp = datetime.now(timezone.utc) - timedelta(seconds=age_seconds)
+    hass = _Hass([
+        _State("switch.car_charger", "off"),
+        _State("binary_sensor.car_ble_status", "on", last_updated=stamp),
+        _State("sensor.car_charging_state", state, last_updated=stamp),
+        _State("sensor.car_charging_state_sample", json.dumps(
+            {"v": 1, "t": stamp.isoformat(), "x": state}), last_updated=stamp),
+        _State("sensor.car_charger_power", power, {"unit_of_measurement": "kW"}, last_updated=stamp),
+        _State("sensor.car_charger_power_sample", json.dumps(
+            {"v": 1, "t": stamp.isoformat(), "x": float(power)}), last_updated=stamp),
+    ])
+    _add_ble_charge_registry(hass)
+    for entity in ("sensor.car_charging_state_sample", "sensor.car_charger_power_sample",
+                   "binary_sensor.car_ble_status"):
+        hass.entity_registry.entities[entity] = SimpleNamespace(
+            entity_id=entity, platform="esphome", config_entry_id="ble-test-entry",
+            device_id="ble-test-device", unique_id=entity, disabled_by=None)
+    return hass
+
+
+@pytest.mark.parametrize("scenario,expected", [
+    ("stopped", "stopped"), ("no_power", "nopower"), ("charging", None), ("drawing", None),
+    ("stale", None), ("after_command", None), ("before_command", "stopped"),
+])
+def test_ble_stop_skipped_only_for_fresh_idle_bridge_reading(scenario, expected):
+    """Live 2026-12-01: Stops sent to an already stopped car came back unconfirmed."""
+    from power_sync.automations import ev_ownership
+
+    hass = _idle_bridge_hass(
+        state={"no_power": "No Power", "charging": "Charging"}.get(scenario, "Stopped"),
+        power="7.2" if scenario == "drawing" else "0",
+        age_seconds=120 if scenario == "stale" else 5,
+    )
+    entry = _Entry()
+    if scenario in {"after_command", "before_command"}:
+        at = datetime.now(timezone.utc) - timedelta(seconds=7 if scenario == "after_command" else 60)
+        ev_ownership.get_ev_last_commands(hass, entry)[
+            ev_ownership._ownership_loadpoint_id(hass, entry, "VIN")] = {
+                "command": "start", "at": at.isoformat(), "success": True}
+    assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") == expected
+
+
+def _split_state(**cars):
+    return {vid: {"active": True, "paused": False, "priority": prio, "current_amps": amps,
+                  "can_take_power": can, "params": {"voltage": 230, "phases": 1,
+                                                     "min_charge_amps": 1, "max_charge_amps": 32}}
+            for vid, (prio, amps, can) in cars.items()}
+
+
+def test_solar_split_ignores_car_that_cannot_take_power(monkeypatch):
+    """Live 2026-12-01: blocked, unpowered TESSY halved W3RT1E's surplus."""
+    monkeypatch.setitem(actions._dynamic_ev_state, "e", _split_state(
+        tessy=(1, 0, False), w3=(2, 1, True)))
+    assert actions._distribute_surplus("e", "w3", 6.0, "even") == 6.0
+    assert actions._distribute_surplus("e", "tessy", 6.0, "even") == 0.0
+
+
+def test_solar_split_gives_short_surplus_to_priority_car_not_trickles(monkeypatch):
+    actions._surplus_split_active.pop("e", None)
+    monkeypatch.setitem(actions._dynamic_ev_state, "e", _split_state(
+        tessy=(1, 0, True), w3=(2, 0, True)))
+    # 2.5 kW cannot give both cars 6 A (2 x 1.38 kW): all to priority 1.
+    assert actions._distribute_surplus("e", "tessy", 2.5, "even") == 2.5
+    assert actions._distribute_surplus("e", "w3", 2.5, "even") == 0.0
+    # Enough for both (with the 10% resume margin): an even split.
+    assert actions._distribute_surplus("e", "tessy", 6.0, "even") == 3.0
+    assert actions._distribute_surplus("e", "w3", 6.0, "even") == 3.0
+    # Once splitting, a dip to just above both minimums keeps the split ...
+    assert actions._distribute_surplus("e", "w3", 2.8, "even") == pytest.approx(1.4)
+    # ... and below them goes back to one car; resuming needs the margin.
+    assert actions._distribute_surplus("e", "w3", 2.7, "even") == 0.0
+    assert actions._distribute_surplus("e", "w3", 2.9, "even") == 0.0
+    assert actions._distribute_surplus("e", "w3", 3.1, "even") == pytest.approx(1.55)
+
+
+def test_solar_split_caps_car_at_max_and_passes_remainder(monkeypatch):
+    actions._surplus_split_active.pop("e", None)
+    state = _split_state(tessy=(1, 0, True), w3=(2, 0, True))
+    state["tessy"]["params"]["max_charge_amps"] = 16  # 3.68 kW
+    monkeypatch.setitem(actions._dynamic_ev_state, "e", state)
+    assert actions._distribute_surplus("e", "tessy", 12.0, "even") == pytest.approx(3.68)
+    assert actions._distribute_surplus("e", "w3", 12.0, "even") == pytest.approx(7.36)  # its own max
+    # priority_first: the remainder only goes to car 2 when it meets 6 A.
+    assert actions._distribute_surplus("e", "w3", 4.5, "priority_first") == 0.0
+    assert actions._distribute_surplus("e", "w3", 6.0, "priority_first") == pytest.approx(2.32)
+
+
+@pytest.mark.parametrize("scenario,expected", [
+    ("charging", True), ("ha_no_power", False), ("bridge_no_power", False),
+    ("stale_bridge_no_power", True), ("blocked", False),
+])
+def test_ev_can_take_power_needs_power_and_a_usable_route(monkeypatch, scenario, expected):
+    from power_sync import tesla_ev_recovery
+
+    hass = _idle_bridge_hass(
+        state="No Power" if "bridge_no_power" in scenario else "Charging",
+        age_seconds=3600 if scenario.startswith("stale") else 5)
+    entry = _Entry()
+    monkeypatch.setattr(actions, "_resolve_ble_prefix_for_vehicle", lambda *a: "car")
+    monkeypatch.setattr(tesla_ev_recovery, "get_vehicle_route", lambda *a, **k: (
+        {"kind": "blocked", "reason": "ble_recovery"} if scenario == "blocked" else None))
+    ha_state = "no_power" if scenario == "ha_no_power" else "charging"
+    assert actions._ev_can_take_power(hass, entry, "LRWYHCEK8TC828420", {}, ha_state) is expected

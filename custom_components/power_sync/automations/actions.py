@@ -3975,6 +3975,7 @@ async def _wait_for_ble_command_readback(
     stock_token: Any = None,
     confirmation_deadline: float | None = None,
     idle_power_proof: bool = False,
+    rate_before: float | None = None,
 ) -> bool:
     """Acquire readback without repeating a write or extending its authority.
 
@@ -3993,6 +3994,14 @@ async def _wait_for_ble_command_readback(
         if charge_binding_prefix and charge_binding_target else None
     )
     refresh_index = 0
+    # The car may clamp a rate write (live 2026-12-01: a 1 A write first read
+    # back 5 A and reached 1 A only after the deadline). A fresh pinned native
+    # limit that moved from its pre-command value toward the target shows the
+    # write landed; accept it at the deadline rather than recording the
+    # command as unconfirmed. ``rate_before`` is read before the write.
+    native_before = (rate_before if type(rate_before) in (int, float)
+                     and math.isfinite(rate_before) else None)
+    clamped_value = None
 
     async def scope_current():
         return await _tesla_ble_scope_current(
@@ -4087,6 +4096,12 @@ async def _wait_for_ble_command_readback(
                     if (math.isfinite(float(native.state))
                             and abs(float(native.state) - expected) < 0.1):
                         return True
+                    value = float(native.state)
+                    if (native_before is not None and math.isfinite(value)
+                            and abs(value - native_before) >= 0.1
+                            and min(native_before, expected) - 0.1 <= value
+                            <= max(native_before, expected) + 0.1):
+                        clamped_value = value
                 except (TypeError, ValueError):
                     pass
         remaining = deadline - loop.time()
@@ -4117,6 +4132,12 @@ async def _wait_for_ble_command_readback(
             continue
         await asyncio.sleep(min(1, remaining))
 
+    if clamped_value is not None:
+        _LOGGER.info(
+            "Tesla BLE rate write received: the car reports %s A (requested %s A, was %s A)",
+            clamped_value, expected, native_before,
+        )
+        return True
     _LOGGER.warning("Tesla BLE command not confirmed by fresh vehicle readback from %s", entity_ids)
     return False
 
@@ -5838,6 +5859,11 @@ async def _set_ev_charging_amps_ble(
             return False
         if not _tesla_ble_effect_bound_allows_submission("rate", capped_amps):
             return False
+        before_limit = hass.states.get(f"sensor.{ble_prefix}_current_limit")
+        try:
+            rate_before = float(before_limit.state) if before_limit is not None else None
+        except (TypeError, ValueError):
+            rate_before = None
         command_started_at = datetime.now(dt_timezone.utc)
         confirmation_deadline = (asyncio.get_running_loop().time()
                                  + _TESLA_BLE_COMMAND_CONFIRMATION_SECONDS)
@@ -5868,6 +5894,7 @@ async def _set_ev_charging_amps_ble(
             expected_identity=expected_identity,
             stock_token=stock_token,
             confirmation_deadline=confirmation_deadline,
+            rate_before=rate_before,
         )
         return True if confirmed else None
     except Exception as e:
@@ -11560,6 +11587,56 @@ async def _action_start_ev_charging(
     return True
 
 
+_BLE_STOP_SKIP_STATES = frozenset({"stopped", "complete", "disconnected", "nopower"})
+_BLE_STOP_SKIP_MAX_AGE_SECONDS = 60
+_BLE_STOP_SKIP_SETTLE_SECONDS = 5
+
+
+def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | None:
+    """Return the car's state when its bridge freshly reads it not charging.
+
+    The charging state and a 0 kW power packet must both come from the car's
+    own bridge, be under a minute old and be newer than PowerSync's last
+    command to the car (plus settling), so a just-sent Start is never masked.
+    """
+    if not prefix:
+        return None
+    from ..tesla_ble import (
+        get_tesla_ble_charge_power_state, get_tesla_ble_charging_state,
+        get_tesla_ble_native_sample_time, tesla_ble_states_share_bridge,
+    )
+    from .ev_ownership import _ownership_loadpoint_id, get_ev_last_commands
+
+    charging = get_tesla_ble_charging_state(hass, prefix)
+    power = get_tesla_ble_charge_power_state(hass, prefix)
+    if charging is None or power is None or not tesla_ble_states_share_bridge(hass, prefix, charging, power):
+        return None
+    state = str(charging.state or "").strip().lower().replace(" ", "").replace("_", "")
+    if state not in _BLE_STOP_SKIP_STATES:
+        return None
+    try:
+        if float(power.state) != 0:
+            return None
+    except (TypeError, ValueError):
+        return None
+    now = datetime.now(dt_timezone.utc)
+    sampled = [get_tesla_ble_native_sample_time(hass, item) for item in (charging, power)]
+    if any(at is None or (now - at).total_seconds() > _BLE_STOP_SKIP_MAX_AGE_SECONDS for at in sampled):
+        return None
+    last = get_ev_last_commands(hass, config_entry).get(
+        _ownership_loadpoint_id(hass, config_entry, vehicle_id)) or {}
+    if last.get("at"):
+        try:
+            commanded = datetime.fromisoformat(str(last["at"]).replace("Z", "+00:00"))
+            if commanded.tzinfo is None:
+                commanded = commanded.replace(tzinfo=dt_timezone.utc)
+        except (TypeError, ValueError):
+            return None
+        if any(at <= commanded + timedelta(seconds=_BLE_STOP_SKIP_SETTLE_SECONDS) for at in sampled):
+            return None
+    return state
+
+
 @guard_ev_control
 async def _action_stop_ev_charging(
     hass: HomeAssistant,
@@ -11669,6 +11746,18 @@ async def _action_stop_ev_charging(
         or params.get("manual_stop")
         or params.get("quick_control")
     )
+    if (not force_tesla_stop_request and not user_initiated
+            and not params.get("stop_untracked") and params.get("_ev_cleanup_only") is not True):
+        # Live 2026-12-01: Stops sent to an already stopped/unpowered car came
+        # back unconfirmed and held its commands. Nothing to stop: done.
+        idle_state = _ble_reads_not_charging(
+            hass, config_entry, ble_prefix, vehicle_vin or params.get("vehicle_id"))
+        if idle_state:
+            _LOGGER.info(
+                "Tesla stop not sent for %s: its BLE bridge freshly reads %s at 0 kW",
+                vehicle_vin or params.get("vehicle_id"), idle_state,
+            )
+            return True
     route = await _tesla_transport_route(hass, config_entry, params, "stop")
     cleanup_authority = _tesla_transport_authority(
         hass, config_entry, params, cleanup=True, operation="stop"
@@ -13625,74 +13714,139 @@ def get_price_recommendation(
     }
 
 
+# A car below this current mostly feeds its own overhead, so a split that
+# leaves a car under it is not worth making.
+_SPLIT_MIN_USEFUL_AMPS = 6
+# Whether each entry is currently splitting surplus between cars. Splitting
+# again after a single-car period needs 10% more than the cars' minimums, so a
+# surplus near the threshold does not flip allocation every cycle.
+_surplus_split_active: Dict[str, bool] = {}
+_SPLIT_RESUME_MARGIN = 1.1
+_EV_NO_POWER_STATES = frozenset({"nopower", "disconnected", "notpluggedin", "unplugged"})
+_EV_BRIDGE_STATE_MAX_AGE_SECONDS = 600
+
+
+def _ev_can_take_power(hass, config_entry, vehicle_id: str, params: dict, charging_state) -> bool:
+    """Whether a Tesla can draw power now: plugged in, powered and commandable."""
+    def norm(value):
+        return str(value or "").strip().lower().replace(" ", "").replace("_", "")
+
+    if norm(charging_state) in _EV_NO_POWER_STATES:
+        return False
+    vin = _dynamic_ev_vehicle_vin(vehicle_id, params)
+    if not vin:
+        return True
+    try:
+        from ..tesla_ble import get_tesla_ble_charging_state, get_tesla_ble_native_sample_time
+
+        prefix = _resolve_ble_prefix_for_vehicle(hass, config_entry, vin)
+        if prefix:
+            bridge = get_tesla_ble_charging_state(hass, prefix)
+            sampled = get_tesla_ble_native_sample_time(hass, bridge) if bridge is not None else None
+            if (sampled is not None
+                    and (datetime.now(dt_timezone.utc) - sampled).total_seconds()
+                    <= _EV_BRIDGE_STATE_MAX_AGE_SECONDS
+                    and norm(bridge.state) in _EV_NO_POWER_STATES):
+                return False
+    except Exception as err:  # mapping is optional; the HA state above still applies
+        _LOGGER.debug("Solar split: bridge state unavailable for %s: %s", vehicle_id, err)
+    try:
+        from ..tesla_ev_recovery import get_vehicle_route
+
+        route = get_vehicle_route(hass, config_entry, vin, include_in_flight=False)
+        if isinstance(route, dict) and route.get("kind") == "blocked":
+            return False
+    except Exception as err:
+        _LOGGER.debug("Solar split: route unavailable for %s: %s", vehicle_id, err)
+    return True
+
+
 def _distribute_surplus(entry_id: str, vehicle_id: str, total_surplus_kw: float, strategy: str) -> float:
     """
-    Distribute available surplus between multiple vehicles based on strategy.
+    Distribute available surplus between the cars that can take power.
 
-    Args:
-        entry_id: Config entry ID
-        vehicle_id: The vehicle requesting its allocation
-        total_surplus_kw: Total available surplus in kW
-        strategy: Distribution strategy (even, priority_first, priority_only)
+    Strategies: even, priority_first, priority_only. When the surplus cannot
+    give every car at least a useful charge, it goes to cars in priority order
+    instead of being split into trickles; a lower-priority car only gets the
+    remainder when that meets its minimum.
 
     Returns:
         Allocated surplus for this vehicle in kW
     """
     vehicles = _dynamic_ev_state.get(entry_id, {})
+    my_vehicle = vehicles.get(vehicle_id, {})
+    if my_vehicle.get("can_take_power") is False:
+        _LOGGER.debug(f"Distribute surplus: {vehicle_id[:8]}... cannot take power; gets 0kW")
+        return 0.0
     active_vehicles = [
         (vid, v) for vid, v in vehicles.items()
-        if v.get("active") and not v.get("paused")
+        if v.get("active") and not v.get("paused") and v.get("can_take_power") is not False
     ]
 
     if len(active_vehicles) <= 1:
+        _surplus_split_active.pop(entry_id, None)
         _LOGGER.debug(f"Distribute surplus: single vehicle {vehicle_id[:8]}... gets all {total_surplus_kw:.2f}kW")
         return total_surplus_kw
 
-    # Get current vehicle info
-    my_vehicle = vehicles.get(vehicle_id, {})
-    my_priority = my_vehicle.get("priority", 1)
-    my_params = my_vehicle.get("params", {})
+    def kw(v, amps):
+        p = v.get("params", {})
+        return amps * p.get("voltage", 240) * p.get("phases", 1) / 1000
 
-    vehicle_names = [(vid[:8], v.get("priority", 1)) for vid, v in active_vehicles]
-    _LOGGER.debug(f"Distribute surplus: {len(active_vehicles)} vehicles active: {vehicle_names}, strategy={strategy}")
+    def min_kw(v):
+        return kw(v, max(_effective_min_charge_amps(v.get("params", {})), _SPLIT_MIN_USEFUL_AMPS))
 
-    allocated = 0.0
+    def max_kw(v):
+        return kw(v, _effective_max_charge_amps(v.get("params", {})))
 
-    if strategy == "even":
-        # Split evenly between all active vehicles
-        allocated = total_surplus_kw / len(active_vehicles)
-
-    elif strategy == "priority_first":
-        # Highest priority (lowest number) gets first allocation up to max
-        # Sort by priority (1 = highest priority)
-        sorted_vehicles = sorted(active_vehicles, key=lambda x: x[1].get("priority", 1))
-
-        if my_priority == 1:
-            # Primary vehicle gets first allocation up to max
-            max_kw = (my_params.get("max_charge_amps", 32) * my_params.get("voltage", 240)) / 1000
-            allocated = min(total_surplus_kw, max_kw)
-        else:
-            # Secondary vehicles get the remainder
-            remaining = total_surplus_kw
-            for vid, v in sorted_vehicles:
-                if v.get("priority", 1) < my_priority:
-                    v_params = v.get("params", {})
-                    v_max_kw = (v_params.get("max_charge_amps", 32) * v_params.get("voltage", 240)) / 1000
-                    remaining = max(0, remaining - min(remaining, v_max_kw))
-            allocated = remaining
-
-    elif strategy == "priority_only":
-        # Only the highest priority vehicle gets surplus
-        if my_priority == 1:
-            allocated = total_surplus_kw
-        else:
-            allocated = 0
-
-    else:
-        allocated = total_surplus_kw
-
+    # Priority first; among equals the car already charging keeps it.
+    ordered = sorted(active_vehicles, key=lambda x: (
+        x[1].get("priority", 1), 0 if x[1].get("current_amps", 0) > 0 else 1, x[0]))
     _LOGGER.debug(
-        f"Distribute surplus: {vehicle_id[:8]}... (priority={my_priority}) "
+        f"Distribute surplus: {len(ordered)} vehicles active: "
+        f"{[(vid[:8], v.get('priority', 1)) for vid, v in ordered]}, strategy={strategy}"
+    )
+
+    def by_priority():
+        remaining, result = max(0.0, total_surplus_kw), {}
+        for index, (vid, v) in enumerate(ordered):
+            give = min(remaining, max_kw(v))
+            if index > 0 and give < min_kw(v):
+                give = 0.0
+            result[vid] = give
+            remaining -= give
+        return result
+
+    if strategy == "priority_only":
+        allocations = {vid: (max(0.0, total_surplus_kw) if index == 0 else 0.0)
+                       for index, (vid, _v) in enumerate(ordered)}
+    elif strategy == "even":
+        need = sum(min_kw(v) for _vid, v in ordered)
+        threshold = need if _surplus_split_active.get(entry_id) else need * _SPLIT_RESUME_MARGIN
+        if total_surplus_kw >= threshold:
+            _surplus_split_active[entry_id] = True
+            # Even split; a car capped at its max passes the rest on.
+            remaining, pending, allocations = total_surplus_kw, list(ordered), {}
+            while pending:
+                share = remaining / len(pending)
+                capped = [(vid, v) for vid, v in pending if max_kw(v) <= share]
+                if not capped:
+                    allocations.update({vid: share for vid, _v in pending})
+                    break
+                for item in capped:
+                    allocations[item[0]] = max_kw(item[1])
+                    remaining -= max_kw(item[1])
+                    pending.remove(item)
+        else:
+            _surplus_split_active[entry_id] = False
+            allocations = by_priority()
+    elif strategy == "priority_first":
+        allocations = by_priority()
+    else:
+        allocations = {vehicle_id: total_surplus_kw}
+
+    allocated = allocations.get(vehicle_id, 0.0)
+    _LOGGER.debug(
+        f"Distribute surplus: {vehicle_id[:8]}... (priority={my_vehicle.get('priority', 1)}) "
         f"gets {allocated:.2f}kW of {total_surplus_kw:.2f}kW ({strategy})"
     )
     return allocated
@@ -16628,6 +16782,11 @@ async def _dynamic_ev_update_surplus(
                 # Sub-amp standby draw cannot become a controllable amp for
                 # a waiting Tesla or one with a confirmed open contactor.
                 observed_power_kw = 0.0
+        # Only a car that can actually take power shares the solar split.
+        v_state["can_take_power"] = (
+            _ev_can_take_power(hass, config_entry, vid, v_params, charging_state)
+            if v_params.get("charger_type", "tesla") == "tesla" else True
+        )
         if vid == vehicle_id:
             observed_current_power_kw = observed_power_kw
             current_vehicle_power_available = observed_power_available
