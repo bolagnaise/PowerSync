@@ -22813,7 +22813,7 @@ def test_solar_split_caps_car_at_max_and_passes_remainder(monkeypatch):
 
 @pytest.mark.parametrize("scenario,expected", [
     ("charging", True), ("ha_no_power", False), ("bridge_no_power", False),
-    ("stale_bridge_no_power", True), ("blocked", False),
+    ("stale_bridge_no_power", True), ("blocked", False), ("fresh_bridge_over_ha", True),
 ])
 def test_ev_can_take_power_needs_power_and_a_usable_route(monkeypatch, scenario, expected):
     from power_sync import tesla_ev_recovery
@@ -22825,5 +22825,7 @@ def test_ev_can_take_power_needs_power_and_a_usable_route(monkeypatch, scenario,
     monkeypatch.setattr(actions, "_resolve_ble_prefix_for_vehicle", lambda *a: "car")
     monkeypatch.setattr(tesla_ev_recovery, "get_vehicle_route", lambda *a, **k: (
         {"kind": "blocked", "reason": "ble_recovery"} if scenario == "blocked" else None))
-    ha_state = "no_power" if scenario == "ha_no_power" else "charging"
+    ha_state = "no_power" if scenario in {"ha_no_power", "fresh_bridge_over_ha"} else "charging"
+    if scenario == "ha_no_power":
+        monkeypatch.setattr(actions, "_resolve_ble_prefix_for_vehicle", lambda *a: "")
     assert actions._ev_can_take_power(hass, entry, "LRWYHCEK8TC828420", {}, ha_state) is expected

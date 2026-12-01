@@ -13727,29 +13727,33 @@ _EV_BRIDGE_STATE_MAX_AGE_SECONDS = 600
 
 
 def _ev_can_take_power(hass, config_entry, vehicle_id: str, params: dict, charging_state) -> bool:
-    """Whether a Tesla can draw power now: plugged in, powered and commandable."""
+    """Whether a Tesla can draw power now: plugged in, powered and commandable.
+
+    A fresh reading from the car's own BLE bridge wins over the HA charging
+    state, which can stay at an old "No Power" while the car sleeps.
+    """
     def norm(value):
         return str(value or "").strip().lower().replace(" ", "").replace("_", "")
 
-    if norm(charging_state) in _EV_NO_POWER_STATES:
-        return False
     vin = _dynamic_ev_vehicle_vin(vehicle_id, params)
-    if not vin:
-        return True
-    try:
-        from ..tesla_ble import get_tesla_ble_charging_state, get_tesla_ble_native_sample_time
+    observed = charging_state
+    if vin:
+        try:
+            from ..tesla_ble import get_tesla_ble_charging_state, get_tesla_ble_native_sample_time
 
-        prefix = _resolve_ble_prefix_for_vehicle(hass, config_entry, vin)
-        if prefix:
-            bridge = get_tesla_ble_charging_state(hass, prefix)
+            prefix = _resolve_ble_prefix_for_vehicle(hass, config_entry, vin)
+            bridge = get_tesla_ble_charging_state(hass, prefix) if prefix else None
             sampled = get_tesla_ble_native_sample_time(hass, bridge) if bridge is not None else None
             if (sampled is not None
                     and (datetime.now(dt_timezone.utc) - sampled).total_seconds()
-                    <= _EV_BRIDGE_STATE_MAX_AGE_SECONDS
-                    and norm(bridge.state) in _EV_NO_POWER_STATES):
-                return False
-    except Exception as err:  # mapping is optional; the HA state above still applies
-        _LOGGER.debug("Solar split: bridge state unavailable for %s: %s", vehicle_id, err)
+                    <= _EV_BRIDGE_STATE_MAX_AGE_SECONDS):
+                observed = bridge.state
+        except Exception as err:  # mapping is optional; the HA state still applies
+            _LOGGER.debug("Solar split: bridge state unavailable for %s: %s", vehicle_id, err)
+    if norm(observed) in _EV_NO_POWER_STATES:
+        return False
+    if not vin:
+        return True
     try:
         from ..tesla_ev_recovery import get_vehicle_route
 
