@@ -624,6 +624,11 @@ except ImportError:
     )
 
 
+# Cost of missing a Controlled Calibration SOC target by 1 kWh. Larger than
+# any tariff spread, so a reachable target is always met.
+SOC_TARGET_SLACK_PENALTY_PER_KWH = 5.0
+
+
 class _LpMatrix:
     """Minimal row-oriented sparse matrix for building LP constraints.
 
@@ -1566,10 +1571,15 @@ class BatteryOptimizer:
             result = _core()
         finally:
             self._soc_target_bounds = None
+        # A projected HiGHS plan (mode projection did not converge, or a
+        # later pass was infeasible) is the same executable plan the solve
+        # would use without targets. Only a non-HiGHS fallback drops them.
+        reason = str(result.lp_stats.get("fallback_reason") or "")
         if (
             result.feasible
             and result.solver_used == "highs"
-            and not result.lp_stats.get("fallback_reason")
+            and not getattr(result, "degraded", False)
+            and (not reason or reason.endswith("projected_highs"))
         ):
             result.lp_stats["soc_targets_applied"] = len(targets)
             return result
@@ -7113,18 +7123,38 @@ class BatteryOptimizer:
         bounds.append((soc_0 * cap, soc_0 * cap))
         for t in range(1, p_n + 1):
             upper_soc = solar_prefill_ceilings[t]
-            if soc_target_ceilings[t] is not None:
-                upper_soc = (
-                    soc_target_ceilings[t]
-                    if upper_soc is None
-                    else min(upper_soc, soc_target_ceilings[t])
-                )
             upper = cap if upper_soc is None else upper_soc * cap
-            lower_soc = reserve_floor[t]
-            if soc_target_floors[t] is not None:
-                lower_soc = max(lower_soc, soc_target_floors[t])
-            lower = lower_soc * cap
+            lower = reserve_floor[t] * cap
             bounds.append((lower, max(lower, upper)))
+
+        # Calibration SOC targets are soft: a penalised slack per target. As
+        # hard SOC bounds they collided with deadlines, EV plans and the
+        # command-mode projection passes, and live 2026-12-01 every cycle's
+        # first solve was infeasible and the targets were thrown away. The
+        # reachability cap above keeps the slack at zero whenever the target
+        # can be met; the penalty outweighs any tariff spread.
+        soft_targets = [
+            (t, ceiling, 1.0) for t, ceiling in enumerate(soc_target_ceilings)
+            if t > 0 and ceiling is not None
+        ] + [
+            (t, floor, -1.0) for t, floor in enumerate(soc_target_floors)
+            if t > 0 and floor is not None
+        ]
+        if soft_targets:
+            first_slack = num_vars
+            num_vars += len(soft_targets)
+            c.extend([SOC_TARGET_SLACK_PENALTY_PER_KWH] * len(soft_targets))
+            charging_tiebreak_objective.extend([0.0] * len(soft_targets))
+            bounds.extend((0.0, None) for _ in soft_targets)
+            for k, (t, target, sign) in enumerate(soft_targets):
+                # sign=+1: E[t] - s <= ceiling; sign=-1: -E[t] - s <= -floor.
+                row = len(b_ub)
+                while len(A_ub._rows) <= row:
+                    A_ub._rows.append({})
+                A_ub._rows[row] = {energy_var(t): sign, first_slack + k: -1.0}
+                b_ub.append(sign * target * cap)
+            A_eq.shape = (A_eq.shape[0], num_vars)
+            A_ub.shape = (len(A_ub._rows), num_vars)
 
         A_eq = A_eq.tocsr()
         A_ub = A_ub.tocsr()

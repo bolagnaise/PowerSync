@@ -312,3 +312,35 @@ def test_unusable_target_plan_falls_back_to_plain_solve(optimizer_module, monkey
     assert result.lp_stats["soc_targets_dropped"] is True
     assert result.feasible is True
     assert optimizer._soc_target_bounds is None
+
+
+def test_targets_conflicting_with_a_deadline_stay_in_one_solve(
+    optimizer_module, monkeypatch
+):
+    """Live 2026-12-01: hard calibration SOC bounds collided with other plan
+    constraints, every cycle's first solve was infeasible and the targets were
+    dropped. Soft targets keep one feasible solve and the cycle's intent."""
+    optimizer = _optimizer(optimizer_module)
+    optimizer.pre_window_slot = 20
+    optimizer.pre_window_soc_target = 0.9
+    calls = []
+    original = optimizer._optimize_core
+
+    def core(**kwargs):
+        calls.append(bool(optimizer._soc_target_bounds))
+        return original(**kwargs)
+
+    monkeypatch.setattr(optimizer, "_optimize_core", core)
+    _, _, imp, exp, solar, load = _day()
+    ceilings = [None] * 48
+    ceilings[19] = 0.10  # drain target in the same slot as a 90% deadline
+    floors = [None] * 48
+    result = optimizer.optimize(
+        import_prices=imp, export_prices=exp, solar_forecast=solar,
+        load_forecast=load, current_soc=0.72, allow_battery_export=True,
+        soc_ceiling_slots=ceilings, soc_floor_slots=floors,
+    )
+    assert result.feasible and result.solver_used == "highs"
+    assert result.lp_stats.get("soc_targets_applied") == 1
+    assert "soc_targets_dropped" not in result.lp_stats
+    assert calls == [True]
