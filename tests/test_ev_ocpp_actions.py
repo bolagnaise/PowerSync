@@ -22846,3 +22846,48 @@ def test_ble_clamped_rate_is_kept_as_applied_rate(monkeypatch):
     params = {"_tesla_ble_applied_amps": 5}
     assert actions._phase_applied_amps(params, 1) == 5
     assert actions._phase_applied_amps({}, 1) == 1
+
+
+def test_solar_split_keeps_dropped_cars_draw_during_stop_delay(monkeypatch):
+    """Codex P2: a car dropped from the split still draws until it stops."""
+    actions._surplus_split_active["e"] = False
+    state = _split_state(tessy=(1, 6, True), w3=(2, 6, True))
+    state["w3"]["split_draw_kw"] = 1.15  # still at 5 A while its stop delay runs
+    monkeypatch.setitem(actions._dynamic_ev_state, "e", state)
+    assert actions._distribute_surplus("e", "tessy", 2.5, "even") == pytest.approx(1.35)
+    assert actions._distribute_surplus("e", "w3", 2.5, "even") == 0.0
+
+
+@pytest.mark.parametrize("samples,expected", [((5, 9), None), ((9, 5), True)])
+def test_ble_clamp_follows_latest_native_sample(monkeypatch, samples, expected):
+    """Codex P2: a later reading back at the old value cancels the clamp."""
+    old = datetime.now(timezone.utc) - timedelta(minutes=5)
+    hass = _Hass([_State("number.car_charging_amps", "9", {"min": 1, "max": 32}, last_updated=old),
+                  _State("button.car_force_data_update", "unknown")])
+    _add_ble_session_snapshot(hass, charging_state="Charging", current="9")
+    native, packet = "sensor.car_current_limit", "sensor.car_current_limit_sample"
+    for entity in (native, packet):
+        hass.entity_registry.entities[entity] = SimpleNamespace(
+            entity_id=entity, platform="esphome", config_entry_id="ble-test-entry",
+            device_id="ble-test-device", unique_id=entity, disabled_by=None)
+    hass.states._states[native] = _State(native, "9", last_updated=old)
+    hass.states._states[packet] = _State(packet, json.dumps({"v": 1, "x": 9, "t": old.isoformat()}))
+    clock = [0.0]
+
+    def publish(value):
+        now = datetime.now(timezone.utc)
+        hass.states._states[native] = _State(native, str(value), last_updated=now)
+        hass.states._states[packet] = _State(packet, json.dumps({"v": 1, "x": value, "t": now.isoformat()}))
+
+    async def sleep(seconds):
+        clock[0] += seconds
+        if clock[0] == 2:
+            publish(samples[0])
+        elif clock[0] == 20:
+            publish(samples[1])
+
+    monkeypatch.setattr(actions, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: SimpleNamespace(time=lambda: clock[0]), sleep=sleep, timeout=asyncio.timeout))
+    params = {}
+    assert asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 1, params=params)) is expected
+    assert params.get("_tesla_ble_applied_amps") == (5 if expected else None)

@@ -4098,11 +4098,13 @@ async def _wait_for_ble_command_readback(
                             and abs(float(native.state) - expected) < 0.1):
                         return True
                     value = float(native.state)
-                    if (native_before is not None and math.isfinite(value)
-                            and abs(value - native_before) >= 0.1
-                            and min(native_before, expected) - 0.1 <= value
-                            <= max(native_before, expected) + 0.1):
-                        clamped_value = value
+                    # The latest pinned sample decides; a later contradicting
+                    # reading clears an earlier clamp candidate.
+                    clamped_value = value if (
+                        native_before is not None and math.isfinite(value)
+                        and abs(value - native_before) >= 0.1
+                        and min(native_before, expected) - 0.1 <= value
+                        <= max(native_before, expected) + 0.1) else None
                 except (TypeError, ValueError):
                     pass
         remaining = deadline - loop.time()
@@ -13836,6 +13838,17 @@ def _distribute_surplus(entry_id: str, vehicle_id: str, total_surplus_kw: float,
                 give = 0.0
             result[vid] = give
             remaining -= give
+        # A car dropped to 0 keeps drawing until its stop delay ends; keep
+        # that draw out of the cars that still get surplus.
+        unfunded = sum(max(0.0, float(v.get("split_draw_kw") or 0.0))
+                       for vid, v in ordered if result[vid] <= 0)
+        for vid, _v in ordered:
+            if unfunded <= 0:
+                break
+            if result[vid] > 0:
+                taken = min(result[vid], unfunded)
+                result[vid] -= taken
+                unfunded -= taken
         return result
 
     if strategy == "priority_only":
