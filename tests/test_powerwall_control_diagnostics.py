@@ -74,11 +74,33 @@ def setup_site():
 
 
 async def read_status(view_type, hass):
-    response = await view_type(hass).get(None)
+    response = await view_type(hass).get({"hass_user": NS(is_admin=True)})
     assert response.status == 200
     body = json.loads(response.body)
     assert body["success"] is True
     return body["control_status"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_context",
+    [
+        pytest.param({"hass_user": NS(is_admin=False)}, id="non-admin"),
+        pytest.param({}, id="missing-user"),
+    ],
+)
+async def test_settings_get_reserves_journal_for_administrators(settings_view_type, request_context):
+    hass, site, _, _ = setup_site()
+
+    response = await settings_view_type(hass).get(request_context)
+
+    assert response.status == 200
+    body = json.loads(response.body)
+    assert body["success"] is True
+    assert body["backup_reserve"] == 30
+    assert body["operation_mode"] == "autonomous"
+    assert body["control_status"] is None
+    assert site.snapshot()["obligations"] == {}
 
 
 @pytest.mark.asyncio

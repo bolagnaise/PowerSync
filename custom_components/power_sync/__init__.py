@@ -9483,7 +9483,13 @@ class PowerwallSettingsView(HomeAssistantView):
             if type(local_grid) is bool:
                 grid_charging_enabled, grid_charging_state_known = local_grid, True
 
-            from .powerwall_control import diagnostic_snapshot
+            control_status = None
+            user = request.get("hass_user")
+            site_control = entry_data.get("powerwall_site_control") if entry_data else None
+            if user is not None and user.is_admin and site_control is not None:
+                from .powerwall_control import diagnostic_snapshot
+
+                control_status = diagnostic_snapshot(self._hass, site_control)
 
             result = {
                 "success": True,
@@ -9494,8 +9500,7 @@ class PowerwallSettingsView(HomeAssistantView):
                 "grid_charging_state_known": grid_charging_state_known,
                 "solar_curtailment_enabled": solar_curtailment_enabled,
                 "manual_export_override": manual_export_override,
-                "control_status": (diagnostic_snapshot(self._hass, entry_data["powerwall_site_control"])
-                                   if entry_data and entry_data.get("powerwall_site_control") else None),
+                "control_status": control_status,
                 "capabilities": {
                     "storm_mode": bool(tesla_capabilities.get("storm_mode", False)),
                     "off_grid_vehicle_charging_reserve": bool(
