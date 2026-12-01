@@ -3636,17 +3636,27 @@ class ChargingPlanner:
             prices = self._planning_price_intervals(price_forecast, reserved_ev_power_schedule)
             repeated_hours = _repeated_forecast_local_hours([price.hour for price in prices])
             floor_at = None
-            # With a departure and no grid to follow, use the battery as late
-            # as possible so the car is ready just before it leaves and the
-            # battery stays available until then. Grid after the floor needs
-            # the battery first, and with no departure the car charges now.
-            latest_first = deadline is not None and not (grid_after_floor and not preserve_home_battery)
+            grid_allowed = grid_after_floor and not preserve_home_battery
+            # With a departure, use the battery as late as possible so the car
+            # is ready just before it leaves and the battery stays available
+            # until then. Grid only follows the floor, so when the battery
+            # cannot cover the car, leave time after the battery for the grid
+            # remainder (plus an hour). With no departure the car charges now.
+            # Live 2026-12-01: TESSY (05:00 departure) drained the Powerwall
+            # into the car from 15:37 because grid-after-floor was on.
+            battery_deadline = deadline
+            if deadline is not None and grid_allowed and remaining > battery_left + 1e-9:
+                grid_hours = (remaining - battery_left) / max(charger_power_kw, 0.1) + 1.0
+                battery_deadline = deadline - timedelta(hours=grid_hours)
+            latest_first = battery_deadline is not None and battery_deadline > now
+            if not latest_first:
+                battery_deadline = deadline
             order = reversed(range(len(prices))) if latest_first else range(len(prices))
             for index in order:
                 price = prices[index]
                 if battery_power <= 0 or remaining <= 1e-9 or battery_left <= 1e-9:
                     break
-                bounds = _bounded_price_interval(prices, index, now, deadline)
+                bounds = _bounded_price_interval(prices, index, now, battery_deadline)
                 if bounds is None:
                     continue
                 start, end = bounds
@@ -3677,7 +3687,13 @@ class ChargingPlanner:
                 remaining -= energy
                 battery_left -= energy
 
-            grid_allowed = grid_after_floor and not preserve_home_battery
+            if latest_first:
+                # Built backwards: the floor is reached when the last battery
+                # window ends.
+                floor_at = max(
+                    (w.end_time for w in windows if w.source == "home_battery"),
+                    key=_forecast_instant, default=None,
+                )
             if remaining > 1e-9 and grid_allowed and battery_left <= 1e-9:
                 # The floor is reached: normal priority/price rules from then on.
                 floor_instant = _forecast_instant(floor_at) if floor_at else None
