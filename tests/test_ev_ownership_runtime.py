@@ -1084,3 +1084,29 @@ def test_active_stop_settling_lease_still_blocks_automation_inside_window():
 
     assert can_claim is False
     assert reason == "Awaiting telemetry confirmation of PowerSync stop"
+
+
+@pytest.mark.parametrize("bridge_after_stop,released", [(True, True), (False, False), (None, False)])
+def test_bridge_stop_reading_ends_the_stop_settling_hold(monkeypatch, bridge_after_stop, released):
+    """Live 2026-12-01: after a Boost ended, the car sat idle with 9 kW of spare
+    solar for up to 15 minutes waiting to confirm a Stop its BLE bridge had
+    already read."""
+    hass = _Hass()
+    vehicle_id = "5YJTEST0000000001"
+    lease = _settling_lease(hass, vehicle_id)
+    stop_at = datetime.fromisoformat(lease["stop_command_at"]).timestamp()
+    import importlib
+
+    telemetry = importlib.import_module("power_sync.native_rate_telemetry")
+    report = None if bridge_after_stop is None else {
+        "prefix": "bridge", "charging_state": "stopped",
+        "timestamp": stop_at + (5 if bridge_after_stop else -5)}
+    monkeypatch.setattr(telemetry, "ble_stop_report", lambda *_args: report)
+
+    can_claim, _lease_id, _lease, reason = ev_ownership.can_claim_ev_ownership(
+        hass, _Entry(), vehicle_id, owner_mode="smart_schedule",
+    )
+
+    assert can_claim is released
+    if not released:
+        assert reason == "Awaiting telemetry confirmation of PowerSync stop"

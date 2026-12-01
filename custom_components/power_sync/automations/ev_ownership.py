@@ -1447,6 +1447,25 @@ def _candidate_vehicle_ids(vehicle_id: Any, leases: Mapping[str, Any]) -> list[s
     return candidate_ids
 
 
+def _bridge_confirms_stop(hass: Any, config_entry: Any, vehicle_id: Any, stop_at: Any) -> bool:
+    """Whether the car's own BLE bridge receipted it stopped after PowerSync's Stop.
+
+    A stop-settling hold waited up to 15 minutes for confirmation even when
+    the bridge already read the car Stopped, so a car with spare solar sat
+    idle after a Boost ended (live 2026-12-01).
+    """
+    stop_time = _as_utc_datetime(stop_at)
+    if stop_time is None:
+        return False
+    try:
+        from ..native_rate_telemetry import ble_stop_report
+
+        report = ble_stop_report(hass, config_entry, normalize_vehicle_id(vehicle_id))
+    except Exception:  # noqa: BLE001 - confirmation is optional evidence
+        return False
+    return bool(report) and report["timestamp"] > stop_time.timestamp()
+
+
 def get_ev_ownerships(hass: Any, config_entry: Any) -> dict[str, dict[str, Any]]:
     """Return all active ownership leases for a config entry."""
     entry = _entry_data(hass, config_entry.entry_id)
@@ -1946,7 +1965,9 @@ def can_claim_ev_ownership(
         # charging seen later re-creates a normal external lease.
         expires_at = _as_utc_datetime(lease.get("stop_settling_expires_at"))
         expired = expires_at is None or datetime.now(timezone.utc) >= expires_at
-        if expired or owner_family(owner_mode) in {"manual", "boost"}:
+        confirmed = not expired and _bridge_confirms_stop(
+            hass, config_entry, lease_id, lease.get("stop_command_at"))
+        if expired or confirmed or owner_family(owner_mode) in {"manual", "boost"}:
             release_ev_ownership(
                 hass,
                 config_entry,
@@ -1954,6 +1975,8 @@ def can_claim_ev_ownership(
                 reason=(
                     "PowerSync stop-settling window expired"
                     if expired
+                    else "The car's BLE bridge confirmed PowerSync's stop"
+                    if confirmed
                     else f"{owner_mode} overrides PowerSync stop settling"
                 ),
                 command="external_policy_override",

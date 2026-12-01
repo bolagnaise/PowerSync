@@ -8257,6 +8257,31 @@ def test_auto_schedule_unconfirmed_tesla_start_replans_and_uses_backoff(
     assert fake_actions._action_start_ev_charging_dynamic.await_count == 1
 
 
+@pytest.mark.parametrize("reason,counted", [
+    ("boost already owns this loadpoint", False),
+    ("capability_probe already owns this loadpoint", False),
+    ("Awaiting telemetry confirmation of PowerSync stop", False),
+    ("physical start failed", True),
+])
+def test_auto_schedule_refusal_by_another_powersync_owner_is_not_a_failure(
+    monkeypatch, fake_actions, reason, counted,
+):
+    """Live 2026-12-01: refusals while a Boost owned the car built up an
+    8-minute retry wait, so solar charging did not resume when it ended."""
+    fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=False)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: SimpleNamespace(weekday=lambda: 0))
+    from power_sync.automations import ev_ownership
+
+    monkeypatch.setattr(ev_ownership, "latest_ev_refusal", lambda *_args: {"reason": reason})
+    executor = ev_planner.AutoScheduleExecutor(
+        _FakeHass(), _FakeConfigEntry(), planner=SimpleNamespace())
+    settings = ev_planner.AutoScheduleSettings(vehicle_id=VIN, display_name="Model 3")
+    state = ev_planner.AutoScheduleState(vehicle_id=VIN)
+
+    assert asyncio.run(executor._start_charging(VIN, settings, state, "grid_deadline")) is False
+    assert (VIN in executor._start_failure_state) is counted
+
+
 def test_auto_schedule_coalesces_same_vehicle_start_but_not_other_vehicle(
     monkeypatch,
     fake_actions,
