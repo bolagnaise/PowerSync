@@ -643,14 +643,44 @@ class GoodWeBatteryController:
             _LOGGER.error("GoodWe curtail() failed: %s", e)
             return False
 
-    async def restore(self, *, allow_zero_export_limit: bool = True) -> bool:
-        """Remove export limit to restore normal grid export."""
+    async def restore(
+        self,
+        *,
+        allow_zero_export_limit: bool = True,
+        preserve_unowned_limit: bool = False,
+    ) -> bool:
+        """Remove export limit to restore normal grid export.
+
+        ``preserve_unowned_limit`` is for releases that run when PowerSync has
+        no record of curtailing. Without a saved pre-curtailment snapshot,
+        PowerSync did not set the limiter, so a readable disabled limiter or a
+        positive limit (for example an installer or network export limit) is
+        left unchanged. Only an enabled 0 W zero-export hold, which would block
+        the export command, is still released.
+        """
         try:
             if not await self.connect():
                 return False
             if self.uses_ems_load_following:
                 # BuyPower never touched the export limiter; leave it as set.
                 return await self._restore_ems_load_following()
+            if preserve_unowned_limit and not self._grid_export_state_saved:
+                current_enabled = await self._read_grid_export_setting("grid_export")
+                current_limit = await self._read_grid_export_setting(
+                    "grid_export_limit"
+                )
+                if current_enabled == 0 or (
+                    current_enabled == 1
+                    and current_limit is not None
+                    and current_limit > 0
+                ):
+                    _LOGGER.debug(
+                        "GoodWe export limiter was not set by PowerSync "
+                        "(enabled=%s, limit=%sW); leaving it unchanged",
+                        current_enabled,
+                        current_limit,
+                    )
+                    return True
             restore_limit = (
                 self._saved_grid_export_limit
                 if self._saved_grid_export_limit is not None

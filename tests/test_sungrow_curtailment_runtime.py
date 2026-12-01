@@ -1096,7 +1096,126 @@ def test_goodwe_curtailment_releases_limit_before_force_discharge():
 
     assert release_index < optimizer_force_index
     assert manual_release_index < manual_force_index
-    assert "controller.restore(allow_zero_export_limit=False)" in helper
+    assert "controller.restore(\n                allow_zero_export_limit=False," in helper
+    assert "preserve_unowned_limit=not owns_export_limit," in helper
+
+
+class _GoodWeExportLimiter:
+    """Direct goodwe-library inverter fake holding the export-limit pair."""
+
+    def __init__(self, enabled: int, limit: int) -> None:
+        self.settings = {"grid_export": enabled, "grid_export_limit": limit}
+        self.writes: list[tuple[str, int]] = []
+
+    async def set_grid_export_limit(self, value: int) -> None:
+        self.writes.append(("grid_export_limit", value))
+        self.settings["grid_export_limit"] = value
+
+    async def write_setting(self, setting_id: str, value: int) -> None:
+        self.writes.append((setting_id, value))
+        self.settings[setting_id] = value
+
+    async def read_setting(self, setting_id: str) -> int:
+        return self.settings[setting_id]
+
+
+def _run_goodwe_export_release(
+    inverter: _GoodWeExportLimiter,
+    *,
+    curtailment_state: str = "normal",
+    curtail_first: bool = False,
+):
+    """Run the real pre-export helper against the real direct controller."""
+    spec = importlib.util.spec_from_file_location(
+        "power_sync_goodwe_battery_for_release_test",
+        ROOT / "custom_components" / "power_sync" / "inverters" / "goodwe_battery.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    controller = module.GoodWeBatteryController("192.0.2.10", port=502)
+    controller._inverter = inverter
+
+    async def connect() -> bool:
+        return True
+
+    controller.connect = connect
+    if curtail_first:
+        assert asyncio.run(controller.curtail())
+        inverter.writes.clear()
+
+    logs: list[tuple[str, str]] = []
+
+    class _Logger:
+        def __getattr__(self, level):
+            return lambda message, *args, **_kwargs: logs.append(
+                (level, message % args if args else message)
+            )
+
+    namespace = {
+        "_LOGGER": _Logger(),
+        "hass": SimpleNamespace(),
+        "entry": SimpleNamespace(entry_id="entry"),
+        "async_dispatcher_send": lambda *_args, **_kwargs: None,
+        "_update_powerwall_store": None,
+    }
+    exec(textwrap.dedent(_function_source("_restore_goodwe_curtailment_for_export")), namespace)
+    entry_data = {
+        "goodwe_coordinator": SimpleNamespace(_controller=controller),
+        "goodwe_curtailment_state": curtailment_state,
+    }
+    result = asyncio.run(
+        namespace["_restore_goodwe_curtailment_for_export"](
+            entry_data, "optimizer force discharge", force=True
+        )
+    )
+    return result, entry_data, logs
+
+
+def test_goodwe_force_discharge_keeps_export_limit_powersync_never_set():
+    """Discord #213: curtailment off, inverter limiter enabled at 6000 W.
+
+    The forced pre-export release must not replace the installer's limit with
+    unlimited export, must not log a curtailment release, and must not depend
+    on an immediate readback of a write it never needed to make.
+    """
+    inverter = _GoodWeExportLimiter(1, 6000)
+
+    result, entry_data, logs = _run_goodwe_export_release(inverter)
+
+    assert result is True
+    assert inverter.writes == []
+    assert inverter.settings == {"grid_export": 1, "grid_export_limit": 6000}
+    assert entry_data["goodwe_curtailment_state"] == "normal"
+    assert not any("RELEASED" in message for _level, message in logs)
+    assert not any(level in {"error", "warning"} for level, _message in logs)
+
+
+def test_goodwe_force_discharge_still_releases_unowned_zero_export_hold():
+    inverter = _GoodWeExportLimiter(1, 0)
+
+    result, _entry_data, _logs = _run_goodwe_export_release(inverter)
+
+    assert result is True
+    assert inverter.writes == [("grid_export_limit", 65535), ("grid_export", 0)]
+
+
+@pytest.mark.parametrize("curtailment_state", ["curtailed", "normal"])
+def test_goodwe_force_discharge_restores_powersync_curtailment_baseline(
+    curtailment_state,
+):
+    """A saved snapshot means PowerSync owns the hold, whatever the state says."""
+    inverter = _GoodWeExportLimiter(1, 6000)
+
+    result, entry_data, logs = _run_goodwe_export_release(
+        inverter, curtailment_state=curtailment_state, curtail_first=True
+    )
+
+    assert result is True
+    assert inverter.writes == [("grid_export_limit", 6000), ("grid_export", 1)]
+    assert inverter.settings == {"grid_export": 1, "grid_export_limit": 6000}
+    assert entry_data["goodwe_curtailment_state"] == "normal"
+    assert any("RELEASED" in message for level, message in logs if level == "info")
 
 
 def test_goodwe_force_discharge_fails_closed_when_curtailment_restore_fails():

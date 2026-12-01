@@ -267,6 +267,160 @@ def test_restore_for_export_rejects_retained_enabled_zero_limit():
         restore_module()
 
 
+class _UnreadableExportLimiterGoodWeInverter(_FakeGoodWeInverter):
+    """Rejects every export-limiter read."""
+
+    async def read_setting(self, setting_id: str) -> int:
+        raise RuntimeError("ILLEGAL DATA ADDRESS")
+
+
+def _unowned_release(module, inverter):
+    """Run the forced pre-export release on a controller with no snapshot."""
+    controller = module.GoodWeBatteryController("192.0.2.10", port=502)
+    controller._inverter = inverter
+
+    async def connect() -> bool:
+        return True
+
+    controller.connect = connect
+    result = asyncio.run(
+        controller.restore(
+            allow_zero_export_limit=False, preserve_unowned_limit=True
+        )
+    )
+    return controller, result
+
+
+def test_unowned_export_release_keeps_installer_export_limit():
+    """Discord #213: an enabled 6000 W limit PowerSync never set stays as is."""
+    module, restore_module = _load_goodwe_controller_module()
+    try:
+        inverter = _FakeGoodWeInverter()
+        inverter.settings["grid_export"] = 1
+        inverter.settings["grid_export_limit"] = 6000
+
+        controller, result = _unowned_release(module, inverter)
+
+        assert result is True
+        assert inverter.export_limits == []
+        assert inverter.setting_writes == []
+        assert inverter.settings == {"grid_export": 1, "grid_export_limit": 6000}
+        assert controller.get_grid_export_restore_state() is None
+    finally:
+        restore_module()
+
+
+def test_unowned_export_release_does_not_write_a_disabled_limiter():
+    module, restore_module = _load_goodwe_controller_module()
+    try:
+        for limit in (5000, 0):
+            inverter = _FakeGoodWeInverter()
+            inverter.settings["grid_export"] = 0
+            inverter.settings["grid_export_limit"] = limit
+
+            _controller, result = _unowned_release(module, inverter)
+
+            assert result is True
+            assert inverter.export_limits == []
+            assert inverter.setting_writes == []
+    finally:
+        restore_module()
+
+
+def test_unowned_export_release_still_clears_zero_export_hold():
+    """An enabled 0 W hold would block the export command, so it is released."""
+    module, restore_module = _load_goodwe_controller_module()
+    try:
+        inverter = _FakeGoodWeInverter()
+        inverter.settings["grid_export"] = 1
+        inverter.settings["grid_export_limit"] = 0
+
+        _controller, result = _unowned_release(module, inverter)
+
+        assert result is True
+        assert inverter.export_limits == [65535]
+        assert inverter.setting_writes == [("grid_export", 0)]
+    finally:
+        restore_module()
+
+
+def test_unowned_export_release_fails_closed_when_limiter_is_unreadable():
+    module, restore_module = _load_goodwe_controller_module()
+    try:
+        inverter = _UnreadableExportLimiterGoodWeInverter()
+
+        _controller, result = _unowned_release(module, inverter)
+
+        assert result is False
+        assert inverter.export_limits == [65535]
+        assert inverter.setting_writes == [("grid_export", 0)]
+    finally:
+        restore_module()
+
+
+class _UnreadableLimitGoodWeInverter(_FakeGoodWeInverter):
+    """Reads the enable flag but rejects the numeric limit."""
+
+    async def read_setting(self, setting_id: str) -> int:
+        if setting_id == "grid_export_limit":
+            raise RuntimeError("ILLEGAL DATA ADDRESS")
+        return await super().read_setting(setting_id)
+
+
+def test_unowned_export_release_verifies_when_limit_or_flag_is_not_conclusive():
+    """Enabled with an unreadable limit, or an unknown flag, keeps fail-closed."""
+    module, restore_module = _load_goodwe_controller_module()
+    try:
+        unreadable = _UnreadableLimitGoodWeInverter()
+        unreadable.settings["grid_export"] = 1
+        _controller, result = _unowned_release(module, unreadable)
+        # Not skipped: the release is written and accepted only because the
+        # verification read then confirms the limiter flag is disabled.
+        assert result is True
+        assert unreadable.settings["grid_export"] == 0
+        assert unreadable.setting_writes == [("grid_export", 0)]
+        assert unreadable.export_limits == [65535]
+
+        unknown_flag = _FakeGoodWeInverter()
+        unknown_flag.settings["grid_export"] = 2
+        unknown_flag.settings["grid_export_limit"] = 6000
+        _controller, result = _unowned_release(module, unknown_flag)
+        assert result is True
+        assert unknown_flag.export_limits == [65535]
+        assert unknown_flag.setting_writes == [("grid_export", 0)]
+    finally:
+        restore_module()
+
+
+def test_owned_export_release_restores_snapshot_despite_preserve_flag():
+    """PowerSync's own curtailment is still restored to the saved baseline."""
+    module, restore_module = _load_goodwe_controller_module()
+    try:
+        inverter = _FakeGoodWeInverter()
+        inverter.settings["grid_export"] = 1
+        inverter.settings["grid_export_limit"] = 6000
+        controller = module.GoodWeBatteryController("192.0.2.10")
+        controller._inverter = inverter
+
+        async def connect() -> bool:
+            return True
+
+        controller.connect = connect
+
+        assert asyncio.run(controller.curtail())
+        assert inverter.settings == {"grid_export": 1, "grid_export_limit": 0}
+        assert asyncio.run(
+            controller.restore(
+                allow_zero_export_limit=False, preserve_unowned_limit=True
+            )
+        )
+        assert inverter.settings == {"grid_export": 1, "grid_export_limit": 6000}
+        assert inverter.export_limits == [0, 6000]
+        assert controller.get_grid_export_restore_state() is None
+    finally:
+        restore_module()
+
+
 def test_curtail_requires_goodwe_register_readback_before_success():
     module, restore_module = _load_goodwe_controller_module()
     try:

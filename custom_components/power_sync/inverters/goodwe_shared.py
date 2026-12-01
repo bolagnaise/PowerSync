@@ -394,7 +394,15 @@ class GoodWeSharedController(GoodWeBatteryController):
         finally:
             self._recovering = False
 
-    async def restore(self, *, allow_zero_export_limit: bool = True) -> bool:
+    async def restore(
+        self,
+        *,
+        allow_zero_export_limit: bool = True,
+        preserve_unowned_limit: bool = False,
+    ) -> bool:
+        # _release never writes without a saved claim, so an unowned limiter
+        # is always preserved here; the flag is accepted for interface parity.
+        del preserve_unowned_limit
         async with self._transaction():
             try:
                 await self.connect()

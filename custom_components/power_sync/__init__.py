@@ -32654,15 +32654,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             or getattr(controller, "_saved_grid_export_enabled", None) is not None
             or getattr(controller, "_saved_grid_export_limit", None) is not None
         )
-        if not force and current_state == "normal" and not has_saved_limit:
+        owns_export_limit = current_state != "normal" or has_saved_limit
+        if not force and not owns_export_limit:
             return True
 
         try:
-            _LOGGER.info(
-                "GoodWe curtailment RELEASED before %s: restoring export limit",
-                reason,
+            if owns_export_limit:
+                _LOGGER.info(
+                    "GoodWe curtailment RELEASED before %s: restoring export limit",
+                    reason,
+                )
+            else:
+                # A forced pre-export check without PowerSync curtailment may
+                # only clear a zero-export hold; the controller leaves any other
+                # installer or user export-limit setting unchanged.
+                _LOGGER.debug(
+                    "GoodWe curtailment not active before %s: checking export limiter",
+                    reason,
+                )
+            success = await controller.restore(
+                allow_zero_export_limit=False,
+                preserve_unowned_limit=not owns_export_limit,
             )
-            success = await controller.restore(allow_zero_export_limit=False)
             store = entry_data.get("store")
             snapshot_getter = getattr(controller, "get_grid_export_restore_state", None)
             if store and callable(snapshot_getter):
