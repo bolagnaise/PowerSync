@@ -4519,8 +4519,16 @@ def _ble_attempt_bridge_reading(
     route = record.get("route")
     prefix = route.get("prefix") if isinstance(route, Mapping) and route.get("kind") == "ble" else None
     submitted = _epoch(record.get("submitted_epoch"))
-    if operation not in ("start", "stop") or not prefix or submitted is None:
+    recorded = route.get("entity_identity") if isinstance(route, Mapping) else None
+    if operation not in ("start", "stop") or not prefix or submitted is None or not isinstance(recorded, Mapping):
         return "no bridge evidence applies", None
+    # Only the bridge the command went through speaks for this car.
+    from .tesla_ble import get_tesla_ble_charging_state
+
+    current = _identity(hass, str(getattr(get_tesla_ble_charging_state(hass, str(prefix)), "entity_id", "")))
+    if current is None or any(current.get(key) != recorded.get(key)
+                              for key in ("platform", "config_entry_id", "device_id")):
+        return "the attempt's bridge is not the current bridge", None
     settle_at = submitted + BLE_ATTEMPT_SETTLE_SECONDS
     if now < settle_at:
         return "settling", None

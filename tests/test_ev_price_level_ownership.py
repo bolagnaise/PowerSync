@@ -1414,6 +1414,7 @@ def _no_grid_plan(monkeypatch, priority, *, saved_spec=None, **policy):
         # Native optimization provider or Smart Optimization off: no optimizer.
         entry = SimpleNamespace(entry_id="entry-1", data={}, options=saved_spec)
     planner = ev_planner.ChargingPlanner(hass, entry)
+    price_fn = policy.pop("price_fn", lambda hour: 5.0 if hour == 5 else 15.0)
     hours = range(5, 17)
     planner.surplus_forecaster.forecast_surplus = AsyncMock(return_value=[
         ev_planner.SurplusForecast(
@@ -1428,7 +1429,7 @@ def _no_grid_plan(monkeypatch, priority, *, saved_spec=None, **policy):
     planner.price_forecaster.get_price_forecast = AsyncMock(return_value=[
         ev_planner.PriceForecast(
             hour=f"2026-08-19T{hour:02d}:00:00",
-            import_cents=5.0 if hour == 5 else 15.0,
+            import_cents=price_fn(hour),
             export_cents=0.0,
             period="offpeak",
         )
@@ -1535,6 +1536,18 @@ def test_grid_after_floor_leaves_time_for_grid_after_a_late_battery(monkeypatch)
     assert battery[0].start_time > "2026-08-19T12:00:00"
     assert max(w.end_time for w in battery) < "2026-08-19T17:00:00"
     assert min(w.start_time for w in grid) >= max(w.end_time for w in battery)
+    assert plan.can_meet_target is True
+
+
+def test_grid_after_floor_keeps_battery_first_when_late_grid_is_over_the_cap(monkeypatch):
+    """Codex P2: grid over the cap after 14:00 must not strand the remainder."""
+    plan = _no_grid_plan(
+        monkeypatch, ev_planner.ChargingPriority.COST_OPTIMIZED,
+        max_grid_price_cents=25.0, grid_after_floor=True,
+        price_fn=lambda hour: 35.0 if hour >= 14 else (5.0 if hour == 5 else 15.0),
+    )
+
+    assert sum(w.estimated_energy_kwh for w in plan.windows) == pytest.approx(plan.energy_needed_kwh)
     assert plan.can_meet_target is True
 
 

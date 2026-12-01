@@ -88,3 +88,20 @@ def test_worker_attaches_before_the_sidecar_is_ready(harness, monkeypatch):
     worker = runtime.get(automatic.WORKER_KEY)
     assert isinstance(worker, automatic.NativeRecoveryWorker) and calls
     assert not worker.current()
+
+
+@pytest.mark.asyncio
+async def test_a_rebound_bridge_does_not_settle_the_original_command(harness):
+    """Codex P2: the prefix moved to another device speaks for another car."""
+    from test_tesla_ev_stock_recovery import _Entity
+
+    hass, entry = harness
+    _seed(hass, entry, operation="start", age=SETTLE + 600)
+    for entity_id in [e for e in hass.entities if e.startswith(("switch.bridge_a_", "sensor.bridge_a_",
+                                                                  "binary_sensor.bridge_a_"))]:
+        hass.entities[entity_id] = _Entity(entity_id, device="device-b")
+    _bridge_reads(hass, "Disconnected", device="device-b")
+
+    retired, reason = await recovery.async_expire_settled_ble_attempts(hass, entry, VIN_A, None)
+
+    assert not retired, reason
