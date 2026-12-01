@@ -12743,6 +12743,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             or hardware_expiry <= now + refresh_window
                             or new_expiry > hardware_expiry + timedelta(minutes=1)
                             or hardware_power_changed
+                            # A stop that could not finish has already handed
+                            # the Powerwall back to self-consumption, so the
+                            # uploaded tariff's expiry no longer proves the
+                            # force is applied. Re-send it; the service first
+                            # finishes that restore (ticket 463).
+                            or bool(_ext_data.get("pending_tesla_restore"))
                         )
                     elif force_type == "charge":
                         should_refresh_hardware = (

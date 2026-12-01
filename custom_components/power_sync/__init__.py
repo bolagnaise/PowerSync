@@ -37559,6 +37559,44 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await budget.load()
         return _cloud_tariff_control_requested(call) and budget.blocks_cloud_tariff_charge(site_identity(entry))
 
+    async def _finish_pending_tesla_restore_before_force(direction, call):
+        """Finish an unfinished Tesla restore before a new force replaces it.
+
+        A restore whose writes did not verify records a durable marker and
+        one in-process retry. A newer plan's export or charge refresh can
+        cancel that timer before it runs, and the marker then refused every
+        later force while nothing retried it, leaving the Powerwall in
+        self-consumption (ticket 463). Run the same confirmed restore here.
+        If it still cannot finish, refuse before this request supersedes the
+        restore's own retry. Other restore owners keep their recovery paths.
+        """
+        pending = _local_powerwall_runtime.get("pending_tesla_restore")
+        if not pending or any(_local_powerwall_runtime.get(key) for key in (
+                "powerwall_local_recovery_pending", "optimizer_force_restart_restore_pending",
+                "native_max_recovery_unavailable", "powerwall_local_dispatch_stopping",
+                "tesla_control_method_changing")) or not _local_powerwall_generation_current():
+            return
+        _LOGGER.info(
+            "Completing an unfinished Tesla restore before new force %s (%s)",
+            direction,
+            pending.get("reason") if isinstance(pending, dict) else "pending",
+        )
+        # The Tariff route releases local authority anyway; do it first so
+        # the restore cannot stop at a running local lease.
+        await _stop_local_powerwall_dispatch()
+        await handle_restore_normal(make_service_call(hass, DOMAIN, "restore_normal", {
+            # Optimizer calls already hold the licensing control lock; a
+            # manual-source restore would queue behind the request it serves.
+            "source": "optimizer" if _control_call_source(call) == "optimizer" else "force_cleanup",
+            "_confirm_restore": True,
+            "_allow_monitoring_restore": True,
+            "_skip_backup_reserve_restore": bool(
+                isinstance(pending, dict) and pending.get("_skip_backup_reserve_restore")
+            ),
+        }, context=getattr(call, "context", None)))
+        if _local_powerwall_runtime.get("pending_tesla_restore"):
+            raise HomeAssistantError("Previous Powerwall control restoration remains pending")
+
     async def _prepare_cloud_tariff_control(direction, call):
         """Release previous authority without acquiring or polling local control."""
         if not _cloud_tariff_control_requested(call):
@@ -37809,6 +37847,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if fixed_output is not None:
                 raise HomeAssistantError("Fixed battery output requires a paired Tesla gateway")
             return None
+        if fixed_output is None and (_cloud_tariff_control_requested(call)
+                                     or not local_battery_dispatch_configured(entry.data)):
+            # Tariff control only; local watts keep their existing cleanup.
+            await _finish_pending_tesla_restore_before_force(mode, call)
         if fixed_output is None and await _prepare_cloud_tariff_control(mode, call):
             return None
         from .powerwall_local.control_method import control_method

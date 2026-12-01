@@ -792,6 +792,127 @@ async def test_tariff_waits_for_durable_native_ownership_before_falling_through(
     client.dispatch_battery_power.assert_not_awaited()
 
 
+def _pending_restore_routing(*, paired=True, outcome="restored", force_active=True):
+    """Tariff routing after a stop's restore write failed to verify (ticket 463).
+
+    The failed stop handed the Powerwall to self-consumption, recorded a
+    durable unfinished restore and scheduled one in-process retry.  A newer
+    plan's export refresh can cancel that timer before it runs.
+    """
+    from test_powerwall_battery_dispatch import load_routing
+    from unittest.mock import AsyncMock
+    ns, _, client, _ = load_routing(paired=paired, tesla_control_method='tariff')
+    runtime = ns['_local_powerwall_runtime']
+    marker = {'reason': 'one or more Tesla restore writes failed',
+              '_skip_backup_reserve_restore': True}
+    runtime['pending_tesla_restore'] = marker
+    discharge = ns['force_discharge_state']
+    discharge.update(active=force_active, source='optimizer', scope='external',
+                     commitment_eligible=False, saved_operation_mode='autonomous')
+
+    async def restore(call):
+        assert ns['_command_generation'] == [0]
+        if outcome == 'restored':
+            runtime['pending_tesla_restore'] = None
+            discharge.update(active=False, saved_operation_mode=None)
+            return {'success': True, 'error': None}
+        return {'success': False, 'error': 'one or more Tesla restore writes failed'}
+
+    ns['handle_restore_normal'] = AsyncMock(side_effect=restore)
+    return ns, client, marker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('direction', ['charge', 'discharge'])
+@pytest.mark.parametrize('source', ['optimizer', 'user'])
+async def test_tariff_force_finishes_unfinished_restore_before_new_plan(direction, source):
+    from test_powerwall_battery_dispatch import call
+    ns, client, marker = _pending_restore_routing()
+    request = call(source=source, power_w=0, duration=30)
+
+    assert await ns['_try_local_powerwall_force'](direction, request, 30, 0) is None
+
+    ns['handle_restore_normal'].assert_awaited_once()
+    restore = ns['handle_restore_normal'].await_args.args[0]
+    assert restore.data == {
+        'source': 'optimizer' if source == 'optimizer' else 'force_cleanup',
+        '_confirm_restore': True,
+        '_allow_monitoring_restore': True,
+        '_skip_backup_reserve_restore': True,
+    }
+    assert ns['_local_powerwall_runtime']['pending_tesla_restore'] is None
+    assert ns['force_discharge_state']['active'] is False
+    # The force path itself has not superseded anything before the tariff route.
+    assert ns['_command_generation'] == [0]
+    client.dispatch_battery_power.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('force_active', [True, False])
+async def test_tariff_force_refuses_without_superseding_restore_that_cannot_finish(force_active):
+    from test_powerwall_battery_dispatch import call
+    ns, client, marker = _pending_restore_routing(outcome='pending', force_active=force_active)
+    request = call(source='optimizer', power_w=0, duration=30)
+
+    with pytest.raises(RuntimeError, match='restoration remains pending'):
+        await ns['_try_local_powerwall_force']('discharge', request, 30, 0)
+
+    ns['handle_restore_normal'].assert_awaited_once()
+    assert ns['_local_powerwall_runtime']['pending_tesla_restore'] is marker
+    assert ns['force_discharge_state']['active'] is force_active
+    assert ns['_command_generation'] == [0]
+    client.dispatch_battery_power.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['restored', 'pending'])
+async def test_unpaired_tariff_force_finishes_or_refuses_unfinished_restore(outcome):
+    """Cloud-only sites send a positive power and skip the paired tariff gate."""
+    from test_powerwall_battery_dispatch import call
+    ns, client, marker = _pending_restore_routing(paired=False, outcome=outcome, force_active=False)
+    request = call(source='optimizer', power_w=5000, duration=30)
+
+    if outcome == 'restored':
+        assert await ns['_try_local_powerwall_force']('discharge', request, 30, 5000) is None
+        assert ns['_local_powerwall_runtime']['pending_tesla_restore'] is None
+    else:
+        with pytest.raises(RuntimeError, match='restoration remains pending'):
+            await ns['_try_local_powerwall_force']('discharge', request, 30, 5000)
+        assert ns['_local_powerwall_runtime']['pending_tesla_restore'] is marker
+    ns['handle_restore_normal'].assert_awaited_once()
+    assert ns['_command_generation'] == [0]
+
+
+@pytest.mark.asyncio
+async def test_local_watt_force_keeps_existing_cleanup_with_unfinished_tariff_restore():
+    """Only Tariff control re-runs the restore; Local V1R watts are unchanged."""
+    from test_powerwall_battery_dispatch import call
+    ns, client, marker = _pending_restore_routing(force_active=False)
+    local = ns['_local_powerwall_runtime']['powerwall_battery_dispatch']
+    try:
+        result = await ns['_try_local_powerwall_force']('charge', call(power_w=500), 15, 500)
+        assert result['control_path'] == 'powerwall_local_dispatch'
+    finally:
+        await local.stop()
+    ns['handle_restore_normal'].assert_not_awaited()
+    assert ns['_local_powerwall_runtime']['pending_tesla_restore'] is marker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('owner', ['powerwall_local_recovery_pending',
+                                   'optimizer_force_restart_restore_pending'])
+async def test_tariff_force_leaves_other_restore_owners_to_their_recovery(owner):
+    from test_powerwall_battery_dispatch import call
+    ns, client, marker = _pending_restore_routing()
+    ns['_local_powerwall_runtime'][owner] = True
+
+    with pytest.raises(RuntimeError, match='pending'):
+        await ns['_try_local_powerwall_force']('discharge', call(source='optimizer', power_w=0), 30, 0)
+
+    ns['handle_restore_normal'].assert_not_awaited()
+    assert ns['_local_powerwall_runtime']['pending_tesla_restore'] is marker
+
+
 @pytest.mark.asyncio
 async def test_tariff_cleanup_cannot_continue_from_a_replaced_setup():
     from test_powerwall_battery_dispatch import load_routing, call

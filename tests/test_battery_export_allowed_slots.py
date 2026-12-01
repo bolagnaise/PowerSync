@@ -14439,6 +14439,61 @@ def test_tesla_force_extension_skips_reupload_when_tariff_window_covers_expiry(o
     assert force_state["expires_at"] == datetime(2026, 5, 3, 8, 50, tzinfo=timezone.utc)
 
 
+def test_tesla_force_extension_reapplies_export_after_unfinished_restore(opt_module):
+    """Ticket 463: a stop that could not finish already undid the force.
+
+    The planned export ended, the stop handed the Powerwall to
+    self-consumption and recorded an unfinished restore, then a newer plan
+    kept exporting.  The old force tariff still covers the new expiry, so an
+    expiry-only check used to just extend the timer and leave the Powerwall
+    in self-consumption.  The export must be re-sent instead.
+    """
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.80)
+    start = datetime(2026, 5, 3, 8, 30, tzinfo=timezone.utc)
+    actions = [
+        SimpleNamespace(
+            action="export",
+            power_w=4200,
+            timestamp=start + idx * timedelta(minutes=5),
+        )
+        for idx in range(4)
+    ]
+    coordinator._current_schedule = SimpleNamespace(actions=actions)
+    retry_cancelled = []
+    force_state = {
+        "active": True,
+        "expires_at": start + timedelta(minutes=5),
+        "source": "optimizer",
+        "scope": "external",
+        "commitment_eligible": False,
+        "hardware_expires_at": start + timedelta(minutes=30),
+        "cancel_expiry_timer": lambda: retry_cancelled.append(True),
+    }
+    coordinator.hass.data = {
+        "power_sync": {
+            "entry-1": {
+                "force_discharge_state": force_state,
+                "pending_tesla_restore": {
+                    "reason": "one or more Tesla restore writes failed",
+                },
+            }
+        }
+    }
+    coordinator._force_state_getter = lambda: {
+        "active": True,
+        "type": "discharge",
+        "source": "optimizer",
+        "commitment_eligible": False,
+    }
+
+    asyncio.run(coordinator._execute_optimizer_action(actions[0]))
+
+    assert len(battery.force_discharge_calls) == 1
+    assert battery.force_discharge_calls[0][2] is True
+
+
+
 def test_tesla_force_charge_does_not_reupload_same_aligned_tariff_boundary(opt_module):
     """A solve seconds after the cached boundary command must reuse its tariff."""
     boundary = datetime(2026, 7, 20, 1, 0, tzinfo=timezone.utc)
