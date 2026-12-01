@@ -3976,6 +3976,7 @@ async def _wait_for_ble_command_readback(
     confirmation_deadline: float | None = None,
     idle_power_proof: bool = False,
     rate_before: float | None = None,
+    on_clamped: Optional[Callable[[float], None]] = None,
 ) -> bool:
     """Acquire readback without repeating a write or extending its authority.
 
@@ -4137,6 +4138,8 @@ async def _wait_for_ble_command_readback(
             "Tesla BLE rate write received: the car reports %s A (requested %s A, was %s A)",
             clamped_value, expected, native_before,
         )
+        if on_clamped is not None:
+            on_clamped(clamped_value)
         return True
     _LOGGER.warning("Tesla BLE command not confirmed by fresh vehicle readback from %s", entity_ids)
     return False
@@ -5895,6 +5898,10 @@ async def _set_ev_charging_amps_ble(
             stock_token=stock_token,
             confirmation_deadline=confirmation_deadline,
             rate_before=rate_before,
+            # The controller keeps the rate the car actually applied, so an
+            # unmet target is resent rather than assumed.
+            on_clamped=(None if params is None else lambda value: params.__setitem__(
+                "_tesla_ble_applied_amps", int(round(value)))),
         )
         return True if confirmed else None
     except Exception as e:
@@ -12159,6 +12166,7 @@ async def _action_set_ev_charging_amps(
 
     # Tesla charger: existing logic below
     params.pop("_tesla_entity_range_fallback_amps", None)
+    params.pop("_tesla_ble_applied_amps", None)
     ev_config = _get_ev_config(config_entry)
     ev_provider = ev_config["ev_provider"]
     vehicle_vin = params.get("vehicle_vin")
@@ -13786,6 +13794,14 @@ def _distribute_surplus(entry_id: str, vehicle_id: str, total_surplus_kw: float,
         (vid, v) for vid, v in vehicles.items()
         if v.get("active") and not v.get("paused") and v.get("can_take_power") is not False
     ]
+    # A car left out of the split (e.g. its route is blocked) may still be
+    # drawing; the surplus counts that draw as reusable, so keep it reserved.
+    reserved_kw = sum(
+        max(0.0, float(v.get("split_draw_kw") or 0.0))
+        for vid, v in vehicles.items()
+        if v.get("active") and not v.get("paused") and v.get("can_take_power") is False
+    )
+    total_surplus_kw = max(0.0, total_surplus_kw - reserved_kw)
 
     if len(active_vehicles) <= 1:
         _surplus_split_active.pop(entry_id, None)
@@ -14146,6 +14162,7 @@ async def _set_vehicle_amps(
     from .shared_generic_charger import start_allowed, stop_allowed
     params.pop("_tesla_native_submitted_amps", None)
     params.pop("_tesla_entity_range_fallback_amps", None)
+    params.pop("_tesla_ble_applied_amps", None)
     params.pop("_phase_load_management_applied_amps", None)
     params.pop("_rate_refusal_reason", None)
     if amps <= 0 and config_entry is not None and not stop_allowed(hass, config_entry, params):
@@ -14345,6 +14362,7 @@ async def _set_vehicle_amps_unchecked(
         for key in (
             "_tesla_native_submitted_amps",
             "_tesla_entity_range_fallback_amps",
+            "_tesla_ble_applied_amps",
             "_rate_refusal_reason",
         ):
             if key in command_params:
@@ -16817,6 +16835,7 @@ async def _dynamic_ev_update_surplus(
             # never count an unobserved uncertain Start as reusable solar.
             actual_power_kw = 0.0
         total_ev_power_kw += actual_power_kw
+        v_state["split_draw_kw"] = actual_power_kw
 
     restart_telemetry_pending = _tesla_restart_telemetry_pending(state)
     external_tesla_charge_active = (
@@ -18426,6 +18445,9 @@ def _phase_applied_amps(
 ) -> int:
     """Return the rate after phase and provider limits for this request."""
     applied_amps = params.get("_tesla_native_submitted_amps") if native_rate_accepted else None
+    if applied_amps is None:
+        # A BLE write the car clamped: keep the rate it actually applied.
+        applied_amps = params.get("_tesla_ble_applied_amps")
     if applied_amps is None:
         applied_amps = params.get(
             "_tesla_entity_range_fallback_amps",

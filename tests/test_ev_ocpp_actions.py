@@ -22718,9 +22718,11 @@ def test_ble_rate_write_clamped_by_car_counts_as_received(monkeypatch, caplog, r
     hass.services.async_call = call
     monkeypatch.setattr(actions, "asyncio", SimpleNamespace(
         get_running_loop=lambda: SimpleNamespace(time=lambda: clock[0]), sleep=sleep, timeout=asyncio.timeout))
-    result = asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 1))
+    params = {}
+    result = asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 1, params=params))
     assert result is expected
     assert ("rate write received: the car reports 5" in caplog.text) is (readback == 5)
+    assert params.get("_tesla_ble_applied_amps") == (5 if readback == 5 else None)
 
 
 def _idle_bridge_hass(state="Stopped", power="0", age_seconds=5):
@@ -22829,3 +22831,18 @@ def test_ev_can_take_power_needs_power_and_a_usable_route(monkeypatch, scenario,
     if scenario == "ha_no_power":
         monkeypatch.setattr(actions, "_resolve_ble_prefix_for_vehicle", lambda *a: "")
     assert actions._ev_can_take_power(hass, entry, "LRWYHCEK8TC828420", {}, ha_state) is expected
+
+
+def test_solar_split_reserves_draw_of_excluded_car(monkeypatch):
+    """Codex P1: a blocked car still drawing keeps its draw out of the split."""
+    state = _split_state(tessy=(1, 13, False), w3=(2, 13, True))
+    state["tessy"]["split_draw_kw"] = 3.0
+    monkeypatch.setitem(actions._dynamic_ev_state, "e", state)
+    assert actions._distribute_surplus("e", "w3", 6.0, "even") == pytest.approx(3.0)
+
+
+def test_ble_clamped_rate_is_kept_as_applied_rate(monkeypatch):
+    """Codex P2: the controller keeps the rate the car applied (5 A), not 1 A."""
+    params = {"_tesla_ble_applied_amps": 5}
+    assert actions._phase_applied_amps(params, 1) == 5
+    assert actions._phase_applied_amps({}, 1) == 1
