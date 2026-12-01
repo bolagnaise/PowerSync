@@ -87,3 +87,34 @@ async def test_failure_after_a_native_write_keeps_native_cleanup():
     with pytest.raises(RuntimeError, match='restore was not confirmed'):
         await ns['_try_local_powerwall_force']('discharge', call(source='optimizer', power_w=0), 5, 0)
     assert 'gateway_unreadable_cloud_call' not in ns['_local_powerwall_runtime']
+
+
+@pytest.mark.asyncio
+async def test_cloud_fallback_renewal_stays_on_cloud_while_gateway_is_unread():
+    from test_powerwall_battery_dispatch import call
+    ns, _, client, session = _routing()
+    ns['force_discharge_state'].update(active=True, source='optimizer')
+    ns['handle_restore_normal'] = AsyncMock(side_effect=AssertionError('must not restore the cloud force'))
+    assert await ns['_try_local_powerwall_force']('discharge', call(source='optimizer', power_w=0), 5, 0) is None
+    ns['_get_native_max_charge'].assert_not_awaited()
+    client.dispatch_battery_power.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cloud_fallback_renewal_returns_to_native_once_gateway_polls_again():
+    import time
+    from test_powerwall_battery_dispatch import call
+    ns, _, _, session = _routing()
+    ns['force_discharge_state'].update(active=True, source='optimizer')
+    ns['_local_powerwall_runtime']['powerwall_local']['coordinator'].last_success_monotonic = time.monotonic()
+    ns['_local_powerwall_runtime']['powerwall_local']['coordinator'].data = None
+    session.start.side_effect = None
+    session.start.return_value = {'expires_at': 2000}
+    session.adapter.guard = AsyncMock(return_value=True)
+
+    async def restore(_call):
+        ns['force_discharge_state']['active'] = False
+    ns['handle_restore_normal'] = AsyncMock(side_effect=restore)
+    result = await ns['_try_local_powerwall_force']('discharge', call(source='optimizer', power_w=0), 5, 0)
+    assert result['control_path'] == 'powerwall_native_tariff'
+    ns['handle_restore_normal'].assert_awaited_once()

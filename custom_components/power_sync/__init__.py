@@ -37922,7 +37922,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         requested_at = _local_powerwall_runtime.get("battery_route_requested_at") or dt_util.utcnow().timestamp()
         native = None
         if fixed_output is None:
+            from .powerwall_local.exceptions import PowerwallUnreachableError
+            state = force_charge_state if mode == "charge" else force_discharge_state
+            native_session = _local_powerwall_runtime.get("powerwall_native_max_charge")
+            coordinator = _local_powerwall_runtime.get("powerwall_local", {}).get("coordinator")
+            polled = getattr(coordinator, "last_success_monotonic", None)
             try:
+                if (state.get("active") and not state.get("native_max_charge")
+                        and not state.get("native_tariff_force")
+                        and not state.get("powerwall_local_dispatch")
+                        and not (native_session is not None and native_session.pending)
+                        and not (type(polled) in (int, float) and 0 <= time.monotonic() - polled <= 90)):
+                    # A cloud fallback force is renewing while the gateway is
+                    # still unread: renew it from the cloud instead of
+                    # restoring it only to fail the native attempt again.
+                    raise PowerwallUnreachableError("gateway poll is still stale")
                 native = await _try_native_powerwall_force(mode, call, duration, requested_at + duration * 60)
             except Exception as error:
                 if not _native_gateway_unreadable(error):
