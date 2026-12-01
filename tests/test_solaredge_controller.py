@@ -3503,3 +3503,341 @@ def test_solaredge_bridge_ignores_unused_stale_sources_and_uses_last_updated_fal
     state.last_updated -= timedelta(minutes=3)
     assert not controller.telemetry_ready()
     assert hass.services.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Leader/follower sites: every configured unit receives the same limit.
+# ---------------------------------------------------------------------------
+
+from power_sync.inverters.solaredge import (  # noqa: E402
+    format_follower_unit_ids,
+    parse_follower_unit_ids,
+)
+
+
+class _UnitResult:
+    def __init__(self, registers=None, error=False):
+        self.registers = registers or []
+        self._error = error
+
+    def isError(self):
+        return self._error
+
+
+def _telemetry_registers(ac_w, status=4):
+    regs = [0] * 38
+    regs[12] = ac_w
+    regs[29] = ac_w
+    regs[36] = status
+    return regs
+
+
+class _MultiUnitClient:
+    """pymodbus 3.10+ style client addressing units with ``device_id``."""
+
+    def __init__(self, limits, *, reject=(), raise_on=(), no_response=(),
+                 sticky=(), telemetry=None):
+        self.connected = True
+        self.limits = dict(limits)
+        self.reject = set(reject)
+        self.raise_on = set(raise_on)
+        self.no_response = set(no_response)
+        self.sticky = set(sticky)
+        self.telemetry = telemetry or {}
+        self.writes = []
+
+    async def write_register(self, address, value, *, device_id=1, no_response_expected=False):
+        self.writes.append((device_id, value))
+        assert address == SolarEdgeController.REG_ACTIVE_POWER_LIMIT
+        if device_id in self.raise_on:
+            raise OSError("connection reset mid-write")
+        if device_id in self.no_response:
+            return None
+        if device_id in self.reject:
+            return _UnitResult(error=True)
+        if device_id not in self.sticky:
+            self.limits[device_id] = value
+        return _UnitResult()
+
+    async def read_holding_registers(self, address, *, count=1, device_id=1, no_response_expected=False):
+        if address == SolarEdgeController.REG_ACTIVE_POWER_LIMIT:
+            value = self.limits.get(device_id)
+            return _UnitResult([value]) if value is not None else _UnitResult(error=True)
+        if address == SolarEdgeController.REG_INVERTER_DATA and device_id in self.telemetry:
+            return _UnitResult(self.telemetry[device_id])
+        return _UnitResult(error=True)
+
+    def close(self):
+        self.connected = False
+
+
+def _leader_follower(client, followers="2", rated=15000):
+    controller = SolarEdgeController(host="inverter", rated_power_w=rated, follower_unit_ids=followers)
+    controller._client = client
+    controller._connected = True
+    return controller
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, ()), ("", ()), ("  ", ()), ("2", (2,)), ("2, 3", (2, 3)),
+        ("3 2;3", (3, 2)), ([2, 3, 2], (2, 3)), ((4.0,), (4,)),
+    ],
+)
+def test_solaredge_follower_unit_ids_parse(value, expected):
+    assert parse_follower_unit_ids(value, primary_unit_id=1) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["0", "248", "two", "2.5", "-2", "1", "2,1", [True], 7, list(range(2, 34)), "²"],
+)
+def test_solaredge_follower_unit_ids_reject_malformed_entries(value):
+    with pytest.raises(ValueError):
+        parse_follower_unit_ids(value, primary_unit_id=1)
+
+
+def test_solaredge_follower_unit_ids_canonical_text():
+    assert format_follower_unit_ids(" 3,2 ,3") == "3, 2"
+    assert format_follower_unit_ids("") == ""
+
+
+def test_solaredge_invalid_or_duplicate_stored_followers_keep_single_unit_control():
+    assert SolarEdgeController(host="x", follower_unit_ids="2,x").unit_ids == (1,)
+    assert SolarEdgeController(host="x", slave_id=2, follower_unit_ids="2, 3").unit_ids == (2, 3)
+    assert SolarEdgeController(host="x").unit_ids == (1,)
+
+
+def test_solaredge_followers_curtail_and_restore_with_the_combined_rating():
+    client = _MultiUnitClient({1: 100, 2: 100})
+    controller = _leader_follower(client)
+
+    # 3 kW of house load from a 5 kW leader plus a 10 kW follower is 20%.
+    assert asyncio.run(controller.curtail(home_load_w=3000))
+    assert client.writes == [(1, 20), (2, 20)]
+    assert asyncio.run(controller.read_active_power_limit()) == 20
+
+    assert asyncio.run(controller.curtail())
+    assert client.writes[-2:] == [(1, 0), (2, 0)]
+    assert client.limits == {1: 0, 2: 0}
+
+    assert asyncio.run(controller.restore())
+    assert client.writes[-2:] == [(1, 100), (2, 100)]
+    assert client.limits == {1: 100, 2: 100}
+
+
+def test_solaredge_restore_requires_every_unit_to_read_back_full_output(monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    client = _MultiUnitClient({1: 0, 2: 0}, sticky={2})
+    controller = _leader_follower(client)
+
+    assert not asyncio.run(controller.restore())
+    # The leader is still released; the follower's 0% keeps restore pending.
+    assert client.writes == [(1, 100), (2, 100)]
+    assert client.limits == {1: 100, 2: 0}
+    assert asyncio.run(controller.read_active_power_limit()) is None
+
+
+@pytest.mark.parametrize(
+    "client_kwargs, determinate",
+    [
+        ({"reject": {2}}, False),          # leader changed, follower refused
+        ({"raise_on": {2}}, False),        # follower outcome unknown
+        ({"no_response": {1}, "reject": {2}}, False),
+        ({"reject": {1, 2}}, True),        # both units positively unchanged
+        ({"reject": {1}}, False),          # follower changed after leader refused
+    ],
+)
+def test_solaredge_partial_follower_write_is_never_success_or_determinate(client_kwargs, determinate):
+    client = _MultiUnitClient({1: 100, 2: 100}, **client_kwargs)
+    controller = _leader_follower(client)
+
+    assert not asyncio.run(controller._set_active_power_limit(0))
+    # Every unit is attempted, so a failure on one never skips the others.
+    assert [unit for unit, _ in client.writes] == [1, 2]
+    assert controller.last_limit_write_was_determinate() is determinate
+
+
+def test_solaredge_follower_is_never_written_without_a_unit_keyword():
+    class _LegacyClient:
+        connected = True
+
+        def __init__(self):
+            self.writes = []
+
+        async def write_register(self, address, value):
+            self.writes.append(value)
+            return _UnitResult()
+
+    client = _LegacyClient()
+    controller = _leader_follower(client)
+    assert not asyncio.run(controller._set_active_power_limit(0))
+    # Checked before anything is sent: no partial limit, and a clean refusal.
+    assert client.writes == []
+    assert controller.last_limit_write_was_determinate() is True
+
+    # A full release still releases the main unit; the follower can never be
+    # reached through the main unit's unaddressed write.
+    assert not asyncio.run(controller._set_active_power_limit(100))
+    assert client.writes == [100]
+    assert controller.last_limit_write_was_determinate() is False
+
+
+def test_solaredge_single_unit_write_keeps_the_existing_request_shape():
+    client = _MultiUnitClient({1: 100})
+    controller = _leader_follower(client, followers="")
+    assert asyncio.run(controller.curtail(home_load_w=3000))
+    assert client.writes == [(1, 20)]
+
+
+def _entity_hass(entities, *, stale=()):
+    now = datetime.now(timezone.utc)
+    states = {
+        entity: types.SimpleNamespace(state=str(value), last_reported=now - timedelta(minutes=10))
+        for entity, value in entities.items()
+    }
+    calls = []
+
+    async def async_call(domain, service, data, blocking=False):
+        calls.append((domain, service, data))
+        if domain == "number":
+            states[data["entity_id"]].state = str(data["value"])
+        if domain == "homeassistant":
+            ids = data["entity_id"] if isinstance(data["entity_id"], list) else [data["entity_id"]]
+            for entity in ids:
+                if entity not in stale:
+                    states[entity].last_reported = datetime.now(timezone.utc)
+
+    hass = types.SimpleNamespace(
+        states=types.SimpleNamespace(get=states.get),
+        services=types.SimpleNamespace(async_call=async_call),
+    )
+    return hass, calls
+
+
+@pytest.mark.parametrize("entity_prefix", ["solaredge", "solaredge_i1", ""])
+def test_solaredge_entity_fallback_writes_each_follower_by_unit_entity(entity_prefix):
+    hass, calls = _entity_hass({
+        "number.solaredge_i1_active_power_limit": 100,
+        "number.solaredge_i2_active_power_limit": 100,
+    })
+    controller = SolarEdgeController(
+        host="", rated_power_w=15000, entity_prefix=entity_prefix,
+        hass=hass, follower_unit_ids="2",
+    )
+    assert asyncio.run(controller.connect())
+    assert asyncio.run(controller.curtail(home_load_w=3000))
+    assert calls == [
+        ("number", "set_value", {"entity_id": "number.solaredge_i1_active_power_limit", "value": 20}),
+        ("number", "set_value", {"entity_id": "number.solaredge_i2_active_power_limit", "value": 20}),
+    ]
+
+
+def test_solaredge_entity_fallback_missing_follower_refuses_limit_but_allows_release():
+    hass, calls = _entity_hass({"number.solaredge_i1_active_power_limit": 100})
+    controller = SolarEdgeController(host="", entity_prefix="solaredge", hass=hass, follower_unit_ids="2")
+    assert asyncio.run(controller.connect())
+    assert not asyncio.run(controller.curtail())
+    assert calls == []  # never a leader-only curtailment
+    assert controller.last_limit_write_was_determinate() is True
+
+    assert not asyncio.run(controller._set_active_power_limit(100))
+    assert calls == [
+        ("number", "set_value", {"entity_id": "number.solaredge_i1_active_power_limit", "value": 100}),
+    ]
+    assert controller.last_limit_write_was_determinate() is False
+
+
+@pytest.mark.parametrize(
+    "entities, followers, expected",
+    [
+        # Main unit 2: resolved by its own ID, never by the i1 default.
+        ({"number.solaredge_i1_active_power_limit": 100, "number.solaredge_i2_active_power_limit": 100},
+         "1", ["number.solaredge_i2_active_power_limit", "number.solaredge_i1_active_power_limit"]),
+        ({"number.solaredge_i1_active_power_limit": 100, "number.solaredge_i2_active_power_limit": 100,
+          "number.solaredge_i3_active_power_limit": 100},
+         "3", ["number.solaredge_i2_active_power_limit", "number.solaredge_i3_active_power_limit"]),
+        # Main unit 2 without its own entity: refused, not written to i1.
+        ({"number.solaredge_i1_active_power_limit": 100, "number.solaredge_i3_active_power_limit": 100},
+         "3", []),
+    ],
+)
+def test_solaredge_entity_fallback_resolves_main_unit_by_its_own_id(entities, followers, expected):
+    hass, calls = _entity_hass(entities)
+    controller = SolarEdgeController(host="", slave_id=2, hass=hass, follower_unit_ids=followers)
+    controller._connected = True
+    controller._use_entity_mode = True
+    assert asyncio.run(controller.curtail()) is bool(expected)
+    assert [data["entity_id"] for _, _, data in calls] == expected
+
+
+def test_solaredge_malformed_stored_followers_refuse_limits_but_release_main_unit():
+    client = _MultiUnitClient({1: 0, 2: 0})
+    controller = _leader_follower(client, followers="2,x")
+    assert controller.unit_ids == (1,)
+    assert not asyncio.run(controller.curtail(home_load_w=3000))
+    assert client.writes == []
+    assert controller.last_limit_write_was_determinate() is True
+    assert asyncio.run(controller._set_active_power_limit(100))
+    assert client.writes == [(1, 100)]
+
+
+def test_solaredge_permission_is_rechecked_before_each_unit():
+    client = _MultiUnitClient({1: 100, 2: 100})
+    controller = _leader_follower(client)
+    checks = iter([True, False])
+    assert not asyncio.run(controller._set_unit_limits({1: 0, 2: 0}, allowed=lambda: next(checks)))
+    assert client.writes == [(1, 0)]
+    assert controller.last_limit_write_was_determinate() is False
+
+
+@pytest.mark.parametrize("limits, mixed", [({1: 0, 2: 100}, True), ({1: 0}, False), ({1: 0, 2: 0}, False)])
+def test_solaredge_mixed_readback_is_distinct_from_unavailable(limits, mixed):
+    controller = _leader_follower(_MultiUnitClient(limits))
+    asyncio.run(controller.read_active_power_limit())
+    assert controller.last_limit_readback_was_mixed() is mixed
+
+
+@pytest.mark.parametrize("stale, expected", [((), 0), (("number.solaredge_i2_active_power_limit",), None)])
+def test_solaredge_entity_readback_refreshes_and_requires_every_unit(stale, expected):
+    hass, calls = _entity_hass(
+        {"number.solaredge_i1_active_power_limit": 0, "number.solaredge_i2_active_power_limit": 0},
+        stale=stale,
+    )
+    controller = SolarEdgeController(host="", entity_prefix="solaredge", hass=hass, follower_unit_ids="2")
+    assert asyncio.run(controller.connect())
+    assert asyncio.run(controller.read_active_power_limit()) == expected
+    assert calls[0] == (
+        "homeassistant", "update_entity",
+        {"entity_id": ["number.solaredge_i1_active_power_limit", "number.solaredge_i2_active_power_limit"]},
+    )
+
+
+@pytest.mark.parametrize("limits, expected", [({1: 0, 2: 100}, None), ({1: 40, 2: 40}, 40), ({1: 0}, None)])
+def test_solaredge_follower_readback_needs_one_shared_valid_limit(limits, expected):
+    controller = _leader_follower(_MultiUnitClient(limits))
+    assert asyncio.run(controller.read_active_power_limit()) == expected
+
+
+def test_solaredge_status_reports_site_output_and_any_curtailed_unit():
+    client = _MultiUnitClient(
+        {1: 100, 2: 40},
+        telemetry={1: _telemetry_registers(4000), 2: _telemetry_registers(8000, status=5)},
+    )
+    controller = _leader_follower(client)
+    state = asyncio.run(controller.get_status())
+    assert state.power_output_w == 12000
+    assert state.is_curtailed is True
+    assert state.power_limit_percent == 40
+    assert state.attributes["unit_active_power_limits"] == {"1": 100, "2": 40}
+    assert state.attributes["ac_power_w"] == 4000  # raw attributes stay the main unit's
+    assert [unit["unit_id"] for unit in state.attributes["unit_telemetry"]] == [1, 2]
+
+    # A follower without telemetry withholds the site total rather than under-reporting.
+    del client.telemetry[2]
+    client.limits[2] = 100
+    state = asyncio.run(controller.get_status())
+    assert state.power_output_w is None
+    assert state.is_curtailed is False
+    assert state.power_limit_percent == 100

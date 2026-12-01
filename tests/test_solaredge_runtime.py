@@ -1373,3 +1373,19 @@ def test_manual_solaredge_restore_reports_unconfirmed_limit_as_service_error(mon
         assert entry_data["inverter_last_state"] == "curtailed"
     controller.disconnect.assert_awaited_once()
     assert not entry_data["inverter_control_lock"].locked()
+
+
+@pytest.mark.parametrize("mixed, expected_writes, expected_state", [(True, [0, 0], "curtailed"), (False, [0], "pending")])
+def test_mixed_follower_readback_rewrites_while_unavailable_stays_pending(mixed, expected_writes, expected_state):
+    """A follower reset leaves every unit readable but different: rewrite it."""
+    runtime = _solaredge_curtailment_recovery_runtime()
+    async def scenario():
+        await runtime.handler(feedin_price=25, import_price=-1)
+        assert runtime.writes == [0]
+        runtime.entry_data["solaredge_curtailment_state"] = "curtailed"
+        runtime.device_limit[0] = None
+        runtime.direct.last_limit_readback_was_mixed = lambda: mixed
+        await runtime.handler(feedin_price=25, import_price=-1)
+        assert runtime.writes == expected_writes
+        assert runtime.entry_data["solaredge_curtailment_state"] == expected_state
+    asyncio.run(scenario())

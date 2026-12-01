@@ -663,6 +663,8 @@ CONF_SOLAREDGE_SLAVE_ID = "solaredge_slave_id"
 CONF_SOLAREDGE_RATED_POWER_W = "solaredge_rated_power_w"
 CONF_SOLAREDGE_ENTITY_PREFIX = "solaredge_entity_prefix"
 CONF_SOLAREDGE_DC_CURTAILMENT_ENABLED = "solaredge_dc_curtailment_enabled"
+# Leader/follower sites: extra Modbus unit IDs reached through the same host.
+CONF_SOLAREDGE_FOLLOWER_UNIT_IDS = "solaredge_follower_unit_ids"
 DEFAULT_SOLAREDGE_PORT = 502
 DEFAULT_SOLAREDGE_SLAVE_ID = 1
 DEFAULT_SOLAREDGE_RATED_POWER_W = 5000
@@ -1749,6 +1751,8 @@ CONF_INVERTER_TOKEN = "inverter_token"  # JWT token for Enphase IQ Gateway (firm
 CONF_INVERTER_RATED_POWER_W = "inverter_rated_power_w"
 CONF_INVERTER_ENTITY_PREFIX = "inverter_entity_prefix"
 CONF_SOLAREDGE_AC_POWER_ENTITIES = "solaredge_ac_power_entities"
+# SolarEdge AC inverter only: follower Modbus unit IDs curtailed with the main unit.
+CONF_INVERTER_FOLLOWER_UNIT_IDS = "inverter_follower_unit_ids"
 CONF_ENPHASE_USERNAME = "enphase_username"  # Enlighten username/email for auto token refresh
 CONF_ENPHASE_PASSWORD = "enphase_password"  # Enlighten password for auto token refresh
 CONF_ENPHASE_SERIAL = "enphase_serial"  # Envoy serial number (optional, auto-detected)

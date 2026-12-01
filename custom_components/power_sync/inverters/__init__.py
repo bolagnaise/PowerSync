@@ -254,6 +254,7 @@ def get_inverter_controller(
     entity_prefix: Optional[str] = None,
     hass=None,
     entry_id: str = "",
+    follower_unit_ids: object = None,
 ) -> Optional[InverterController]:
     """Factory function to get the appropriate inverter controller.
 
@@ -275,6 +276,7 @@ def get_inverter_controller(
         rated_power_w: Rated AC output power for percentage-based controllers
         entity_prefix: Optional HA entity prefix for entity fallback controllers
         entry_id: PowerSync config entry ID for persisted controller state
+        follower_unit_ids: SolarEdge-only follower Modbus unit IDs
 
     Returns:
         InverterController instance or None if brand not supported
@@ -441,6 +443,7 @@ def get_inverter_controller(
             rated_power_w=rated_power_w,
             entity_prefix=entity_prefix,
             hass=hass,
+            follower_unit_ids=follower_unit_ids,
         )
 
     _LOGGER.error(f"Unsupported inverter brand: {brand}")

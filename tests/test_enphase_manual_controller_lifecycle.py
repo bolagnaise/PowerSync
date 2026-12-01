@@ -92,6 +92,7 @@ def _handlers(controller: _Controller, brand="enphase", host="192.0.2.10"):
         "CONF_ENPHASE_IS_INSTALLER",
         "CONF_SIGENERGY_EXPORT_LIMIT_KW",
         "CONF_INVERTER_ENTITY_PREFIX",
+        "CONF_INVERTER_FOLLOWER_UNIT_IDS",
     }
     namespace = {
         "asyncio": asyncio,

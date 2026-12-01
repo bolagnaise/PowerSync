@@ -204,6 +204,7 @@ from .const import (
     CONF_SOLAREDGE_PORT,
     CONF_SOLAREDGE_SLAVE_ID,
     CONF_SOLAREDGE_RATED_POWER_W,
+    CONF_SOLAREDGE_FOLLOWER_UNIT_IDS,
     CONF_SOLAREDGE_ENTITY_PREFIX,
     CONF_SOLAREDGE_DC_CURTAILMENT_ENABLED,
     DEFAULT_SOLAREDGE_PORT,
@@ -418,6 +419,7 @@ from .const import (
     CONF_INVERTER_SLAVE_ID,
     CONF_INVERTER_TOKEN,
     CONF_INVERTER_RATED_POWER_W,
+    CONF_INVERTER_FOLLOWER_UNIT_IDS,
     CONF_ENPHASE_USERNAME,
     CONF_ENPHASE_PASSWORD,
     CONF_ENPHASE_SERIAL,
@@ -4917,8 +4919,30 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
             entity_prefix = (
                 user_input.get(CONF_SOLAREDGE_ENTITY_PREFIX) or ""
             ).strip()
+            from .inverters.solaredge import (
+                format_follower_unit_ids,
+                parse_follower_unit_ids,
+            )
 
-            if rated_power_w <= 0:
+            follower_unit_ids = str(
+                user_input.get(CONF_SOLAREDGE_FOLLOWER_UNIT_IDS) or ""
+            ).strip()
+            if follower_unit_ids:
+                try:
+                    follower_unit_ids = format_follower_unit_ids(
+                        parse_follower_unit_ids(
+                            follower_unit_ids, primary_unit_id=slave_id
+                        )
+                    )
+                except (TypeError, ValueError):
+                    follower_unit_ids = ""
+                    errors[CONF_SOLAREDGE_FOLLOWER_UNIT_IDS] = (
+                        "solaredge_follower_unit_ids_invalid"
+                    )
+
+            if errors:
+                pass
+            elif rated_power_w <= 0:
                 errors["base"] = "solaredge_rated_power_required"
             elif not host and not entity_prefix:
                 errors["base"] = "solaredge_host_required"
@@ -4932,6 +4956,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                     rated_power_w=rated_power_w,
                     entity_prefix=entity_prefix,
                     hass=self.hass,
+                    follower_unit_ids=follower_unit_ids,
                 )
                 try:
                     connected = await controller.connect()
@@ -4949,6 +4974,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                         CONF_SOLAREDGE_PORT: port,
                         CONF_SOLAREDGE_SLAVE_ID: slave_id,
                         CONF_SOLAREDGE_RATED_POWER_W: rated_power_w,
+                        CONF_SOLAREDGE_FOLLOWER_UNIT_IDS: follower_unit_ids,
                         CONF_SOLAREDGE_ENTITY_PREFIX: entity_prefix,
                         CONF_SOLAREDGE_DC_CURTAILMENT_ENABLED: user_input.get(
                             CONF_SOLAREDGE_DC_CURTAILMENT_ENABLED, False
@@ -4992,6 +5018,13 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                         min=1, max=100000, step=1, unit_of_measurement="W",
                         mode=NumberSelectorMode.BOX,
                     )),
+                    # Suggested, not default: a cleared field must stay cleared.
+                    vol.Optional(
+                        CONF_SOLAREDGE_FOLLOWER_UNIT_IDS,
+                        description={"suggested_value": str(current_solaredge.get(
+                            CONF_SOLAREDGE_FOLLOWER_UNIT_IDS, ""
+                        ) or "")},
+                    ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
                     vol.Optional(
                         CONF_SOLAREDGE_ENTITY_PREFIX,
                         default=current_solaredge.get(
@@ -12175,8 +12208,30 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             entity_prefix = (
                 user_input.get(CONF_SOLAREDGE_ENTITY_PREFIX) or ""
             ).strip()
+            from .inverters.solaredge import (
+                format_follower_unit_ids,
+                parse_follower_unit_ids,
+            )
 
-            if rated_power_w <= 0:
+            follower_unit_ids = str(
+                user_input.get(CONF_SOLAREDGE_FOLLOWER_UNIT_IDS) or ""
+            ).strip()
+            if follower_unit_ids:
+                try:
+                    follower_unit_ids = format_follower_unit_ids(
+                        parse_follower_unit_ids(
+                            follower_unit_ids, primary_unit_id=slave_id
+                        )
+                    )
+                except (TypeError, ValueError):
+                    follower_unit_ids = ""
+                    errors[CONF_SOLAREDGE_FOLLOWER_UNIT_IDS] = (
+                        "solaredge_follower_unit_ids_invalid"
+                    )
+
+            if errors:
+                pass
+            elif rated_power_w <= 0:
                 errors["base"] = "solaredge_rated_power_required"
             elif not host and not entity_prefix:
                 errors["base"] = "solaredge_host_required"
@@ -12190,6 +12245,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     rated_power_w=rated_power_w,
                     entity_prefix=entity_prefix,
                     hass=self.hass,
+                    follower_unit_ids=follower_unit_ids,
                 )
                 try:
                     if not await controller.connect():
@@ -12206,6 +12262,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                         CONF_SOLAREDGE_PORT: port,
                         CONF_SOLAREDGE_SLAVE_ID: slave_id,
                         CONF_SOLAREDGE_RATED_POWER_W: rated_power_w,
+                        CONF_SOLAREDGE_FOLLOWER_UNIT_IDS: follower_unit_ids,
                         CONF_SOLAREDGE_ENTITY_PREFIX: entity_prefix,
                         CONF_SOLAREDGE_DC_CURTAILMENT_ENABLED: user_input.get(
                             CONF_SOLAREDGE_DC_CURTAILMENT_ENABLED, False
@@ -12253,6 +12310,14 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                         min=1, max=100000, step=1, unit_of_measurement="W",
                         mode=NumberSelectorMode.BOX,
                     )),
+                    # Suggested, not default: a cleared field must stay cleared.
+                    vol.Optional(
+                        CONF_SOLAREDGE_FOLLOWER_UNIT_IDS,
+                        description={"suggested_value": str((user_input or {}).get(
+                            CONF_SOLAREDGE_FOLLOWER_UNIT_IDS,
+                            self._get_option(CONF_SOLAREDGE_FOLLOWER_UNIT_IDS, ""),
+                        ) or "")},
+                    ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
                     vol.Optional(
                         CONF_SOLAREDGE_ENTITY_PREFIX,
                         default=self._get_option(CONF_SOLAREDGE_ENTITY_PREFIX, ""),
@@ -16191,7 +16256,12 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             inverter_rated_power_w = user_input.get(CONF_INVERTER_RATED_POWER_W)
 
             ac_power_entities = []
+            follower_unit_ids = ""
             if inverter_brand == "solaredge":
+                from .inverters.solaredge import (
+                    format_follower_unit_ids,
+                    parse_follower_unit_ids,
+                )
                 from .inverters.solaredge_ac_telemetry import normalize_ac_power_entities
 
                 try:
@@ -16200,6 +16270,21 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     )
                 except ValueError:
                     errors[CONF_SOLAREDGE_AC_POWER_ENTITIES] = "invalid_ac_power_members"
+                raw_follower_unit_ids = str(
+                    user_input.get(CONF_INVERTER_FOLLOWER_UNIT_IDS) or ""
+                ).strip()
+                if raw_follower_unit_ids:
+                    try:
+                        follower_unit_ids = format_follower_unit_ids(
+                            parse_follower_unit_ids(
+                                raw_follower_unit_ids,
+                                primary_unit_id=int(inverter_slave_id),
+                            )
+                        )
+                    except (TypeError, ValueError):
+                        errors[CONF_INVERTER_FOLLOWER_UNIT_IDS] = (
+                            "solaredge_follower_unit_ids_invalid"
+                        )
 
             # Validate: if battery is Sungrow and AC inverter is also Sungrow,
             # check for IP/port/slave_id conflicts
@@ -16269,6 +16354,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 final_data[CONF_INVERTER_MODEL] = inverter_model
                 if inverter_brand == "solaredge":
                     final_data[CONF_SOLAREDGE_AC_POWER_ENTITIES] = ac_power_entities
+                    final_data[CONF_INVERTER_FOLLOWER_UNIT_IDS] = follower_unit_ids
                 if inverter_brand in ("goodwe_entity", "enphase_envoy"):
                     final_data[CONF_INVERTER_ENTITY_PREFIX] = inverter_entity_prefix
                     final_data[CONF_INVERTER_HOST] = ""
@@ -16503,6 +16589,17 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 min=1, max=100000, step=1, unit_of_measurement="W",
                 mode=NumberSelectorMode.BOX,
             ))
+            # A suggested value, not a default: a default would refill a
+            # cleared field, so followers could never be removed.
+            schema_dict[
+                vol.Optional(
+                    CONF_INVERTER_FOLLOWER_UNIT_IDS,
+                    description={"suggested_value": str((user_input or {}).get(
+                        CONF_INVERTER_FOLLOWER_UNIT_IDS,
+                        self._get_option(CONF_INVERTER_FOLLOWER_UNIT_IDS, ""),
+                    ) or "")},
+                )
+            ] = TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT))
 
         # Restore SOC threshold - restore inverter when battery drops below this %
         current_restore_soc = self._get_option(

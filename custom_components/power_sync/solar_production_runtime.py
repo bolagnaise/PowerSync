@@ -118,9 +118,23 @@ class SolarProductionRuntime:
             brand == "fronius" and self.option("battery_system") == "fronius_reserva"
         )
         if self.option("ac_inverter_curtailment_enabled", False) and brand in NATIVE_BRANDS and separate_pv:
-            identities.append({"brand": brand, "host": self.option("inverter_host", ""),
-                               "port": self.option("inverter_port", 502), "slave_id": self.option("inverter_slave_id", 1),
-                               "model": self.option("inverter_model")})
+            identity = {"brand": brand, "host": self.option("inverter_host", ""),
+                        "port": self.option("inverter_port", 502), "slave_id": self.option("inverter_slave_id", 1),
+                        "model": self.option("inverter_model")}
+            followers = self.option("inverter_follower_unit_ids", "") if brand == "solaredge" else ""
+            if followers:
+                from .inverters.solaredge import format_follower_unit_ids
+
+                try:
+                    followers = format_follower_unit_ids(followers)
+                except ValueError:
+                    # Never stop only part of a configured leader/follower site.
+                    return identities
+                if followers:
+                    # Only leader/follower sites carry this key, so existing
+                    # single-inverter journals keep their identity.
+                    identity["follower_unit_ids"] = followers
+            identities.append(identity)
         return identities
 
     def target(self, identity):

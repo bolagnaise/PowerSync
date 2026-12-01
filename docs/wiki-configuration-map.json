@@ -9,18 +9,18 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "9c13ac2039fbf59f143dbc63ef450d3e2e4b50b8f242db01b3ff0e51919f7fd1",
-      "const.py": "5fcf41ccc0a6a17f95f2fbe0d5172ebbc7f0776cddacaa040da1b435301a863a",
+      "config_flow.py": "588cbeaef789936fa18fd3d82fbdab3739dea6a8a435fd01f0d2fdbe124611db",
+      "const.py": "5973e68fda19387daf363ac9f13839be16870cb21c79b239c273de114fa53fd5",
       "battery_backend/profiles.py": "d308ecc78740d8dfc9cd895e4b9750a02859d46e5f0863dd5c098b8aaab2bcc2",
       "battery_backend/discovery.py": "3a8c88c00d6c57f6101d55056968524d7971d1ac3b8e16365923bca978f9489b",
       "settings_metadata.py": "913295806df38f52982803891aae03a9c5493545011d98c2d6ad0631eb24d0a8",
-      "strings.json": "f60d24f2979d48679577f8e0552b103756da459bebe272391129d9d465d35fd0",
-      "translations/en.json": "f60d24f2979d48679577f8e0552b103756da459bebe272391129d9d465d35fd0",
+      "strings.json": "115752d3808c7fbad2e539b0bc049632193189a3fbca9f6fde1fa3fc147ee6a1",
+      "translations/en.json": "115752d3808c7fbad2e539b0bc049632193189a3fbca9f6fde1fa3fc147ee6a1",
       "services.yaml": "614dc9b0b5c1107f7ce197c7e0e54497d1b5886689691937bc293f6457755230",
       "switch.py": "dee9670f1eadfbdfedfb1b3a0301c4b3d4d38ac6142a110e45325614f47e6f20",
       "select.py": "8d5d7dbd06e0919d3ba84b52660f342dde1583bf9d8d57c2bb5bcbd2ca655d99",
       "number.py": "40580ccd7a21f43aa78d46c101c83f1da6a6eaf2f178d2ea8e2ecd299da14263",
-      "sensor.py": "02ec7d2bd916275e0a77957f7393c207153db6e8ea78bb726f0a4362e3a60d31",
+      "sensor.py": "6fe4d27ecc00b4a0ef4cc41c394d972d19f55007edcaf4622272bfa0065480d6",
       "binary_sensor.py": "08472fc1dd127d022062789c2d28f7410ff54cb422802b20f20404478ec6f741",
       "button.py": "69368d0dc0f8a1a9e336fed0da117103676670003db81d3360fc24bc0e6123b0",
       "automations/actions.py": "84f650db962219ec222ec18b93beb3a8d31e579b3e6c44a23f1b472daad82fec",
@@ -486,12 +486,14 @@
       "config.site_selection.tesla_energy_site_id": "Tesla energy site",
       "config.solaredge.solaredge_dc_curtailment_enabled": "Enable SolarEdge export curtailment",
       "config.solaredge.solaredge_entity_prefix": "HA entity prefix fallback",
+      "config.solaredge.solaredge_follower_unit_ids": "Follower unit IDs (leader/follower sites)",
       "config.solaredge.solaredge_host": "Inverter IP address",
       "config.solaredge.solaredge_port": "Modbus port",
       "config.solaredge.solaredge_rated_power_w": "Rated AC power",
       "config.solaredge.solaredge_slave_id": "Modbus slave ID",
       "config.solaredge_connection.solaredge_dc_curtailment_enabled": "Enable SolarEdge export curtailment",
       "config.solaredge_connection.solaredge_entity_prefix": "HA entity prefix fallback",
+      "config.solaredge_connection.solaredge_follower_unit_ids": "Follower unit IDs (leader/follower sites)",
       "config.solaredge_connection.solaredge_host": "Inverter IP address",
       "config.solaredge_connection.solaredge_port": "Modbus port",
       "config.solaredge_connection.solaredge_rated_power_w": "Rated AC power",
@@ -830,6 +832,7 @@
       "options.inverter_config.enphase_zero_export_profile": "Zero export grid profile name",
       "options.inverter_config.fronius_load_following": "Enable load following mode",
       "options.inverter_config.inverter_entity_prefix": "Inverter entity prefix",
+      "options.inverter_config.inverter_follower_unit_ids": "Follower unit IDs (leader/follower sites)",
       "options.inverter_config.inverter_host": "IP address / hostname",
       "options.inverter_config.inverter_model": "Inverter model",
       "options.inverter_config.inverter_port": "Port",
@@ -954,6 +957,7 @@
       "options.solar_accounting.additional_solar_power_entity": "Additional solar power sensor",
       "options.solaredge_connection.solaredge_dc_curtailment_enabled": "Enable SolarEdge export curtailment",
       "options.solaredge_connection.solaredge_entity_prefix": "HA entity prefix fallback",
+      "options.solaredge_connection.solaredge_follower_unit_ids": "Follower unit IDs (leader/follower sites)",
       "options.solaredge_connection.solaredge_host": "Inverter IP address",
       "options.solaredge_connection.solaredge_port": "Modbus port",
       "options.solaredge_connection.solaredge_rated_power_w": "Rated AC power",
@@ -8819,6 +8823,36 @@
       "page": "Optimization-Settings.md",
       "group": "Battery & forecast inputs",
       "rendering": "optional, off by default; requires comparable weekday SOC and home-presence observations"
+    },
+    {
+      "scope": "config",
+      "form": "solaredge",
+      "field": "solaredge_follower_unit_ids",
+      "label": "Follower unit IDs (leader/follower sites)",
+      "page": "Battery-SolarEdge.md",
+      "source_line": 5022,
+      "group": null,
+      "rendering": "optional; blank keeps single-inverter control"
+    },
+    {
+      "scope": "options",
+      "form": "inverter_config",
+      "field": "inverter_follower_unit_ids",
+      "label": "Follower unit IDs (leader/follower sites)",
+      "page": "AC-Inverter-Curtailment.md",
+      "source_line": 16592,
+      "group": null,
+      "rendering": "SolarEdge only; optional follower Modbus unit IDs"
+    },
+    {
+      "scope": "options",
+      "form": "solaredge_connection",
+      "field": "solaredge_follower_unit_ids",
+      "label": "Follower unit IDs (leader/follower sites)",
+      "page": "Battery-SolarEdge.md",
+      "source_line": 12313,
+      "group": null,
+      "rendering": "optional; blank keeps single-inverter control"
     }
   ],
   "profiles": [
@@ -10788,6 +10822,10 @@
       "page": "Battery-SolarEdge",
       "status": "documented"
     },
+    "config.solaredge.solaredge_follower_unit_ids": {
+      "page": "Battery-SolarEdge",
+      "status": "documented"
+    },
     "config.solaredge.solaredge_host": {
       "page": "Battery-SolarEdge",
       "status": "documented"
@@ -10809,6 +10847,10 @@
       "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
     },
     "config.solaredge_connection.solaredge_entity_prefix": {
+      "status": "source_text_only",
+      "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
+    },
+    "config.solaredge_connection.solaredge_follower_unit_ids": {
       "status": "source_text_only",
       "reason": "Not in the active source-schema field reference; legacy/helper/conditional text is not proof of a visible control. Review this exclusion on source change."
     },
@@ -12164,6 +12206,10 @@
       "page": "AC-Inverter-Curtailment",
       "status": "documented"
     },
+    "options.inverter_config.inverter_follower_unit_ids": {
+      "page": "AC-Inverter-Curtailment",
+      "status": "documented"
+    },
     "options.inverter_config.inverter_host": {
       "page": "AC-Inverter-Curtailment",
       "status": "documented"
@@ -12657,6 +12703,10 @@
       "status": "documented"
     },
     "options.solaredge_connection.solaredge_entity_prefix": {
+      "page": "Battery-SolarEdge",
+      "status": "documented"
+    },
+    "options.solaredge_connection.solaredge_follower_unit_ids": {
       "page": "Battery-SolarEdge",
       "status": "documented"
     },

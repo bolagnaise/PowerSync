@@ -15,6 +15,7 @@ from enum import Enum
 import logging
 import math
 import re
+from collections.abc import Mapping
 from typing import Any, Optional
 
 from .base import InverterController, InverterState, InverterStatus
@@ -153,6 +154,56 @@ _DISCHARGE_OPTIONS = (
     "export",
 )
 _IDLE_OPTIONS = ("stop", "stopped", "idle", "off", "normal", "none", "cancel")
+
+
+MAX_SOLAREDGE_FOLLOWER_UNITS = 31
+"""A SolarEdge RS485 leader supports up to 31 followers."""
+
+
+def parse_follower_unit_ids(
+    value: object, *, primary_unit_id: int | None = None
+) -> tuple[int, ...]:
+    """Parse SolarEdge follower Modbus unit IDs.
+
+    Accepts text such as ``"2, 3"`` or ``"2 3"``, or a list of whole numbers.
+    Blank input means no followers. Every entry must be a whole number from 1
+    to 247 and must differ from the main unit; repeats count once. Raises
+    ``ValueError`` instead of guessing at a malformed entry.
+    """
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        tokens: list[object] = [t for t in re.split(r"[\s,;]+", value.strip()) if t]
+    elif isinstance(value, (list, tuple)):
+        tokens = list(value)
+    else:
+        raise ValueError("follower unit IDs must be text or a list")
+    units: list[int] = []
+    for token in tokens:
+        if isinstance(token, bool):
+            raise ValueError("follower unit IDs must be whole numbers")
+        if isinstance(token, int):
+            unit = token
+        elif isinstance(token, float) and token.is_integer():
+            unit = int(token)
+        elif isinstance(token, str) and re.fullmatch(r"[0-9]+", token):
+            unit = int(token)
+        else:
+            raise ValueError("follower unit IDs must be whole numbers")
+        if not 1 <= unit <= 247:
+            raise ValueError("follower unit IDs must be between 1 and 247")
+        if primary_unit_id is not None and unit == int(primary_unit_id):
+            raise ValueError("a follower unit ID repeats the main unit ID")
+        if unit not in units:
+            units.append(unit)
+    if len(units) > MAX_SOLAREDGE_FOLLOWER_UNITS:
+        raise ValueError("too many follower unit IDs")
+    return tuple(units)
+
+
+def format_follower_unit_ids(units: object) -> str:
+    """Return the canonical stored text for parsed follower unit IDs."""
+    return ", ".join(str(unit) for unit in parse_follower_unit_ids(units))
 
 
 def _normalize_option(value: str) -> str:
@@ -298,7 +349,13 @@ for _idx in range(1, 5):
 
 
 class SolarEdgeController(InverterController):
-    """Controller for SolarEdge inverters via Modbus TCP or HA entities."""
+    """Controller for SolarEdge inverters via Modbus TCP or HA entities.
+
+    Leader/follower sites list their follower unit IDs. Every unit then
+    receives the same active power percentage, calculated from the combined
+    rated AC power, through the main unit's Modbus TCP connection (or each
+    unit's ``_i<unit>_`` HA entity in fallback mode).
+    """
 
     REG_INVERTER_DATA = 40071
     REG_ACTIVE_POWER_LIMIT = 0xF001
@@ -325,9 +382,27 @@ class SolarEdgeController(InverterController):
         rated_power_w: Optional[float] = None,
         entity_prefix: Optional[str] = None,
         hass=None,
+        follower_unit_ids: object = None,
     ) -> None:
         super().__init__(host, port, slave_id, model)
         self.rated_power_w = float(rated_power_w or self.DEFAULT_RATED_POWER_W)
+        # The options form rejects malformed values. A hand-edited one means
+        # the site's units are unknown: refuse limits rather than leave
+        # unlisted followers exporting, but still allow a full release.
+        self._follower_config_error: str | None = None
+        try:
+            followers = parse_follower_unit_ids(follower_unit_ids)
+        except ValueError as err:
+            _LOGGER.error(
+                "Invalid SolarEdge follower unit IDs %r: %s; only full release is allowed",
+                follower_unit_ids,
+                err,
+            )
+            self._follower_config_error = str(err)
+            followers = ()
+        self.follower_unit_ids: tuple[int, ...] = tuple(
+            unit for unit in followers if unit != self.slave_id
+        )
         self.entity_prefix = (
             (entity_prefix or "").strip().removesuffix("*").rstrip("_")
         )
@@ -343,10 +418,25 @@ class SolarEdgeController(InverterController):
         # answered with an exception response. Only an indeterminate write
         # may contain control.
         self._limit_write_was_determinate = False
+        # True when every unit was read but they reported different limits.
+        self._limit_readback_was_mixed = False
 
     def last_limit_write_was_determinate(self) -> bool:
         """Report whether the last limit write definitively changed nothing."""
         return self._limit_write_was_determinate
+
+    def last_limit_readback_was_mixed(self) -> bool:
+        """Report whether the last readback found units at different limits.
+
+        A mixed readback is not "unavailable": a unit has drifted (for
+        example a follower reset to 100%) and the limit must be rewritten.
+        """
+        return self._limit_readback_was_mixed
+
+    @property
+    def unit_ids(self) -> tuple[int, ...]:
+        """Every controlled Modbus unit, main unit first."""
+        return (self.slave_id, *self.follower_unit_ids)
 
     async def connect(self) -> bool:
         """Connect to SolarEdge via direct Modbus, falling back to HA entities."""
@@ -403,7 +493,7 @@ class SolarEdgeController(InverterController):
                         err,
                     )
 
-            entity = self._find_active_power_limit_entity()
+            entity = self._limit_entity_for_unit(self.slave_id)
             if entity:
                 self._active_power_limit_entity = entity
                 self._connected = True
@@ -429,18 +519,20 @@ class SolarEdgeController(InverterController):
     ) -> bool:
         """Apply SolarEdge active power limiting.
 
-        ``home_load_w`` maps to a percentage of rated inverter power. ``None``
-        or non-positive load means full curtailment (0% active power limit).
+        ``home_load_w`` maps to a percentage of rated inverter power (the
+        combined rating when followers are configured). ``None`` or
+        non-positive load means full curtailment (0% active power limit).
         """
         rated_w = float(rated_capacity_w or self.rated_power_w or self.DEFAULT_RATED_POWER_W)
         target_pct = self.curtailment_limit_percent(home_load_w, rated_capacity_w)
         ok = await self._set_active_power_limit(target_pct)
         if ok:
             _LOGGER.info(
-                "SolarEdge active power limit set to %d%% (home_load=%sW, rated=%sW)",
+                "SolarEdge active power limit set to %d%% (home_load=%sW, rated=%sW, units=%s)",
                 target_pct,
                 int(home_load_w) if home_load_w is not None else "none",
                 int(rated_w),
+                ",".join(str(unit) for unit in self.unit_ids),
             )
         return ok
 
@@ -511,22 +603,46 @@ class SolarEdgeController(InverterController):
         return False
 
     async def read_active_power_limit(self) -> float | None:
-        """Read the selected limit, refreshing upstream entities before trusting them."""
+        """Read the selected limit, refreshing upstream entities before trusting them.
+
+        With followers, return the shared percentage only when every unit
+        reports the same valid value; a mixed or partial readback is None.
+        ``last_limit_readback_was_mixed()`` separates a mixed readback, where
+        every unit answered, from an unavailable one.
+        """
+        self._limit_readback_was_mixed = False
         if not self._connected and not await self.connect():
             return None
         if self._use_entity_mode:
-            entity = self._active_power_limit_entity or self._find_active_power_limit_entity()
-            if not entity or not self._hass:
+            entities = [self._limit_entity_for_unit(unit) for unit in self.unit_ids]
+            if not all(entities) or not self._hass:
                 return None
             requested_at = datetime.now(timezone.utc)
             await self._hass.services.async_call(
-                "homeassistant", "update_entity", {"entity_id": entity}, blocking=True
+                "homeassistant",
+                "update_entity",
+                {"entity_id": entities[0] if len(entities) == 1 else entities},
+                blocking=True,
             )
-            state = self._hass.states.get(entity)
-            reported_at = getattr(state, "last_reported", None) or getattr(state, "last_updated", None)
-            if reported_at is None or reported_at < requested_at:
+            for entity in entities:
+                state = self._hass.states.get(entity)
+                reported_at = getattr(state, "last_reported", None) or getattr(state, "last_updated", None)
+                if reported_at is None or reported_at < requested_at:
+                    return None
+        if self.follower_unit_ids:
+            limits = await self._read_unit_limits()
+            if limits is None:
                 return None
-        limit = await self._get_active_power_limit()
+            values = set(limits.values())
+            if len(values) != 1:
+                self._limit_readback_was_mixed = True
+                _LOGGER.warning(
+                    "SolarEdge units report different active power limits: %s", limits
+                )
+                return None
+            limit = values.pop()
+        else:
+            limit = await self._get_active_power_limit()
         if limit is None or not math.isfinite(limit) or not 0 <= limit <= 100:
             return None
         return limit
@@ -545,12 +661,28 @@ class SolarEdgeController(InverterController):
             "rated_ac_power_w": self.rated_power_w,
         }
 
-        limit_pct = await self._get_active_power_limit()
+        unit_limits: dict[int, float | None] = {}
+        if self.follower_unit_ids:
+            unit_limits = await self._read_unit_limit_values()
+            attrs["unit_ids"] = list(self.unit_ids)
+            attrs["unit_active_power_limits"] = {
+                str(unit): value for unit, value in unit_limits.items()
+            }
+            known = [value for value in unit_limits.values() if value is not None]
+            if known and len(known) == len(unit_limits) and len(set(known)) == 1:
+                limit_pct = known[0]
+            else:
+                # Mixed or partial: show the most restrictive known unit.
+                limit_pct = min(known) if known else None
+            limit_curtailed = any(value < 100 for value in known)
+        else:
+            limit_pct = await self._get_active_power_limit()
+            limit_curtailed = limit_pct is not None and limit_pct < 100
         if limit_pct is not None:
             attrs["active_power_limit_percent"] = limit_pct
 
         if self._use_entity_mode:
-            is_curtailed = limit_pct is not None and limit_pct < 100
+            is_curtailed = limit_curtailed
             return InverterState(
                 status=InverterStatus.CURTAILED if is_curtailed else InverterStatus.ONLINE,
                 is_curtailed=is_curtailed,
@@ -562,36 +694,117 @@ class SolarEdgeController(InverterController):
         attrs.update(telemetry)
         status_code = telemetry.get("status_code")
         status_text = telemetry.get("status")
-        is_curtailed = bool(
-            (limit_pct is not None and limit_pct < 100)
-            or status_code == 5
-            or status_text == "throttled"
-        )
+        throttled = status_code == 5 or status_text == "throttled"
+        power_output_w = telemetry.get("ac_power_w")
+
+        if self.follower_unit_ids:
+            # Raw AC/DC/status attributes keep describing the main unit.
+            units = [{"unit_id": self.slave_id, **telemetry}]
+            for unit in self.follower_unit_ids:
+                units.append(
+                    {"unit_id": unit, **await self._read_inverter_telemetry(unit)}
+                )
+            attrs["unit_telemetry"] = units
+            powers = [unit.get("ac_power_w") for unit in units]
+            power_output_w = (
+                math.fsum(powers)
+                if all(isinstance(power, (int, float)) for power in powers)
+                else None
+            )
+            throttled = any(
+                unit.get("status_code") == 5 or unit.get("status") == "throttled"
+                for unit in units
+            )
+
+        is_curtailed = bool(limit_curtailed or throttled)
 
         return InverterState(
             status=InverterStatus.CURTAILED if is_curtailed else InverterStatus.ONLINE,
             is_curtailed=is_curtailed,
-            power_output_w=telemetry.get("ac_power_w"),
+            power_output_w=power_output_w,
             power_limit_percent=limit_pct,
             attributes=attrs,
         )
 
     async def _set_active_power_limit(self, percent: int) -> bool:
+        return await self._set_unit_limits({unit: percent for unit in self.unit_ids})
+
+    async def _set_unit_limits(self, limits: Mapping[int, float], *, allowed=None) -> bool:
+        """Write each unit's active power limit; succeed only if all are accepted.
+
+        Every addressable unit is checked before anything is sent. A limit
+        that cannot reach every unit is refused without writing (determinate),
+        except a full release, which still releases the units it can reach.
+        Every unit is attempted even after one fails. The write counts as
+        determinate only when every unit positively changed nothing.
+        ``allowed`` is re-checked before each unit's write.
+        """
         # Assume the worst until a branch proves the limit is unchanged.
         self._limit_write_was_determinate = False
         if not self._connected and not await self.connect():
             _LOGGER.error("SolarEdge active power limit write failed: not connected")
             self._limit_write_was_determinate = True
             return False
-
-        if self._use_entity_mode:
-            entity = (
-                self._active_power_limit_entity
-                or self._find_active_power_limit_entity()
+        try:
+            limits = {int(unit): limits[unit] for unit in limits}
+        except (TypeError, ValueError):
+            limits = {}
+        if set(limits) != set(self.unit_ids):
+            _LOGGER.error(
+                "SolarEdge active power limit write refused: units %s do not match configured units %s",
+                sorted(limits),
+                list(self.unit_ids),
             )
-            if not entity or not self._hass:
+            self._limit_write_was_determinate = True
+            return False
+
+        unaddressable = self._unaddressable_units()
+        if unaddressable or self._follower_config_error:
+            reason = (
+                f"invalid follower unit IDs ({self._follower_config_error})"
+                if self._follower_config_error
+                else f"unit(s) {unaddressable} cannot be addressed"
+            )
+            if not all(float(value) >= 100 for value in limits.values()):
+                _LOGGER.error(
+                    "SolarEdge active power limit refused: %s; nothing was written",
+                    reason,
+                )
                 self._limit_write_was_determinate = True
                 return False
+            _LOGGER.warning(
+                "SolarEdge full release continues on reachable units: %s", reason
+            )
+
+        outcomes: dict[int, str] = {}
+        for unit in self.unit_ids:
+            if allowed is not None and not allowed():
+                outcomes[unit] = "unchanged"  # not sent
+                continue
+            outcomes[unit] = await self._write_unit_limit(unit, limits[unit])
+        ok = all(outcome == "ok" for outcome in outcomes.values())
+        self._limit_write_was_determinate = all(
+            outcome == "unchanged" for outcome in outcomes.values()
+        )
+        if not ok and self.follower_unit_ids:
+            _LOGGER.error(
+                "SolarEdge active power limit write incomplete across units: %s",
+                outcomes,
+            )
+        return ok
+
+    async def _write_unit_limit(self, unit: int, percent: float) -> str:
+        """Write one unit's limit: ``ok``, ``unchanged`` (proven) or ``unknown``."""
+        label = f" (unit {unit})" if self.follower_unit_ids else ""
+        if self._use_entity_mode:
+            entity = self._limit_entity_for_unit(unit)
+            if not entity or not self._hass:
+                if unit != self.slave_id:
+                    _LOGGER.error(
+                        "SolarEdge active power limit entity not found for follower unit %s",
+                        unit,
+                    )
+                return "unchanged"
             try:
                 await self._hass.services.async_call(
                     "number",
@@ -599,16 +812,15 @@ class SolarEdgeController(InverterController):
                     {"entity_id": entity, "value": percent},
                     blocking=True,
                 )
-                return True
+                return "ok"
             except Exception as err:
                 _LOGGER.error("SolarEdge entity write failed for %s: %s", entity, err)
-                return False
+                return "unknown"
 
         if not self._client or not self._client.connected:
-            self._limit_write_was_determinate = True
-            return False
+            return "unchanged"
         try:
-            if self._slave_in_client:
+            if unit == self.slave_id and self._slave_in_client:
                 result = await self._client.write_register(
                     address=self.REG_ACTIVE_POWER_LIMIT,
                     value=int(percent),
@@ -616,28 +828,58 @@ class SolarEdgeController(InverterController):
             else:
                 # Select the API keyword before transmission. Retrying an awaited
                 # TypeError could repeat a write that already reached the inverter.
-                parameters = inspect.signature(self._client.write_register).parameters
                 kwargs = {"address": self.REG_ACTIVE_POWER_LIMIT, "value": int(percent)}
-                for keyword in ("device_id", "slave", "unit"):
-                    if keyword in parameters:
-                        kwargs[keyword] = self.slave_id
-                        break
+                keyword = self._unit_keyword(self._client.write_register)
+                if keyword is not None:
+                    kwargs[keyword] = unit
+                elif unit != self.slave_id:
+                    # Without a unit keyword the write would reach the main unit.
+                    _LOGGER.error(
+                        "SolarEdge follower unit %s cannot be addressed by this Modbus client",
+                        unit,
+                    )
+                    return "unchanged"
                 result = await self._client.write_register(**kwargs)
             if result is None or result.isError():
-                _LOGGER.error("SolarEdge active power limit write rejected: %s", result)
+                _LOGGER.error("SolarEdge active power limit write rejected%s: %s", label, result)
                 # An exception response is the inverter answering that it did
                 # not apply the register. A missing response tells us nothing,
                 # so only the former is safe to treat as determinate.
-                self._limit_write_was_determinate = result is not None
-                return False
-            return True
+                return "unchanged" if result is not None else "unknown"
+            return "ok"
         except Exception as err:
-            _LOGGER.error("SolarEdge active power limit write error: %s", err)
-            return False
+            _LOGGER.error("SolarEdge active power limit write error%s: %s", label, err)
+            return "unknown"
 
     async def _get_active_power_limit(self) -> float | None:
+        """Return the current limit; with followers, only a value shared by all units."""
+        if not self.follower_unit_ids:
+            return await self._get_unit_active_power_limit(self.slave_id)
+        limits = await self._read_unit_limits()
+        if limits is None:
+            return None
+        values = set(limits.values())
+        return values.pop() if len(values) == 1 else None
+
+    async def _read_unit_limits(self) -> dict[int, float] | None:
+        """Return every unit's valid limit, or None if any unit is unreadable."""
+        values = await self._read_unit_limit_values()
+        if any(value is None for value in values.values()):
+            return None
+        return dict(values)
+
+    async def _read_unit_limit_values(self) -> dict[int, float | None]:
+        values: dict[int, float | None] = {}
+        for unit in self.unit_ids:
+            value = await self._get_unit_active_power_limit(unit)
+            if value is None or not math.isfinite(value) or not 0 <= value <= 100:
+                value = None
+            values[unit] = value
+        return values
+
+    async def _get_unit_active_power_limit(self, unit: int) -> float | None:
         if self._use_entity_mode:
-            entity = self._active_power_limit_entity or self._find_active_power_limit_entity()
+            entity = self._limit_entity_for_unit(unit)
             state = self._hass.states.get(entity) if self._hass and entity else None
             if state and state.state not in ("unknown", "unavailable", None):
                 try:
@@ -646,13 +888,23 @@ class SolarEdgeController(InverterController):
                     return None
             return None
 
-        regs = await self._read_holding_registers(self.REG_ACTIVE_POWER_LIMIT, 1)
+        if unit == self.slave_id:
+            regs = await self._read_holding_registers(self.REG_ACTIVE_POWER_LIMIT, 1)
+        else:
+            regs = await self._read_holding_registers(
+                self.REG_ACTIVE_POWER_LIMIT, 1, unit_id=unit
+            )
         if not regs:
             return None
         return int(regs[0])
 
-    async def _read_inverter_telemetry(self) -> dict[str, object]:
-        regs = await self._read_holding_registers(self.REG_INVERTER_DATA, 38)
+    async def _read_inverter_telemetry(self, unit: int | None = None) -> dict[str, object]:
+        if unit is None or unit == self.slave_id:
+            regs = await self._read_holding_registers(self.REG_INVERTER_DATA, 38)
+        else:
+            regs = await self._read_holding_registers(
+                self.REG_INVERTER_DATA, 38, unit_id=unit
+            )
         if not regs:
             return {}
 
@@ -670,12 +922,29 @@ class SolarEdgeController(InverterController):
             "status": self.STATUS_TEXT.get(status_code, f"unknown_{status_code}"),
         }
 
-    async def _read_holding_registers(self, address: int, count: int) -> list[int] | None:
+    async def _read_holding_registers(
+        self, address: int, count: int, unit_id: int | None = None
+    ) -> list[int] | None:
         if not self._client or not self._client.connected:
             if not await self.connect():
                 return None
+        if self._client is None:
+            return None
         try:
-            if self._slave_in_client:
+            if unit_id is not None and unit_id != self.slave_id:
+                keyword = self._unit_keyword(self._client.read_holding_registers)
+                if keyword is None:
+                    _LOGGER.debug(
+                        "SolarEdge follower unit %s cannot be addressed by this Modbus client",
+                        unit_id,
+                    )
+                    return None
+                result = await self._client.read_holding_registers(
+                    address=address,
+                    count=count,
+                    **{keyword: unit_id},
+                )
+            elif self._slave_in_client:
                 result = await self._client.read_holding_registers(
                     address=address,
                     count=count,
@@ -693,6 +962,18 @@ class SolarEdgeController(InverterController):
         except Exception as err:
             _LOGGER.debug("SolarEdge Modbus read error at 0x%04X: %s", address, err)
             return None
+
+    @staticmethod
+    def _unit_keyword(method) -> str | None:
+        """Return the pymodbus per-request unit keyword, or None if absent."""
+        try:
+            parameters = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            return None
+        for keyword in ("device_id", "slave", "unit"):
+            if keyword in parameters:
+                return keyword
+        return None
 
     async def _try_modbus_call(self, method, **kwargs):
         for param in ("device_id", "slave", "unit"):
@@ -731,6 +1012,49 @@ class SolarEdgeController(InverterController):
             if state is not None:
                 return entity_id
         return None
+
+    def _limit_entity_for_unit(self, unit: int) -> str | None:
+        """Return the HA active power limit entity for one controlled unit.
+
+        A single inverter keeps the existing lookup. With followers, every
+        unit (including the main one) resolves by its own unit ID, as
+        SolarEdge Modbus Multi names them ``number.<hub>_i<unit>_...``; only
+        a main unit 1 may fall back to the unindexed names.
+        """
+        if not self.follower_unit_ids:
+            return self._active_power_limit_entity or self._find_active_power_limit_entity()
+        if not self._hass:
+            return None
+        bases = []
+        if self.entity_prefix:
+            bases.append(re.sub(r"_i[0-9]+$", "", self.entity_prefix))
+        bases.append("solaredge")
+        for base in dict.fromkeys(bases):
+            for suffix in ("active_power_limit", "nominal_active_power_limit"):
+                entity_id = f"number.{base}_i{unit}_{suffix}"
+                if self._hass.states.get(entity_id) is not None:
+                    return entity_id
+        if unit == self.slave_id == 1:
+            entity = self._find_active_power_limit_entity()
+            if entity and not re.search(r"_i(?!1_)[0-9]+_", entity):
+                return entity
+        return None
+
+    def _unaddressable_units(self) -> list[int]:
+        """Return units a write cannot reach, checked before anything is sent."""
+        if not self.follower_unit_ids:
+            return []
+        if self._use_entity_mode:
+            entities = {unit: self._limit_entity_for_unit(unit) for unit in self.unit_ids}
+            found = [entity for entity in entities.values() if entity]
+            if len(set(found)) != len(found):
+                return list(self.unit_ids)  # two units resolve to one entity
+            return [unit for unit, entity in entities.items() if not entity]
+        if self._client is None or not getattr(self._client, "connected", False):
+            return []  # every unit reports a proven no-op below
+        if self._unit_keyword(self._client.write_register) is None:
+            return list(self.follower_unit_ids)
+        return []
 
     @staticmethod
     def _to_signed16(value: int) -> int:

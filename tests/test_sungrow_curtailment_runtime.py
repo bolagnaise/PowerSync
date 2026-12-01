@@ -389,6 +389,7 @@ def _stale_ac_curtailment_case(
         "CONF_ENPHASE_IS_INSTALLER",
         "CONF_SIGENERGY_EXPORT_LIMIT_KW",
         "CONF_INVERTER_ENTITY_PREFIX",
+        "CONF_INVERTER_FOLLOWER_UNIT_IDS",
     ):
         namespace[constant] = constant.removeprefix("CONF_").lower()
 

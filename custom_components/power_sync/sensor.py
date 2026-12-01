@@ -172,6 +172,7 @@ from .const import (
     CONF_INVERTER_HOST,
     CONF_INVERTER_ENTITY_PREFIX,
     CONF_SOLAREDGE_AC_POWER_ENTITIES,
+    CONF_INVERTER_FOLLOWER_UNIT_IDS,
     CONF_INVERTER_PORT,
     CONF_INVERTER_SLAVE_ID,
     CONF_INVERTER_TOKEN,
@@ -6175,7 +6176,14 @@ class InverterStatusSensor(RestoreEntity, SensorEntity):
 
         try:
             # Reuse cached controller if config matches (preserves JWT token state for Enphase)
+            follower_unit_ids = (
+                self._get_config_value(CONF_INVERTER_FOLLOWER_UNIT_IDS, "")
+                if inverter_brand == "solaredge"
+                else ""
+            )
             controller_key = f"{inverter_brand}:{target}:{inverter_port}"
+            if follower_unit_ids:
+                controller_key += f":{inverter_slave_id}+{follower_unit_ids}"
             if self._controller and getattr(self._controller, '_cache_key', None) == controller_key:
                 controller = self._controller
                 _LOGGER.debug("Reusing cached inverter controller")
@@ -6203,6 +6211,7 @@ class InverterStatusSensor(RestoreEntity, SensorEntity):
                     entity_prefix=inverter_entity_prefix,
                     hass=self.hass,
                     entry_id=self._entry.entry_id,
+                    follower_unit_ids=follower_unit_ids,
                 )
                 if controller:
                     controller._cache_key = controller_key

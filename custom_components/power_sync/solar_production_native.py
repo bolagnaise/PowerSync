@@ -67,6 +67,12 @@ class NativeProductionTarget:
                 return {"run_mode": values[0]}
             return None
         if self.brand == "solaredge":
+            if getattr(c, "follower_unit_ids", ()):
+                # Leader/follower: save and restore each unit's own limit.
+                limits = await c._read_unit_limits()
+                if limits is None:
+                    return None
+                return {"unit_percent": {str(unit): value for unit, value in limits.items()}}
             value = await c._get_active_power_limit()
             return {"percent": value} if value is not None and 0 <= value <= 100 else None
         if self.brand == "zeversolar":
@@ -107,7 +113,10 @@ class NativeProductionTarget:
         elif self.brand == "sungrow":
             state["run_mode"] = self.controller.RUN_MODE_SHUTDOWN
         elif self.brand == "solaredge":
-            state["percent"] = 0
+            if "unit_percent" in state:
+                state["unit_percent"] = {unit: 0 for unit in state["unit_percent"]}
+            else:
+                state["percent"] = 0
         elif self.brand == "zeversolar":
             state.update(enlim="on", ac_mode="1", ac_value1="0")
         else:
@@ -131,6 +140,20 @@ class NativeProductionTarget:
 
     def owns_partial(self, observed, original, stopped):
         """Recognize interrupted multi-register updates, field by field."""
+        if self.brand == "solaredge":
+            # Leader/follower: each unit at either its saved or stopped limit
+            # is PowerSync's own interrupted stop or restore, not a takeover.
+            units = [
+                state.get("unit_percent") if isinstance(state, dict) else None
+                for state in (observed, original, stopped)
+            ]
+            if not all(isinstance(unit_state, dict) for unit_state in units):
+                return False
+            now, before, after = units
+            return (
+                now.keys() == before.keys() == after.keys()
+                and all(now[unit] in (before[unit], after[unit]) for unit in now)
+            )
         return (
             self.brand == "fronius" and isinstance(observed, dict)
             and observed.keys() == original.keys() == stopped.keys()
@@ -176,6 +199,12 @@ class NativeProductionTarget:
         if self.brand == "sungrow":
             return await c._write_register(c.REGISTER_RUN_MODE, state["run_mode"])
         if self.brand == "solaredge":
+            if "unit_percent" in state:
+                try:
+                    limits = {int(unit): value for unit, value in state["unit_percent"].items()}
+                except (AttributeError, TypeError, ValueError):
+                    return False
+                return await c._set_unit_limits(limits, allowed=getattr(self, "allowed", None))
             return await c._set_active_power_limit(state["percent"])
         if self.brand == "zeversolar":
             async with c._session.post(f"{c.base_url}/pwrlim.cgi", data=state, headers={"Content-Type": "application/x-www-form-urlencoded"}) as response:

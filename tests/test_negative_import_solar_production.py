@@ -843,3 +843,90 @@ def test_existing_inverter_sensor_uses_production_proof_and_restore_state(physic
     sensor=SimpleNamespace(_cached_state="running",_entry_data=lambda:{"solar_production_stop":{
         "native_ac_owned":True,"physical_converged":physical,"restore_pending":restore}})
     assert ns["native_value"](sensor)==expected
+
+
+def test_solaredge_leader_follower_stop_restores_each_unit_limit_from_journal():
+    limits={1:67,2:80};calls=[]
+    async def connect():return True
+    async def read_units():return dict(limits)
+    async def write_units(values,allowed=None):calls.append(dict(values));limits.update(values);return True
+    async def single_read():raise AssertionError("leader/follower sites never use the single-unit snapshot")
+    c=SimpleNamespace(connect=connect,follower_unit_ids=(2,),_read_unit_limits=read_units,
+                      _set_unit_limits=write_units,_get_active_power_limit=single_read)
+    identity={"brand":"solaredge","follower_unit_ids":"2"};store=Store()
+    manager=pv.ProductionStopManager(store,lambda _:native.NativeProductionTarget(c,identity),lambda:True)
+    async def scenario():
+        await manager.update(-5,[identity])
+        assert calls==[{1:0,2:0}]
+        await manager.update(0,[])
+        # Each unit returns to its own previous limit, not a shared value.
+        assert calls==[{1:0,2:0},{1:67,2:80}]
+        assert not manager.owns_control
+    run(scenario())
+
+
+def test_solaredge_leader_follower_unreadable_unit_never_starts_a_stop():
+    calls=[]
+    async def connect():return True
+    async def read_units():return None
+    async def write_units(values):calls.append(values);return True
+    c=SimpleNamespace(connect=connect,follower_unit_ids=(2,),_read_unit_limits=read_units,_set_unit_limits=write_units)
+    identity={"brand":"solaredge","follower_unit_ids":"2"}
+    manager=pv.ProductionStopManager(Store(),lambda _:native.NativeProductionTarget(c,identity),lambda:True)
+    run(manager.update(-5,[identity]))
+    assert calls==[]
+    assert not manager.owns_control
+
+
+def test_runtime_solaredge_identity_carries_followers_only_when_configured(runtime_rig):
+    runtime,_,_,_,_,_=runtime_rig
+    runtime.entry.options[pv.ENTITIES]=[]
+    runtime.entry.options.update(ac_inverter_curtailment_enabled=True,inverter_brand="solaredge",
+                                 battery_system="tesla",inverter_host="10.0.0.5")
+    runtime.same_hybrid=lambda:False
+    base={"brand":"solaredge","host":"10.0.0.5","port":502,"slave_id":1,"model":None}
+    assert runtime.identities()==[base]  # existing single-inverter journals keep their identity
+    runtime.entry.options["inverter_follower_unit_ids"]=" 3,2 ,3"
+    assert runtime.identities()==[{**base,"follower_unit_ids":"3, 2"}]
+    runtime.entry.options["inverter_follower_unit_ids"]="2,x"
+    assert runtime.identities()==[]  # never stop only part of the site
+    runtime.entry.options.update(inverter_brand="fronius",inverter_follower_unit_ids="2")
+    assert "follower_unit_ids" not in runtime.identities()[0]
+
+
+@pytest.mark.parametrize("phase", ["stop", "restore"])
+def test_solaredge_leader_follower_partial_write_is_recovered_not_abandoned(phase):
+    """One unit refusing must not turn PowerSync's own partial state into a takeover."""
+    limits={1:67,2:80};calls=[];refuse={"unit":2 if phase=="stop" else None}
+    async def connect():return True
+    async def read_units():return dict(limits)
+    async def write_units(values, allowed=None):
+        calls.append(dict(values))
+        for unit,value in values.items():
+            if unit!=refuse["unit"]:
+                limits[unit]=value
+        return refuse["unit"] is None
+    c=SimpleNamespace(connect=connect,follower_unit_ids=(2,),_read_unit_limits=read_units,_set_unit_limits=write_units)
+    identity={"brand":"solaredge","follower_unit_ids":"2"}
+    manager=pv.ProductionStopManager(Store(),lambda _:native.NativeProductionTarget(c,identity),lambda:True)
+    async def scenario():
+        await manager.update(-5,[identity])
+        if phase=="stop":
+            assert limits=={1:0,2:80}          # follower refused the stop
+            await manager.update(-5,[identity])
+            assert not manager.suspended and manager.owns_control
+            refuse["unit"]=None                # follower accepts the retry
+            manager._retry_at.clear()          # skip the failure backoff
+            await manager.update(-5,[identity])
+            assert limits=={1:0,2:0}
+        else:
+            assert limits=={1:0,2:0}
+            refuse["unit"]=1                   # leader refuses the restore
+            await manager.update(0,[])
+            assert limits=={1:0,2:80} and manager.owns_control
+            refuse["unit"]=None
+            manager._retry_at.clear()          # skip the failure backoff
+        await manager.update(0,[])
+        assert limits=={1:67,2:80}             # every unit back to its own limit
+        assert not manager.owns_control and not manager.suspended
+    run(scenario())

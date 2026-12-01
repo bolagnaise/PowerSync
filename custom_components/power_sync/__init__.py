@@ -1019,6 +1019,7 @@ from .const import (
     CONF_INVERTER_SLAVE_ID,
     CONF_INVERTER_TOKEN,
     CONF_INVERTER_RATED_POWER_W,
+    CONF_INVERTER_FOLLOWER_UNIT_IDS,
     CONF_INVERTER_RESTORE_SOC,
     CONF_FRONIUS_LOAD_FOLLOWING,
     # Enphase credentials for JWT token refresh
@@ -1134,6 +1135,7 @@ from .const import (
     CONF_SOLAREDGE_PORT,
     CONF_SOLAREDGE_SLAVE_ID,
     CONF_SOLAREDGE_RATED_POWER_W,
+    CONF_SOLAREDGE_FOLLOWER_UNIT_IDS,
     CONF_SOLAREDGE_ENTITY_PREFIX,
     CONF_SOLAREDGE_DC_CURTAILMENT_ENABLED,
     DEFAULT_SOLAREDGE_PORT,
@@ -11051,6 +11053,10 @@ class InverterStatusView(HomeAssistantView):
                 entity_prefix=entry.options.get(
                     CONF_INVERTER_ENTITY_PREFIX,
                     entry.data.get(CONF_INVERTER_ENTITY_PREFIX, ""),
+                ),
+                follower_unit_ids=entry.options.get(
+                    CONF_INVERTER_FOLLOWER_UNIT_IDS,
+                    entry.data.get(CONF_INVERTER_FOLLOWER_UNIT_IDS, ""),
                 ),
                 hass=self._hass,
                 entry_id=entry.entry_id,
@@ -25453,9 +25459,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             CONF_SOLAREDGE_ENTITY_PREFIX,
             entry.data.get(CONF_SOLAREDGE_ENTITY_PREFIX, ""),
         )
+        follower_unit_ids = entry.options.get(
+            CONF_SOLAREDGE_FOLLOWER_UNIT_IDS,
+            entry.data.get(CONF_SOLAREDGE_FOLLOWER_UNIT_IDS, ""),
+        )
 
         controller = entry_data.get("solaredge_controller")
-        controller_key = (host, int(port), int(slave_id), float(rated_power_w), entity_prefix)
+        controller_key = (
+            host,
+            int(port),
+            int(slave_id),
+            float(rated_power_w),
+            entity_prefix,
+            repr(follower_unit_ids),
+        )
         if (
             not isinstance(controller, SolarEdgeController)
             or entry_data.get("solaredge_controller_key") != controller_key
@@ -25467,6 +25484,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 rated_power_w=float(rated_power_w),
                 entity_prefix=entity_prefix,
                 hass=hass,
+                follower_unit_ids=follower_unit_ids,
             )
             entry_data["solaredge_controller"] = controller
             entry_data["solaredge_controller_key"] = controller_key
@@ -28931,6 +28949,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     entity_prefix=entry.options.get(
                         CONF_INVERTER_ENTITY_PREFIX,
                         entry.data.get(CONF_INVERTER_ENTITY_PREFIX, ""),
+                    ),
+                    follower_unit_ids=entry.options.get(
+                        CONF_INVERTER_FOLLOWER_UNIT_IDS,
+                        entry.data.get(CONF_INVERTER_FOLLOWER_UNIT_IDS, ""),
                     ),
                     hass=hass,
                     entry_id=entry.entry_id,
@@ -32503,16 +32525,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     async_dispatcher_send(
                         hass, f"power_sync_curtailment_updated_{entry.entry_id}"
                     )
-                    if limit is None:
+                    mixed = bool(
+                        getattr(controller, "last_limit_readback_was_mixed", lambda: False)()
+                    )
+                    if limit is None and not mixed:
                         _LOGGER.warning(
                             "SolarEdge curtailment pending: current active-power limit unavailable"
                         )
                         return
                     current_state = "pending"
-                    _LOGGER.warning(
-                        "SolarEdge owned curtailment limit is %s%%; applying %s%%",
-                        limit, target_percent,
-                    )
+                    if mixed:
+                        # Every unit answered but one drifted (for example a
+                        # follower reset to 100%): rewrite the whole site.
+                        _LOGGER.warning(
+                            "SolarEdge units report different owned limits; applying %s%%",
+                            target_percent,
+                        )
+                    else:
+                        _LOGGER.warning(
+                            "SolarEdge owned curtailment limit is %s%%; applying %s%%",
+                            limit, target_percent,
+                        )
 
                 if current_state != "curtailed":
                     _LOGGER.info(
@@ -48356,6 +48389,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         CONF_INVERTER_ENTITY_PREFIX,
                         entry.data.get(CONF_INVERTER_ENTITY_PREFIX, ""),
                     ),
+                    follower_unit_ids=entry.options.get(
+                        CONF_INVERTER_FOLLOWER_UNIT_IDS,
+                        entry.data.get(CONF_INVERTER_FOLLOWER_UNIT_IDS, ""),
+                    ),
                     hass=hass,
                     entry_id=entry.entry_id,
                 )
@@ -48539,6 +48576,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     entity_prefix=entry.options.get(
                         CONF_INVERTER_ENTITY_PREFIX,
                         entry.data.get(CONF_INVERTER_ENTITY_PREFIX, ""),
+                    ),
+                    follower_unit_ids=entry.options.get(
+                        CONF_INVERTER_FOLLOWER_UNIT_IDS,
+                        entry.data.get(CONF_INVERTER_FOLLOWER_UNIT_IDS, ""),
                     ),
                     hass=hass,
                     entry_id=entry.entry_id,
