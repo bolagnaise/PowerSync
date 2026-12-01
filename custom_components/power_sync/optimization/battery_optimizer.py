@@ -1100,6 +1100,11 @@ PRE_WINDOW_SOLAR_BUFFER_SOC = 0.03
 # option to let solar fill the battery for free.
 DEADLINE_IMPORT_BIAS_SOLAR_MIN_SOC = 0.03
 
+# Tie-break between exporting and curtailing surplus solar when both cost the
+# same (export paying 0c or less). 0.01 c/kWh: well above HiGHS tolerances at
+# 5-minute steps, far below any real price.
+SOLAR_DISPOSAL_TIEBREAK_PER_KWH = 1e-4
+
 _UNSET = object()
 
 
@@ -5344,6 +5349,18 @@ class BatteryOptimizer:
             # at the better of avoided import or export value so the LP only
             # uses it after available charge/export outlets are exhausted.
             c[curtail_var(t)] = max(0.01, p_import[t], p_export[t]) * p_dt[t]
+            # When export pays nothing, the export penalty above equals this
+            # curtailment cost exactly, so every split of surplus solar between
+            # export and curtailment is optimal and HiGHS picks a vertex per
+            # slot: scattered "curtailed" slots in free windows with a full
+            # battery. Break the tie the way automatic Solar Curtailment acts
+            # by default (it curtails only when export earnings are negative).
+            # The cheaper disposal cost is unchanged, so no battery, grid or EV
+            # decision moves; only which of the two equal outlets is reported.
+            if p_export[t] < 0:
+                c[grid_export_var(t)] += SOLAR_DISPOSAL_TIEBREAK_PER_KWH * p_dt[t]
+            else:
+                c[curtail_var(t)] += SOLAR_DISPOSAL_TIEBREAK_PER_KWH * p_dt[t]
             if grid_charge_cap_active:
                 # Keep the grid-charge accounting variable at its minimum
                 # feasible value so the cap constrains real grid-to-battery

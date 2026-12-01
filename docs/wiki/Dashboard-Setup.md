@@ -64,7 +64,7 @@ The other cards sit in one to three columns, depending on screen width.
 
 Hover over or tap the **Prices today**, **Energy since midnight**, **Load forecast**, **Planned battery power**, and **Solar and load forecast** graphs to see the time and values. You can also focus a graph and use the left and right arrow keys; press Escape to dismiss the tooltip. Power values use kW, prices use your tariff’s minor currency unit per kWh, and battery power above zero means charging.
 
-The **Solar and load forecast** shows the solar your panels are forecast to produce. It includes solar the plan may leave curtailed when exporting pays nothing (for example during a free import window with a full battery), so the line doesn't dip at midday.
+The **Solar and load forecast** shows the solar your panels are forecast to produce, including any solar the plan expects to curtail. The plan books curtailment only where it would really happen: when export earnings are negative or an export limit leaves nowhere else for the solar to go. Spare solar that would export at 0c (for example during a free import window with a full battery) is planned as export, matching automatic Solar Curtailment, which leaves export on at exactly 0c by default.
 
 The **Planned battery power** graph leaves out time labels that would overlap, including midnight close to the start of the plan. Labels adapt to the card width; hover, tap, or use the arrow keys to see the exact time for any bar.
 
