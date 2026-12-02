@@ -53381,8 +53381,10 @@ class OptimizationSettingsView(HomeAssistantView):
                 manual_reserve=manual_backup_reserve,
             )
         )
+        # The editable reserve stays the normal value; the read-only applied
+        # reserve reports a Controlled Calibration drain target while it holds.
         auto_applied_optimizer_reserve = (
-            round(applied_backup_reserve * 100)
+            round(opt_coordinator.active_optimizer_reserve * 100)
             if applied_backup_reserve is not None
             else None
         )

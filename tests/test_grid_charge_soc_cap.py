@@ -886,3 +886,61 @@ def test_controlled_calibration_keeps_reserve_without_a_refill_window(opt_module
     assert status["phase"] == "draining"
     assert status["reserve_override_active"] is False
     assert coordinator._force_discharge_reserve_floor() == pytest.approx(0.25)
+
+
+def test_controlled_calibration_drain_reserve_wins_over_auto_applied_reserve(opt_module):
+    """Owner report 2026-12-02: with Auto-Apply on, calibration showed the
+    10% drain override while the applied optimiser reserve stayed at the 42%
+    forecast floor. Auto-Apply keeps its floor as the normal reserve, but the
+    applied/active reserve must be the drain target until the drain ends."""
+    coordinator = _controlled_calibration_coordinator(
+        opt_module, {"calibration_request_raised": True}
+    )
+    coordinator._auto_apply_reserve_enabled = True
+    coordinator._manual_backup_reserve = 0.10
+    coordinator._config.backup_reserve = 0.42
+    coordinator._startup_backup_reserve = 0
+    coordinator._startup_backup_reserve_source = "hardware backup reserve config"
+    coordinator._last_update_time = opt_module.dt_util.now()
+    update_calls = []
+    coordinator._optimizer = SimpleNamespace(
+        hardware_reserve_known=True,
+        hardware_reserve=0.0,
+        efficiency=0.9,
+        update_config=lambda **kwargs: update_calls.append(kwargs),
+    )
+    _controlled_calibration_call(opt_module, coordinator, soc=0.94)
+    status = coordinator._last_controlled_calibration
+    assert status["reserve_override_active"] is True
+    assert status["normal_reserve_percent"] == 42
+
+    # Auto-Apply re-applies its forecast floor: the normal reserve follows it,
+    # the applied reserve reported with the plan is the drain target.
+    result = SimpleNamespace(
+        feasible=True,
+        reserve_recommendation={"suggested_optimizer_reserve_percent": 43},
+    )
+    assert coordinator._apply_auto_reserve_recommendation(result) is True
+    assert coordinator._config.backup_reserve == pytest.approx(0.43)
+    assert result.reserve_recommendation["applied_optimizer_reserve_percent"] == 10
+    assert coordinator.active_optimizer_reserve == pytest.approx(0.10)
+    visibility = coordinator._reserve_visibility(
+        result.reserve_recommendation, schedule_age_s=60, stale_after_s=900
+    )
+    assert visibility["active_software_floor_percent"] == 10.0
+    assert visibility["recommended_percent"] == 43.0
+
+    # The next cycle still sees the 43% normal reserve, so the override holds.
+    _controlled_calibration_call(opt_module, coordinator, soc=0.90)
+    assert coordinator._last_controlled_calibration["reserve_override_active"] is True
+    assert coordinator._last_controlled_calibration["normal_reserve_percent"] == 43
+
+    # Drained: the auto-applied floor is the active reserve again.
+    coordinator._controlled_calibration_state.drained_at = opt_module.dt_util.now()
+    _controlled_calibration_call(opt_module, coordinator, soc=0.10)
+    assert coordinator._last_controlled_calibration["reserve_override_active"] is False
+    assert coordinator.active_optimizer_reserve == pytest.approx(0.43)
+    visibility = coordinator._reserve_visibility(
+        result.reserve_recommendation, schedule_age_s=60, stale_after_s=900
+    )
+    assert visibility["active_software_floor_percent"] == 43.0

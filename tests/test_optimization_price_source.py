@@ -2908,7 +2908,10 @@ def test_current_action_execution_failure_still_publishes_new_plan(opt_module):
     assert published == [{"planned_current_power_w": 8347}]
 
 
-@pytest.mark.parametrize("runtime_state", ["absent", "disabled", "economic_mode_changed"])
+@pytest.mark.parametrize(
+    "runtime_state",
+    ["absent", "disabled", "economic_mode_changed", "calibration_drain_cost_neutral"],
+)
 def test_configured_optimizer_builds_and_publishes_without_solar_runtime(
     opt_module,
     monkeypatch,
@@ -3153,6 +3156,32 @@ def test_configured_optimizer_builds_and_publishes_without_solar_runtime(
     coordinator._priority_export_slots_for_run = lambda count, prices: [False] * count
     coordinator._spread_export_prices_for_run = lambda exports: exports
     coordinator._cost_neutral_solve_inputs = lambda **kwargs: (None, {})
+    if runtime_state == "calibration_drain_cost_neutral":
+        # Owner report 2026-12-02: Cost Neutral's hard earnings cap blocked
+        # the export that drains the battery for a Controlled Calibration.
+        cost_neutral = sys.modules["power_sync.optimization.cost_neutral"]
+        cost_neutral_plan = cost_neutral.CostNeutralPlan(
+            day_ids=["2026-10-18"] * 3,
+            earnings_caps_by_day={"2026-10-18": 0.0},
+            forecast_import_costs_by_day={"2026-10-18": 0.0},
+            fixed_cost_allowances_by_day={"2026-10-18": 0.0},
+            current_day="2026-10-18",
+        )
+        coordinator._cost_neutral_solve_inputs = lambda **kwargs: (
+            cost_neutral_plan,
+            {"enabled": True, "effective_mode": "cost_neutral", "reason": "planned"},
+        )
+        coordinator._cost_neutral_enabled = True
+        coordinator._profit_max_mode = False
+        drain_ceilings = [None, 0.10, None]
+
+        def calibration_targets(**kwargs):
+            coordinator._last_controlled_calibration = {
+                "phase": "draining", "reserve_override_active": False,
+            }
+            return drain_ceilings, [None, None, None]
+
+        coordinator._controlled_calibration_targets = calibration_targets
     coordinator._should_spread_import_schedule = lambda: False
     coordinator._should_spread_export_schedule = lambda: False
     coordinator._should_apply_offgrid_overlay = lambda: False
@@ -3236,6 +3265,15 @@ def test_configured_optimizer_builds_and_publishes_without_solar_runtime(
     result = asyncio.run(run_optimization(coordinator))
     assert result is True, errors
     assert len(solve_calls) == 1
+    if runtime_state == "calibration_drain_cost_neutral":
+        args = solve_calls[0]
+        assert drain_ceilings in args
+        assert not any(isinstance(arg, cost_neutral.CostNeutralPlan) for arg in args)
+        assert coordinator._last_controlled_calibration["cost_neutral_paused"] is True
+        assert coordinator._cost_neutral_status["reason"] == (
+            "paused_for_controlled_calibration"
+        )
+        assert coordinator._cost_neutral_status["effective_mode"] == "standard"
     assert solar_calls == [False]
     assert coordinator._current_schedule is not None
     assert published == [{"has_plan": True}]
