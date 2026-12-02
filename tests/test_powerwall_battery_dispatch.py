@@ -814,6 +814,119 @@ def test_real_network_guard_fault_releases_without_recursive_deadlock(monkeypatc
     asyncio.run(run())
 
 
+async def _wait_until(predicate, attempts=200):
+    for _ in range(attempts):
+        if predicate():
+            return True
+        await asyncio.sleep(.01)
+    return predicate()
+
+
+def _gateway_reads(client, *samples, then):
+    reads = iter(samples)
+    async def read():
+        return next(reads, then)
+    client.get_snapshot.side_effect = read
+
+
+def test_discharge_renewal_waits_one_tick_for_incomplete_gateway_telemetry(monkeypatch, caplog):
+    """Ticket 21: one renewal read without battery power ended the optimiser export.
+
+    The gateway omitted its battery meter on a renewal read and on the client's
+    bounded retry. The lease was released and the battery charged from solar
+    until the next optimiser cycle. The accepted 30 s command still covered the
+    next renewal, which received complete telemetry.
+    """
+    monkeypatch.setattr(module, 'RENEW_SECONDS', .01)
+    async def run():
+        c, client, events = controller()
+        complete = snapshot(battery_w=3000, grid_w=-2000)
+        _gateway_reads(client, complete, snapshot(battery_w=None, grid_w=-2000), then=complete)
+        async def guard(write, controlled_export=0): return await write(2000)
+        try:
+            await c.start('discharge', 2000, 120, guarded_write=guard)
+            await _wait_until(lambda: client.dispatch_battery_power.await_count >= 3 or not c.pending)
+            assert c.completion_reason is None and c.pending
+            assert client.dispatch_battery_power.await_count >= 3
+            assert 'stopped' not in events
+            client.resume_battery_operation.assert_not_awaited()
+            # Only the incomplete sample went without a watts request.
+            assert client.dispatch_battery_power.await_count == client.get_snapshot.await_count - 1
+            assert any(r.levelname == 'WARNING' and 'battery power' in r.getMessage()
+                       for r in caplog.records)
+            assert not any(r.levelname == 'ERROR' for r in caplog.records)
+        finally:
+            await c.stop()
+    asyncio.run(run())
+
+
+_INCOMPLETE_RELEASE_CASES = {
+    # The wait is single, discharge-only and inside the accepted lease.
+    'second_incomplete': {}, 'charge': {}, 'lease_lapsed': {},
+    # Refusals the incomplete sample can still prove are not skipped.
+    'off_grid': {'grid_status': 'SystemIslandedActive'},
+    'soc_missing': {'soc': None},
+    'soc_floor': {'soc': 20},
+    'optimizer_soc_check': {'soc': 18},
+    'export_refused': {},
+}
+
+
+@pytest.mark.parametrize('case', list(_INCOMPLETE_RELEASE_CASES))
+def test_incomplete_renewal_telemetry_still_releases_outside_the_single_discharge_wait(monkeypatch, caplog, case):
+    monkeypatch.setattr(module, 'RENEW_SECONDS', .01)
+    async def run():
+        c, client, events = controller()
+        if case == 'optimizer_soc_check':
+            c.config = lambda: config(optimization_backup_reserve=.1)
+        complete = snapshot(battery_w=3000, grid_w=-2000, backup_reserve_percent=None if case == 'optimizer_soc_check' else 20)
+        incomplete = snapshot(**{'battery_w': None, 'load_w': None, 'grid_w': -2000,
+                                 'backup_reserve_percent': complete.backup_reserve_percent,
+                                 **_INCOMPLETE_RELEASE_CASES[case]})
+        if case == 'second_incomplete':
+            _gateway_reads(client, complete, incomplete, incomplete, then=complete)
+        else:
+            _gateway_reads(client, complete, incomplete, then=complete)
+        async def guard(write, controlled_export=0):
+            if case == 'export_refused' and client.get_snapshot.await_count == 2:
+                return False  # The envelope no longer permits export.
+            return await write(2000)
+        def optimizer_export_check(sample, observed_at):
+            if sample.soc is None or sample.soc <= 19.5:
+                raise ValueError('Optimizer export at or below 20% usable SOC requires a fresh tariff plan')
+        if case == 'charge':
+            await c.start('charge', 500, 120)
+        else:
+            await c.start('discharge', 2000, 120, guarded_write=guard,
+                          snapshot_check=optimizer_export_check if case == 'optimizer_soc_check' else None)
+        if case == 'lease_lapsed':
+            # The accepted command no longer covers the site; do not claim it.
+            c._lease_until = module.time.monotonic() - 1
+        assert await _wait_until(lambda: not c.pending)
+        assert c.completion_reason == 'safety_refused'
+        assert events[-1] == 'stopped'
+        client.resume_battery_operation.assert_awaited_once()
+        assert client.dispatch_battery_power.await_count == 1
+        assert any(r.levelname == 'ERROR' and 'renewal stopped' in r.getMessage()
+                   and ('battery power' in r.getMessage() or 'home power' in r.getMessage())
+                   for r in caplog.records)
+    asyncio.run(run())
+
+
+def test_renewal_after_a_telemetry_wait_reads_inside_the_accepted_lease(monkeypatch):
+    c, _, _ = controller()
+    now = module.time.monotonic()
+    c._deadline = now + 600
+    c._lease_until = now + 30
+    assert c._renewal_delay() == pytest.approx(module.RENEW_SECONDS, abs=.1)
+    c._telemetry_wait_used = True
+    c._lease_until = now + 12
+    # The next read starts with the full telemetry-age budget before lease end.
+    assert c._renewal_delay() == pytest.approx(12 - module.TELEMETRY_MAX_AGE_SECONDS, abs=.1)
+    c._deadline = now + 2
+    assert c._renewal_delay() == pytest.approx(2, abs=.1)
+
+
 def test_local_lease_expiry_resumes_automatically(monkeypatch):
     monkeypatch.setattr(module,'RENEW_SECONDS',.01)
     async def run():

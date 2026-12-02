@@ -248,6 +248,15 @@ once more before requesting power. This includes fixed-output renewals that age
 out during final submission checks. The new read must pass all safety checks
 within the original control window. If it cannot, PowerSync releases the lease.
 
+If a discharge renewal's gateway reading still lacks battery, grid, home or
+solar power after the client's retry, PowerSync sends no power request from
+that reading. The accepted 30-second command keeps running, and PowerSync
+reads again early enough to renew it with every normal check. This happens at
+most once in a row. The reading must still show the grid connected and SOC
+above the discharge floor, and it must pass the optimiser's SOC check and the
+network export guard. Otherwise, and for charge or fixed battery output,
+PowerSync releases the lease as before.
+
 When the remaining dispatch window is too short for a new signed request,
 PowerSync ends the renewal and releases the lease. The end of the window is
 reported as a timeout.
@@ -274,5 +283,9 @@ same event. The line shows how long the gateway reads and signing took,
 observed Home Assistant event-loop delay, and the age of the sample at the
 command checks. To stop the capture, run the same action with `warning` in
 place of `debug`.
+
+The `Powerwall local dispatch renewal stopped; releasing lease` error line
+ends with the reason, for example `Missing or invalid battery power`. Logs
+filtered to PowerSync lines therefore keep it even without the traceback.
 
 For literal zero-power idle, charge/discharge to a percentage, persistent site limits and native backup windows, see [Advanced Powerwall controls](powerwall-advanced-controls.md).

@@ -37,6 +37,10 @@ class _StaleRenewalTelemetry(ValueError):
     """Telemetry expired before any watts request was submitted."""
 
 
+class _MissingTelemetryReading(ValueError):
+    """A live gateway SOC or power reading was absent from this sample."""
+
+
 class GridChargingPermissionError(ValueError):
     """A charging request was refused by an explicit permission gate."""
 
@@ -49,6 +53,8 @@ _LOGGER = logging.getLogger(__name__)
 LEASE_SECONDS = 30
 RENEW_SECONDS = 10
 TELEMETRY_MAX_AGE_SECONDS = 5
+# Shortest pause before re-reading after a renewal skipped an incomplete sample.
+TELEMETRY_WAIT_MIN_PAUSE_SECONDS = 1
 TIMED_DISPATCH_MAX_W = 10_000
 # LAN signatures accept for 12 s; include the rounded expiry and a guard second.
 FIXED_SIGNATURE_BUDGET_SECONDS = 14
@@ -61,6 +67,24 @@ def _number(value: Any, label: str) -> float:
     if not math.isfinite(result):
         raise ValueError(f"Non-finite {label}")
     return result
+
+
+def _reading(value: Any, label: str) -> float:
+    """Read live telemetry; an absent value is typed for renewal recovery."""
+    try:
+        return _number(value, label)
+    except ValueError as err:
+        if value is None or isinstance(value, (bool, float)):
+            raise _MissingTelemetryReading(str(err)) from None
+        raise
+
+
+def _discharge_floor(snapshot: Any, config: dict) -> float:
+    """SOC floor for any local discharge: hardware, gateway and optimiser reserve."""
+    reserve = _percent(config.get("hardware_backup_reserve", 0), "backup reserve")
+    if snapshot.backup_reserve_percent is not None:
+        reserve = max(reserve, _number(snapshot.backup_reserve_percent, "gateway reserve"))
+    return max(reserve, _percent(config.get("optimization_backup_reserve", .2), "reserve floor"))
 
 
 def _percent(value: Any, label: str) -> float:
@@ -262,21 +286,21 @@ def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, ta
             or (target_basis == "grid_export" and mode != "discharge")):
         raise ValueError("Invalid dispatch target basis")
     target = _number(target_w, "power target")
-    soc = _number(snapshot.soc, "battery SOC")
+    soc = _reading(snapshot.soc, "battery SOC")
     if not 0 <= soc <= 100:
         raise ValueError("Battery SOC is out of range")
     if snapshot.grid_status != "SystemGridConnected":
         raise ValueError("Local dispatch requires confirmed grid connection")
     if target <= 0:
         raise ValueError("Local dispatch requires a positive power target")
-    load = _number(snapshot.load_w, "home power")
-    solar = _number(snapshot.solar_w, "solar power")
+    load = _reading(snapshot.load_w, "home power")
+    solar = _reading(snapshot.solar_w, "solar power")
     site_import, site_export = site_grid_limits_w(snapshot, config)
     reserve = _percent(config.get("hardware_backup_reserve", 0), "backup reserve")
     if snapshot.backup_reserve_percent is not None:
         reserve = max(reserve, _number(snapshot.backup_reserve_percent, "gateway reserve"))
     if mode == "discharge":
-        reserve = max(reserve, _percent(config.get("optimization_backup_reserve", .2), "reserve floor"))
+        reserve = _discharge_floor(snapshot, config)
         if soc <= reserve:
             raise ValueError("Battery is at its discharge reserve floor")
         limit = config.get("optimization_max_grid_export_w")
@@ -363,6 +387,9 @@ class LocalBatteryDispatch:
         self._resume_confirmed = False
         self._snapshot_check = None
         self.completion_reason = None
+        self._lease_until = 0.0
+        self._telemetry_wait_used = False
+        self._renewal_sample = None
 
     @property
     def grid_charge_restore(self):
@@ -755,12 +782,14 @@ class LocalBatteryDispatch:
         # Preparation can age telemetry. At most one successful enable is
         # possible for this owner, so reacquire the whole sample before watts.
         for _ in range(2):
+            self._renewal_sample = None
             try:
                 snapshot, observed_at = await self._dispatch_snapshot(snapshot_timeout)
             except _StaleRenewalTelemetry as err:
                 if not retry_stale_snapshot:
                     raise ValueError(str(err)) from err
                 raise
+            self._renewal_sample = (snapshot, observed_at)
             self._check_site_limits(snapshot)
             if (self._mode != "charge" or self._target_basis == "battery_output" and self._target == 0
                     or not await self._prepare_grid_charging(snapshot)):
@@ -801,6 +830,7 @@ class LocalBatteryDispatch:
             self._command_may_have_reached = True
             self._resume_confirmed = False
             self._pending_watts = watts
+            submitted_at = time.monotonic()
             try:
                 if self._target_basis == "battery_output":
                     async def stage(expires_at):
@@ -833,6 +863,9 @@ class LocalBatteryDispatch:
                 raise DispatchCommandFailed("Gateway did not acknowledge local battery dispatch")
             self._last_watts = watts
             self._pending_watts = None
+            # The gateway runs this command until at least this time.
+            self._lease_until = submitted_at + remaining
+            self._telemetry_wait_used = False
             self.grid_import_estimate_w = (_number(snapshot.load_w, "home power")
                 - _number(snapshot.solar_w, "solar power") - watts) if self._target_basis == "grid_import" else None
             if self.acknowledged is not None:
@@ -840,8 +873,8 @@ class LocalBatteryDispatch:
             return True
 
         if self._mode == "discharge" and self.guarded_write is not None:
-            battery = _number(snapshot.battery_w, "battery power")
-            grid = _number(snapshot.grid_w, "grid power")
+            battery = _reading(snapshot.battery_w, "battery power")
+            grid = _reading(snapshot.grid_w, "grid power")
             controlled_export = max(0.0, min(battery, -grid))
             if self._target_basis == "battery_output":
                 desired = battery_watts(self._mode, self._target, snapshot, config,
@@ -866,14 +899,21 @@ class LocalBatteryDispatch:
     async def _renew(self):
         try:
             while True:
-                await asyncio.sleep(min(RENEW_SECONDS, max(0, self._deadline - time.monotonic())))
+                await asyncio.sleep(self._renewal_delay())
                 async with self._lock:
                     if time.monotonic() >= self._deadline:
                         self.completion_reason = "timeout"
                         await self._release()
                         return
                     with trace_renewal():
-                        await self._write_with_limit_retry(retry_stale_snapshot=True)
+                        try:
+                            await self._write_with_limit_retry(retry_stale_snapshot=True)
+                        except _MissingTelemetryReading as err:
+                            if not await self._wait_for_complete_telemetry():
+                                raise
+                            _LOGGER.warning(
+                                "Powerwall local renewal telemetry incomplete (%s); the accepted "
+                                "discharge command continues and the next renewal reads again", err)
         except asyncio.CancelledError:
             raise
         except Exception as err:
@@ -886,7 +926,7 @@ class LocalBatteryDispatch:
                 _LOGGER.info("Powerwall battery target reached; releasing lease")
             else:
                 self.completion_reason = "safety_refused"
-                _LOGGER.exception("Powerwall local dispatch renewal stopped; releasing lease")
+                _LOGGER.exception("Powerwall local dispatch renewal stopped; releasing lease: %s", err)
             # Retry release only; never renew power after a failed cycle.
             for attempt in range(3):
                 try:
@@ -898,6 +938,51 @@ class LocalBatteryDispatch:
                         await asyncio.sleep(RENEW_SECONDS)
                     else:
                         _LOGGER.error("Powerwall local cleanup remains pending for restart or manual retry")
+
+    def _renewal_delay(self) -> float:
+        delay = min(RENEW_SECONDS, max(0, self._deadline - time.monotonic()))
+        if self._telemetry_wait_used:
+            # Leave the fresh read and command time inside the accepted lease.
+            delay = min(delay, max(0, self._lease_until - TELEMETRY_MAX_AGE_SECONDS - time.monotonic()))
+        return delay
+
+    async def _wait_for_complete_telemetry(self) -> bool:
+        """Allow one discharge renewal to wait for a complete gateway sample.
+
+        Nothing was requested from the incomplete sample, and the previously
+        accepted command still covers the site. Every refusal the sample can
+        still prove releases as before. The next renewal applies every normal
+        check to fresh telemetry; a second gap releases.
+        """
+        sample = self._renewal_sample
+        if (self._telemetry_wait_used or self._mode != "discharge"
+                or self._target_basis == "battery_output" or sample is None
+                or self._pending_watts is not None or self._grid_charge_restore is not None
+                or not self.allowed(self._mode)):
+            return False
+        snapshot, observed_at = sample
+        try:
+            if snapshot.grid_status != "SystemGridConnected":
+                return False
+            soc = snapshot.soc
+            if (type(soc) not in (int, float) or not math.isfinite(soc) or not 0 <= soc <= 100
+                    or soc <= _discharge_floor(snapshot, self.config())):
+                return False
+            if self._snapshot_check is not None:
+                self._snapshot_check(snapshot, observed_at)
+            if self.guarded_write is not None:
+                async def no_command(_approved_export):
+                    return True
+                # Unknown controlled export counts all site export as unmanaged.
+                if await self.guarded_write(no_command, 0.0) is not True:
+                    return False
+        except Exception:
+            return False
+        if (not self.allowed(self._mode) or self._lease_until - TELEMETRY_MAX_AGE_SECONDS
+                - time.monotonic() < TELEMETRY_WAIT_MIN_PAUSE_SECONDS):
+            return False
+        self._telemetry_wait_used = True
+        return True
 
     def _schedule_grid_cleanup(self):
         if (self._grid_charge_restore is not None and
@@ -961,6 +1046,7 @@ class LocalBatteryDispatch:
             self._command_may_have_reached = False
             self._pending_watts = None
             self._last_watts = 0.0
+            self._lease_until = 0.0
             if retain_intent:
                 return
             await self._restore_grid_charging(restore_grid_charging)
