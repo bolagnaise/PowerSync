@@ -2191,6 +2191,8 @@ def test_right_now_weather_chip_summarizes_today_and_degrades():
   };
   const html = {
     full: render(full), open: render(full, true),
+    location: render({ ...full, display_location: '  Home & <garden>  ' }, true),
+    blankLocation: render({ ...full, display_location: '  ' }, true),
     yesterday: render({...full, date:'2000-01-01'}),
     stale: render({...full, forecast_stale:true}),
     hourly: render({...full, high_low_source:'hourly'}),
@@ -2221,6 +2223,10 @@ def test_right_now_weather_chip_summarizes_today_and_degrades():
 
     assert 'aria-expanded="true"' in out["open"]
     assert 'aria-label="Today’s weather" hidden' not in out["open"]
+    assert 'class="wx-location"' not in out["open"]
+    assert 'class="wx-location"' not in out["blankLocation"]
+    assert '<div class="wx-location">Home &amp; &lt;garden&gt;</div>' in out["location"]
+    assert '<code>weather.forecast_home</code>' in out["location"]
 
     assert "Not in forecast" in out["nocloud"] and "Cloud by hour" not in out["nocloud"]
     assert "Partial avg from 11:00" in out["partial"]

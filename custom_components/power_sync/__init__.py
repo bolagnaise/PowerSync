@@ -16116,7 +16116,7 @@ class WeatherTodayView(HomeAssistantView):
 
     async def get(self, request: web.Request) -> web.Response:
         """Return high/low, dawn-to-dusk cloud cover and daylight for today."""
-        from .const import CONF_WEATHER_ENTITY
+        from .const import CONF_WEATHER_DISPLAY_LOCATION, CONF_WEATHER_ENTITY
         from .weather_today import async_get_weather_today
 
         try:
@@ -16133,6 +16133,11 @@ class WeatherTodayView(HomeAssistantView):
                 domain=DOMAIN,
                 force=request.query.get("refresh") == "1",
             )
+            display_location = (
+                entry.options.get(CONF_WEATHER_DISPLAY_LOCATION) if entry else None
+            )
+            if display_location:
+                payload = {**payload, "display_location": display_location}
             return web.json_response(payload)
         except Exception as e:
             _LOGGER.error("Error building today's weather: %s", e, exc_info=True)

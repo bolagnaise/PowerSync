@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 from datetime import date, datetime, timedelta, timezone
 import importlib.util
+import json
+import logging
 from pathlib import Path
 import sys
 import types
+from unittest.mock import AsyncMock
 
+from aiohttp import web
 import pytest
+
+from conftest import load_real_power_sync_const
 
 MODULE_PATH = (
     Path(__file__).resolve().parent.parent
@@ -34,6 +41,49 @@ def _t(h, m=0, day=DAY):
 
 
 SUN = {"dawn": _t(4, 28), "sunrise": _t(4, 52), "sunset": _t(18, 12), "dusk": _t(18, 37)}
+
+
+def test_weather_view_applies_display_location_without_mutating_cached_forecast(monkeypatch):
+    # Execute the real HTTP view with a shared forecast and a mutable entry.
+    init_path = MODULE_PATH.with_name("__init__.py")
+    view_class = next(
+        node for node in ast.parse(init_path.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "WeatherTodayView"
+    )
+    package = "_weather_view_test"
+    monkeypatch.setitem(sys.modules, package, types.ModuleType(package))
+    monkeypatch.setitem(sys.modules, f"{package}.const", load_real_power_sync_const())
+    forecast = {"success": True, "source": "weather.home", "temperature": 27}
+    get_forecast = AsyncMock(return_value=forecast)
+    weather = types.ModuleType(f"{package}.weather_today")
+    weather.async_get_weather_today = get_forecast
+    monkeypatch.setitem(sys.modules, weather.__name__, weather)
+    namespace = {
+        "__package__": package,
+        "HomeAssistantView": object,
+        "DOMAIN": "power_sync",
+        "web": web,
+        "_LOGGER": logging.getLogger(__name__),
+    }
+    exec(compile(ast.Module(body=[view_class], type_ignores=[]), str(init_path), "exec"), namespace)
+
+    options = {"weather_display_location": "My place"}
+    entry = types.SimpleNamespace(options=options, data={"weather_entity": "weather.home"})
+    hass = types.SimpleNamespace(config_entries=types.SimpleNamespace(async_entries=lambda domain: [entry]))
+    view = namespace["WeatherTodayView"](hass)
+    request = types.SimpleNamespace(query={})
+
+    assert view.requires_auth
+    response = asyncio.run(view.get(request))
+    assert response.status == 200
+    assert json.loads(response.text) == {**forecast, "display_location": "My place"}
+    get_forecast.assert_awaited_once_with(hass, weather_entity="weather.home", domain="power_sync", force=False)
+    assert "display_location" not in forecast
+
+    options["weather_display_location"] = ""
+    response = asyncio.run(view.get(request))
+    assert response.status == 200
+    assert json.loads(response.text) == forecast
 
 
 def _hourly(start, end, cloud=lambda h: 10 * (h % 10), temp=lambda h: 18 + h / 2, day=DAY):

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import voluptuous as vol
 
 from conftest import load_power_sync_submodule, load_real_power_sync_const
 
@@ -550,6 +551,54 @@ def test_weather_entity_label_is_translated():
         assert "Optional" in step["data_description"]["weather_entity"]
         assert step["data"]["solar_forecast_provider"] == "Solar forecast provider"
         assert "falls back" in step["data_description"]["solar_forecast_provider"]
+
+
+def test_weather_options_round_trip_display_location_separately_from_forecast():
+    step = _options_flow_method("async_step_weather_options")
+    namespace = vars(load_real_power_sync_const()).copy()
+    namespace.update(
+        vol=vol,
+        BooleanSelector=lambda: bool,
+        TextSelector=lambda config: str,
+        TextSelectorConfig=dict,
+        TextSelectorType=SimpleNamespace(TEXT="text", PASSWORD="password"),
+        SelectSelector=lambda config: str,
+        SelectSelectorConfig=dict,
+        SelectSelectorMode=SimpleNamespace(DROPDOWN="dropdown"),
+        SelectOptionDict=dict,
+        _normalize_optional_entity=_run_top_level_function("_normalize_optional_entity"),
+    )
+    exec(compile(ast.Module(body=[step], type_ignores=[]), str(CONFIG_FLOW_PATH), "exec"), namespace)
+    weather_options = namespace[step.name]
+    key = "weather_display_location"
+    forecasts = {"weather_location": "4000", "weather_entity": "weather.home"}
+    saved = {**forecasts, key: "Old label"}
+    flow = SimpleNamespace(
+        _from_menu=True,
+        _get_option=saved.get,
+        _add_weather_entity_selector=lambda schema: schema.update({vol.Optional("weather_entity"): str}),
+        _remove_legacy_data_keys=lambda keys: None,
+        _save_and_finish=saved.update,
+        async_show_form=lambda **kwargs: kwargs,
+    )
+
+    schema = asyncio.run(weather_options(flow))["data_schema"]
+    label_field = next(field for field in schema.schema if field.schema == key)
+    assert label_field.description["suggested_value"] == "Old label"
+    assert key not in schema({})
+    asyncio.run(weather_options(flow, schema({**forecasts, key: "  My place  "})))
+    assert saved[key] == "My place"
+    assert {name: saved[name] for name in forecasts} == forecasts
+
+    for cleared in ({key: " "}, {}):
+        saved[key] = "My place"
+        asyncio.run(weather_options(flow, schema({**forecasts, **cleared})))
+        assert saved[key] == ""
+
+    for path in (STRINGS_PATH, TRANSLATIONS_PATH):
+        step = json.loads(path.read_text())["options"]["step"]["weather_options"]
+        assert step["data"][key] == "Weather display location"
+        assert step["data_description"][key]
 
 
 def test_ev_charging_options_include_fallback_generic_soc_sensor():

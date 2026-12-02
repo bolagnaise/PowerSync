@@ -227,6 +227,7 @@ button.read:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px;
 .wx-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .wx-head .day { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
 .wx-head .cond { font-size: 16px; font-weight: 600; }
+.wx-location { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .wx-close { border: 0; background: none; color: var(--fg-2); cursor: pointer; width: 28px; height: 28px; border-radius: 7px; font-size: 18px; line-height: 1; }
 .wx-close:hover { background: var(--bg-2); color: var(--fg); }
 .wx-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
@@ -2313,6 +2314,7 @@ function psWeatherChip(hass, w, open, now = Date.now()) {
   })();
   const fetched = psWxDate(w.fetched_at);
   const source = w.source ? `From <code>${psEsc(w.source)}</code>` : '';
+  const location = typeof w.display_location === 'string' ? w.display_location.trim() : '';
 
   return `<div class="wx">
     <button type="button" class="wx-chip" data-wx="toggle" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="ps-wx-pop" aria-label="${psEsc(chipLabel)}">
@@ -2320,7 +2322,11 @@ function psWeatherChip(hass, w, open, now = Date.now()) {
     </button>
     <div class="wx-pop" id="ps-wx-pop" role="dialog" aria-label="Today’s weather"${open ? '' : ' hidden'}>
       <div class="wx-head">
-        <div><div class="day">Today${day ? ` · ${psEsc(day)}` : ''}</div><div class="cond">${psEsc(cond || 'No weather forecast')}</div></div>
+        <div>
+          <div class="day">Today${day ? ` · ${psEsc(day)}` : ''}</div>
+          <div class="cond">${psEsc(cond || 'No weather forecast')}</div>
+          ${location ? `<div class="wx-location">${psEsc(location)}</div>` : ''}
+        </div>
         <button type="button" class="wx-close" data-wx="close" aria-label="Close">×</button>
       </div>
       <div class="wx-stats">

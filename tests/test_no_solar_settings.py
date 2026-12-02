@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import voluptuous as vol
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPONENT = ROOT / "custom_components/power_sync"
@@ -230,14 +231,9 @@ def test_ha_weather_options_preserve_or_save_solar_nowcast(saved, submitted, exp
 
 @pytest.mark.parametrize("saved,expected", [(None, False), (True, True), (False, False)])
 def test_ha_weather_form_solar_nowcast_default_and_saved_preference(saved, expected):
-    class Marker:
-        def __init__(self, schema, default):
-            self.schema = schema
-            self.default = lambda: default
-
     namespace = _namespace()
     namespace.update({
-        "vol": SimpleNamespace(Optional=Marker, Schema=lambda schema: SimpleNamespace(schema=schema)),
+        "vol": vol,
         "BooleanSelector": lambda: bool,
         "TextSelector": lambda config: str,
         "TextSelectorConfig": lambda **kwargs: kwargs,
