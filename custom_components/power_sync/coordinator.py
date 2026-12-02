@@ -3097,6 +3097,53 @@ def _update_energy_accumulator_with_ev_load(
     return complete
 
 
+def _fresh_local_config_snapshot(hass: Any, entry_id: str) -> Any | None:
+    """Return the local Powerwall snapshot only when its config.json read is fresh.
+
+    The gateway export limit comes from config.json, which the local client
+    reads alongside each DeviceControllerQuery. A snapshot whose config read
+    failed, or that has aged out, carries no usable limit.
+    """
+    entry_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
+    local_runtime = entry_data.get("powerwall_local") or {}
+    local_coordinator = local_runtime.get("coordinator")
+    snap = getattr(local_coordinator, "data", None)
+    if snap is None or getattr(local_coordinator, "reachable", False) is not True:
+        return None
+    observed = getattr(snap, "config_observed_monotonic", None)
+    if type(observed) not in (int, float):
+        return None
+    if not 0 <= time.monotonic() - observed <= TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS:
+        return None
+    return snap
+
+
+def _tesla_export_limit_fields(
+    hass: Any, entry_id: str, grid_kw: Any, battery_kw: Any, solar_kw: Any,
+    soc_pct: Any, grid_status: Any,
+) -> dict[str, Any]:
+    """Native export limit and the inferred export-limit clamp (never raises)."""
+    from .tesla_export_limit import export_limit_fields
+
+    try:
+        off_grid = _grid_status_is_off_grid(grid_status)
+        return export_limit_fields(
+            _fresh_local_config_snapshot(hass, entry_id),
+            grid_kw=grid_kw,
+            battery_kw=battery_kw,
+            solar_kw=solar_kw,
+            soc_pct=soc_pct,
+            grid_connected=None if off_grid is None else not off_grid,
+        )
+    except Exception as err:  # telemetry enrichment must never fail a poll
+        _LOGGER.debug("Export-limit clamp inference failed: %s", err)
+        return {
+            "native_export_limit_kw": None,
+            "export_limit_clamped": False,
+            "is_curtailed": False,
+        }
+
+
 class TeslaEnergyCoordinator(DataUpdateCoordinator):
     """Coordinator to fetch Tesla energy data from Tesla API (Teslemetry or Fleet API)."""
 
@@ -3556,6 +3603,9 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
             "lifetime_totals": self._lifetime_totals,
             "data_source": "powerwall_local",
         }
+        site_solar_data.update(_tesla_export_limit_fields(
+            self.hass, self._entry_id, grid_kw, battery_kw, solar_kw, soc_pct, grid_status,
+        ))
         if getattr(self, "_additional_solar_enabled", False) is True or getattr(self._energy_acc, "_solar_segment_seen", False) is True:
             return self._energy_acc.publish_site_solar(site_solar_data)
         return site_solar_data
@@ -4117,6 +4167,9 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
                 "grid_services_power_kw": grid_services_power_kw,
                 "lifetime_totals": self._lifetime_totals,
             }
+            energy_data.update(_tesla_export_limit_fields(
+                self.hass, self._entry_id, grid_kw, battery_kw, solar_kw, soc_pct, grid_status,
+            ))
 
             # The feature-enabled setting and cached site_info do not establish
             # active protection. Observe the fresh Fleet/Teslemetry live sample.
