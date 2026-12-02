@@ -305,3 +305,91 @@ def test_coordinator_refresh_builds_decisions_and_clears_answer_on_arrival(mods)
     assert coordinator._ev_return_suppressed_vins(
         ["VIN00000000000001", "VIN00000000000002", "VIN00000000000003"]) == frozenset({"VIN00000000000001"})
     assert coordinator._ev_return_status["1"]["counts_as_home_demand"] is False
+
+
+# 2026-12-02: the household took W3RT1E on TESSY's usual run. It was 21 km
+# away at 14:53 with 68%, had no Wednesday routine of its own, and the app said
+# "No sign it is coming home". A nearby car with enough range is a local trip.
+NEARBY = (-27.053, 152.996)  # ~21 km straight line
+AFTERNOON = datetime(2026, 12, 2, 14, 53, tzinfo=timezone(timedelta(hours=10)))
+
+
+def test_nearby_car_without_routine_is_planned_home_from_this_evening(mods):
+    m, _ = mods
+    decision = m.resolve_ev_return(
+        now=AFTERNOON, away=True,
+        telemetry=m.EVReturnTelemetry(latitude=NEARBY[0], longitude=NEARBY[1], range_km=300.0, soc=68.0),
+        home_lat=HOME[0], home_lon=HOME[1])
+    assert decision.include and decision.source == "nearby"
+    assert decision.distance_km == pytest.approx(21, abs=1)
+    assert decision.arrival.arrival == AFTERNOON.replace(hour=18, minute=0)
+    assert 60 < decision.arrival.soc < 68
+
+
+def test_nearby_boundary_is_100_km(mods):
+    m, _ = mods
+    def at(lat):
+        return m.resolve_ev_return(
+            now=AFTERNOON, away=True,
+            telemetry=m.EVReturnTelemetry(latitude=lat, longitude=HOME[1], range_km=400.0, soc=80.0),
+            home_lat=HOME[0], home_lon=HOME[1])
+    inside = at(HOME[0] + 0.89)   # ~99 km
+    outside = at(HOME[0] + 0.91)  # ~101 km
+    assert inside.source == "nearby" and inside.include
+    assert outside.source == "no_return_evidence" and not outside.include
+
+
+def test_nearby_late_evening_arrives_after_the_drive(mods):
+    m, _ = mods
+    late = AFTERNOON.replace(hour=21, minute=0)
+    decision = m.resolve_ev_return(
+        now=late, away=True,
+        telemetry=m.EVReturnTelemetry(latitude=NEARBY[0], longitude=NEARBY[1], range_km=300.0, soc=68.0),
+        home_lat=HOME[0], home_lon=HOME[1])
+    assert late < decision.arrival.arrival < late + timedelta(hours=1)
+
+
+def test_learned_and_range_shortfall_still_win_over_nearby(mods):
+    m, _ = mods
+    tele = m.EVReturnTelemetry(latitude=NEARBY[0], longitude=NEARBY[1], range_km=30.0, soc=10.0)
+    shortfall = m.resolve_ev_return(now=AFTERNOON, away=True, telemetry=tele,
+                                    home_lat=HOME[0], home_lon=HOME[1])
+    assert shortfall.source == "range_shortfall" and not shortfall.include
+    tele = m.EVReturnTelemetry(latitude=NEARBY[0], longitude=NEARBY[1], range_km=300.0, soc=68.0)
+    learned = m.resolve_ev_return(now=AFTERNOON, away=True, telemetry=tele,
+                                  home_lat=HOME[0], home_lon=HOME[1], learned_available=True)
+    assert learned.source == "learned"
+
+
+def test_owner_not_home_beats_nearby(mods):
+    m, _ = mods
+    override = m.EVReturnOverride(m.MODE_NOT_HOME, AFTERNOON + timedelta(hours=19), AFTERNOON)
+    decision = m.resolve_ev_return(
+        now=AFTERNOON, away=True,
+        telemetry=m.EVReturnTelemetry(latitude=NEARBY[0], longitude=NEARBY[1], range_km=300.0, soc=68.0),
+        home_lat=HOME[0], home_lon=HOME[1], override=override)
+    assert decision.source == "owner_not_home" and not decision.include
+
+
+def test_home_tonight_answer_is_never_overdue_and_lasts_until_morning(mods):
+    m, inputs = mods
+    start = m.tonight_start(AFTERNOON)
+    assert start == AFTERNOON.replace(hour=18, minute=0)
+    override = inputs.build_override(m.MODE_HOME_AT, start, AFTERNOON, flexible=True)
+    assert override.flexible
+    restored = m.EVReturnOverride.from_dict(override.to_dict())
+    assert restored == override
+    far = m.EVReturnTelemetry(latitude=AWAY[0], longitude=AWAY[1], range_km=332.0, soc=59.0)
+    late = AFTERNOON.replace(hour=23, minute=30)
+    decision = m.resolve_ev_return(now=late, away=True, telemetry=far,
+                                   home_lat=HOME[0], home_lon=HOME[1], override=restored)
+    assert decision.include and decision.source == "owner_home_tonight"
+    assert decision.arrival.arrival == late
+    assert restored.active(AFTERNOON + timedelta(hours=19))  # 09:53 next day
+    assert not restored.active(AFTERNOON + timedelta(hours=20))  # after 10:00
+
+
+def test_tonight_start_after_six_is_now(mods):
+    m, _ = mods
+    evening = AFTERNOON.replace(hour=19, minute=15)
+    assert m.tonight_start(evening) == evening

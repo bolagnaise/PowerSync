@@ -5223,10 +5223,12 @@ const EV_PANEL_PATHS = {
 const EV_RETURN_SUMMARY = {
   owner_not_home: 'You said it is not home tonight. No home charging is planned.',
   owner_home_at: 'Planned from the time you gave.',
+  owner_home_tonight: 'You said it is home tonight. Charging is planned from this evening.',
   owner_home_at_overdue: 'Your arrival time passed, so no home charging is planned until it arrives.',
   navigation: 'Navigating home. Charging is planned from its arrival time.',
   range_shortfall: 'Not enough range to get home, so it will charge on the way.',
   learned: 'Planned from its usual return time.',
+  nearby: 'Close to home, so charging is planned from this evening.',
   no_return_evidence: 'No sign it is coming home, so no home charging is planned until it arrives.',
 };
 
@@ -6494,6 +6496,7 @@ class PowerSyncEVPanel extends HTMLElement {
               <div class="smart-meta">${this._escHtml(EV_RETURN_SUMMARY[car.source] || car.reason || '')}</div>
               ${asked ? `<div class="smart-meta">${this._escHtml(asked)}</div>` : ''}
               <div class="capacity-editor">
+                ${!['owner_home_tonight', 'owner_home_at', 'navigation'].includes(car.source) ? `<button class="command" data-ev-return="home_at" data-ev-return-vehicle="${this._escAttr(key)}" data-ev-return-entry="${this._escAttr(car.entry_id || '')}" ${this._savingKey || !car.entry_id ? 'disabled' : ''}>Home tonight</button>` : ''}
                 ${car.source !== 'owner_not_home' ? `<button class="command" data-ev-return="not_home" data-ev-return-vehicle="${this._escAttr(key)}" data-ev-return-entry="${this._escAttr(car.entry_id || '')}" ${this._savingKey || !car.entry_id ? 'disabled' : ''}>Not home tonight</button>` : ''}
                 ${owner ? `<button class="command" data-ev-return="auto" data-ev-return-vehicle="${this._escAttr(key)}" data-ev-return-entry="${this._escAttr(car.entry_id || '')}" ${this._savingKey || !car.entry_id ? 'disabled' : ''}>Back to automatic</button>` : ''}
               </div>
@@ -6515,7 +6518,7 @@ class PowerSyncEVPanel extends HTMLElement {
     this._scheduleRender();
     try {
       await this._hass.callService('power_sync', 'set_ev_return', { entry_id: entryId, vehicle_id: vehicleId, mode });
-      this._notice = { type: '', message: mode === 'auto' ? 'Back to automatic' : 'Saved: not home tonight' };
+      this._notice = { type: '', message: mode === 'auto' ? 'Back to automatic' : mode === 'home_at' ? 'Saved: home tonight' : 'Saved: not home tonight' };
       this._lastFetch = 0;
       this._lastRequestStartedAt = 0;
       EV_PANEL_CACHE.delete(this._cacheKey());

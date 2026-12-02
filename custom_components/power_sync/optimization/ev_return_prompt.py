@@ -21,7 +21,7 @@ ASK_LEAD = timedelta(minutes=90)
 RECHECK_INTERVAL = timedelta(minutes=30)
 DIVERGENCE_W = 500.0
 DIVERGENCE_GAP_SLOTS = 2
-UNCERTAIN_SOURCES = frozenset({"no_return_evidence", "learned"})
+UNCERTAIN_SOURCES = frozenset({"no_return_evidence", "learned", "nearby"})
 CATEGORY_ID = "ev_return_question"
 NOTIFICATION_TYPE = "ev_return_question"
 PROMPTS_KEY = "ev_return_prompts"

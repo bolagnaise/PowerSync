@@ -13,8 +13,11 @@ strongest first:
 3. A range shortfall: the car cannot reach home on its current range, so it must
    charge on the way and contributes no home demand.
 4. The learned weekday arrival forecast (when historical car data is enabled).
+5. Nearby: a car within NEARBY_KM of home with enough range is assumed home by
+   this evening. A household may swap cars for the day, so a car without a
+   learned routine on this weekday is still usually on a local trip.
 
-Without any of these the away car contributes nothing. Live data takes over the
+Without any of these (a distant car) the away car contributes nothing. Live data takes over the
 moment it is home again. These decisions shape forecasts only; they never grant
 or issue a charger command.
 """
@@ -37,6 +40,13 @@ RANGE_BUFFER_KM = 20.0
 LATE_ARRIVAL_GRACE = timedelta(hours=1)
 # Destinations within this radius of the site count as navigating home.
 HOME_RADIUS_KM = 0.5
+# A car closer than this (straight-line, as shown in the app) with enough
+# range is treated as a local trip that ends this evening.
+NEARBY_KM = 100.0
+# Local trips without a better time are planned home from this local hour.
+NEARBY_RETURN_HOUR = 18
+# Average speed used only to push a late-evening arrival past now.
+NEARBY_SPEED_KMH = 60.0
 
 MODE_AUTO = "auto"
 MODE_NOT_HOME = "not_home"
@@ -70,20 +80,28 @@ class EVReturnOverride:
     mode: str
     until: datetime
     set_at: datetime
+    # "Home tonight" without a time: ``until`` is the planned start and the
+    # answer never turns overdue tonight; it lasts until the next morning.
+    flexible: bool = False
 
     def active(self, now: datetime) -> bool:
         if self.mode == MODE_NOT_HOME:
             return now < self.until
+        if self.flexible:
+            return now < next_morning(self.set_at)
         # A home-at answer stays meaningful until its grace has passed; after
         # that it reads as "not coming" until the car arrives or it expires.
         return now < self.until + timedelta(hours=24)
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "mode": self.mode,
             "until": self.until.isoformat(),
             "set_at": self.set_at.isoformat(),
         }
+        if self.flexible:
+            data["flexible"] = True
+        return data
 
     @classmethod
     def from_dict(cls, data: Any) -> "EVReturnOverride | None":
@@ -96,7 +114,8 @@ class EVReturnOverride:
             return None
         if until.tzinfo is None or set_at.tzinfo is None:
             return None
-        return cls(str(data["mode"]), until, set_at)
+        return cls(str(data["mode"]), until, set_at,
+                   bool(data.get("flexible")) and data["mode"] == MODE_HOME_AT)
 
 
 @dataclass(frozen=True)
@@ -158,6 +177,25 @@ class EVReturnDecision:
         if self.distance_km is not None:
             data["distance_from_home_km"] = round(self.distance_km, 1)
         return data
+
+
+# The morning hour that ends a "tonight" answer.
+MORNING_HOUR = 10
+
+
+def next_morning(when: datetime) -> datetime:
+    """The first MORNING_HOUR local time more than an hour after ``when``."""
+    morning = when.replace(hour=MORNING_HOUR, minute=0, second=0, microsecond=0)
+    return morning if morning > when + timedelta(hours=1) else morning + timedelta(days=1)
+
+
+def tonight_start(now: datetime) -> datetime:
+    """Default "home tonight" time: this evening, or now when later."""
+    evening = now.replace(hour=NEARBY_RETURN_HOUR, minute=0, second=0, microsecond=0)
+    if now.hour < MORNING_HOUR - 1:
+        # Small hours: "tonight" was last night, so the car is due now.
+        return now
+    return max(evening, now)
 
 
 PRESENT = EVReturnDecision(False, True, "present", "Vehicle is home or its location is unknown")
@@ -225,6 +263,11 @@ def resolve_ev_return(
                 True, True, "navigation", "Navigating home; car ETA replaces the owner's time",
                 arrival=arrival_at(eta, "navigation", nav_road_km if nav_road_km is not None else road_km),
                 distance_km=distance)
+        if override.flexible:
+            return EVReturnDecision(
+                True, True, "owner_home_tonight", "Owner says the car is home tonight",
+                arrival=arrival_at(override.until, "owner_home_tonight", road_km),
+                distance_km=distance)
         if now > override.until + LATE_ARRIVAL_GRACE:
             return EVReturnDecision(
                 True, False, "owner_home_at_overdue",
@@ -252,6 +295,14 @@ def resolve_ev_return(
         return EVReturnDecision(
             True, True, "learned", "Weekday trip history predicts the return",
             use_learned=True, distance_km=distance)
+
+    if distance is not None and distance <= NEARBY_KM:
+        drive = timedelta(hours=(road_km or 0.0) / NEARBY_SPEED_KMH)
+        return EVReturnDecision(
+            True, True, "nearby",
+            "Close to home with enough range; planned home from this evening",
+            arrival=arrival_at(max(tonight_start(now), now + drive), "nearby", road_km),
+            distance_km=distance)
 
     return EVReturnDecision(
         True, False, "no_return_evidence",

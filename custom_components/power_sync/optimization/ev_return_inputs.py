@@ -155,7 +155,9 @@ async def async_save_overrides(store: Any, overrides: Mapping[str, EVReturnOverr
         raise
 
 
-def build_override(mode: str, until: datetime | None, now: datetime) -> EVReturnOverride | None:
+def build_override(
+    mode: str, until: datetime | None, now: datetime, *, flexible: bool = False,
+) -> EVReturnOverride | None:
     """Validate a service request. ``auto`` clears the answer (returns None)."""
     if mode == MODE_AUTO:
         return None
@@ -167,4 +169,4 @@ def build_override(mode: str, until: datetime | None, now: datetime) -> EVReturn
         raise ValueError("The time must include a time zone")
     if until <= now and mode == MODE_NOT_HOME:
         raise ValueError("The 'not home until' time must be in the future")
-    return EVReturnOverride(mode, until, now)
+    return EVReturnOverride(mode, until, now, flexible and mode == MODE_HOME_AT)

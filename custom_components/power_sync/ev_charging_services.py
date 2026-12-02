@@ -34,7 +34,7 @@ async def async_set_ev_return(hass, entry, vehicle_id, mode, when=None, question
     trip, so a stale notification cannot change tonight's plan.
     """
     from homeassistant.util import dt as dt_util
-    from .optimization.ev_return import MODE_NOT_HOME
+    from .optimization.ev_return import MODE_HOME_AT, MODE_NOT_HOME, tonight_start
     from .optimization.ev_return_inputs import (
         async_save_overrides, build_override, load_overrides,
     )
@@ -49,10 +49,14 @@ async def async_set_ev_return(hass, entry, vehicle_id, mode, when=None, question
     now = dt_util.now()
     if when is not None and when.tzinfo is None:
         when = when.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE)
+    flexible = False
     if mode == MODE_NOT_HOME and when is None:
         when = _default_not_home_until(now)
+    elif mode == MODE_HOME_AT and when is None:
+        # "Home tonight" without a time: plan from this evening, never overdue.
+        when, flexible = tonight_start(now), True
     try:
-        override = build_override(mode, when, now)
+        override = build_override(mode, when, now, flexible=flexible)
     except ValueError as err:
         raise HomeAssistantError(str(err)) from err
     lock = entry_data.setdefault("ev_return_lock", asyncio.Lock())

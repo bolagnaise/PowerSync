@@ -19344,7 +19344,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         ids = {str(vehicle_id), str(vin or vehicle_id)}
         plans = list(ev_charge_plan or [])
-        if decision.source == "learned":
+        # Included on an estimate: price the plan without the car.
+        if decision.source in ("learned", "nearby"):
             kept = [plan for plan in plans if str(getattr(plan, "vehicle_id", "")) not in ids]
             if len(kept) == len(plans):
                 return None
