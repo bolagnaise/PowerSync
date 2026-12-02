@@ -2300,6 +2300,50 @@ class SurplusForecaster:
         self.solar_forecaster = SolarForecaster(hass, config_entry)
         self.load_estimator = LoadProfileEstimator(hass, config_entry)
 
+    def _planned_battery_charge_by_hour(self) -> Optional[Dict[str, float]]:
+        """Return the optimizer's mean planned battery charge (kW) per local hour.
+
+        ``None`` when there is no current optimizer schedule, so the forecast
+        falls back to withholding the full parallel-charge rate.
+        """
+        try:
+            entry_id = getattr(self.config_entry, "entry_id", None)
+            if not entry_id:
+                return None
+            coordinator = self.hass.data.get(DOMAIN, {}).get(entry_id, {}).get(
+                "optimization_coordinator"
+            )
+            schedule = getattr(coordinator, "current_schedule", None)
+            actions = getattr(schedule, "actions", None) if schedule is not None else None
+            if not actions:
+                return None
+            totals: Dict[str, List[float]] = {}
+            for action in actions:
+                if isinstance(action, dict):
+                    ts = action.get("timestamp")
+                    charge_w = action.get("battery_charge_w", 0.0)
+                else:
+                    ts = getattr(action, "timestamp", None)
+                    charge_w = getattr(action, "battery_charge_w", 0.0)
+                if not ts:
+                    continue
+                if isinstance(ts, str):
+                    ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                try:
+                    charge_kw = max(0.0, float(charge_w or 0.0)) / 1000.0
+                except (TypeError, ValueError):
+                    continue
+                key = _as_ha_local_naive(ts).replace(
+                    minute=0, second=0, microsecond=0,
+                ).isoformat()
+                bucket = totals.setdefault(key, [0.0, 0.0])
+                bucket[0] += charge_kw
+                bucket[1] += 1
+            return {key: total / count for key, (total, count) in totals.items() if count}
+        except Exception as err:  # the flat reserve remains the safe fallback
+            _LOGGER.debug("Planned battery charge unavailable for surplus forecast: %s", err)
+            return None
+
     async def forecast_surplus(
         self,
         hours: int = 24,
@@ -2307,8 +2351,10 @@ class SurplusForecaster:
         """
         Forecast available solar surplus for each hour.
 
-        Withholds the same household buffer and parallel-charge battery reserve
-        as live Solar Surplus control, from the stored Solar Surplus settings.
+        Withholds the same household buffer as live Solar Surplus control, and
+        the battery's share of the solar only for the charge the optimizer
+        plans for it in that hour (the full parallel-charge rate without a
+        plan), from the stored Solar Surplus settings.
 
         Args:
             hours: Number of hours to forecast
@@ -2328,6 +2374,9 @@ class SurplusForecaster:
         # Get solar forecast
         solar_forecast = await self.solar_forecaster.get_solar_forecast(hours)
 
+        # The optimizer's planned battery charge, per hour, if there is a plan.
+        battery_charge = self._planned_battery_charge_by_hour()
+
         # Build surplus forecast
         forecasts = []
         now = _ha_local_now_naive()
@@ -2342,7 +2391,13 @@ class SurplusForecaster:
             # Get load estimate
             load_kw, load_confidence = self.load_estimator.estimate_load_at_hour(hour_dt)
 
-            surplus_kw = forecast_ev_surplus_kw(pv_kw, load_kw, surplus_config)
+            planned_battery_kw = None
+            if battery_charge is not None:
+                hour_key = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
+                planned_battery_kw = battery_charge.get(hour_key, 0.0)
+            surplus_kw = forecast_ev_surplus_kw(
+                pv_kw, load_kw, surplus_config, planned_battery_kw,
+            )
 
             # Combined confidence
             confidence = (solar_confidence + load_confidence) / 2
@@ -5286,7 +5341,24 @@ class AutoScheduleState:
                 end = end.replace(tzinfo=now.tzinfo)
             return start, end
 
+        last_update = (
+            self.last_plan_update.isoformat() if self.last_plan_update else None
+        )
+
+        def _charging_now() -> dict:
+            # Charging outside every planned window (spare solar, free grid):
+            # say so rather than pointing at a later window as "next". Live
+            # 2026-12-02: a car charging on free grid showed "Next 12:00".
+            return {
+                "status": "charging",
+                "window": None,
+                "reason": self.last_decision_reason or None,
+                "last_plan_update": last_update,
+            }
+
         windows = list(getattr(self.current_plan, "windows", ()) or ())
+        if not windows and self.is_charging:
+            return _charging_now()
         if not windows:
             status = "no_plan" if self.current_plan is None else "stale"
             return {
@@ -5311,6 +5383,8 @@ class AutoScheduleState:
                 }
             if start > now:
                 future.append((start, window))
+        if self.is_charging:
+            return _charging_now()
         if future:
             _start, window = min(future, key=lambda item: item[0])
             return {

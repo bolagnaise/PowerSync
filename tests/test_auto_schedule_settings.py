@@ -893,6 +893,29 @@ def test_auto_schedule_plan_presentation_distinguishes_no_plan_and_stale():
     ).plan_presentation_snapshot(now)["status"] == "stale"
 
 
+def test_auto_schedule_plan_presentation_says_charging_outside_planned_windows():
+    """Live 2026-12-02: a car charging on free grid showed "Next 12:00" as its window."""
+    plan = types.SimpleNamespace(windows=[
+        types.SimpleNamespace(
+            start_time="2026-12-02T12:00:00+10:00",
+            end_time="2026-12-02T13:00:00+10:00",
+            source="grid_offpeak",
+        ),
+    ])
+    now = datetime(2026, 12, 2, 1, 0, tzinfo=timezone.utc)  # 11:00 AEST
+    charging = ev_planner.AutoScheduleState(
+        vehicle_id="tessy", current_plan=plan, is_charging=True,
+        last_decision_reason="Free grid power (0.0c/kWh)",
+    ).plan_presentation_snapshot(now)
+    assert charging["status"] == "charging"
+    assert charging["window"] is None
+    assert charging["reason"] == "Free grid power (0.0c/kWh)"
+    idle = ev_planner.AutoScheduleState(
+        vehicle_id="tessy", current_plan=plan,
+    ).plan_presentation_snapshot(now)
+    assert idle["status"] == "next"
+
+
 def test_auto_schedule_sync_reads_app_vehicle_config_store():
     automation_store = types.SimpleNamespace(
         _data={

@@ -185,14 +185,22 @@ def parallel_battery_reserve_kw(
 
 
 def forecast_ev_surplus_kw(
-    pv_kw: float, load_kw: float, config: Mapping[str, Any] | None,
+    pv_kw: float,
+    load_kw: float,
+    config: Mapping[str, Any] | None,
+    planned_battery_charge_kw: float | None = None,
 ) -> float:
     """Return forecast solar the EV may use, withholding what live control would.
 
-    A forecast has no battery SOC, so the parallel-charge reserve is assumed to
-    apply, matching the optimizer.
+    Live control only holds solar back for the home battery while the battery
+    is actually charging, up to the parallel-charge rate. With the optimizer's
+    planned battery charge for the hour, the forecast does the same. Without a
+    plan there is no battery SOC to go on, so the full parallel-charge rate is
+    withheld. Live 2026-12-02: a flat 15 kW reserve forecast no solar at all
+    for a car charging on 13 kW of real surplus.
     """
-    return max(
-        0.0,
-        pv_kw - load_kw - get_household_buffer_kw(config) - get_parallel_charge_rate_kw(config),
-    )
+    reserve = get_parallel_charge_rate_kw(config)
+    if planned_battery_charge_kw is not None:
+        planned = _finite_float(planned_battery_charge_kw)
+        reserve = min(reserve, max(0.0, planned or 0.0))
+    return max(0.0, pv_kw - load_kw - get_household_buffer_kw(config) - reserve)
