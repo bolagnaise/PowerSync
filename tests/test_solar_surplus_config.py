@@ -167,3 +167,19 @@ def test_forecast_surplus_withholds_buffer_and_parallel_rate():
     config = {"household_buffer_kw": 0.0, "allow_parallel_charging": True, "max_battery_charge_rate_kw": 2.0}
     assert forecast_ev_surplus_kw(4.0, 1.0, config) == 1.0
     assert forecast_ev_surplus_kw(1.0, 2.0, None) == 0.0
+
+
+def test_forecast_surplus_uses_planned_battery_charge_capped_by_parallel_rate():
+    config = {"household_buffer_kw": 1.0, "allow_parallel_charging": True, "max_battery_charge_rate_kw": 15.0}
+    # No plan: the full parallel rate is withheld.
+    assert forecast_ev_surplus_kw(14.0, 1.0, config) == 0.0
+    # Battery planned idle (full): nothing withheld for it.
+    assert forecast_ev_surplus_kw(14.0, 1.0, config, 0.0) == 12.0
+    # Battery planned to charge: live control withholds the full rate.
+    assert forecast_ev_surplus_kw(14.0, 1.0, config, 3.0) == 0.0
+    small = {**config, "max_battery_charge_rate_kw": 4.0}
+    assert forecast_ev_surplus_kw(14.0, 1.0, small, 1.0) == 8.0
+    assert forecast_ev_surplus_kw(14.0, 1.0, small, 0.04) == 12.0
+    # Parallel charging off: the plan never adds a reserve.
+    off = {**config, "allow_parallel_charging": False}
+    assert forecast_ev_surplus_kw(14.0, 1.0, off, 5.0) == 12.0

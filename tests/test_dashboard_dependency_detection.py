@@ -174,6 +174,9 @@ def test_ev_panel_renders_exactly_matched_plans_and_friendly_solar_owner():
     assert "Object.prototype.hasOwnProperty.call(states, loadpointId)" in panel
     assert "String(state.vehicle_id || '') === loadpointId" in panel
     assert "Smart Schedule plan is stale" in panel
+    # Charging outside every planned window says so instead of "unavailable".
+    assert "presentation?.status === 'charging'" in panel
+    assert "Smart Schedule charging now" in panel
     assert "No Smart Schedule window is planned" in panel
     assert "Planned information only; charger measurements remain authoritative" in panel
     assert "timeZoneName: 'short'" in panel

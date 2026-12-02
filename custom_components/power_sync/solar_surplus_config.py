@@ -177,22 +177,36 @@ def parallel_battery_reserve_kw(
     if soc is not None and soc >= BATTERY_FULL_RESERVE_BYPASS_SOC:
         return 0.0
     battery_below_min = soc is not None and soc < get_solar_surplus_min_battery_soc(config)
-    if not battery_below_min and battery_charge_kw <= 0.05:
+    if not battery_below_min and battery_charge_kw <= BATTERY_CHARGING_THRESHOLD_KW:
         return 0.0
     if method == "direct":
         return max(0.0, max_charge_kw - battery_charge_kw)
     return max_charge_kw
 
 
+# Same "battery is charging" threshold live control uses (kW).
+BATTERY_CHARGING_THRESHOLD_KW = 0.05
+
+
 def forecast_ev_surplus_kw(
-    pv_kw: float, load_kw: float, config: Mapping[str, Any] | None,
+    pv_kw: float,
+    load_kw: float,
+    config: Mapping[str, Any] | None,
+    planned_battery_charge_kw: float | None = None,
 ) -> float:
     """Return forecast solar the EV may use, withholding what live control would.
 
-    A forecast has no battery SOC, so the parallel-charge reserve is assumed to
-    apply, matching the optimizer.
+    Live control (``parallel_battery_reserve_kw``) withholds the full
+    parallel-charge rate while the battery is charging and nothing once it
+    stops or is full. With the optimizer's planned battery charge for the hour,
+    the forecast does the same. Without a plan there is no battery state to go
+    on, so the full rate is withheld. Live 2026-12-02: a flat 15 kW reserve in
+    every hour forecast no solar for a car charging on 13 kW of real surplus
+    while the battery was not charging.
     """
-    return max(
-        0.0,
-        pv_kw - load_kw - get_household_buffer_kw(config) - get_parallel_charge_rate_kw(config),
-    )
+    reserve = get_parallel_charge_rate_kw(config)
+    if planned_battery_charge_kw is not None:
+        planned = _finite_float(planned_battery_charge_kw)
+        if planned is None or planned <= BATTERY_CHARGING_THRESHOLD_KW:
+            reserve = 0.0
+    return max(0.0, pv_kw - load_kw - get_household_buffer_kw(config) - reserve)
