@@ -1894,6 +1894,44 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._schedule_calibration_reserve_notice(override, normal_reserve, state)
         return plan.soc_ceiling_slots, plan.soc_floor_slots
 
+    def _calibration_pauses_cost_neutral(
+        self,
+        plan: CostNeutralPlan | None,
+        soc_ceilings: list[float | None] | None,
+        cost_neutral_status: dict[str, Any] | None,
+    ) -> bool:
+        """Pause Cost Neutral while a Controlled Calibration drain is planned.
+
+        Cost Neutral's daily earnings cap is a hard LP constraint and the
+        calibration drain target is soft, so the cap blocked the export that
+        drains the battery (owner report 2026-12-02). The two genuinely
+        conflict: the drain earns export credit Cost Neutral would refuse.
+        While the drain is planned the solve runs without Cost Neutral; once
+        drained (refill and hold) or with no calibration, it applies again.
+        Both status payloads say so instead of the drain silently stalling.
+        """
+        if plan is None or not soc_ceilings or all(
+            value is None for value in soc_ceilings
+        ):
+            return False
+        status = getattr(self, "_last_controlled_calibration", None)
+        if isinstance(status, dict):
+            status["cost_neutral_paused"] = True
+        paused = {
+            **(cost_neutral_status or {}),
+            "effective_mode": "profit_max" if self.profit_max_mode else "standard",
+            "reason": "paused_for_controlled_calibration",
+            "paused_for_controlled_calibration": True,
+        }
+        if isinstance(cost_neutral_status, dict):
+            cost_neutral_status.clear()
+            cost_neutral_status.update(paused)
+        self._cost_neutral_status = paused
+        _LOGGER.debug(
+            "Controlled calibration: Cost Neutral paused while the drain is planned"
+        )
+        return True
+
     @staticmethod
     def _calibration_reserve_fields(
         override: float | None, normal_reserve: float | None, drain_target: float | None,
@@ -8754,6 +8792,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 battery_export_allowed=battery_export_allowed,
                 grid_charge_allowed=grid_charge_allowed,
             )
+            if self._calibration_pauses_cost_neutral(
+                cost_neutral_plan, calibration_soc_ceilings, cost_neutral_status,
+            ):
+                cost_neutral_plan = None
+                cost_neutral_cap = None
+                cost_neutral_slots = [False] * len(schedule_timestamps)
+                cost_neutral_forecast_import_cost = 0.0
+                cost_neutral_fixed_cost_allowance = None
 
             async def _run_optimizer_once(
                 reserve_floor: float | None = None,

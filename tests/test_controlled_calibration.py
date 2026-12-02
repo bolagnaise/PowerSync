@@ -344,3 +344,21 @@ def test_targets_conflicting_with_a_deadline_stay_in_one_solve(
     assert result.lp_stats.get("soc_targets_applied") == 1
     assert "soc_targets_dropped" not in result.lp_stats
     assert calls == [True]
+
+
+def test_cost_neutral_cap_outranks_soft_drain_target(optimizer_module):
+    """Why the coordinator pauses Cost Neutral during a calibration drain:
+    the earnings cap is hard and the drain target soft, so with a small cap
+    the plan cannot export the battery down to the drain target."""
+    hours, timestamps, imp, exp, solar, load = _day()
+    ceilings, floors = _targets()
+    capped = _optimizer(optimizer_module).optimize(
+        import_prices=imp, export_prices=exp, solar_forecast=solar,
+        load_forecast=load, current_soc=0.72, allow_battery_export=True,
+        schedule_timestamps=timestamps, soc_ceiling_slots=ceilings,
+        soc_floor_slots=floors, cost_neutral_earnings_cap=0.0,
+        cost_neutral_slots=[True] * 48,
+    )
+    trough = min(a.soc for a in capped.schedule.actions[: hours.index(11.0)])
+    assert capped.lp_stats.get("soc_targets_applied") == 3
+    assert trough > 0.15
