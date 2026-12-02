@@ -3608,6 +3608,35 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
                 )
             )
 
+    # A BLE-only configuration has no Fleet row carrying the VIN that a Wall
+    # Connector reports. The configured VIN=prefix mapping is the explicit
+    # physical identity for that bridge, so resolve the connector's VIN to the
+    # mapped bridge row. Without this, the connector becomes a separate SOC-less
+    # "Wall Connector" row and the EV display shows no battery level (#480).
+    ble_row_by_mapped_vin: dict[str, str] = {}
+    if ev_provider == EV_PROVIDER_TESLA_BLE and wc_observations:
+        from .const import CONF_TESLA_BLE_VEHICLE_MAPPING
+        from .tesla_ble_mapping import (
+            TeslaBleMappingError,
+            parse_tesla_ble_vehicle_mapping,
+        )
+
+        try:
+            ble_mapping = parse_tesla_ble_vehicle_mapping(
+                config.get(CONF_TESLA_BLE_VEHICLE_MAPPING)
+            )
+        except TeslaBleMappingError:
+            ble_mapping = {}
+        for mapped_vin, mapped_prefix in ble_mapping.items():
+            mapped_row_id = f"ble_{mapped_prefix}"
+            if mapped_prefix in ble_prefixes and any(
+                _vehicle_has_exact_identifier(vehicle, mapped_row_id)
+                for vehicle in vehicles
+            ):
+                ble_row_by_mapped_vin[_vehicle_identity_key(mapped_vin)] = (
+                    mapped_row_id
+                )
+
     for (
         wc_power,
         wc_connected,
@@ -3621,16 +3650,47 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
             _ev_observed_at(wc_observed_at)
         ):
             continue
-        matched = _apply_wall_connector_observation(
-            vehicles,
-            wc_power,
-            wc_connected,
-            wc_charging,
-            wc_vin,
-            wc_observed_at,
-            allow_heuristic=len(wc_observations) == 1,
-            source_device_ids=wc_device_ids,
-        )
+        mapped_ble_row_id = ble_row_by_mapped_vin.get(_vehicle_identity_key(wc_vin))
+        # Exact row only: identifier matching also accepts substrings, so one
+        # prefix contained in another must not claim both bridges.
+        mapped_ble_rows = [
+            vehicle for vehicle in vehicles
+            if mapped_ble_row_id
+            and _vehicle_has_exact_identifier(vehicle, mapped_ble_row_id)
+        ]
+        if (
+            mapped_ble_rows
+            # A held BLE command blocks control evidence for that bridge; the
+            # connector must not turn it into a charging claim for control.
+            and not (
+                include_control_evidence
+                and any(row.get("transport_quarantined") for row in mapped_ble_rows)
+            )
+            and not any(
+                wc_device_ids.intersection(set(vehicle.get("_source_device_ids") or ()))
+                for vehicle in vehicles
+            )
+        ):
+            matched = _apply_wall_connector_observation(
+                mapped_ble_rows,
+                wc_power,
+                wc_connected,
+                wc_charging,
+                mapped_ble_row_id,
+                wc_observed_at,
+                allow_heuristic=False,
+            )
+        else:
+            matched = _apply_wall_connector_observation(
+                vehicles,
+                wc_power,
+                wc_connected,
+                wc_charging,
+                wc_vin,
+                wc_observed_at,
+                allow_heuristic=len(wc_observations) == 1,
+                source_device_ids=wc_device_ids,
+            )
         if not matched:
             connector_connected = wc_connected
             connector_charging = wc_charging or wc_power > 0.05

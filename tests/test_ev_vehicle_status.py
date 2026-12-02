@@ -1874,6 +1874,154 @@ def test_ble_power_is_not_replaced_by_vinless_wall_connector():
     assert vehicle["is_charging"] is True
 
 
+_T480_SNOOPY = "5YJ3SNOOPY0000001"
+_T480_COMET = "5YJYCOMET00000001"
+
+
+def _t480_ble_only_wall_connector(
+    *, ble_link: str, wc_vin: str | None, prefixes=("comet_ble", "snoopy_ble"),
+    mapping: str | None = None,
+):
+    power_sync = _power_sync_module()
+    now = datetime.now(timezone.utc)
+    states = []
+    for prefix in prefixes:
+        charging = prefix.startswith("snoopy")
+        states += [
+            _State(f"binary_sensor.{prefix}_ble_status", ble_link, last_updated=now),
+            _State(f"sensor.{prefix}_charging", "Charging" if charging else "Complete",
+                   last_updated=now),
+            _State(f"sensor.{prefix}_charger_power", "4.8" if charging else "0",
+                   {"unit_of_measurement": "kW"}, last_updated=now),
+            # HA keeps an equal ESPHome reading at its old timestamp.
+            _State(f"sensor.{prefix}_battery", "74" if charging else "80",
+                   last_updated=now - timedelta(hours=1)),
+        ]
+    hass = _Hass(states)
+    connector = {"wall_connector_state": 11, "wall_connector_power": 4800}
+    if wc_vin:
+        connector["vin"] = wc_vin
+    hass.data["power_sync"]["entry-1"]["tesla_coordinator"] = SimpleNamespace(
+        data={"wall_connectors_raw": [connector], "last_update": now}
+    )
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={
+        "ev_provider": power_sync.EV_PROVIDER_TESLA_BLE,
+        "tesla_ble_entity_prefix": ",".join(prefixes),
+        "tesla_ble_vehicle_mapping": mapping or (
+            f"{_T480_COMET}=comet_ble,{_T480_SNOOPY}=snoopy_ble"
+        ),
+    })
+    return power_sync, hass, entry
+
+
+@pytest.mark.parametrize("ble_link", ["on", "off"])
+def test_ble_only_wall_connector_vin_uses_mapped_bridge_soc(monkeypatch, ble_link):
+    """Ticket #480: BLE mode must attribute a VIN-bearing connector to its bridge."""
+    import json
+
+    power_sync, hass, entry = _t480_ble_only_wall_connector(
+        ble_link=ble_link, wc_vin=_T480_SNOOPY,
+    )
+    from power_sync.ev_display import display_snapshot_to_sensor_data
+    vehicles = power_sync._get_ev_vehicles_status(hass, entry)
+    assert [vehicle["vehicle_id"] for vehicle in vehicles] == [
+        "ble_comet_ble", "ble_snoopy_ble",
+    ]
+    snoopy = vehicles[1]
+    assert snoopy["ev_soc"] == 74
+    assert snoopy["ev_power_kw"] == 4.8
+    assert snoopy["is_connected"] is True
+    assert snoopy["is_charging"] is True
+    assert vehicles[0]["ev_power_kw"] == 0.0
+
+    monkeypatch.setattr(
+        power_sync, "_configured_sigenergy_charger_state", lambda entry: None,
+        raising=False,
+    )
+    response = asyncio.run(
+        power_sync.EVLoadpointStatusView(hass, entry)._async_build_response(None)
+    )
+    payload = json.loads(response.body)
+    assert payload["success"] is True, payload
+    assert "wall_connector_0" not in {
+        row["loadpoint_id"] for row in payload["loadpoints"]
+    }
+    sensor = display_snapshot_to_sensor_data(payload)
+    assert sensor["ev_soc"] == 74
+    assert sensor["vehicle_id"] == "ble_snoopy_ble"
+
+
+@pytest.mark.parametrize(
+    "wc_vin",
+    [None, "5YJ3OTHER00000001"],
+    ids=["vinless", "unmapped_vin"],
+)
+def test_ble_only_connector_without_mapped_vin_stays_unattributed(wc_vin):
+    """An ambiguous connector keeps its own SOC-less row instead of guessing a car."""
+    power_sync, hass, entry = _t480_ble_only_wall_connector(
+        ble_link="off", wc_vin=wc_vin,
+    )
+    vehicles = {
+        vehicle["vehicle_id"]: vehicle
+        for vehicle in power_sync._get_ev_vehicles_status(hass, entry)
+    }
+    assert vehicles["wall_connector_0"]["ev_soc"] is None
+    assert vehicles["wall_connector_0"]["ev_power_kw"] == 4.8
+    assert vehicles["ble_snoopy_ble"]["is_charging"] is False
+    assert vehicles["ble_comet_ble"]["is_charging"] is False
+
+
+def test_ble_only_connector_vin_claims_only_exact_mapped_prefix():
+    """A prefix contained in another prefix must not receive the other car's draw."""
+    power_sync, hass, entry = _t480_ble_only_wall_connector(
+        ble_link="off", wc_vin=_T480_SNOOPY,
+        prefixes=("snoopy", "snoopy_ble"),
+        mapping=f"{_T480_COMET}=snoopy,{_T480_SNOOPY}=snoopy_ble",
+    )
+    vehicles = {
+        vehicle["vehicle_id"]: vehicle
+        for vehicle in power_sync._get_ev_vehicles_status(hass, entry)
+    }
+    assert set(vehicles) == {"ble_snoopy", "ble_snoopy_ble"}
+    assert vehicles["ble_snoopy_ble"]["ev_power_kw"] == 4.8
+    assert vehicles["ble_snoopy_ble"]["is_charging"] is True
+    assert vehicles["ble_snoopy"]["ev_power_kw"] == 0.0
+    assert vehicles["ble_snoopy"]["is_charging"] is False
+
+
+def test_ble_only_mapped_connector_keeps_quarantined_control_evidence(monkeypatch):
+    """A held bridge stays non-charging for control; display still gets SOC."""
+    power_sync, hass, entry = _t480_ble_only_wall_connector(
+        ble_link="off", wc_vin=_T480_SNOOPY,
+    )
+    monkeypatch.setattr(
+        power_sync, "ble_quarantined",
+        lambda hass, prefix, **kwargs: prefix == "snoopy_ble", raising=False,
+    )
+    import power_sync.tesla_ev_recovery as recovery
+    monkeypatch.setattr(
+        recovery, "ble_quarantined",
+        lambda hass, prefix, **kwargs: prefix == "snoopy_ble",
+    )
+    control = {
+        vehicle["vehicle_id"]: vehicle
+        for vehicle in power_sync._get_ev_vehicles_status(
+            hass, entry, include_control_evidence=True,
+        )
+    }
+    assert control["ble_snoopy_ble"]["is_charging"] is False
+    assert control["ble_snoopy_ble"]["_boost_charging_state_evidence"]["known"] is False
+    assert control["wall_connector_0"]["ev_soc"] is None
+
+    display = {
+        vehicle["vehicle_id"]: vehicle
+        for vehicle in power_sync._get_ev_vehicles_status(hass, entry)
+    }
+    assert "wall_connector_0" not in display
+    assert display["ble_snoopy_ble"]["ev_soc"] == 74
+    assert display["ble_snoopy_ble"]["ev_power_kw"] == 4.8
+
+
 def test_ble_metadata_does_not_refresh_stale_power_measurement():
     """Stale BLE watts are withheld consistently from every status surface."""
     power_sync = _power_sync_module()
