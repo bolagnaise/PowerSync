@@ -6811,8 +6811,12 @@ async def _tesla_transport_route(hass, entry, params, operation):
         # pairing. A stale lease-scoped native pin also refuses the Stop's
         # journal admission, so a Stop may release that pin too.
         if operation == "stop":
-            released = await async_release_stale_native_route(
-                hass, entry, vehicle, authorize=release_authority, operation="stop")
+            # Ticket 206: a stale BLE pin made the Stop fall back to a native
+            # lookup that never finds the bridge switch, so no Stop was sent.
+            released = (await async_release_stale_native_route(
+                    hass, entry, vehicle, authorize=release_authority, operation="stop")
+                or await async_release_stale_ble_route(
+                    hass, entry, vehicle, authorize=release_authority))
         else:
             released = (await async_release_ended_native_route(
                     hass, entry, vehicle, authorize=release_authority)

@@ -312,7 +312,10 @@ change or Stop releases that native route when the pairing really changed, the
 exact command entity and the session's Start entity are unchanged, and the same
 unresolved-history checks pass. This applies whoever owns the session, because
 the old pairing can never be carried into a new lease. A Stop releases only a
-lease-scoped route; an unscoped route already admits the same producer's Stop.
+lease-scoped native route; an unscoped native route already admits the same
+producer's Stop. A Stop also releases a settled BLE route after a pairing change
+under the same checks, so it can reach the car's current bridge instead of
+falling back to a native lookup.
 A Boost or other finite session still waiting for its Stop keeps the route
 protected, and that Stop still needs the original control method.
 A new Boost or finite Start runs the same releases before it journals its

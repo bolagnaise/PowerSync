@@ -3079,6 +3079,69 @@ async def test_settled_ble_pin_released_after_pairing_change(harness, blocker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", ["none", "unresolved", "producer_changed"])
+async def test_scheduled_external_stop_releases_stale_ble_pin(harness, blocker):
+    """Ticket 206: after a VIN mapping change, Scheduled could not stop the car.
+
+    The settled BLE pin reported ``route_identity_changed``. Stop released only
+    native pins, so the route came back as a bare HA route: Both mode skipped
+    the bridge and the native lookup found no charge switch. No Stop was sent.
+    """
+    import ast
+    from collections.abc import Mapping
+    from conftest import load_source_node
+
+    hass, entry, store, registrations, owners = _sidecar_harness(harness)
+    entry.data.update(ev_provider="tesla_ble", tesla_ble_entity_prefix="bridge_a")
+    assert await recovery.async_load_recovery_state(hass, entry)
+    route = {"kind": "ble", "prefix": "bridge_a", "entity_id": "switch.car_a_charger"}
+    owners[VIN_A] = {"owner": "powersync", "owner_mode": "scheduled", "session_id": "s1"}
+    ticket = await recovery.async_begin_attempt(
+        hass, entry, VIN_A, route, "stop", "switch.car_a_charger")
+    assert ticket and await recovery.async_finish_attempt(ticket, "confirmed")
+    entry.data.update(ev_provider="both", tesla_ble_vehicle_mapping=f"{VIN_A}:bridge_a")
+    # The car then started charging on its own: nobody owns it.
+    owners.pop(VIN_A, None)
+    ledger = hass.data["power_sync"][entry.entry_id][recovery.RECOVERY_KEY]["vehicles"][VIN_A]
+    if blocker == "unresolved":
+        ledger["attempts"]["u"] = {"attempt_id": "u", "route": dict(route), "outcome": "sent_unknown"}
+    elif blocker == "producer_changed":
+        registrations["switch.car_a_charger"].unique_id = "replacement"
+    assert recovery.get_vehicle_route(hass, entry, VIN_A)["kind"] == "blocked"
+    if blocker != "unresolved":
+        assert recovery.get_vehicle_route(hass, entry, VIN_A)["reason"] == "route_identity_changed"
+    history = deepcopy((ledger["attempts"], ledger["hazards"]))
+
+    source = ROOT / "automations/actions.py"
+    node = load_source_node(source, "_tesla_transport_route")
+    scope = {"__name__": "power_sync.automations._route_probe",
+             "__package__": "power_sync.automations", "DOMAIN": "power_sync",
+             "Mapping": Mapping,
+             "_tesla_transport_authority": lambda *a, **k: lambda: True}
+
+    async def reconcile(*_args, **_kwargs):
+        return None
+
+    scope["_tesla_reconcile_native_history"] = reconcile
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])),
+                 str(source), "exec"), scope)
+    selected = await scope["_tesla_transport_route"](
+        hass, entry, {"vehicle_vin": VIN_A, "owner_mode": "scheduled",
+                      "command": "stop_scheduled_external", "stop_untracked": True}, "stop")
+    if blocker == "none":
+        # No pin remains: the Stop follows the current pairing to the bridge.
+        assert selected is None
+        assert ledger["route"] is None
+        assert store.value["recovery"]["vehicles"][VIN_A]["route"] is None
+    else:
+        # Unresolved history or a replaced producer keeps the existing fence.
+        assert selected == {"kind": "ha"}
+        assert isinstance(ledger["route"], Mapping)
+    assert (ledger["attempts"], ledger["hazards"]) == history
+    assert not hass.services.calls
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blocker", ["unresolved", "hazard", "obligation", "cleanup_only", "persist_failed"])
 async def test_stale_ble_pin_release_keeps_in_lock_guards(harness, blocker):
     """The release itself refuses a pin that still fences unresolved history."""
