@@ -269,6 +269,25 @@ def _should_control_battery_target(source: str, force_max_rate: bool) -> bool:
     return bool(source != "solar_surplus" and not force_max_rate)
 
 
+
+def _solar_controller_pause_reason(hass, config_entry, vehicle_id, owner_mode) -> str | None:
+    """Return why an owned Smart Schedule solar session holds the car at 0 A."""
+    if owner_mode != "smart_schedule_solar_surplus":
+        return None
+    try:
+        from . import actions as actions_module
+
+        state = actions_module._dynamic_ev_state.get(
+            config_entry.entry_id, {}
+        ).get(str(vehicle_id))
+        if not isinstance(state, dict) or not state.get("active", True):
+            return None
+        if int(state.get("current_amps", 0) or 0) > 0 or state.get("transport_recovery_pending"):
+            return None
+        return str(state.get("paused_reason") or state.get("reason") or "waiting for surplus")
+    except Exception:
+        return None
+
 def _should_block_smart_schedule_solar_start(
     current_surplus_kw: float,
     min_surplus_kw: float,
@@ -7953,6 +7972,15 @@ class AutoScheduleExecutor:
         else:
             state.last_decision = "charging"
             state.last_decision_reason = reason
+            paused = _solar_controller_pause_reason(
+                self.hass, self.config_entry, vehicle_vin or vehicle_id, active_owner_mode,
+            )
+            if paused:
+                # The solar controller owns the session but is holding the car
+                # at 0 A: report that, not "charging" (live 2026-12-02 the car
+                # sat Stopped for 18 min while this read charging=True).
+                state.last_decision = "waiting"
+                state.last_decision_reason = f"Solar controller paused: {paused}"
         if state.is_charging:
             self._apply_session_grid_rules(
                 vehicle_vin or vehicle_id,

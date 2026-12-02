@@ -11799,6 +11799,16 @@ async def _action_stop_ev_charging(
     from .shared_generic_charger import stop_allowed
     if not stop_allowed(hass, config_entry, params):
         return False
+    from .ev_ownership import EV_DECISION_LOGGER
+    # Every PowerSync stop is visible on a default (WARNING) install with its
+    # reason; live 2026-12-02 a stop left no log line at all.
+    EV_DECISION_LOGGER.info(
+        "EV decision: %s -> stop requested: %s",
+        params.get("vehicle_vin") or params.get("vehicle_id") or "EV",
+        params.get("stop_reason")
+        or params.get("reason")
+        or (f"{params.get('owner_mode')} control" if params.get("owner_mode") else "no reason given"),
+    )
     entry_id = config_entry.entry_id
     charger_type = params.get("charger_type", "tesla")
     force_tesla_stop_request = bool(
@@ -14488,7 +14498,10 @@ async def _set_vehicle_amps_unchecked(
                         params, f"vehicle is away ({away_location})"
                     )
         if amps == 0:
-            return await _action_stop_ev_charging(hass, config_entry, {"vehicle_vin": vehicle_id})
+            return await _action_stop_ev_charging(hass, config_entry, {
+                "vehicle_vin": vehicle_id,
+                "stop_reason": params.get("_amps_zero_reason") or "charging rate set to 0 A",
+            })
         command_params = {
             **params,
             "amps": amps,
@@ -15411,6 +15424,29 @@ def _optimizer_planned_ev_charge_kw(
     except Exception as err:
         _LOGGER.debug("Could not read planned EV charge power: %s", err)
         return None
+
+
+def _optimizer_ev_policy_source_now(coordinator, vehicle_id) -> Optional[str]:
+    """Return the optimizer EV policy window source covering now, if any."""
+    try:
+        policies = getattr(coordinator, "_last_ev_optimizer_policy", None)
+        policy = policies.get(str(vehicle_id)) if isinstance(policies, dict) else None
+        segments = policy.get("segments") if isinstance(policy, dict) else None
+        if not isinstance(segments, list):
+            return None
+        now = dt_util.now()
+        for segment in segments:
+            if not isinstance(segment, dict):
+                continue
+            start = datetime.fromisoformat(str(segment.get("start")))
+            end = datetime.fromisoformat(str(segment.get("end")))
+            if start.tzinfo is None or end.tzinfo is None:
+                continue
+            if start <= now < end:
+                return str(segment.get("window_source") or "")
+    except Exception:
+        return None
+    return None
 
 
 def _optimizer_ev_slot_outside_planned_window(
@@ -17863,6 +17899,21 @@ async def _dynamic_ev_update_surplus(
             vehicle_id,
         )
         planned_ev_charge_kw = None
+    if (
+        planned_ev_charge_kw == 0
+        and effective_current_amps > 0
+        and _optimizer_ev_policy_source_now(
+            hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}).get(
+                "optimization_coordinator"
+            ),
+            vehicle_id,
+        ) == "unavailable_now"
+    ):
+        # The solve ran while the car was away or unplugged; it is charging
+        # now. That gate may hold off a Start until the next rolling solve,
+        # but must not stop a car that is drawing (live 2026-12-02: a car
+        # plugged in between solves was stopped 30 s after its solar start).
+        planned_ev_charge_kw = None
     optimizer_ceiling_amps = _optimizer_ev_ceiling_amps(
         planned_ev_charge_kw,
         voltage=voltage,
@@ -18168,7 +18219,16 @@ async def _dynamic_ev_update_surplus(
                 "requested_at": datetime.now(dt_timezone.utc),
                 "reason": "Stop requested; awaiting result",
             }
-        success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, params)
+        if new_amps == 0:
+            params["_amps_zero_reason"] = (
+                "Solar Surplus: optimizer planned 0 kW for this slot"
+                if optimizer_ceiling_amps == 0
+                else f"Solar Surplus: {state.get('reason')}"
+            )
+        try:
+            success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, params)
+        finally:
+            params.pop("_amps_zero_reason", None)
         if _session_was_replaced("amp adjustment"):
             return
         if new_amps == 0 and not success:
