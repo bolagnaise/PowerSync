@@ -6,7 +6,7 @@ import asyncio
 from enum import Enum
 import logging
 import time
-from typing import Any, Awaitable, Callable, NamedTuple
+from typing import Any, Awaitable, Callable, NamedTuple, Union
 
 import aiohttp
 
@@ -19,6 +19,20 @@ GRID_CONFIRMATION_POLL_OFFSETS = (
     0.5, 1.5, 3.5, 5.5, 7.5, 12.5, 20.0, 30.0, 40.0,
     45.0, 47.0, 50.0, 55.0, 59.0,
 )
+
+
+# Either fixed headers or a factory called for every request. PowerSync Cloud
+# fences each proxied request by its X-PowerSync-Control-Observed-At claim and
+# answers HTTP 503 authentication_temporarily_unavailable once another write
+# has recorded a newer claim. A confirmation spans several seconds (and may be
+# queued behind other site writes), so its retries and readbacks must not reuse
+# a header snapshot taken before that concurrent write.
+TeslaHeaders = Union[dict[str, str], Callable[[], dict[str, str]]]
+
+
+def _resolve_headers(headers: TeslaHeaders) -> dict[str, str]:
+    """Return the headers for one request, rebuilding them when possible."""
+    return dict(headers()) if callable(headers) else headers
 
 
 class TeslaGridWriteStatus(str, Enum):
@@ -180,7 +194,7 @@ async def async_restore_tesla_grid_charging_confirmed(
     session: Any,
     api_base_url: str,
     site_id: str,
-    headers: dict[str, str],
+    headers: TeslaHeaders,
     *,
     gateway_din: str,
     is_current: Callable[[], bool],
@@ -198,7 +212,7 @@ async def async_restore_tesla_grid_charging_confirmed(
     try:
         async with session.get(
             f"{api_base_url.rstrip('/')}/api/1/energy_sites/{site_id}/site_info",
-            headers=headers, timeout=aiohttp.ClientTimeout(total=5),
+            headers=_resolve_headers(headers), timeout=aiohttp.ClientTimeout(total=5),
         ) as response:
             if response.status != 200:
                 _LOGGER.warning('Powerwall Tariff recovery cloud preflight failed: HTTP %s', response.status)
@@ -247,7 +261,7 @@ async def async_set_tesla_grid_charging_confirmed(
     session: Any,
     api_base_url: str,
     site_id: str,
-    headers: dict[str, str],
+    headers: TeslaHeaders,
     enabled: bool,
     *,
     confirmation_deadline: float = 10.0,
@@ -307,7 +321,7 @@ async def async_set_tesla_grid_charging_confirmed(
         try:
             async with session.post(
                 write_url,
-                headers=headers,
+                headers=_resolve_headers(headers),
                 json=payload,
                 timeout=aiohttp.ClientTimeout(total=min(5.0, remaining)),
                 _power_sync_is_current=lambda: (
@@ -367,6 +381,7 @@ async def async_set_tesla_grid_charging_confirmed(
     invalid_site_info_read = False
     last_valid_read_omitted_field = False
     last_observed: bool | None = None
+    last_read_failure: str | None = None
     for offset in poll_offsets:
         if is_current is not None and not is_current():
             return TeslaGridWriteOutcome(
@@ -400,7 +415,7 @@ async def async_set_tesla_grid_charging_confirmed(
         try:
             async with session.get(
                 read_url,
-                headers=headers,
+                headers=_resolve_headers(headers),
                 timeout=aiohttp.ClientTimeout(total=request_timeout),
             ) as response:
                 if response.status == 200:
@@ -517,7 +532,7 @@ async def async_set_tesla_grid_charging_confirmed(
                             monotonic() - accepted_at, site_id,
                         )
                         async with session.post(
-                            write_url, headers=headers, json=payload,
+                            write_url, headers=_resolve_headers(headers), json=payload,
                             timeout=aiohttp.ClientTimeout(
                                 total=min(5.0, deadline_at - monotonic())
                             ),
@@ -553,7 +568,15 @@ async def async_set_tesla_grid_charging_confirmed(
                         await _response_text(response)
                         or "site_info readback was rejected",
                     )
-        except (asyncio.TimeoutError, aiohttp.ClientError):
+                last_read_failure = f"HTTP {response.status}"
+                failure_text = await _response_text(response)
+                if failure_text:
+                    last_read_failure += f" {failure_text[:80]}"
+        except asyncio.TimeoutError:
+            last_read_failure = "timeout"
+            continue
+        except aiohttp.ClientError as err:
+            last_read_failure = err.__class__.__name__
             continue
 
     if is_current is not None and not is_current():
@@ -606,7 +629,7 @@ async def async_set_tesla_grid_charging_confirmed(
     _LOGGER.warning(
         "Tesla accepted grid charging %s for site %s but direct readback did not "
         "confirm within %.1fs (%d valid readback(s), %d omitted the field, "
-        "invalid readback=%s, last observed enabled=%s)",
+        "invalid readback=%s, last observed enabled=%s, last failed read=%s)",
         "enable" if enabled else "disable",
         site_id,
         confirmation_deadline,
@@ -614,6 +637,7 @@ async def async_set_tesla_grid_charging_confirmed(
         field_absent_reads,
         invalid_site_info_read,
         last_observed,
+        last_read_failure,
     )
     return TeslaGridWriteOutcome(
         TeslaGridWriteStatus.ACCEPTED_UNCONFIRMED,

@@ -4477,7 +4477,9 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
                 self.session,
                 self.api_base_url,
                 str(self.site_id),
-                self._tesla_headers(self._get_current_token()),
+                # Rebuild per request: a fixed snapshot's control claim goes
+                # stale when another write lands during confirmation.
+                lambda: self._tesla_headers(self._get_current_token()),
                 enabled,
             )
         except Exception as err:
@@ -4490,7 +4492,15 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
             self.invalidate_site_info_cache()
             return outcome
 
-        _LOGGER.error(
+        # Tesla omits the field while grid charging is allowed, so an accepted
+        # enable with that omission is the documented compatibility outcome,
+        # not a fault. Keep it visible without logging an ERROR each time.
+        log = (
+            _LOGGER.warning
+            if enabled and outcome.status is TeslaGridWriteStatus.ACCEPTED_FIELD_ABSENT
+            else _LOGGER.error
+        )
+        log(
             "Grid charging %s did not verify for site %s (%s%s)",
             "enable" if enabled else "disable",
             self.site_id,

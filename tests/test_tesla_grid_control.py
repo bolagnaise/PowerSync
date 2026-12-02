@@ -1028,3 +1028,170 @@ def test_local_permission_recovery_rejects_accepted_but_unconfirmed_restore(monk
     assert not asyncio.run(tesla_grid_control.async_restore_tesla_grid_charging_confirmed(
         session, 'https://example.invalid', 'site', {}, gateway_din='gateway', is_current=lambda: True))
     assert len(session.post_calls) == 1
+
+
+class _ObservedAtFenceSession:
+    """PowerSync Cloud proxy fence: a request whose control claim is older than
+    the newest recorded write claim gets HTTP 503 (ticket 216)."""
+
+    def __init__(self, clock: _Clock, *, concurrent_write_at: float) -> None:
+        self.clock = clock
+        self.concurrent_write_at = concurrent_write_at
+        self.recorded_claim = 0.0
+        self.post_calls: list[dict[str, Any]] = []
+        self.get_calls: list[dict[str, Any]] = []
+
+    def _stale(self, headers: dict[str, str]) -> bool:
+        if self.clock.now >= self.concurrent_write_at:
+            # Another PowerSync writer (backup reserve) posted with a newer claim.
+            self.recorded_claim = max(self.recorded_claim, self.concurrent_write_at)
+        return float(headers["X-PowerSync-Control-Observed-At"]) < self.recorded_claim
+
+    def post(self, url: str, **kwargs):
+        self.post_calls.append({"url": url, **kwargs})
+        if self._stale(kwargs["headers"]):
+            return _Response(503, text='{"error":"authentication_temporarily_unavailable"}')
+        self.recorded_claim = max(
+            self.recorded_claim, float(kwargs["headers"]["X-PowerSync-Control-Observed-At"])
+        )
+        return _Response(200, {"response": {"result": True}})
+
+    def get(self, url: str, **kwargs):
+        self.get_calls.append({"url": url, **kwargs})
+        if self._stale(kwargs["headers"]):
+            return _Response(503, text='{"error":"authentication_temporarily_unavailable"}')
+        return _site_info(False)
+
+
+async def _set_disable_with_headers(session, clock, headers):
+    return await tesla_grid_control.async_set_tesla_grid_charging_confirmed(
+        session,
+        "https://api.powersync.cc/api/proxy",
+        "site-1",
+        headers,
+        False,
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    )
+
+
+def test_fixed_header_snapshot_is_fenced_after_a_concurrent_write(caplog):
+    """Reproduce ticket 216: one snapshot reused across readbacks goes stale."""
+    clock = _Clock()
+    clock.now = 100.0
+    session = _ObservedAtFenceSession(clock, concurrent_write_at=100.2)
+    headers = {"Authorization": "Bearer t", "X-PowerSync-Control-Observed-At": "100.0"}
+
+    with caplog.at_level("WARNING"):
+        outcome = asyncio.run(_set_disable_with_headers(session, clock, headers))
+
+    assert outcome.status is tesla_grid_control.TeslaGridWriteStatus.ACCEPTED_UNCONFIRMED
+    assert all(
+        call["headers"]["X-PowerSync-Control-Observed-At"] == "100.0"
+        for call in session.get_calls
+    )
+    message = "\n".join(r.getMessage() for r in caplog.records)
+    assert "0 valid readback(s)" in message
+    assert "last failed read=HTTP 503" in message
+    assert "authentication_temporarily_unavailable" in message
+
+
+def test_header_factory_refreshes_the_claim_for_every_readback():
+    """A disable confirms despite a concurrent reserve write mid-confirmation."""
+    clock = _Clock()
+    clock.now = 100.0
+    session = _ObservedAtFenceSession(clock, concurrent_write_at=100.2)
+
+    def headers():
+        return {"Authorization": "Bearer t", "X-PowerSync-Control-Observed-At": str(clock.now)}
+
+    outcome = asyncio.run(_set_disable_with_headers(session, clock, headers))
+
+    assert outcome.applied
+    assert len(session.post_calls) == 1
+    assert float(session.get_calls[-1]["headers"]["X-PowerSync-Control-Observed-At"]) >= 100.2
+
+
+def test_header_factory_refreshes_the_claim_for_post_retries():
+    """A transient POST retry must not reuse the claim fenced by a newer write."""
+    clock = _Clock()
+    clock.now = 100.0
+    posts = [_Response(503, text="busy"), _Response(200, {"response": {"result": True}})]
+    seen: list[str] = []
+
+    class _Session2(_Session):
+        def post(self, url, **kwargs):
+            seen.append(kwargs["headers"]["X-PowerSync-Control-Observed-At"])
+            return super().post(url, **kwargs)
+
+    session = _Session2(posts=posts, gets=[_site_info(False)])
+
+    def headers():
+        return {"X-PowerSync-Control-Observed-At": str(clock.now)}
+
+    outcome = asyncio.run(_set_disable_with_headers(session, clock, headers))
+
+    assert outcome.applied
+    assert len(seen) == 2 and float(seen[1]) > float(seen[0])
+
+
+def _coordinator_grid_method(grid_write):
+    import ast
+    import logging
+    from pathlib import Path
+    from types import SimpleNamespace
+    from conftest import load_source_node
+
+    root = Path(__file__).resolve().parents[1] / "custom_components" / "power_sync"
+    ns = dict(
+        async_set_tesla_grid_charging_confirmed=grid_write,
+        TeslaGridWriteOutcome=tesla_grid_control.TeslaGridWriteOutcome,
+        TeslaGridWriteStatus=tesla_grid_control.TeslaGridWriteStatus,
+        _LOGGER=logging.getLogger("power_sync_test.coordinator"),
+    )
+    node = load_source_node(
+        root / "coordinator.py", "set_grid_charging_enabled_outcome",
+        parent="TeslaEnergyCoordinator",
+    )
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])),
+                 "coordinator_grid", "exec",
+                 flags=__import__("__future__").annotations.compiler_flag), ns)
+    tokens = iter(["t1", "t2", "t3"])
+    obj = SimpleNamespace(
+        session=object(), api_base_url="https://api.powersync.cc/api/proxy", site_id="site-1",
+        invalidate_site_info_cache=lambda: None,
+    )
+    obj._get_current_token = lambda: next(tokens)
+    obj._tesla_headers = lambda token: {"Authorization": f"Bearer {token}"}
+    return ns["set_grid_charging_enabled_outcome"].__get__(obj)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "status", "level"),
+    [
+        (True, "ACCEPTED_FIELD_ABSENT", "WARNING"),
+        (False, "ACCEPTED_FIELD_ABSENT", "ERROR"),
+        (False, "ACCEPTED_UNCONFIRMED", "ERROR"),
+        (True, "ACCEPTED_UNCONFIRMED", "ERROR"),
+    ],
+)
+def test_coordinator_grid_write_rebuilds_headers_and_grades_field_absent_enable(
+    caplog, enabled, status, level,
+):
+    seen = []
+
+    async def grid_write(session, base, site, headers, wanted):
+        seen.append(headers())
+        seen.append(headers())
+        return tesla_grid_control.TeslaGridWriteOutcome(
+            tesla_grid_control.TeslaGridWriteStatus[status], 200, "detail",
+        )
+
+    method = _coordinator_grid_method(grid_write)
+    with caplog.at_level("WARNING", logger="power_sync_test.coordinator"):
+        outcome = asyncio.run(method(enabled))
+
+    assert not outcome.applied
+    assert seen == [{"Authorization": "Bearer t1"}, {"Authorization": "Bearer t2"}]
+    records = [r for r in caplog.records if "did not verify" in r.getMessage()]
+    assert [r.levelname for r in records] == [level]
