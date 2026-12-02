@@ -2022,6 +2022,124 @@ def test_ble_only_mapped_connector_keeps_quarantined_control_evidence(monkeypatc
     assert display["ble_snoopy_ble"]["ev_power_kw"] == 4.8
 
 
+_T480_DIN = "1529455-02-F--PGT24103031634"
+
+
+def _t480_statusless_bridges(*, wc_vin, comet_battery="77"):
+    """Reporter's v2.12.1933 shapes: bridges expose no node/BLE Status entity."""
+    power_sync = _power_sync_module()
+    now = datetime.now(timezone.utc)
+    states = []
+    for prefix, plugged, battery in (
+        ("comet_ble", True, comet_battery), ("snoopy_ble", False, "74"),
+    ):
+        states += [
+            _State(f"binary_sensor.{prefix}_charger", "on" if plugged else "off",
+                   last_updated=now),
+            _State(f"sensor.{prefix}_charging",
+                   "Charging" if plugged else "Disconnected", last_updated=now),
+            _State(f"binary_sensor.{prefix}_present", "on" if plugged else "off",
+                   last_updated=now),
+            _State(f"sensor.{prefix}_battery", battery,
+                   last_updated=now - timedelta(minutes=20)),
+        ]
+    hass = _Hass(states)
+    connector = {
+        "din": _T480_DIN, "wall_connector_state": 11, "wall_connector_power": 7000,
+    }
+    if wc_vin:
+        connector["vin"] = wc_vin
+    hass.data["power_sync"]["entry-1"]["tesla_coordinator"] = SimpleNamespace(
+        data={"wall_connectors_raw": [connector], "last_update": now}
+    )
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={
+        "ev_provider": power_sync.EV_PROVIDER_TESLA_BLE,
+        "tesla_ble_entity_prefix": "comet_ble,snoopy_ble",
+        "tesla_ble_vehicle_mapping": (
+            f"{_T480_COMET}=comet_ble,{_T480_SNOOPY}=snoopy_ble"
+        ),
+    })
+    return power_sync, hass, entry
+
+
+def test_ble_only_statusless_bridge_connector_vin_shows_mapped_soc(monkeypatch):
+    """Ticket #480 (v2.12.1933 retest): no bridge row exists without a Status
+    entity, so the mapped connector VIN must still supply that bridge's SOC."""
+    power_sync, hass, entry = _t480_statusless_bridges(wc_vin=_T480_COMET)
+    from power_sync.ev_display import display_snapshot_to_sensor_data
+
+    connector_id = f"wall_connector_{_T480_DIN}"
+    for control in (False, True):
+        vehicles = power_sync._get_ev_vehicles_status(
+            hass, entry, include_control_evidence=control,
+        )
+        assert [vehicle["vehicle_id"] for vehicle in vehicles] == [connector_id]
+        connector = vehicles[0]
+        assert connector["ev_soc"] == 77
+        assert connector["vehicle_name"] == "Wall Connector"
+        assert connector["ev_power_kw"] == 7.0
+        assert connector["is_charging"] is True
+        assert "bridge_vehicle_id" not in connector
+
+    monkeypatch.setattr(
+        power_sync, "_configured_sigenergy_charger_state", lambda entry: None,
+        raising=False,
+    )
+    response = asyncio.run(
+        power_sync.EVLoadpointStatusView(hass, entry)._async_build_response(None)
+    )
+    payload = json.loads(response.body)
+    assert payload["success"] is True, payload
+    sensor = display_snapshot_to_sensor_data(payload)
+    assert sensor["vehicle_id"] == connector_id
+    assert sensor["vehicle_count"] == 1
+    assert sensor["ev_soc"] == 77
+
+
+@pytest.mark.parametrize(
+    ("wc_vin", "comet_battery"),
+    [
+        (None, "77"),
+        ("5YJ3OTHER00000001", "77"),
+        (_T480_COMET, "unavailable"),
+        (_T480_COMET, "140"),
+    ],
+    ids=["vinless", "unmapped_vin", "battery_unavailable", "battery_out_of_range"],
+)
+def test_ble_only_statusless_bridge_connector_without_mapped_soc_stays_unknown(
+    wc_vin, comet_battery,
+):
+    """No mapped VIN or no valid bridge reading: never guess a battery level."""
+    power_sync, hass, entry = _t480_statusless_bridges(
+        wc_vin=wc_vin, comet_battery=comet_battery,
+    )
+    (connector,) = power_sync._get_ev_vehicles_status(hass, entry)
+    assert connector["vehicle_id"] == f"wall_connector_{_T480_DIN}"
+    assert connector["ev_soc"] is None
+    assert connector["is_charging"] is True
+
+
+def test_ble_only_statusless_bridge_soc_needs_single_plugged_connector():
+    """Two connectors can merge by display name, and an unplugged one names no
+    car, so neither may carry a status-less bridge's SOC."""
+    power_sync, hass, entry = _t480_statusless_bridges(wc_vin=_T480_COMET)
+    coordinator = hass.data["power_sync"]["entry-1"]["tesla_coordinator"]
+    coordinator.data["wall_connectors_raw"].append({
+        "din": "1529455-02-F--PGT00000000002", "vin": _T480_SNOOPY,
+        "wall_connector_state": 11, "wall_connector_power": 3000,
+    })
+    two = power_sync._get_ev_vehicles_status(hass, entry)
+    assert len(two) == 2
+    assert [vehicle["ev_soc"] for vehicle in two] == [None, None]
+
+    coordinator.data["wall_connectors_raw"] = [{
+        "din": _T480_DIN, "vin": _T480_COMET,
+        "wall_connector_state": 1, "wall_connector_power": 0,
+    }]
+    unplugged = power_sync._get_ev_vehicles_status(hass, entry)
+    assert all(vehicle.get("ev_soc") is None for vehicle in unplugged)
+
+
 def test_ble_metadata_does_not_refresh_stale_power_measurement():
     """Stale BLE watts are withheld consistently from every status surface."""
     power_sync = _power_sync_module()

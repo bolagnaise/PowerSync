@@ -51,6 +51,14 @@ connected over BLE. When both node Status and BLE Status exist, PowerSync requir
 both to be on before using BLE readings as current plug or home evidence. Older
 bridges exposing only one of these entities remain supported.
 
+A bridge exposing neither entity gets no vehicle entry of its own, because
+PowerSync cannot tell whether its readings are current. If a Tesla Wall
+Connector reports the plugged-in car's VIN and your Tesla BLE vehicle mapping
+maps that VIN to the bridge, PowerSync shows the bridge's battery level on the
+Wall Connector entry, so EV Battery Level and the dashboard are not left at
+`--%`. A connector that reports no VIN, or an unmapped VIN, still shows no
+battery level.
+
 An unavailable native cable sensor and an expired idle charging-state report do
 not establish that the car is plugged in. If native connectivity is also unknown,
 an expired home location is no longer presented as confirmed home presence.

@@ -3614,6 +3614,7 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
     # mapped bridge row. Without this, the connector becomes a separate SOC-less
     # "Wall Connector" row and the EV display shows no battery level (#480).
     ble_row_by_mapped_vin: dict[str, str] = {}
+    ble_prefix_by_mapped_vin: dict[str, str] = {}
     if ev_provider == EV_PROVIDER_TESLA_BLE and wc_observations:
         from .const import CONF_TESLA_BLE_VEHICLE_MAPPING
         from .tesla_ble_mapping import (
@@ -3628,14 +3629,16 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
         except TeslaBleMappingError:
             ble_mapping = {}
         for mapped_vin, mapped_prefix in ble_mapping.items():
+            if mapped_prefix not in ble_prefixes:
+                continue
+            mapped_vin_key = _vehicle_identity_key(mapped_vin)
+            ble_prefix_by_mapped_vin[mapped_vin_key] = mapped_prefix
             mapped_row_id = f"ble_{mapped_prefix}"
-            if mapped_prefix in ble_prefixes and any(
+            if any(
                 _vehicle_has_exact_identifier(vehicle, mapped_row_id)
                 for vehicle in vehicles
             ):
-                ble_row_by_mapped_vin[_vehicle_identity_key(mapped_vin)] = (
-                    mapped_row_id
-                )
+                ble_row_by_mapped_vin[mapped_vin_key] = mapped_row_id
 
     for (
         wc_power,
@@ -3741,6 +3744,34 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
             # Connection labels such as "connected" are not vehicle IDs.
             if re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(wc_vin or "").strip().upper()):
                 connector["_wall_connector_vehicle_unmatched"] = True
+            # A bridge exposing neither node Status nor BLE Status has no row
+            # (its link state is unknown), so the mapped path above cannot
+            # run. The connector still names the car and the user mapped that
+            # VIN to this bridge: show the bridge's battery level on the
+            # connector row (#480). SOC only; no plug, power or link evidence.
+            # Only for a single plugged-in connector: rows sharing the
+            # "Wall Connector" display name can merge, which would move this
+            # SOC onto another connector, and an unplugged one names no car.
+            unrowed_prefix = (
+                ble_prefix_by_mapped_vin.get(_vehicle_identity_key(wc_vin))
+                if (
+                    not mapped_ble_rows
+                    and len(wc_observations) == 1
+                    and (connector_connected or connector_charging)
+                )
+                else None
+            )
+            if unrowed_prefix:
+                soc_state = get_tesla_ble_battery_state(hass, unrowed_prefix)
+                try:
+                    bridge_soc = int(float(soc_state.state)) if soc_state else None
+                except (TypeError, ValueError, OverflowError):
+                    bridge_soc = None
+                if bridge_soc is not None and 0 <= bridge_soc <= 100:
+                    connector["ev_soc"] = bridge_soc
+                    connector["_soc_observed_at"] = get_tesla_ble_observed_at(
+                        hass, soc_state
+                    )
             vehicles.append(connector)
 
     coalesced = [dict(vehicle) for vehicle in coalesce_vehicle_observations(vehicles)]
