@@ -1358,6 +1358,39 @@ def test_set_settings_persists_grid_export_cap_zero_and_clear(opt_module):
     assert "optimization_max_grid_export_w" not in coordinator._entry.data
 
 
+def test_set_settings_max_grid_charge_price_is_minor_units_ticket_215(opt_module):
+    """Ticket 215: 1 c/kWh must cap grid charging at $0.01/kWh, not $1/kWh."""
+    coordinator = _coordinator(opt_module, "amber")
+    coordinator.entry_id = "entry-1"
+
+    class _ConfigEntries:
+        def async_update_entry(self, entry, **kwargs):
+            if "data" in kwargs:
+                entry.data = kwargs["data"]
+            if "options" in kwargs:
+                entry.options = kwargs["options"]
+
+    coordinator.hass = SimpleNamespace(
+        data={"power_sync": {"entry-1": {}}},
+        config_entries=_ConfigEntries(),
+    )
+
+    for cents, dollars in ((1, 0.01), (0.5, 0.005), (30, 0.3), (150, 1.5)):
+        result = asyncio.run(
+            coordinator.set_settings({"max_grid_charge_price": cents})
+        )
+        assert result["success"] is True
+        assert coordinator._config.max_grid_charge_price == pytest.approx(dollars)
+        key = "optimization_max_grid_charge_price"
+        assert coordinator._entry.options[key] == pytest.approx(dollars)
+        assert coordinator._entry.data[key] == pytest.approx(dollars)
+
+    result = asyncio.run(coordinator.set_settings({"max_grid_charge_price": 0}))
+    assert result["success"] is True
+    assert coordinator._config.max_grid_charge_price is None
+    assert "optimization_max_grid_charge_price" not in coordinator._entry.options
+
+
 def test_auto_apply_reserve_enable_snapshots_current_optimizer_reserve(opt_module):
     coordinator = _coordinator(
         opt_module,

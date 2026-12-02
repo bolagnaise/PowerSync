@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from typing import Any
 from uuid import uuid4
 
@@ -1150,16 +1151,20 @@ def _stored_ratio_to_percent(value: Any, default_ratio: float) -> int:
 
 
 def _stored_optional_price_to_cents(value: Any) -> float:
-    """Convert optional stored $/kWh or c/kWh to c/kWh for form display."""
+    """Convert an optional stored $/kWh price to c/kWh for form display.
+
+    Persisted caps are always major currency units/kWh (the runtime restore
+    uses them unchanged), so a cap above $1/kWh must not be shown as cents.
+    """
     if value in (None, "", []):
         return 0.0
     try:
         amount = float(value)
     except (TypeError, ValueError):
         return 0.0
-    if amount <= 0:
+    if not math.isfinite(amount) or amount <= 0:
         return 0.0
-    return amount * 100.0 if amount <= 1 else amount
+    return round(amount * 100.0, 6)
 
 
 def _stored_normalized_price_to_cents(value: Any) -> float:
@@ -1261,16 +1266,20 @@ def _form_optional_kw_to_w(value: Any) -> int | None:
 
 
 def _form_optional_cents_to_price(value: Any) -> float | None:
-    """Convert optional c/kWh form input to stored $/kWh."""
+    """Convert optional c/kWh form input to stored $/kWh.
+
+    The field is labelled c/kWh, so every value is cents: 1 means 1 c/kWh,
+    never $1/kWh.
+    """
     if value in (None, "", []):
         return None
     try:
         amount = float(value)
     except (TypeError, ValueError):
         return None
-    if amount <= 0:
+    if not math.isfinite(amount) or amount <= 0:
         return None
-    return amount / 100.0 if amount > 1 else amount
+    return round(amount / 100.0, 8)
 
 
 def _form_nonnegative_cents_to_price(value: Any) -> float:
@@ -13056,7 +13065,13 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     "max_discharge_w": discharge_w,
                     "max_grid_export_w": max_grid_export_w,
                     "max_grid_import_w": max_grid_import_w,
-                    "max_grid_charge_price": max_grid_charge_price,
+                    # Coordinator/mobile settings contract uses cents/kWh;
+                    # 0 clears the cap.
+                    "max_grid_charge_price": (
+                        round(max_grid_charge_price * 100.0, 6)
+                        if max_grid_charge_price is not None
+                        else 0
+                    ),
                     # Coordinator/mobile settings contract uses cents/kWh;
                     # persisted config remains normalized dollars/kWh.
                     "min_export_price": min_export_price * 100,
@@ -13754,7 +13769,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE,
                     default=current_max_grid_charge_price,
                 ): NumberSelector(NumberSelectorConfig(
-                    min=0, max=200, step=0.1, unit_of_measurement="c/kWh",
+                    min=0, max=5000, step=0.1, unit_of_measurement="c/kWh",
                     mode=NumberSelectorMode.BOX,
                 )),
                 vol.Required(

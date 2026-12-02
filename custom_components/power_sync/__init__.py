@@ -53000,7 +53000,8 @@ class OptimizationSettingsView(HomeAssistantView):
                     return 0.0
                 if parsed <= 0:
                     return 0.0
-                return round(parsed * 100.0, 3) if parsed <= 1 else round(parsed, 3)
+                # Persisted caps are always $/kWh; show minor units/kWh.
+                return round(parsed * 100.0, 3)
 
             charge_by_time_enabled = bool(
                 config_entry
@@ -53936,7 +53937,8 @@ class OptimizationSettingsView(HomeAssistantView):
                     new_options.pop(CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE, None)
                     changes.append("Cleared max_grid_charge_price")
                 else:
-                    price_cap = price_cap / 100.0 if price_cap > 1 else price_cap
+                    # Settings contract is minor units/kWh; 1 means 1 c/kWh.
+                    price_cap = round(price_cap / 100.0, 8)
                     new_data[CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE] = price_cap
                     new_options[CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE] = price_cap
                     changes.append(

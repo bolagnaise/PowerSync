@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import math
 import asyncio
 from datetime import datetime
 import json
@@ -101,7 +102,7 @@ def _top_level_function(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
 
 def _run_top_level_function(name: str):
     """Load one pure config-flow helper without importing Home Assistant."""
-    namespace = {"Any": object}
+    namespace = {"Any": object, "math": math}
     module = ast.Module(body=[_top_level_function(name)], type_ignores=[])
     exec(compile(module, str(CONFIG_FLOW_PATH), "exec"), namespace)
     return namespace[name]
@@ -1837,6 +1838,51 @@ def test_optimization_settings_api_exposes_planned_ev_load_entity():
     assert "CONF_OPTIMIZATION_MAX_GRID_EXPORT_W" in get_source
     assert '"max_grid_export_w"' in post_source
     assert "Cleared max_grid_export_w" in post_source
+
+
+def test_max_grid_charge_price_form_is_always_cents_ticket_215():
+    """Ticket 215: entering 1 c/kWh was saved as $1/kWh and shown as 100 c/kWh."""
+    cents_to_price = _run_top_level_function("_form_optional_cents_to_price")
+    price_to_cents = _run_top_level_function("_stored_optional_price_to_cents")
+
+    assert cents_to_price(1) == 0.01
+    assert price_to_cents(cents_to_price(1)) == 1
+    assert cents_to_price(0.5) == 0.005
+    assert price_to_cents(cents_to_price(0.5)) == 0.5
+    assert cents_to_price(30) == 0.3
+    assert price_to_cents(cents_to_price(30)) == 30
+    # A cap above $1/kWh survives a reopen/resubmit unchanged.
+    assert cents_to_price(150) == 1.5
+    assert price_to_cents(1.5) == 150
+    assert cents_to_price(price_to_cents(1.5)) == 1.5
+    # Exactly $1/kWh is 100 c/kWh both ways.
+    assert price_to_cents(1.0) == 100
+    for cleared in (None, "", 0, -5, "abc", float("nan"), float("inf")):
+        assert cents_to_price(cleared) is None
+    assert price_to_cents(None) == 0.0
+
+
+def test_max_grid_charge_price_settings_paths_have_no_dollar_guess_ticket_215():
+    """Every cents->dollars write and dollars->cents read is unconditional."""
+    init_source = INIT_PATH.read_text()
+    config_source = CONFIG_FLOW_PATH.read_text()
+    coordinator_source = (
+        CONFIG_FLOW_PATH.parent / "optimization" / "coordinator.py"
+    ).read_text()
+
+    assert "price_cap / 100.0 if price_cap > 1 else price_cap" not in init_source
+    assert "price_cap = round(price_cap / 100.0, 8)" in init_source
+    assert "if parsed <= 1 else round(parsed, 3)" not in init_source
+    assert "if parsed > 1:\n            parsed = parsed / 100.0" not in coordinator_source
+    # The options flow hands the coordinator cents, like min_export_price.
+    assert "round(max_grid_charge_price * 100.0, 6)" in config_source
+    assert '"max_grid_charge_price": max_grid_charge_price,' not in config_source
+    # Caps set from the mobile app above 200 c/kWh must still resubmit.
+    assert (
+        "default=current_max_grid_charge_price,\n"
+        "                ): NumberSelector(NumberSelectorConfig(\n"
+        '                    min=0, max=5000, step=0.1, unit_of_measurement="c/kWh",'
+    ) in config_source
 
 
 def test_optimization_settings_api_splits_manual_and_auto_applied_reserve():
