@@ -1227,8 +1227,9 @@ def test_forecast_surplus_withholds_battery_reserve_only_when_the_optimizer_plan
     forecasts = _run(_planned_battery_forecaster(actions).forecast_surplus(4))
 
     # pv 14 - load 1 - buffer 1 = 12 kW; an hour with planned battery charge
-    # withholds the full 15 kW parallel rate, as live control does.
-    assert [f.surplus_kw for f in forecasts] == [12.0, 0.0, 0.0, 12.0]
+    # withholds the full 15 kW parallel rate, as live control does, and the
+    # 14:00 hour beyond the optimizer plan keeps the full-reserve fallback.
+    assert [f.surplus_kw for f in forecasts] == [12.0, 0.0, 0.0, 0.0]
 
 
 def test_forecast_surplus_keeps_flat_reserve_without_an_optimizer_plan():

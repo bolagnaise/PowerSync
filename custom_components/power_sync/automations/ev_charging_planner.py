@@ -2394,7 +2394,9 @@ class SurplusForecaster:
             planned_battery_kw = None
             if battery_charge is not None:
                 hour_key = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
-                planned_battery_kw = battery_charge.get(hour_key, 0.0)
+                # An hour beyond the optimizer horizon has no battery plan:
+                # keep the full-reserve fallback for it.
+                planned_battery_kw = battery_charge.get(hour_key)
             surplus_kw = forecast_ev_surplus_kw(
                 pv_kw, load_kw, surplus_config, planned_battery_kw,
             )
