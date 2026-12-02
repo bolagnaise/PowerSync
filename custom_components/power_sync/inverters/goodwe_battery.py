@@ -19,6 +19,10 @@ _LOGGER = logging.getLogger(__name__)
 _GOODWE_UDP_PORT = 8899
 _UDP_FAILURE_CACHE_SECONDS = 300  # re-try UDP no more than once every 5 min
 _GOODWE_EXPORT_LIMIT_MAX_W = 65535
+# ET/EH/BT/BH holding register for the export limit (goodwe "grid_export_limit").
+# goodwe decodes 0xFFFF in this unsigned register as 0, so a limiter left at the
+# 65535 W maximum reads the same as a 0 W zero-export hold.
+_GOODWE_ET_EXPORT_LIMIT_REGISTER = 47510
 
 # Curtailment methods for the direct hybrid controller.
 CURTAILMENT_METHOD_EXPORT_LIMIT = "export_limit"
@@ -480,6 +484,17 @@ class GoodWeBatteryController:
             _LOGGER.debug("GoodWe register %d read unavailable: %s", register, exc)
             return None
 
+    async def _export_limit_register_is_max(self) -> bool:
+        """True when a decoded 0 W export limit is really the 0xFFFF maximum."""
+        settings = getattr(self._inverter, "_settings", None)
+        definition = (
+            settings.get("grid_export_limit") if isinstance(settings, dict) else None
+        )
+        if getattr(definition, "offset", None) != _GOODWE_ET_EXPORT_LIMIT_REGISTER:
+            return False
+        raw = await self._read_register(_GOODWE_ET_EXPORT_LIMIT_REGISTER)
+        return raw is not None and (raw & 0xFFFF) == _GOODWE_EXPORT_LIMIT_MAX_W
+
     async def _read_ems_setting(self, setting_id: str) -> int | None:
         try:
             value = await _read_setting_keeping_definition(self._inverter, setting_id)
@@ -669,6 +684,18 @@ class GoodWeBatteryController:
                 current_limit = await self._read_grid_export_setting(
                     "grid_export_limit"
                 )
+                if (
+                    current_enabled == 1
+                    and current_limit == 0
+                    and await self._export_limit_register_is_max()
+                ):
+                    # An enabled limiter at 65535 W does not block export.
+                    _LOGGER.debug(
+                        "GoodWe export limit register %d holds 0xFFFF "
+                        "(read as 0W); treating it as 65535W",
+                        _GOODWE_ET_EXPORT_LIMIT_REGISTER,
+                    )
+                    current_limit = _GOODWE_EXPORT_LIMIT_MAX_W
                 if current_enabled == 0 or (
                     current_enabled == 1
                     and current_limit is not None

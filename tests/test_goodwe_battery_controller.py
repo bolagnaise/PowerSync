@@ -392,6 +392,94 @@ def test_unowned_export_release_verifies_when_limit_or_flag_is_not_conclusive():
         restore_module()
 
 
+class _SettingDefinition:
+    def __init__(self, id_: str, offset: int) -> None:
+        self.id_ = id_
+        self.offset = offset
+
+
+class _LibraryDecodingETInverter:
+    """Raw ET registers decoded like goodwe 0.4.9/0.4.10.
+
+    ``grid_export_limit`` (47510) is an unsigned ``Integer`` read with
+    ``read_bytes2(..., undef=0)``, so 0xFFFF reads as 0. ``modbus_<n>`` reads
+    return the raw register as a signed 16-bit value.
+    """
+
+    def __init__(self, enabled: int, raw_limit: int) -> None:
+        self.registers = {47509: enabled, 47510: raw_limit}
+        self._settings = {
+            "grid_export": _SettingDefinition("grid_export", 47509),
+            "grid_export_limit": _SettingDefinition("grid_export_limit", 47510),
+        }
+        self.export_limits: list[int] = []
+        self.setting_writes: list[tuple[str, int]] = []
+        self.fail_raw_reads = False
+
+    async def read_setting(self, setting_id: str) -> int:
+        definition = self._settings.get(setting_id)
+        if definition is not None:
+            value = self.registers[definition.offset] & 0xFFFF
+            return 0 if value == 0xFFFF else value
+        if setting_id.startswith("modbus"):
+            if self.fail_raw_reads:
+                raise RuntimeError("ILLEGAL DATA ADDRESS")
+            value = self.registers.get(int(setting_id[7:]), 0) & 0xFFFF
+            return value - 0x10000 if value >= 0x8000 else value
+        raise ValueError(f'Unknown setting "{setting_id}"')
+
+    async def write_setting(self, setting_id: str, value: int) -> None:
+        self.setting_writes.append((setting_id, int(value)))
+        self.registers[self._settings[setting_id].offset] = int(value) & 0xFFFF
+
+    async def set_grid_export_limit(self, value: int) -> None:
+        self.export_limits.append(int(value))
+        self.registers[47510] = int(value) & 0xFFFF
+
+
+def test_unowned_export_release_keeps_enabled_limiter_at_register_maximum():
+    """Discord #213: the switch turned back on over a 65535 W register.
+
+    Pre-v2.12.1924 releases left 47510 at 0xFFFF, which goodwe (and the HA
+    GoodWe number) shows as 0 W. With the switch on again it is not a
+    zero-export hold, so PowerSync must not turn the limiter off.
+    """
+    module, restore_module = _load_goodwe_controller_module()
+    try:
+        inverter = _LibraryDecodingETInverter(enabled=1, raw_limit=0xFFFF)
+
+        controller, result = _unowned_release(module, inverter)
+
+        assert result is True
+        assert inverter.export_limits == []
+        assert inverter.setting_writes == []
+        assert inverter.registers == {47509: 1, 47510: 0xFFFF}
+        assert controller.get_grid_export_restore_state() is None
+    finally:
+        restore_module()
+
+
+def test_unowned_export_release_still_clears_raw_zero_hold_and_unreadable_raw():
+    """A raw 0 W hold, or an unreadable raw register, is still released."""
+    module, restore_module = _load_goodwe_controller_module()
+    try:
+        hold = _LibraryDecodingETInverter(enabled=1, raw_limit=0)
+        _controller, result = _unowned_release(module, hold)
+        assert result is True
+        assert hold.export_limits == [65535]
+        assert hold.setting_writes == [("grid_export", 0)]
+        assert hold.registers == {47509: 0, 47510: 0xFFFF}
+
+        unreadable = _LibraryDecodingETInverter(enabled=1, raw_limit=0xFFFF)
+        unreadable.fail_raw_reads = True
+        _controller, result = _unowned_release(module, unreadable)
+        assert result is True
+        assert unreadable.export_limits == [65535]
+        assert unreadable.setting_writes == [("grid_export", 0)]
+    finally:
+        restore_module()
+
+
 def test_owned_export_release_restores_snapshot_despite_preserve_flag():
     """PowerSync's own curtailment is still restored to the saved baseline."""
     module, restore_module = _load_goodwe_controller_module()
