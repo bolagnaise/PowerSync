@@ -81,6 +81,29 @@ later. If a Tesla Start could not be confirmed, a fresh Stopped report at 0 kW
 from the car, or a successful Stop, settles it. Start retries stay at most
 once every five minutes.
 
+### Tesla Powerwall export limit
+
+Tesla reports no curtailment flag. When export reaches the gateway's site
+export limit, the Powerwall throttles solar without saying so. With a paired
+local gateway, PowerSync reads that limit and turns on the **Export Limit
+Clamped** binary sensor while all of these hold: the site is on-grid, export is
+at the limit, the Powerwall is at least 99% and not discharging, and solar is
+producing. The sensor's `native_export_limit_kw` attribute shows the limit. The
+sensor is unavailable when the limit is unknown, for example without a fresh
+local gateway reading.
+
+With a limit above zero, Solar Surplus already counts the capped export as
+surplus and starts the car. As the car draws, the Powerwall releases the
+throttled solar. On a zero-export site the grid stays near 0 with a full
+battery, so there is no visible surplus. While the sensor is on, Solar Surplus
+can start an idle car at its minimum current to reveal the withheld solar, and
+it checks the result against fresh telemetry.
+
+The sensor turns off once the car absorbs the withheld solar. If you build
+your own automation on it, use it to start charging and adjust the current
+from grid export. Keying the charger to the sensor's state makes it cycle on
+and off.
+
 ### Powerwall calibration
 
 During a Tesla Powerwall calibration the gateway discharges the battery on its
