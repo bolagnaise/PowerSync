@@ -1932,6 +1932,36 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         return True
 
+    def _calibration_refill_releases_profit_max_holds(
+        self,
+        holds: list[bool],
+        soc_ceilings: list[float | None] | None,
+        soc_floors: list[float | None] | None,
+    ) -> list[bool] | None:
+        """Release Profit Max solar-export holds inside the calibration refill.
+
+        A Profit Max hold blocks battery charging so solar is exported, a hard
+        LP bound that outranks the soft refill target: a hold inside the
+        refill window left the calibration short of full. The refill runs from
+        the drain target (or now) to the last full-hold target; holds there are
+        released and the calibration status says so. Holds outside stay.
+        """
+        if not holds or not soc_floors:
+            return None
+        floor_idx = [i for i, v in enumerate(soc_floors) if v is not None]
+        if not floor_idx:
+            return None
+        ceiling_idx = [i for i, v in enumerate(soc_ceilings or []) if v is not None]
+        start = max(ceiling_idx) + 1 if ceiling_idx else 0
+        end = min(len(holds), max(floor_idx) + 1)
+        released = sum(1 for i in range(start, end) if holds[i])
+        if not released:
+            return None
+        status = getattr(self, "_last_controlled_calibration", None)
+        if isinstance(status, dict):
+            status["profit_max_holds_released"] = released
+        return [bool(v) and not start <= i < end for i, v in enumerate(holds)]
+
     @staticmethod
     def _calibration_reserve_fields(
         override: float | None, normal_reserve: float | None, drain_target: float | None,
@@ -8800,6 +8830,32 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 cost_neutral_slots = [False] * len(schedule_timestamps)
                 cost_neutral_forecast_import_cost = 0.0
                 cost_neutral_fixed_cost_allowance = None
+            released_holds = self._calibration_refill_releases_profit_max_holds(
+                profit_max_solar_export_slots,
+                calibration_soc_ceilings,
+                calibration_soc_floors,
+            )
+            if released_holds is not None:
+                profit_max_solar_export_slots = released_holds
+                battery_charge_blocked = [
+                    bool(hard) or bool(profit)
+                    for hard, profit in zip(
+                        hard_battery_charge_blocked,
+                        profit_max_solar_export_slots,
+                        strict=False,
+                    )
+                ]
+                self._last_profit_max_solar_export_slots = list(
+                    profit_max_solar_export_slots
+                )
+                spread_import_blocked = [
+                    bool(blocked) or not bool(allowed)
+                    for blocked, allowed in zip(
+                        battery_charge_blocked,
+                        grid_charge_allowed,
+                        strict=False,
+                    )
+                ]
 
             async def _run_optimizer_once(
                 reserve_floor: float | None = None,

@@ -2910,7 +2910,15 @@ def test_current_action_execution_failure_still_publishes_new_plan(opt_module):
 
 @pytest.mark.parametrize(
     "runtime_state",
-    ["absent", "disabled", "economic_mode_changed", "calibration_drain_cost_neutral"],
+    [
+        "absent",
+        "disabled",
+        "economic_mode_changed",
+        "calibration_drain_cost_neutral",
+        "calibration_standard",
+        "calibration_profit_max",
+        "calibration_profit_max_cost_neutral",
+    ],
 )
 def test_configured_optimizer_builds_and_publishes_without_solar_runtime(
     opt_module,
@@ -3156,30 +3164,39 @@ def test_configured_optimizer_builds_and_publishes_without_solar_runtime(
     coordinator._priority_export_slots_for_run = lambda count, prices: [False] * count
     coordinator._spread_export_prices_for_run = lambda exports: exports
     coordinator._cost_neutral_solve_inputs = lambda **kwargs: (None, {})
-    if runtime_state == "calibration_drain_cost_neutral":
-        # Owner report 2026-12-02: Cost Neutral's hard earnings cap blocked
-        # the export that drains the battery for a Controlled Calibration.
+    calibration_run = runtime_state.startswith("calibration_")
+    with_cost_neutral = runtime_state.endswith("cost_neutral")
+    with_profit_max = "profit_max" in runtime_state
+    if calibration_run:
+        # Controlled Calibration in each battery goal (owner questions
+        # 2026-12-02). Cost Neutral's hard earnings cap blocked the drain;
+        # Profit Max solar-export holds block battery charging, which in the
+        # refill window outranked the soft refill target.
         cost_neutral = sys.modules["power_sync.optimization.cost_neutral"]
-        cost_neutral_plan = cost_neutral.CostNeutralPlan(
-            day_ids=["2026-10-18"] * 3,
-            earnings_caps_by_day={"2026-10-18": 0.0},
-            forecast_import_costs_by_day={"2026-10-18": 0.0},
-            fixed_cost_allowances_by_day={"2026-10-18": 0.0},
-            current_day="2026-10-18",
-        )
-        coordinator._cost_neutral_solve_inputs = lambda **kwargs: (
-            cost_neutral_plan,
-            {"enabled": True, "effective_mode": "cost_neutral", "reason": "planned"},
-        )
-        coordinator._cost_neutral_enabled = True
-        coordinator._profit_max_mode = False
-        drain_ceilings = [None, 0.10, None]
+        coordinator._config.profit_max_enabled = with_profit_max
+        coordinator._config.cost_neutral_enabled = with_cost_neutral
+        if with_cost_neutral:
+            cost_neutral_plan = cost_neutral.CostNeutralPlan(
+                day_ids=["2026-10-18"] * 3,
+                earnings_caps_by_day={"2026-10-18": 0.0},
+                forecast_import_costs_by_day={"2026-10-18": 0.0},
+                fixed_cost_allowances_by_day={"2026-10-18": 0.0},
+                current_day="2026-10-18",
+            )
+            coordinator._cost_neutral_solve_inputs = lambda **kwargs: (
+                cost_neutral_plan,
+                {"enabled": True, "effective_mode": "cost_neutral", "reason": "planned"},
+            )
+        if with_profit_max:
+            coordinator._profit_max_solar_export_slots = lambda *args: [True] * 3
+        drain_ceilings = [0.10, None, None]
+        refill_floors = [None, None, 1.0]
 
         def calibration_targets(**kwargs):
             coordinator._last_controlled_calibration = {
                 "phase": "draining", "reserve_override_active": False,
             }
-            return drain_ceilings, [None, None, None]
+            return drain_ceilings, refill_floors
 
         coordinator._controlled_calibration_targets = calibration_targets
     coordinator._should_spread_import_schedule = lambda: False
@@ -3265,15 +3282,32 @@ def test_configured_optimizer_builds_and_publishes_without_solar_runtime(
     result = asyncio.run(run_optimization(coordinator))
     assert result is True, errors
     assert len(solve_calls) == 1
-    if runtime_state == "calibration_drain_cost_neutral":
+    if calibration_run:
         args = solve_calls[0]
-        assert drain_ceilings in args
+        status = coordinator._last_controlled_calibration
+        assert drain_ceilings in args and refill_floors in args
+        # Cost Neutral is paused for the drain; the effective goal remains.
         assert not any(isinstance(arg, cost_neutral.CostNeutralPlan) for arg in args)
-        assert coordinator._last_controlled_calibration["cost_neutral_paused"] is True
-        assert coordinator._cost_neutral_status["reason"] == (
-            "paused_for_controlled_calibration"
-        )
-        assert coordinator._cost_neutral_status["effective_mode"] == "standard"
+        assert status.get("cost_neutral_paused", False) is with_cost_neutral
+        if with_cost_neutral:
+            assert coordinator._cost_neutral_status["reason"] == (
+                "paused_for_controlled_calibration"
+            )
+            assert coordinator._cost_neutral_status["effective_mode"] == (
+                "profit_max" if with_profit_max else "standard"
+            )
+        # Profit Max holds stay outside the refill window, released inside it.
+        if with_profit_max:
+            # optimize(..., battery_export_allowed, charge_blocked, ...)
+            assert args[7] == [True, True, True]
+            assert args[8] == [True, False, False]
+            assert status["profit_max_holds_released"] == 2
+            assert coordinator._last_profit_max_solar_export_slots == [
+                True, False, False,
+            ]
+        else:
+            assert args[8] == [False, False, False]
+            assert "profit_max_holds_released" not in status
     assert solar_calls == [False]
     assert coordinator._current_schedule is not None
     assert published == [{"has_plan": True}]

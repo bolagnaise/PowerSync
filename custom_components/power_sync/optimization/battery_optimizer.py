@@ -6646,10 +6646,27 @@ class BatteryOptimizer:
                 )
             return threshold
 
+        # A Controlled Calibration drain must be able to export the battery
+        # down to its target. Below-acquisition export is otherwise capped to
+        # home load, a hard bound that outranked the soft drain target.
+        calibration_bounds = getattr(self, "_soc_target_bounds", None) or {}
+        calibration_drain_end = max(
+            (
+                boundary
+                for boundary, (_floor, ceiling) in calibration_bounds.items()
+                if ceiling is not None
+            ),
+            default=0,
+        )
+
+        def _calibration_drain_period(t: int) -> bool:
+            return periods[t].end <= calibration_drain_end
+
         acquisition_blocked_periods = sum(
             1
             for t in range(p_n)
             if p_allow_export[t]
+            and not _calibration_drain_period(t)
             and not _cost_neutral_export_slot(t)
             and t not in solar_backed_priority_exports
             and t not in refill_by_export
@@ -6894,6 +6911,7 @@ class BatteryOptimizer:
                     not p_allow_export[t]
                     or (
                         not _cost_neutral_export_slot(t)
+                        and not _calibration_drain_period(t)
                         and t not in solar_backed_priority_exports
                         and t not in refill_by_export
                         and acquisition_cost_kwh > 0

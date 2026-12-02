@@ -944,3 +944,26 @@ def test_controlled_calibration_drain_reserve_wins_over_auto_applied_reserve(opt
         result.reserve_recommendation, schedule_age_s=60, stale_after_s=900
     )
     assert visibility["active_software_floor_percent"] == 43.0
+
+
+@pytest.mark.parametrize("profit_max", [False, True])
+def test_calibration_reserve_and_export_guard_follow_drain_in_each_goal(
+    opt_module, profit_max,
+):
+    coordinator = _controlled_calibration_coordinator(
+        opt_module, {"calibration_request_raised": True}
+    )
+    coordinator._config.profit_max_enabled = profit_max
+    coordinator._config.backup_reserve = 0.25
+    coordinator._optimizer = SimpleNamespace(
+        hardware_reserve_known=True, hardware_reserve=0.0, efficiency=0.9
+    )
+    _controlled_calibration_call(opt_module, coordinator, soc=0.77)
+    assert coordinator._last_controlled_calibration["reserve_override_active"] is True
+    assert coordinator.active_optimizer_reserve == pytest.approx(0.10)
+    assert coordinator._force_discharge_reserve_floor() == pytest.approx(0.10)
+
+    coordinator._controlled_calibration_state.drained_at = opt_module.dt_util.now()
+    _controlled_calibration_call(opt_module, coordinator, soc=0.10)
+    assert coordinator.active_optimizer_reserve == pytest.approx(0.25)
+    assert coordinator._force_discharge_reserve_floor() == pytest.approx(0.25)

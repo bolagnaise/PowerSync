@@ -362,3 +362,85 @@ def test_cost_neutral_cap_outranks_soft_drain_target(optimizer_module):
     trough = min(a.soc for a in capped.schedule.actions[: hours.index(11.0)])
     assert capped.lp_stats.get("soc_targets_applied") == 3
     assert trough > 0.15
+
+
+GOAL_TERMINAL_WEIGHTS = {"standard": 1.0, "profit_max": 0.3}
+
+
+def _goal_solve(module, goal, *, acquisition_cost=0.0, charge_holds=None):
+    _, timestamps, imp, exp, solar, load = _day()
+    ceilings, floors = _targets()
+    holds = charge_holds or [False] * 48
+    return module.BatteryOptimizer(
+        capacity_wh=54000,
+        max_charge_w=20000,
+        max_discharge_w=20000,
+        backup_reserve=0.05,
+        hardware_reserve=0.05,
+        interval_minutes=30,
+        horizon_hours=24,
+        terminal_weight=GOAL_TERMINAL_WEIGHTS[goal],
+    ).optimize(
+        import_prices=imp,
+        export_prices=exp,
+        solar_forecast=solar,
+        load_forecast=load,
+        current_soc=0.72,
+        allow_battery_export=True,
+        schedule_timestamps=timestamps,
+        acquisition_cost_kwh=acquisition_cost,
+        block_battery_charge=holds,
+        profit_max_solar_export_slots=holds,
+        soc_ceiling_slots=ceilings,
+        soc_floor_slots=floors,
+    )
+
+
+def _drain_trough(result):
+    hours = _day()[0]
+    return min(a.soc for a in result.schedule.actions[: hours.index(11.0)])
+
+
+@pytest.mark.parametrize("goal", ["standard", "profit_max"])
+@pytest.mark.parametrize("acquisition_cost", [0.0, 0.20])
+def test_calibration_drains_and_refills_in_each_battery_goal(
+    optimizer_module, goal, acquisition_cost,
+):
+    """Owner question 2026-12-02: does calibration work in Standard and Profit
+    Max? With stored energy worth more than the 0.05-0.15 export price,
+    Standard capped export to home load (a hard bound) and the drain stopped
+    near 40%. A planned drain may now export below acquisition cost."""
+    result = _goal_solve(
+        optimizer_module, goal, acquisition_cost=acquisition_cost
+    )
+    assert result.solver_used == "highs"
+    assert result.lp_stats.get("soc_targets_applied") == 3
+    assert "soc_targets_dropped" not in result.lp_stats
+    assert _drain_trough(result) <= 0.10 + 0.01
+    assert _soc_after(result, 13.5) >= 0.99 - 0.01
+
+
+def test_below_acquisition_export_stays_capped_without_a_drain(optimizer_module):
+    hours, timestamps, imp, exp, solar, load = _day()
+    result = _optimizer(optimizer_module).optimize(
+        import_prices=imp, export_prices=exp, solar_forecast=solar,
+        load_forecast=load, current_soc=0.72, allow_battery_export=True,
+        schedule_timestamps=timestamps, acquisition_cost_kwh=0.20,
+    )
+    # No calibration: export at 0.05-0.15 stays below the 0.20 stored-energy
+    # cost, so nothing is exported before the free midday charge.
+    assert all(
+        watts == 0.0
+        for watts in result.schedule.battery_export_w[: hours.index(11.0)]
+    )
+
+
+def test_profit_max_hold_in_refill_window_blocks_refill(optimizer_module):
+    """Why the coordinator releases Profit Max holds in the refill window:
+    a hold blocks battery charging outright and outranks the refill target."""
+    hours = _day()[0]
+    holds = [11 <= h < 14 for h in hours]
+    blocked = _goal_solve(optimizer_module, "profit_max", charge_holds=holds)
+    assert _soc_after(blocked, 13.5) < 0.5
+    released = _goal_solve(optimizer_module, "profit_max")
+    assert _soc_after(released, 13.5) >= 0.99 - 0.01
