@@ -1,0 +1,155 @@
+"""Tesla export-limit clamp inference.
+
+Tesla publishes no curtailment flag, so PowerSync infers when the gateway is
+throttling solar at its native site export limit. The inferred clamp feeds
+``is_curtailed``, which lets the Solar Surplus minimum-amp probe reveal solar
+that a zero-export Powerwall site otherwise hides from surplus charging.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import time
+import types
+
+import pytest
+
+import test_home_load_telemetry as harness
+
+
+def _load_live_status():
+    """Load live_status.py alone; the automations package pulls in all of HA."""
+    path = harness.COMPONENT_ROOT / "automations" / "live_status.py"
+    spec = importlib.util.spec_from_file_location("_tesla_export_limit_live_status", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+coordinator_data_to_ev_live_status = _load_live_status().coordinator_data_to_ev_live_status
+
+
+def harness_coordinator_module():
+    """The coordinator module the harness imported under its HA stubs."""
+    import sys
+    return sys.modules[harness.TeslaEnergyCoordinator.__module__]
+from power_sync.tesla_export_limit import (
+    export_limit_clamped,
+    export_limit_fields,
+    native_export_limit_kw,
+)
+
+
+def _snapshot(limit_kw, **overrides):
+    site_info = {} if limit_kw is None else {"min_site_meter_power_ac": limit_kw}
+    values = dict(
+        solar_w=4200.0, grid_w=0.0, battery_w=0.0, load_w=4200.0,
+        grid_status="SystemGridConnected", soc=100.0,
+        total_pack_full_wh=None, total_pack_remaining_wh=None,
+        raw={"dcq": {}, "config": {"site_info": site_info}},
+        config_observed_monotonic=time.monotonic(),
+    )
+    values.update(overrides)
+    return types.SimpleNamespace(**values)
+
+
+def _clamped(**overrides):
+    kwargs = dict(limit_kw=0.0, grid_kw=0.0, battery_kw=0.0, solar_kw=4.2,
+                  soc_pct=100.0, grid_connected=True)
+    kwargs.update(overrides)
+    return export_limit_clamped(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(-5.0, 5.0), (0, 0.0), (-0.0, 0.0), (1.5, None), (None, None),
+     (True, None), (float("nan"), None), (-1e9, None), ("-5", None)],
+)
+def test_native_export_limit_reads_signed_gateway_value(raw, expected):
+    snap = _snapshot(None if raw is None else raw)
+    assert native_export_limit_kw(snap) == expected
+
+
+def test_native_export_limit_is_unknown_without_config():
+    assert native_export_limit_kw(types.SimpleNamespace(raw={"config": None})) is None
+    assert native_export_limit_kw(types.SimpleNamespace(raw=None)) is None
+
+
+def test_zero_export_site_with_full_idle_battery_is_clamped():
+    assert _clamped() is True
+    assert _clamped(grid_kw=0.09) is True  # small import within tolerance
+
+
+def test_capped_export_site_is_clamped_only_at_the_limit():
+    assert _clamped(limit_kw=5.0, grid_kw=-4.9) is True
+    assert _clamped(limit_kw=5.0, grid_kw=-3.0) is False
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"limit_kw": None},            # gateway limit unknown
+        {"grid_connected": False},     # islanded: grid is 0 for another reason
+        {"grid_connected": None},      # transitional grid state
+        {"soc_pct": 90.0},             # battery can still absorb surplus
+        {"battery_kw": 2.0},           # discharging (e.g. PowerSync force export)
+        {"solar_kw": 0.0},             # night
+        {"grid_kw": 1.5},              # importing
+        {"soc_pct": None},
+        {"grid_kw": float("nan")},
+    ],
+)
+def test_clamp_requires_every_condition(overrides):
+    assert _clamped(**overrides) is False
+
+
+def test_fields_mark_clamp_as_curtailed_for_the_ev_probe():
+    fields = export_limit_fields(
+        _snapshot(0.0), grid_kw=0.0, battery_kw=0.0, solar_kw=4.2,
+        soc_pct=100.0, grid_connected=True,
+    )
+    assert fields == {
+        "native_export_limit_kw": 0.0,
+        "export_limit_clamped": True,
+        "is_curtailed": True,
+    }
+    # Never published under the optimizer's export-limit planning key.
+    assert "export_limit_kw" not in fields
+
+
+def test_tesla_local_data_flags_zero_export_clamp_for_ev_live_status():
+    local = harness._FakeLocalPowerwallCoordinator(_snapshot(0.0), ev_power_w=0.0)
+    coordinator = harness._new_tesla_coordinator(local)
+
+    data = coordinator._local_powerwall_energy_data()
+
+    assert data["native_export_limit_kw"] == 0.0
+    assert data["export_limit_clamped"] is True
+    assert "export_limit_kw" not in data
+    assert coordinator_data_to_ev_live_status(data)["is_curtailed"] is True
+
+
+def test_tesla_data_ignores_a_stale_gateway_config_read():
+    snap = _snapshot(0.0, config_observed_monotonic=time.monotonic() - 3600)
+    local = harness._FakeLocalPowerwallCoordinator(snap, ev_power_w=0.0)
+    coordinator = harness._new_tesla_coordinator(local)
+
+    data = coordinator._local_powerwall_energy_data()
+
+    assert data["native_export_limit_kw"] is None
+    assert data["export_limit_clamped"] is False
+    assert data["is_curtailed"] is False
+
+
+def test_tesla_data_without_paired_gateway_reports_no_clamp():
+    coordinator = harness._new_tesla_coordinator(None)
+
+    fields = harness_coordinator_module()._tesla_export_limit_fields(
+        coordinator.hass, coordinator._entry_id, 0.0, 0.0, 4.2, 100.0, "Active",
+    )
+
+    assert fields == {
+        "native_export_limit_kw": None,
+        "export_limit_clamped": False,
+        "is_curtailed": False,
+    }

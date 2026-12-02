@@ -85,6 +85,8 @@ async def async_setup_entry(
     # (its data source is the local TEDAPI snapshot).
     if entry.data.get(CONF_POWERWALL_LOCAL_PAIRED):
         async_add_entities([PowerwallCriticalAlertBinarySensor(hass, entry)])
+        # The export limit comes from the gateway's local config.json.
+        async_add_entities([ExportLimitClampedBinarySensor(hass, entry)])
 
     # Universally-available Tesla site sensors (no capability probe needed).
     async_add_entities([
@@ -355,6 +357,57 @@ class GridServicesActiveBinarySensor(_TeslaBinarySensorBase):
         if coord is None or coord.data is None:
             return None
         return bool(coord.data.get("grid_services_active", False))
+
+
+class ExportLimitClampedBinarySensor(_TeslaBinarySensorBase):
+    """True while export at the gateway's site export limit is withholding solar.
+
+    Tesla publishes no curtailment flag. This is inferred from power flows:
+    export at the native limit, Powerwall full and not discharging, solar
+    producing. It needs the paired local gateway for the limit itself.
+    """
+
+    _attr_device_class = BinarySensorDeviceClass.RUNNING
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        super().__init__(
+            hass, entry,
+            key="export_limit_clamped",
+            name="Export Limit Clamped",
+            icon="mdi:solar-power-variant-outline",
+        )
+
+    @property
+    def device_info(self):
+        return family_device_info(self._entry.entry_id, SENSOR_FAMILY_GRID_HOME)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        coordinator = self._tesla_coord()
+        if coordinator is not None:
+            self.async_on_remove(
+                coordinator.async_add_listener(self.async_write_ha_state)
+            )
+
+    @property
+    def available(self) -> bool:
+        coord = self._tesla_coord()
+        data = getattr(coord, "data", None)
+        return isinstance(data, dict) and data.get("native_export_limit_kw") is not None
+
+    @property
+    def is_on(self) -> bool | None:
+        coord = self._tesla_coord()
+        data = getattr(coord, "data", None)
+        if not isinstance(data, dict):
+            return None
+        return data.get("export_limit_clamped") is True
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        coord = self._tesla_coord()
+        data = getattr(coord, "data", None) or {}
+        return {"native_export_limit_kw": data.get("native_export_limit_kw")}
 
 
 class CalibrationActiveBinarySensor(_PowerwallLocalBinarySensorBase):
