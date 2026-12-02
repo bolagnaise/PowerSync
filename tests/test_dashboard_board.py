@@ -1507,6 +1507,149 @@ def test_planned_charge_heading_follows_measured_battery_flow():
     assert flag not in commanded["html"]
 
 
+def test_planned_export_heading_follows_measured_battery_flow():
+    """Ticket #21: a planned export without an active battery command is
+    only intent, like a planned charge. Observed 2026-12-02 (Sydney): with
+    the optimiser on and no command active, the board said "Exporting to the
+    grid." while the battery charged 4.8 kW from solar and the grid was idle,
+    and again while the battery charged 0.5 kW and the site imported. The
+    headline must follow the measured flow and the lead must say the battery
+    is not following the plan. A real export, unknown battery power and an
+    active discharge command keep their wording."""
+    out = _run_board(r"""
+  const now = Date.now();
+  const step = 5 * 60000;
+  const t0 = Math.floor(now / step) * step;
+  const n = 48;
+  const ts = Array.from({ length: n }, (_, i) => new Date(t0 + i * step).toISOString());
+  const data = {
+    enabled: true, monitoring_mode: false,
+    current_action: 'export', effective_current_action: 'export', planned_current_action: 'export',
+    schedule: {
+      timestamps: ts, action: Array(n).fill('export'), soc: ts.map((_, i) => 88 - i), charge_w: Array(n).fill(0),
+      discharge_w: Array(n).fill(9000), grid_import_w: Array(n).fill(0),
+      battery_export_w: Array(n).fill(9000), battery_consume_w: Array(n).fill(0), ev_charging_w: Array(n).fill(0),
+      import_price: Array(n).fill(0.54), export_price: Array(n).fill(0.28),
+    },
+  };
+  const st = (state, attributes = {unit_of_measurement: 'kW'}) => ({state: String(state), attributes});
+  const res = [];
+  for (const [mode, battery, grid, solar, home] of [
+    ['normal', -4.8, 0, 6.3, 1.5],
+    ['normal', -0.5, 0.1, 4.3, 3.8],
+    ['normal', 0, 0.6, 0, 0.6],
+    ['normal', 1.0, 0.5, 0, 1.5],
+    ['normal', 5.2, -9.5, 6.1, 1.8],
+    ['normal', 5.2, 'unavailable', 6.1, 1.8],
+    ['normal', 'unavailable', -9.5, 6.1, 1.8],
+    ['force_discharge', -4.8, 0, 6.3, 1.5],
+  ]) {
+    const card = new T.PsNowCard();
+    card._config = {weather: false, entities: {battery: 'b', solar: 's', home: 'h', grid: 'g', mode: 'm'}};
+    card._hass = {config: {}, locale: {}, states: {
+      b: st(battery), s: st(solar), h: st(home), g: st(grid),
+      m: st(mode, mode === 'force_discharge' ? {remaining_minutes: 200, control_source: 'optimizer'} : {}),
+    }};
+    card._api = () => data;
+    card._render();
+    res.push({mode, battery, html: card.innerHTML, headline: card.innerHTML.split('<h1>')[1].split('</h1>')[0]});
+  }
+  console.log(JSON.stringify(res));
+""")
+    flag = "The plan is to export now, but the battery is not exporting."
+    solar_charging, small_charge, idle, home_only, exporting, grid_unknown, unknown, commanded = out
+    assert solar_charging["headline"] == "Solar is powering the home and charging the battery."
+    assert flag in solar_charging["html"]
+    assert "The plan keeps this going until" not in solar_charging["html"]
+    assert small_charge["headline"] == "Solar is powering the home and charging the battery."
+    assert flag in small_charge["html"]
+    assert idle["headline"] == "The battery is idle."
+    assert flag in idle["html"]
+    # Discharging into the home while the site imports is not an export.
+    assert home_only["headline"] == "The battery is powering the home."
+    assert flag in home_only["html"]
+    # A battery that is exporting keeps the plan wording and its run end.
+    assert exporting["headline"] == "Exporting to the grid."
+    assert flag not in exporting["html"]
+    assert "The plan keeps this going until" in exporting["html"]
+    # Unknown grid power leaves a discharging battery on the plan wording.
+    assert grid_unknown["headline"] == "Exporting to the grid."
+    assert flag not in grid_unknown["html"]
+    # Without battery power the plan wording is the only information.
+    assert unknown["headline"] == "Exporting to the grid."
+    assert flag not in unknown["html"]
+    # An active discharge command keeps its own request wording.
+    assert commanded["headline"] == "Discharge requested by the optimiser."
+    assert flag not in commanded["html"]
+
+
+def test_optimiser_discharge_command_announces_the_next_plan_change():
+    """Ticket #21: during an optimiser discharge command the API reports
+    effective_current_action "discharge". The board read that as power-the-home,
+    so it skipped the plan's switch to self-consumption at 8:45 PM and said
+    "Next it will export at Thu 5:00 PM" (the following day's export). A
+    discharge command is the export the plan rows show, so the next change is
+    self-consumption, on Right now and in the plan's Next control chip.
+    "no_discharge" (scheduled EV preserve) is not an export."""
+    out = _run_board(r"""
+  const now = Date.now();
+  const step = 5 * 60000;
+  const t0 = Math.floor(now / step) * step - 2 * step;
+  const n = 288;
+  const ts = Array.from({ length: n }, (_, i) => new Date(t0 + i * step).toISOString());
+  const exportUntil = 42, exportAgain = 280;
+  const act = i => (i < exportUntil || i >= exportAgain ? 'export' : 'self_consumption');
+  const exp = i => (act(i) === 'export' ? 9000 : 0);
+  const iso = i => new Date(t0 + i * step).toISOString();
+  const data = {
+    enabled: true, monitoring_mode: false,
+    current_action: 'discharge', effective_current_action: 'discharge', planned_current_action: 'export',
+    next_action: 'self_consumption', next_action_time: iso(exportUntil),
+    next_actions: [
+      { action: 'export', timestamp: iso(0) },
+      { action: 'self_consumption', timestamp: iso(exportUntil) },
+      { action: 'export', timestamp: iso(exportAgain) },
+    ],
+    schedule: {
+      timestamps: ts, action: ts.map((_, i) => act(i)), soc: ts.map((_, i) => Math.max(1, 88 - i * 0.4)),
+      charge_w: Array(n).fill(0), discharge_w: ts.map((_, i) => exp(i) || 800), grid_import_w: Array(n).fill(0),
+      battery_export_w: ts.map((_, i) => exp(i)), battery_consume_w: ts.map((_, i) => (exp(i) ? 0 : 800)),
+      ev_charging_w: Array(n).fill(0),
+      import_price: Array(n).fill(0.54), export_price: Array(n).fill(0.28),
+    },
+  };
+  const st = (state, attributes = {unit_of_measurement: 'kW'}) => ({state: String(state), attributes});
+  const hass = {config: {currency: 'AUD'}, locale: {time_format: '24'}, states: {
+    b: st(5.2), s: st(6.1), h: st(1.8), g: st(-9.5), soc: st(88, {}),
+    m: st('force_discharge', {remaining_minutes: 203, control_source: 'optimizer'}),
+  }};
+  const now_card = new T.PsNowCard();
+  now_card._config = {weather: false, entities: {battery: 'b', solar: 's', home: 'h', grid: 'g', mode: 'm', soc: 'soc'}};
+  now_card._hass = hass;
+  now_card._api = () => data;
+  now_card._render();
+  const plan = new T.PsPlanCard();
+  plan._config = {entities: {mode: 'm'}};
+  plan._hass = hass;
+  plan._api = () => data;
+  plan._loadHistory = () => {};
+  plan.querySelector = () => ({ addEventListener() {} });
+  plan._render();
+  const nextChip = (plan.innerHTML.match(/<span>Next control<\/span><b>([^<]*)<\/b>/) || [])[1] || '';
+  console.log(JSON.stringify({
+    html: now_card.innerHTML,
+    headline: now_card.innerHTML.split('<h1>')[1].split('</h1>')[0],
+    nextChip,
+    keys: ['discharge', 'no_discharge', 'export', 'self_consumption', 'charge'].map(T.psActionKey),
+  }));
+""")
+    assert out["headline"] == "Discharge requested by the optimiser."
+    assert "Next it will power the home at" in out["html"], out["html"]
+    assert "Next it will export at" not in out["html"]
+    assert out["nextChip"].startswith("Power the home "), out["nextChip"]
+    assert out["keys"] == ["export", "self", "export", "self", "charge"]
+
+
 def test_right_now_in_monitoring_describes_battery_and_planned_action():
     """In monitoring mode nothing executes, so effective_current_action is the
     safe default (self_consumption). Observed 2026-11-01: the board said "The

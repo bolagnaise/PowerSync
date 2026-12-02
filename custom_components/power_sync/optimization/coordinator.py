@@ -22276,12 +22276,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             parsed = float(value)
         except (TypeError, ValueError):
             return None
-        if parsed <= 0:
+        if not math.isfinite(parsed) or parsed <= 0:
             return None
-        # Mobile/config flows expose cents/kWh. Internal prices are dollars/kWh.
-        if parsed > 1:
-            parsed = parsed / 100.0
-        return parsed
+        # The settings contract (mobile, HTTP and config flow) is always
+        # minor units/kWh; internal prices are major units/kWh. Never guess:
+        # 1 means 1 c/kWh, not $1/kWh.
+        return round(parsed / 100.0, 8)
 
     @staticmethod
     def _coerce_optional_price(value: Any) -> float | None:

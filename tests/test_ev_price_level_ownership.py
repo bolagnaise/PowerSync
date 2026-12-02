@@ -13103,3 +13103,20 @@ def test_untracked_stop_leaves_a_boost_start_in_flight_alone(fake_actions, in_fl
         command="stop_smart_schedule_external",
         allow_unowned=True,
     ) is allowed
+
+
+def test_paused_owned_solar_session_is_not_reported_as_charging(monkeypatch):
+    """Live 2026-12-02 the car sat Stopped for 18 min while the decision read
+    charging=True, because the owned solar controller held it at 0 A."""
+    actions_module = importlib.import_module("power_sync.automations.actions")
+    entry = SimpleNamespace(entry_id="entry-pause")
+    monkeypatch.setitem(actions_module._dynamic_ev_state, "entry-pause", {
+        "VIN1": {"active": True, "current_amps": 0, "paused_reason": "Optimizer planned 0 kW"},
+    })
+    assert ev_planner._solar_controller_pause_reason(
+        None, entry, "VIN1", "smart_schedule_solar_surplus") == "Optimizer planned 0 kW"
+    assert ev_planner._solar_controller_pause_reason(
+        None, entry, "VIN1", "smart_schedule") is None
+    actions_module._dynamic_ev_state["entry-pause"]["VIN1"]["current_amps"] = 16
+    assert ev_planner._solar_controller_pause_reason(
+        None, entry, "VIN1", "smart_schedule_solar_surplus") is None

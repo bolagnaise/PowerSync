@@ -51,7 +51,7 @@ When Smart Schedule is on for a Tesla, its target and the car’s charge limit a
 
 Scheduled Charging and Price Level can use the current retail rate from EPEX, Octopus or Localvolts with the battery optimizer switched off. A price-limited session waits when its provider has no valid rate covering the current time. Smart Schedule still needs live site power before increasing charging. Disabling Smart Schedule lets it clean up its own session if site telemetry goes offline.
 
-When the battery optimizer includes Smart Schedule, it uses the vehicle's resolved charger limit and the price policy for its next departure. A five-minute cheap interval can supply five minutes of charging. If two cars request **Preserve Home Battery**, ending one mode keeps the other car's protection active until its request also ends.
+When the battery optimizer includes Smart Schedule, it uses the vehicle's resolved charger limit and the price policy for its next departure. A five-minute cheap interval can supply five minutes of charging. A car plugged in between optimizer runs is not stopped by the earlier run's "unavailable" slot while it is charging. Every PowerSync stop is logged with its reason, and Smart Schedule reports a solar session it is holding at 0 A as waiting, not charging. If two cars request **Preserve Home Battery**, ending one mode keeps the other car's protection active until its request also ends.
 
 ## Smart Schedule grid price
 
