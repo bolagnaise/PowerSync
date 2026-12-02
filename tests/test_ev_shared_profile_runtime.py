@@ -192,6 +192,8 @@ def test_explicit_external_session_actions_reach_non_tesla_runtime_boundary():
             _state=NS(last_decision="waiting"),
             get_charging_decision=decision,
             _get_or_create_vehicle_state=lambda _vehicle_id: state,
+            # Covered in test_ev_price_level_ownership (ticket #481).
+            _retire_lost_generic_session=lambda *_args: None,
             _has_current_non_tesla_charge=lambda _vehicle_id: True,
             _stop_charging=stop,
             apply_preserve_home_battery=preserve,

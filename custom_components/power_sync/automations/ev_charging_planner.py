@@ -12542,6 +12542,7 @@ class PriceLevelChargingExecutor:
     ) -> Tuple[bool, str, str]:
         """Reconcile tracked and plug-in starts against the same Price-Level policy."""
         state = self._get_or_create_vehicle_state(loadpoint_id)
+        self._retire_lost_generic_session(loadpoint_id, state)
         decision = await self.get_charging_decision(
             current_price_cents, is_charging=bool(state.is_charging)
         )
@@ -12643,6 +12644,45 @@ class PriceLevelChargingExecutor:
                 )
         await self.apply_preserve_home_battery(preserve_charging, reason)
         return decision
+
+    def _retire_lost_generic_session(
+        self, loadpoint_id: str, state: PriceLevelChargingState,
+    ) -> None:
+        """Forget a generic session that Price-Level no longer owns.
+
+        Unplug cleanup or another mode can end the dynamic session without
+        calling back here. A stale flag then kept the battery hold and retried
+        a stop that the new owner always refuses (ticket #481).
+        """
+        if not state.is_charging or state.start_pending or state.stop_pending:
+            return
+        entry_data = self.hass.data.get(self._domain, {}).get(
+            self.config_entry.entry_id, {}
+        )
+        if loadpoint_id in (entry_data.get("_pending_generic_ev_starts") or {}):
+            return
+        opts = {**self.config_entry.data, **self.config_entry.options}
+        params = _build_dynamic_stop_params(
+            self.hass, self._domain, self.config_entry, opts,
+            vehicle_vin=loadpoint_id,
+        )
+        if params.get("charger_type") != "generic":
+            return
+        from .ev_ownership import owner_family
+
+        owner = _get_active_dynamic_ev_mode(
+            self.hass, self.config_entry, loadpoint_id,
+        )
+        if owner and owner_family(owner) == "price_level":
+            return
+        state.is_charging = False
+        state.charging_mode = ""
+        _LOGGER.info(
+            "Price-level charging: session for %s ended outside Price-Level "
+            "(now %s); releasing its battery hold",
+            loadpoint_id,
+            owner or "unowned",
+        )
 
     def reconcile_evac_unplug(self, loadpoint_id: str) -> None:
         """Retire this executor's flag after verified dynamic unplug cleanup."""

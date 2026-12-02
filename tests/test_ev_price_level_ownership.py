@@ -11562,6 +11562,10 @@ def test_generic_price_level_preserve_follows_current_charge_readback(
         from power_sync.automations.ev_ownership import record_manual_stop_hold
         record_manual_stop_hold(hass, entry, "generic_ev")
 
+    # The armed dynamic session still holds the Price-Level lease.
+    importlib.import_module("power_sync.automations.ev_ownership").claim_ev_ownership(
+        hass, entry, "generic_ev", owner_mode="price_level_opportunity",
+    )
     executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
     state = executor._get_or_create_vehicle_state("generic_ev")
     state.is_charging = True
@@ -11591,6 +11595,74 @@ def test_generic_price_level_preserve_follows_current_charge_readback(
     executor._stop_charging.assert_not_awaited()
 
 
+@pytest.mark.parametrize("scenario", [
+    "unplugged_unowned", "away_unowned", "demand_window_solar_surplus",
+    "cheap_solar_surplus", "owned_by_price_level", "pending_start",
+])
+def test_generic_price_level_retires_session_it_no_longer_owns(
+    monkeypatch, fake_actions, scenario,
+):
+    """Ticket #481: unplug cleanup or another owner must not strand the hold.
+
+    Template charger entities go stale while the car is idle, so stale
+    readback alone keeps the hold. Only a lost Price-Level lease retires it.
+    """
+    hass = _FakeHass(price_settings={"preserve_home_battery": True})
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={
+        "generic_charger_enabled": True,
+        "generic_charger_status_entity": "sensor.garage_status",
+        "generic_charger_power_entity": "sensor.garage_power",
+    })
+    stale = datetime.now(timezone.utc) - timedelta(minutes=10)
+    for entity_id, value in [("sensor.garage_status", "Stopped"), ("sensor.garage_power", "0")]:
+        hass.states._states[entity_id] = SimpleNamespace(
+            entity_id=entity_id, state=value,
+            attributes={"unit_of_measurement": "kW"}, last_reported=stale,
+        )
+    monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", _no_vehicles)
+    monkeypatch.setattr(ev_planner, "get_scheduled_charging_executor", lambda: None)
+    ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    owner = {
+        "demand_window_solar_surplus": "solar_surplus",
+        "cheap_solar_surplus": "solar_surplus",
+        "owned_by_price_level": "price_level_opportunity",
+    }.get(scenario)
+    if owner:
+        ownership.claim_ev_ownership(hass, entry, "generic_ev", owner_mode=owner)
+    executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    state = executor._get_or_create_vehicle_state("generic_ev")
+    state.is_charging = True
+    state.charging_mode = "price_level_opportunity"
+    state.start_pending = scenario == "pending_start"
+    executor._set_preserve_home_battery_intent("charging")
+    if scenario in ("unplugged_unowned", "away_unowned"):
+        executor._state.last_decision = "unplugged" if scenario == "unplugged_unowned" else "away"
+        decision = (False, "Vehicle not plugged in", "")
+    elif scenario == "demand_window_solar_surplus":
+        decision = (False, "In demand peak period - grid charging blocked", "")
+    else:
+        decision = (True, "Opportunity: price 6c <= 10c", "price_level_opportunity")
+    executor.get_charging_decision = AsyncMock(return_value=decision)
+    executor._start_charging = AsyncMock()
+    executor._stop_charging = AsyncMock(return_value=False)
+    executor._has_current_non_tesla_charge = lambda loadpoint_id: False
+
+    for _ in range(2):
+        asyncio.run(executor.evaluate_all_vehicles(6))
+
+    preserve = hass.data["power_sync"]["entry-1"]["scheduled_ev_preserve_state"]
+    retained = scenario in ("owned_by_price_level", "pending_start")
+    assert preserve["active"] is retained
+    assert state.is_charging is retained
+    # Never retry a stop that the current owner refuses.
+    executor._stop_charging.assert_not_awaited()
+    if scenario == "cheap_solar_surplus":
+        # Normal arbitration may start again; the stale flag no longer blocks it.
+        executor._start_charging.assert_awaited()
+    elif scenario != "pending_start":
+        executor._start_charging.assert_not_awaited()
+
+
 @pytest.mark.parametrize("source", ["price_level_charging", "scheduled_charging"])
 def test_generic_stopped_price_level_preserve_retains_scheduled_intent(
     monkeypatch, fake_actions, source,
@@ -11607,6 +11679,9 @@ def test_generic_stopped_price_level_preserve_retains_scheduled_intent(
     monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", _no_vehicles)
     monkeypatch.setattr(ev_planner, "get_scheduled_charging_executor", lambda:
                         SimpleNamespace(_preserve_home_battery_active=True))
+    importlib.import_module("power_sync.automations.ev_ownership").claim_ev_ownership(
+        hass, entry, "generic_ev", owner_mode="price_level_opportunity",
+    )
     executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
     executor._get_or_create_vehicle_state("generic_ev").is_charging = True
     executor._set_preserve_home_battery_intent("charging")
