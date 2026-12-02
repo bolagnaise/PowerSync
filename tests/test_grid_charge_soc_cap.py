@@ -967,3 +967,53 @@ def test_calibration_reserve_and_export_guard_follow_drain_in_each_goal(
     _controlled_calibration_call(opt_module, coordinator, soc=0.10)
     assert coordinator.active_optimizer_reserve == pytest.approx(0.25)
     assert coordinator._force_discharge_reserve_floor() == pytest.approx(0.25)
+
+
+class _MemoryStore:
+    def __init__(self, data=None):
+        self.data = data
+        self.saves = 0
+
+    async def async_load(self):
+        return self.data
+
+    async def async_save(self, data):
+        self.data = data
+        self.saves += 1
+
+
+def test_controlled_calibration_cycle_survives_restart(opt_module):
+    """Owner report 2026-12-03: a restart dropped the planned refill window
+    and the drained battery was refilled from the grid at 31c from 03:00."""
+    store = _MemoryStore()
+    before = _coordinator(opt_module)
+    before._config.controlled_calibration_enabled = True
+    before._controlled_calibration_store = store
+    before._controlled_calibration_saved = None
+    state = before._controlled_calibration_state = (
+        opt_module.ControlledCalibrationState(
+            phase="refilling",
+            started_at=datetime(2026, 12, 2, 8, 9, tzinfo=timezone.utc),
+            drained_at=datetime(2026, 12, 2, 11, 55, tzinfo=timezone.utc),
+            refill_start=datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc),
+            refill_end=datetime(2026, 12, 4, 3, 25, tzinfo=timezone.utc),
+        )
+    )
+    asyncio.run(before._async_save_controlled_calibration_state())
+    asyncio.run(before._async_save_controlled_calibration_state())
+    assert store.saves == 1  # unchanged state is not rewritten
+
+    after = _coordinator(opt_module)
+    after._config.controlled_calibration_enabled = True
+    after._controlled_calibration_store = store
+    after._controlled_calibration_loaded = False
+    after._controlled_calibration_state = opt_module.ControlledCalibrationState()
+    asyncio.run(after._async_load_controlled_calibration_state())
+    assert after._controlled_calibration_state.to_dict() == state.to_dict()
+
+    disabled = _coordinator(opt_module)
+    disabled._controlled_calibration_store = store
+    disabled._controlled_calibration_loaded = False
+    disabled._controlled_calibration_state = opt_module.ControlledCalibrationState()
+    asyncio.run(disabled._async_load_controlled_calibration_state())
+    assert disabled._controlled_calibration_state.phase == "idle"

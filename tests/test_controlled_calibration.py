@@ -444,3 +444,32 @@ def test_profit_max_hold_in_refill_window_blocks_refill(optimizer_module):
     assert _soc_after(blocked, 13.5) < 0.5
     released = _goal_solve(optimizer_module, "profit_max")
     assert _soc_after(released, 13.5) >= 0.99 - 0.01
+
+
+def test_drained_without_planned_window_refills_in_cheapest_window(planner):
+    """Owner report 2026-12-03: a restart lost the planned refill window.
+
+    With the battery already drained the planner charged as soon as
+    possible, importing about 14 kW at 31c from 03:00 instead of waiting for
+    solar and the free midday window.
+    """
+    state = planner.ControlledCalibrationState()
+    plan = planner.plan_controlled_calibration(
+        state, _inputs(planner, soc=0.05)  # 16:00, evening peak at 50c
+    )
+
+    assert state.phase == planner.PHASE_REFILLING
+    # Full is required at the end of the free 11:00-14:00 window, not
+    # within a couple of hours of peak-price import.
+    assert state.refill_end - START >= timedelta(hours=19)
+    assert 11 <= state.refill_end.hour <= 14
+    floors = [i for i, v in enumerate(plan.soc_floor_slots) if v is not None]
+    assert floors and floors[0] >= 38
+
+
+def test_cheapest_refill_falls_back_when_no_cheap_window(planner):
+    flat = _inputs(planner, soc=0.1, import_prices=[0.3] * 48, export_prices=[0.0] * 48,
+                   solar_kw=[0.0] * 48)
+    start, end, cost = planner.choose_cheapest_refill(flat)
+    assert start == 0  # equal cost everywhere: earliest wins
+    assert end > start and cost > 0

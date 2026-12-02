@@ -928,6 +928,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ),
             resolve_solar_export_adapter(battery_system, energy_coordinator),
         )
+        # The calibration cycle (phase and planned refill window) must
+        # survive a restart: a lost window after the drain made the planner
+        # refill from the grid immediately (owner report 2026-12-03).
+        self._controlled_calibration_store = Store(
+            hass,
+            1,
+            f"power_sync.controlled_calibration.{entry_id}",
+        )
+        self._controlled_calibration_loaded = False
+        self._controlled_calibration_saved: dict[str, Any] | None = None
         self._external_energy_ledger_store = Store(
             hass,
             EXTERNAL_ENERGY_LEDGER_STORE_VERSION,
@@ -1753,6 +1763,47 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     options=new_options,
                 )
         return True
+
+    async def _async_load_controlled_calibration_state(self) -> None:
+        """Restore the calibration cycle saved before a restart, once."""
+        if getattr(self, "_controlled_calibration_loaded", True):
+            return
+        self._controlled_calibration_loaded = True
+        store = getattr(self, "_controlled_calibration_store", None)
+        if store is None or not hasattr(store, "async_load"):
+            return
+        try:
+            raw = await store.async_load()
+        except Exception:
+            _LOGGER.exception("Controlled calibration state could not be loaded")
+            return
+        if not isinstance(raw, dict) or not self.controlled_calibration_enabled:
+            return
+        restored = ControlledCalibrationState.from_dict(raw)
+        self._controlled_calibration_saved = restored.to_dict()
+        if restored.phase != CONTROLLED_CALIBRATION_IDLE:
+            self._controlled_calibration_state = restored
+            _LOGGER.info(
+                "Controlled calibration: restored %s phase (refill window %s to %s)",
+                restored.phase,
+                restored.refill_start,
+                restored.refill_end,
+            )
+
+    async def _async_save_controlled_calibration_state(self) -> None:
+        """Persist the calibration cycle when it changed."""
+        store = getattr(self, "_controlled_calibration_store", None)
+        state = getattr(self, "_controlled_calibration_state", None)
+        if store is None or state is None or not hasattr(store, "async_save"):
+            return
+        snapshot = state.to_dict()
+        if snapshot == getattr(self, "_controlled_calibration_saved", None):
+            return
+        try:
+            await store.async_save(snapshot)
+            self._controlled_calibration_saved = snapshot
+        except Exception:
+            _LOGGER.exception("Controlled calibration state save failed")
 
     def _controlled_calibration_targets(
         self,
@@ -8809,6 +8860,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except Exception:
                     regression_recorder = None
 
+            await self._async_load_controlled_calibration_state()
             (
                 calibration_soc_ceilings,
                 calibration_soc_floors,
@@ -8822,6 +8874,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 battery_export_allowed=battery_export_allowed,
                 grid_charge_allowed=grid_charge_allowed,
             )
+            await self._async_save_controlled_calibration_state()
             if self._calibration_pauses_cost_neutral(
                 cost_neutral_plan, calibration_soc_ceilings, cost_neutral_status,
             ):

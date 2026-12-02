@@ -309,6 +309,47 @@ def choose_refill_window(
     return best[1], best[2], best[3]
 
 
+def choose_cheapest_refill(
+    inputs: ControlledCalibrationInputs,
+) -> tuple[int, int, float] | None:
+    """Pick the lowest-cost refill from the current SOC (already drained).
+
+    Used once the battery is drained without a still-future planned refill
+    (for example after a restart lost the planned window).  Charging as soon
+    as possible would import at whatever the grid costs now; instead every
+    whole-hour start in the horizon is costed (solar at its forgone export
+    value, grid at its import price) and the cheapest wins, earliest on ties.
+    Returns (start slot, end slot, cost $).
+    """
+    n = len(inputs.timestamps)
+    if n == 0:
+        return None
+    slot_minutes = _slot_minutes(inputs.timestamps)
+    slot_hours = slot_minutes / 60
+    hold_slots = max(1, int(math.ceil(inputs.hold_minutes / slot_minutes)))
+    best: tuple[float, int, int] | None = None
+    fallback: tuple[float, int, int] | None = None
+    for start in range(n):
+        if start != 0 and _aware(inputs.timestamps[start]).minute != 0:
+            continue
+        refill = _refill_window(inputs, start, slot_hours)
+        if refill is None:
+            continue
+        end, cost = refill
+        candidate = (round(cost, 4), start, end)
+        if fallback is None or candidate < fallback:
+            fallback = candidate
+        if end + hold_slots > n:
+            continue
+        if best is None or candidate < best:
+            best = candidate
+    chosen = best or fallback
+    if chosen is None:
+        return None
+    cost, start, end = chosen
+    return start, end, cost
+
+
 def _targets(
     n: int,
     *,
@@ -452,17 +493,15 @@ def plan_controlled_calibration(
     if state.phase == PHASE_REFILLING:
         hold_slots = max(1, int(math.ceil(inputs.hold_minutes / slot_minutes)))
         if state.refill_end is None or state.refill_end <= now:
-            refill = _refill_window(
+            refill = choose_cheapest_refill(
                 ControlledCalibrationInputs(
                     **{**inputs.__dict__, "drain_soc": soc}
                 ),
-                0,
-                slot_minutes / 60,
             )
             if refill is None:
                 state.last_reason = "no_refill_window_in_forecast"
                 return ControlledCalibrationPlan(None, None, status())
-            end = refill[0]
+            end = refill[1]
             state.refill_end = (
                 timestamps[end] if end < n
                 else timestamps[-1] + timedelta(minutes=slot_minutes)
