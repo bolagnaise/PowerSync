@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -1004,6 +1005,79 @@ def get_ev_quick_control_timer(
     return timers.get(vid)
 
 
+# Explicit connector states that mean no vehicle is attached (mirrors the
+# planner's Generic unplugged vocabulary; an ambiguous charger-level
+# "available" is deliberately not proof).
+_GENERIC_UNPLUGGED_STATES = frozenset({"disconnected", "notpluggedin", "unplugged"})
+_GENERIC_STOPPED_POWER_KW = 0.05
+
+
+def _generic_reading_at(state: Any, after: datetime) -> datetime | None:
+    """Return when HA last received this reading, if newer than ``after``."""
+    stamp = _as_utc_datetime(
+        getattr(state, "last_reported", None)
+        or getattr(state, "last_updated", None)
+        or getattr(state, "last_changed", None)
+    )
+    if (stamp is None or stamp <= after
+            or (stamp - datetime.now(timezone.utc)).total_seconds() > 60):
+        return None
+    return stamp
+
+
+def _generic_power_kw(state: Any) -> float | None:
+    raw = getattr(state, "state", None)
+    try:
+        power = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(power):
+        return None
+    unit = str((getattr(state, "attributes", {}) or {}).get("unit_of_measurement", "")).strip().lower()
+    if unit in ("w", "watt", "watts") or (unit not in ("kw", "kilowatt", "kilowatts") and abs(power) > 100):
+        power /= 1000.0
+    return abs(power)
+
+
+def generic_quick_control_stopped_at(hass: Any, params: Mapping[str, Any], after: datetime) -> datetime | None:
+    """Prove a switch-controlled Generic charger is off and unplugged after ``after``.
+
+    Uses only the obligation's own entities. The switch must read off, the
+    connector must explicitly report no vehicle, and a configured power
+    sensor must read about 0 kW, all reported after the deadline.
+    """
+    switch_id = str(params.get("charger_switch_entity") or "").strip()
+    status_id = str(params.get("charger_status_entity") or "").strip()
+    power_id = str(params.get("charger_power_entity") or "").strip()
+    if switch_id.partition(".")[0] not in ("switch", "input_boolean") or not status_id:
+        return None
+    get_state = getattr(getattr(hass, "states", None), "get", None)
+    if get_state is None:
+        return None
+    switch = get_state(switch_id)
+    status = get_state(status_id)
+    if switch is None or status is None or str(switch.state).strip().lower() != "off":
+        return None
+    raw_status = str(status.state or "").strip().lower()
+    if status_id.startswith("binary_sensor."):
+        unplugged = raw_status == "off"
+    else:
+        unplugged = re.sub(r"[^a-z0-9]+", "", raw_status) in _GENERIC_UNPLUGGED_STATES
+    if not unplugged:
+        return None
+    readings = [switch, status]
+    if power_id:
+        power = get_state(power_id)
+        power_kw = _generic_power_kw(power)
+        if power_kw is None or power_kw > _GENERIC_STOPPED_POWER_KW:
+            return None
+        readings.append(power)
+    stamps = [_generic_reading_at(reading, after) for reading in readings]
+    if any(stamp is None for stamp in stamps):
+        return None
+    return min(stamps)
+
+
 async def async_reconcile_quick_control_stopped(hass, config_entry, vehicle_id, saved_record) -> bool | None:
     """True retires, False permits normal Stop, None retains changed scope."""
     try:
@@ -1024,16 +1098,22 @@ async def async_reconcile_quick_control_stopped(hass, config_entry, vehicle_id, 
     snapshot = deepcopy(record)
     params = deepcopy(record.get("params") or {})
     deadline = _as_utc_datetime(record.get("expires_at"))
+    charger_type = params.get("charger_type", "tesla")
+    generic = charger_type == "generic"
     if (deadline is None or datetime.now(timezone.utc) < deadline
             or type(record.get("_boost_start_deadline")) not in (int, float)
             or record["_boost_start_deadline"] != deadline.timestamp()
-            or params.get("charger_type", "tesla") != "tesla"):
+            or charger_type not in ("tesla", "generic")):
         return False
     store = runtime.get("automation_store")
     state = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id)
     owner = get_ev_ownership(hass, config_entry, vehicle_id)[1]
     token = record["obligation_id"]
     timer = get_ev_quick_control_timer(hass, config_entry, vehicle_id)
+    if generic and (state is not None or owner is not None):
+        # Any live Generic session or lease (including a shared-charger lease
+        # keyed apart from its profile session) keeps the normal Stop path.
+        return False
     if (state is not None and (state.get("params") or {}).get("_quick_control_obligation_id") != token
             or owner is not None and (state is None or state.get("ownership") is not owner)):
         return None
@@ -1047,17 +1127,28 @@ async def async_reconcile_quick_control_stopped(hass, config_entry, vehicle_id, 
                 and get_ev_quick_control_timer(hass, config_entry, vehicle_id) is timer
                 and _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id) is state
                 and get_ev_ownership(hass, config_entry, vehicle_id)[1] is owner
-                and _tesla_quick_control_binding_current(hass, config_entry, params))
+                and (generic or _tesla_quick_control_binding_current(hass, config_entry, params)))
 
     if not current():
         return None
-    if (get_vehicle_route(hass, config_entry, vehicle_id) or {}).get("kind") == "blocked":
-        return False
     after = deadline.isoformat()
-    if _passive_ev_cleanup_observation(hass, config_entry, vehicle_id) == "charging":
+    stopped_at: list[datetime] = []
+    if generic:
+        # An idle charger may be unable to acknowledge a cloud Stop. Its own
+        # off switch and unplugged connector already satisfy the cleanup.
+        def evidence_current() -> bool:
+            observed = generic_quick_control_stopped_at(hass, params, deadline)
+            if observed is not None:
+                stopped_at[:] = [observed]
+            return observed is not None
+
+        if not evidence_current():
+            return False
+    elif (get_vehicle_route(hass, config_entry, vehicle_id) or {}).get("kind") == "blocked":
         return False
-    passive = _passive_ev_cleanup_observation(hass, config_entry, vehicle_id, after)
-    if passive == "stopped":
+    elif _passive_ev_cleanup_observation(hass, config_entry, vehicle_id) == "charging":
+        return False
+    elif (passive := _passive_ev_cleanup_observation(hass, config_entry, vehicle_id, after)) == "stopped":
         evidence_current = lambda: _passive_ev_cleanup_observation(
             hass, config_entry, vehicle_id, after) == "stopped"
     else:
@@ -1078,7 +1169,8 @@ async def async_reconcile_quick_control_stopped(hass, config_entry, vehicle_id, 
     except Exception:
         return None
     if (not current() or not evidence_current()
-            or (get_vehicle_route(hass, config_entry, vehicle_id) or {}).get("kind") == "blocked"):
+            or (not generic
+                and (get_vehicle_route(hass, config_entry, vehicle_id) or {}).get("kind") == "blocked")):
         return None
     clear_ev_quick_control_obligation(hass, config_entry, vehicle_id, expected_token=token)
     save_task = asyncio.create_task(persist_ev_runtime_state(hass, config_entry, store))
@@ -1104,6 +1196,24 @@ async def async_reconcile_quick_control_stopped(hass, config_entry, vehicle_id, 
                 schedule_at=datetime.now(timezone.utc)+timedelta(seconds=30))
     elif get_ev_ownership(hass, config_entry, vehicle_id)[1] is owner and owner is not None:
         release_ev_ownership(hass, config_entry, vehicle_id, reason="Fresh stopped quick EV observation")
+    if saved and generic and stopped_at:
+        _LOGGER.info(
+            "Finite EV cleanup for %s completed without a Stop: the charger switch "
+            "is off and the vehicle is unplugged", vehicle_id,
+        )
+        # Settle only this loadpoint's own earlier unconfirmed Stop (and its
+        # alert); never a fallback/default vehicle's command.
+        try:
+            command = get_ev_last_commands(hass, config_entry).get(vehicle_id)
+            if isinstance(command, dict) and not command.get("settled_at"):
+                from ..action_events import observe_ev_stop
+                observe_ev_stop(hass, config_entry, vehicle_id, command, stopped_at[0],
+                                charging=False)
+                if command.get("settled_at"):
+                    _schedule_runtime_save(hass, config_entry)
+        except Exception:
+            _LOGGER.debug("Could not settle the earlier EV stop warning for %s",
+                          vehicle_id, exc_info=True)
     if cancelled:
         raise asyncio.CancelledError
     return True if saved else None

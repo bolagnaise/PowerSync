@@ -16,6 +16,8 @@ A failed-stop event also creates a persistent **PowerSync: EV stop needs attenti
 
 Tesla observation and standalone Zaptec polling check for continued charging using a sample captured after the last stop request. A charging sample must be fresh (within two minutes), and the stop must have had at least 90 seconds to settle. A missing, stale or future sample does not establish success or failure. The check runs when telemetry arrives, including after a longer polling gap; it is not an independent timer or a guarantee of stopping a charger. Other chargers publish recorded command failures, but do not gain a telemetry watchdog from this change. For an independent safety check, also monitor your charger power sensor and home battery level in HA.
 
+A Quick EV charge on a switch-controlled Generic charger also completes without another stop request when, after its end time, the charger switch reads off, the connector status entity explicitly reports no vehicle (`not_plugged_in`, `unplugged`, `disconnected`, or `off` for a binary sensor) and any configured charger power sensor reads about 0 kW. Some cloud chargers cannot acknowledge a stop while idle, so this avoids repeating that unconfirmable request after every restart. The same readings settle an earlier failed-stop warning for that loadpoint. Without a connector status entity, or while a car is connected, PowerSync still sends the stop.
+
 ## Send a phone notification on a failed stop
 
 Replace the notify service with your HA Companion App service. `mode: queued` preserves separate vehicle failures arriving together. Add an `entry_id` or `vehicle_id` filter under `event_data` if needed.

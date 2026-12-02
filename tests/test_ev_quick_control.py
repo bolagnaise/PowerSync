@@ -717,3 +717,249 @@ async def test_malformed_quick_family_survives_hydration_and_startup_restore_wit
     assert not recovery.recovery_control_allowed(hass,entry,'5YJ3E1EA7NF0000A1',0,'start')
     assert recovery.recovery_control_allowed(hass,entry,'5YJ3E1EA7NF0000A1',0,'stop')
     _close(tasks)
+
+
+# Ticket 213: a switch-only Generic charger (GoodWe SEMS wallbox) whose cloud
+# Stop reports "outcome unknown" while the car is unplugged.  The expired
+# Quick EV obligation fired at every restart, re-sent the unconfirmable Stop
+# and raised "EV stop needs attention" for a car that was not even connected.
+_GENERIC_QUICK_PARAMS = {
+    "charger_type": "generic",
+    "vehicle_id": "generic_ev",
+    "charger_switch_entity": "switch.garage_ev_charger_charging",
+    "charger_status_entity": "sensor.garage_ev_charger_vehicle_state",
+    "charger_power_entity": "sensor.garage_ev_charger_charging_power",
+    "quick_control": True,
+}
+
+
+def _generic_state(value, reported, unit=None):
+    stale = reported - timedelta(days=2)
+    return SimpleNamespace(
+        state=value,
+        attributes={"unit_of_measurement": unit} if unit else {},
+        last_reported=reported,
+        last_updated=stale,
+        last_changed=stale,
+    )
+
+
+@pytest.fixture
+def generic_quick(monkeypatch):
+    scheduled = []
+
+    def track(_hass, callback, when):
+        scheduled.append(SimpleNamespace(callback=callback, when=when))
+        return lambda: None
+
+    monkeypatch.setattr(_ha_event, "async_track_point_in_utc_time", track)
+    actions = types.ModuleType("power_sync.automations.actions")
+    actions._dynamic_ev_state = {}
+    actions._tesla_quick_control_binding_current = lambda *_args: False
+    # The SEMS cloud Stop for an idle charger raises an unknown outcome.
+    actions._action_stop_ev_charging_dynamic = AsyncMock(return_value=False)
+    monkeypatch.setitem(sys.modules, actions.__name__, actions)
+    observation = types.ModuleType("power_sync.tesla_ev_observation")
+    observation.async_read_stopped_tesla_cleanup = AsyncMock(return_value=None)
+    monkeypatch.setitem(sys.modules, observation.__name__, observation)
+    recovery = types.ModuleType("power_sync.tesla_ev_recovery")
+    recovery.get_vehicle_route = lambda *_args: None
+    monkeypatch.setitem(sys.modules, recovery.__name__, recovery)
+    monkeypatch.setattr(
+        sys.modules["power_sync"],
+        "_passive_ev_cleanup_observation",
+        lambda *_args: None,
+        raising=False,
+    )
+
+    now = datetime.now(timezone.utc)
+    deadline = now - timedelta(hours=3)
+    reported = now - timedelta(seconds=5)
+    store = _Store()
+    hass = _Hass(store)
+    states = {
+        "switch.garage_ev_charger_charging": _generic_state("off", reported),
+        "sensor.garage_ev_charger_vehicle_state": _generic_state("not_plugged_in", reported),
+        "sensor.garage_ev_charger_charging_power": _generic_state("0", reported, "W"),
+    }
+    hass.states = SimpleNamespace(get=states.get)
+
+    async def begin(params=None):
+        record = await ev_ownership.async_begin_ev_quick_control_obligation(
+            hass,
+            _Entry(),
+            "generic_ev",
+            {
+                **(params or _GENERIC_QUICK_PARAMS),
+                "expires_at": deadline.isoformat(),
+                "_boost_start_deadline": deadline.timestamp(),
+            },
+        )
+        assert record is not None
+        return record
+
+    yield SimpleNamespace(
+        hass=hass, store=store, states=states, scheduled=scheduled,
+        stop=actions._action_stop_ev_charging_dynamic, actions=actions,
+        begin=begin, deadline=deadline, reported=reported,
+    )
+    _close_created_tasks(hass)
+
+
+def _runtime(q):
+    return q.hass.data["power_sync"]["entry-1"]
+
+
+@pytest.mark.asyncio
+async def test_expired_generic_quick_unplugged_switch_off_retires_without_stop(generic_quick):
+    q = generic_quick
+    record = await q.begin()
+
+    await q.scheduled[0].callback(q.deadline)
+
+    q.stop.assert_not_awaited()
+    assert _runtime(q)["ev_quick_control_obligations"] == {}
+    saved = q.store._data["ev_runtime_state"]["ev_quick_control_obligations"]
+    assert saved == {}
+    assert "generic_ev" not in _runtime(q).get("ev_manual_stop_holds", {})
+    assert record["expires_at"] == q.deadline.isoformat()
+    assert len(q.scheduled) == 1
+
+
+@pytest.mark.asyncio
+async def test_generic_quick_retirement_settles_earlier_unconfirmed_stop_alert(generic_quick):
+    q = generic_quick
+    await q.begin()
+    ev_ownership.record_ev_command(
+        q.hass, _Entry(), "generic_ev", command="stop", success=False,
+        reason="Quick EV charge duration elapsed",
+    )
+    failed = ev_ownership.get_ev_last_commands(q.hass, _Entry())["generic_ev"]
+    failed["at"] = (q.reported - timedelta(minutes=1)).isoformat()
+    assert "generic_ev" in _runtime(q)["ev_stop_alerts"]
+
+    await q.scheduled[0].callback(q.deadline)
+
+    q.stop.assert_not_awaited()
+    assert "generic_ev" not in _runtime(q)["ev_stop_alerts"]
+    assert failed["settled_at"] == q.reported.isoformat()
+    assert _runtime(q)["ev_quick_control_obligations"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "plugged_in",
+        "charging_status",
+        "switch_on",
+        "switch_unavailable",
+        "drawing_power",
+        "power_unavailable",
+        "stale_reading",
+        "no_status_entity",
+        "amps_only_charger",
+        "live_session",
+        "lease_without_session",
+        "shared_charger_profile_session",
+    ],
+)
+async def test_generic_quick_without_complete_stopped_proof_still_sends_stop(generic_quick, case):
+    q = generic_quick
+    params = dict(_GENERIC_QUICK_PARAMS)
+    if case == "plugged_in":
+        q.states["sensor.garage_ev_charger_vehicle_state"].state = "connected"
+    if case == "charging_status":
+        q.states["sensor.garage_ev_charger_vehicle_state"].state = "charging"
+    if case == "switch_on":
+        q.states["switch.garage_ev_charger_charging"].state = "on"
+    if case == "switch_unavailable":
+        q.states["switch.garage_ev_charger_charging"].state = "unavailable"
+    if case == "drawing_power":
+        q.states["sensor.garage_ev_charger_charging_power"].state = "1500"
+    if case == "power_unavailable":
+        q.states["sensor.garage_ev_charger_charging_power"].state = "unavailable"
+    if case == "stale_reading":
+        for state in q.states.values():
+            state.last_reported = q.deadline - timedelta(seconds=1)
+    if case == "no_status_entity":
+        params.pop("charger_status_entity")
+    if case == "amps_only_charger":
+        params.pop("charger_switch_entity")
+        params["charger_amps_entity"] = "number.garage_ev_charger_current"
+    loadpoint = "generic_ev"
+    if case == "shared_charger_profile_session":
+        # Two cars share one switch: the obligation and lease use the physical
+        # charger key while the live session stays under the car's profile id.
+        q.store._data["vehicle_charging_configs"] = [
+            {"vehicle_id": car, "charger_type": "generic",
+             "charger_switch_entity": "switch.garage_ev_charger_charging"}
+            for car in ("car_a", "car_b")
+        ]
+        params["vehicle_id"] = "car_a"
+        loadpoint = "generic:switch.garage_ev_charger_charging"
+    record = await ev_ownership.async_begin_ev_quick_control_obligation(
+        q.hass, _Entry(), params["vehicle_id"],
+        {**params, "expires_at": q.deadline.isoformat(),
+         "_boost_start_deadline": q.deadline.timestamp()},
+    )
+    assert record is not None and record["vehicle_id"] == loadpoint
+    if case == "live_session":
+        q.actions._dynamic_ev_state["entry-1"] = {
+            "generic_ev": {"active": True,
+                           "params": {"_quick_control_obligation_id": record["obligation_id"]}},
+        }
+    if case in ("lease_without_session", "shared_charger_profile_session"):
+        lease = ev_ownership.claim_ev_ownership(
+            q.hass, _Entry(), params["vehicle_id"], owner_mode="manual",
+        )
+        q.actions._dynamic_ev_state["entry-1"] = {
+            params["vehicle_id"]: {"active": True, "ownership": lease,
+                                   "params": {"_quick_control_obligation_id": record["obligation_id"]}},
+        } if case == "shared_charger_profile_session" else {}
+
+    await q.scheduled[0].callback(q.deadline)
+
+    q.stop.assert_awaited_once()
+    assert loadpoint in _runtime(q)["ev_quick_control_obligations"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["binary_sensor_status", "kilowatt_power", "no_power_entity"])
+async def test_generic_quick_stopped_proof_variants_retire_without_stop(generic_quick, case):
+    q = generic_quick
+    params = dict(_GENERIC_QUICK_PARAMS)
+    if case == "binary_sensor_status":
+        params["charger_status_entity"] = "binary_sensor.garage_ev_charger_plugged"
+        q.states["binary_sensor.garage_ev_charger_plugged"] = _generic_state("off", q.reported)
+    if case == "kilowatt_power":
+        q.states["sensor.garage_ev_charger_charging_power"] = _generic_state("0.01", q.reported, "kW")
+    if case == "no_power_entity":
+        params.pop("charger_power_entity")
+        q.states.pop("sensor.garage_ev_charger_charging_power")
+    await q.begin(params)
+
+    await q.scheduled[0].callback(q.deadline)
+
+    q.stop.assert_not_awaited()
+    assert _runtime(q)["ev_quick_control_obligations"] == {}
+
+
+@pytest.mark.asyncio
+async def test_generic_quick_retirement_leaves_default_vehicle_stop_warning(generic_quick):
+    q = generic_quick
+    await q.begin()
+    for vehicle in ("_default", "generic_ev"):
+        ev_ownership.record_ev_command(
+            q.hass, _Entry(), vehicle, command="stop", success=False, reason="unconfirmed",
+        )
+        ev_ownership.get_ev_last_commands(q.hass, _Entry())[vehicle]["at"] = (
+            q.reported - timedelta(minutes=1)
+        ).isoformat()
+
+    await q.scheduled[0].callback(q.deadline)
+
+    alerts = _runtime(q)["ev_stop_alerts"]
+    assert "generic_ev" not in alerts
+    assert "_default" in alerts
+    assert "settled_at" not in ev_ownership.get_ev_last_commands(q.hass, _Entry())["_default"]
