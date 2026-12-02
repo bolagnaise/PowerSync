@@ -44,6 +44,7 @@ MAX_CYCLES_PER_REQUEST = 2
 # A phase that never progresses is abandoned rather than holding the plan
 # hostage indefinitely.
 MAX_CYCLE_DURATION = timedelta(hours=72)
+MAX_REFILL_DURATION = timedelta(days=7)
 
 PHASE_IDLE = "idle"
 PHASE_DRAINING = "draining"
@@ -192,31 +193,50 @@ def _refill_window(
     inputs: ControlledCalibrationInputs,
     start: int,
     slot_hours: float,
-) -> tuple[int, float] | None:
-    """Simulate charging from the drain target; return (end slot, cost $).
+    *,
+    last_slot: int | None = None,
+) -> tuple[int, float, int] | None:
+    """Pick the cheapest charging slots from ``start``.
 
-    Solar surplus is charged first (valued at the export price it forgoes);
-    grid import fills the rest where grid charging is permitted.
+    Returns (end slot, cost $, first chosen slot).
+
+    Every slot offers solar surplus (valued at the export price it forgoes)
+    and, where grid charging is permitted, grid import at its price up to the
+    charge rate.  The cheapest energy is taken first, earliest on ties, until
+    the battery is full from the drain target: the same slots the optimizer
+    would charge in.  The refill must finish by the end of the last chosen
+    slot.  ``last_slot`` (exclusive) bounds the search; returns ``None`` when
+    the battery cannot be filled before it.
     """
-    n = len(inputs.timestamps)
+    n = len(inputs.timestamps) if last_slot is None else min(last_slot, len(inputs.timestamps))
     cap = max(1e-9, inputs.capacity_kwh)
     eff = max(1e-9, inputs.efficiency)
-    soc = inputs.drain_soc
-    cost = 0.0
+    need_kwh = max(0.0, inputs.full_soc - inputs.drain_soc) * cap / eff
+    if need_kwh <= 1e-9:
+        return (start + 1, 0.0, start) if start < n else None
+    offers: list[tuple[float, int, float]] = []
     for idx in range(start, n):
         surplus_kw = max(0.0, inputs.solar_kw[idx] - inputs.load_kw[idx])
         solar_kw = min(inputs.max_charge_kw, surplus_kw)
-        grid_kw = 0.0
+        if solar_kw > 0:
+            offers.append((max(0.0, inputs.export_prices[idx]), idx, solar_kw * slot_hours))
         if inputs.allow_grid_charge and inputs.grid_charge_allowed[idx]:
             grid_kw = max(0.0, inputs.max_charge_kw - solar_kw)
-        room_kwh = (inputs.full_soc - soc) * cap / eff
-        solar_kwh = min(room_kwh, solar_kw * slot_hours)
-        grid_kwh = min(room_kwh - solar_kwh, grid_kw * slot_hours)
-        cost += solar_kwh * max(0.0, inputs.export_prices[idx])
-        cost += grid_kwh * inputs.import_prices[idx]
-        soc += (solar_kwh + grid_kwh) * eff / cap
-        if soc >= inputs.full_soc - 1e-6:
-            return idx + 1, cost
+            if grid_kw > 0:
+                offers.append((inputs.import_prices[idx], idx, grid_kw * slot_hours))
+    offers.sort(key=lambda item: (item[0], item[1]))
+    remaining = need_kwh
+    cost = 0.0
+    last = -1
+    first = n
+    for price, idx, kwh in offers:
+        used = min(kwh, remaining)
+        cost += used * price
+        last = max(last, idx)
+        first = min(first, idx)
+        remaining -= used
+        if remaining <= 1e-6:
+            return last + 1, cost, first
     return None
 
 
@@ -281,12 +301,14 @@ def choose_refill_window(
         stamp = _aware(inputs.timestamps[start])
         if stamp < earliest or stamp.minute != 0:
             continue
-        refill = _refill_window(inputs, start, slot_hours)
+        refill = _refill_window(
+            inputs, start, slot_hours, last_slot=n - hold_slots
+        )
         if refill is None:
             continue
-        end, refill_cost = refill
-        if end + hold_slots > n:
-            continue
+        end, refill_cost, first = refill
+        # The drain may use every slot before the first cheap charging slot.
+        start = first
         reachable_soc, drain_value = _drain_value(inputs, start, slot_hours)
         reaches = reachable_soc <= inputs.drain_soc + DRAIN_REACHED_MARGIN
         net_value = drain_value - refill_cost
@@ -311,43 +333,25 @@ def choose_refill_window(
 
 def choose_cheapest_refill(
     inputs: ControlledCalibrationInputs,
-) -> tuple[int, int, float] | None:
-    """Pick the lowest-cost refill from the current SOC (already drained).
+) -> tuple[int, float, int] | None:
+    """Plan the refill of an already-drained battery in the cheapest slots.
 
     Used once the battery is drained without a still-future planned refill
     (for example after a restart lost the planned window).  Charging as soon
-    as possible would import at whatever the grid costs now; instead every
-    whole-hour start in the horizon is costed (solar at its forgone export
-    value, grid at its import price) and the cheapest wins, earliest on ties.
-    Returns (start slot, end slot, cost $).
+    as possible imported at night-time grid prices (owner report
+    2026-12-03); instead the cheapest solar and grid energy in the forecast
+    fills the battery, leaving room for the full hold.  Returns
+    (end slot, cost $, first slot), or ``None`` when the forecast cannot fill it: there
+    is no deadline yet and the optimizer charges as it normally would.
     """
     n = len(inputs.timestamps)
     if n == 0:
         return None
     slot_minutes = _slot_minutes(inputs.timestamps)
-    slot_hours = slot_minutes / 60
     hold_slots = max(1, int(math.ceil(inputs.hold_minutes / slot_minutes)))
-    best: tuple[float, int, int] | None = None
-    fallback: tuple[float, int, int] | None = None
-    for start in range(n):
-        if start != 0 and _aware(inputs.timestamps[start]).minute != 0:
-            continue
-        refill = _refill_window(inputs, start, slot_hours)
-        if refill is None:
-            continue
-        end, cost = refill
-        candidate = (round(cost, 4), start, end)
-        if fallback is None or candidate < fallback:
-            fallback = candidate
-        if end + hold_slots > n:
-            continue
-        if best is None or candidate < best:
-            best = candidate
-    chosen = best or fallback
-    if chosen is None:
-        return None
-    cost, start, end = chosen
-    return start, end, cost
+    return _refill_window(
+        inputs, 0, slot_minutes / 60, last_slot=n - hold_slots
+    )
 
 
 def _targets(
@@ -424,11 +428,24 @@ def plan_controlled_calibration(
         state.started_at = now
         state.last_reason = "planning_drain"
 
-    if state.started_at is not None and now - state.started_at > MAX_CYCLE_DURATION:
+    # The drain is bounded from the cycle start.  Tesla sets no deadline for
+    # the refill, which may wait days for cheap energy; it gets its own,
+    # longer bound from the moment the battery was drained.
+    if (
+        state.phase == PHASE_DRAINING
+        and state.started_at is not None
+        and now - state.started_at > MAX_CYCLE_DURATION
+    ) or (
+        state.phase in (PHASE_REFILLING, PHASE_HOLDING)
+        and now - (state.drained_at or state.started_at or now) > MAX_REFILL_DURATION
+    ):
+        state.last_reason = (
+            "abandoned_after_72h" if state.phase == PHASE_DRAINING
+            else "refill_abandoned_after_7d"
+        )
         state.phase = PHASE_COMPLETED
         state.completed_at = now
         state.cycles_this_request += 1
-        state.last_reason = "abandoned_after_72h"
         return ControlledCalibrationPlan(None, None, status())
 
     # Phase progress from measured SOC.
@@ -499,9 +516,12 @@ def plan_controlled_calibration(
                 ),
             )
             if refill is None:
-                state.last_reason = "no_refill_window_in_forecast"
+                # No Tesla deadline applies: wait for cheap energy to appear
+                # in a later forecast instead of buying it at any price.
+                state.refill_end = None
+                state.last_reason = "refill_beyond_forecast"
                 return ControlledCalibrationPlan(None, None, status())
-            end = refill[1]
+            end = refill[0]
             state.refill_end = (
                 timestamps[end] if end < n
                 else timestamps[-1] + timedelta(minutes=slot_minutes)

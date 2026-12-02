@@ -115,9 +115,11 @@ def test_drain_plan_targets_free_refill_window_after_peak(planner):
     plan = planner.plan_controlled_calibration(state, _inputs(planner, soc=0.72))
 
     assert state.phase == planner.PHASE_DRAINING
-    # The free 11:00-14:00 window is the cheapest refill; the drain must be
-    # finished before it starts, after the evening peak has paid for it.
-    assert state.refill_start.hour == 11
+    # The refill uses the cheapest energy (free 11:00-14:00 grid, then
+    # morning solar at its forgone export value); the drain must be finished
+    # before the first of those slots, after the evening peak has paid for it.
+    assert state.refill_start.day == 29 and 7 <= state.refill_start.hour <= 11
+    assert state.refill_end.day == 29 and 11 <= state.refill_end.hour <= 14
     drain_idx = [i for i, v in enumerate(plan.soc_ceiling_slots) if v is not None]
     assert len(drain_idx) == 1
     assert plan.soc_ceiling_slots[drain_idx[0]] == pytest.approx(0.10)
@@ -470,6 +472,69 @@ def test_drained_without_planned_window_refills_in_cheapest_window(planner):
 def test_cheapest_refill_falls_back_when_no_cheap_window(planner):
     flat = _inputs(planner, soc=0.1, import_prices=[0.3] * 48, export_prices=[0.0] * 48,
                    solar_kw=[0.0] * 48)
-    start, end, cost = planner.choose_cheapest_refill(flat)
-    assert start == 0  # equal cost everywhere: earliest wins
-    assert end > start and cost > 0
+    end, cost, first = planner.choose_cheapest_refill(flat)
+    assert first == 0  # equal cost everywhere: earliest wins
+    assert end > first and cost > 0
+
+
+def _amber_inputs(planner, *, soc, n=48, **overrides):
+    """Dynamic pricing with no free window: 8c midday is the cheapest."""
+    hours = [(3 + i / 2) % 24 for i in range(n)]
+    start = datetime(2026, 12, 2, 17, 0, tzinfo=timezone.utc)  # 03:00 local
+    imp = [0.08 if 9 <= h < 15 else (0.40 if 16 <= h < 21 else 0.31) for h in hours]
+    exp = [0.02 if 9 <= h < 15 else 0.10 for h in hours]
+    solar = [max(0.0, 6 * (1 - abs(h - 12.5) / 5.5)) if 7 <= h < 18 else 0.0 for h in hours]
+    values = dict(
+        now=start,
+        timestamps=[start + timedelta(minutes=30 * i) for i in range(n)],
+        import_prices=imp,
+        export_prices=exp,
+        solar_kw=solar,
+        load_kw=[0.8] * n,
+    )
+    values.update(overrides)
+    return _inputs(planner, soc=soc, n=n, **values), start
+
+
+def test_refill_uses_the_optimizers_cheapest_slots_without_a_free_window(planner):
+    """Amber-style prices: refill from solar and 8c midday grid, not 31c night."""
+    inputs, start = _amber_inputs(planner, soc=0.05)
+    state = planner.ControlledCalibrationState()
+    plan = planner.plan_controlled_calibration(state, inputs)
+
+    assert state.phase == planner.PHASE_REFILLING
+    # Full by the end of the cheap midday energy (09:00-15:00 local), never
+    # by an as-soon-as-possible deadline in the 31c night.
+    assert timedelta(hours=7) <= state.refill_end - start <= timedelta(hours=12)
+    floors = [i for i, v in enumerate(plan.soc_floor_slots) if v is not None]
+    assert floors[0] >= 14
+
+
+def test_refill_waits_when_the_forecast_cannot_fill_cheaply(planner):
+    """No deadline, so no forced purchase, when cheap energy runs out."""
+    inputs, _ = _amber_inputs(
+        planner, soc=0.05, n=12, allow_grid_charge=False,
+    )
+    state = planner.ControlledCalibrationState()
+    plan = planner.plan_controlled_calibration(state, inputs)
+
+    assert state.phase == planner.PHASE_REFILLING
+    assert state.refill_end is None
+    assert plan.soc_floor_slots is None and plan.soc_ceiling_slots is None
+    assert plan.status["reason"] == "refill_beyond_forecast"
+
+
+def test_refill_is_not_abandoned_after_72h_but_after_7_days(planner):
+    inputs, start = _amber_inputs(planner, soc=0.4, allow_grid_charge=False, n=12)
+    state = planner.ControlledCalibrationState(
+        phase="refilling",
+        started_at=start - timedelta(days=4),
+        drained_at=start - timedelta(days=3, hours=12),
+    )
+    planner.plan_controlled_calibration(state, inputs)
+    assert state.phase == planner.PHASE_REFILLING
+
+    state.drained_at = start - timedelta(days=8)
+    plan = planner.plan_controlled_calibration(state, inputs)
+    assert state.phase == planner.PHASE_COMPLETED
+    assert plan.status["reason"] == "refill_abandoned_after_7d"
