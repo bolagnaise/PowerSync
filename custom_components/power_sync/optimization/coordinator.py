@@ -1911,6 +1911,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Apply the Controlled Calibration drain reserve to a solve floor."""
         return _calibration_reserve_cap(self, reserve)
 
+    @property
+    def active_optimizer_reserve(self) -> float:
+        """Optimiser reserve in force now, as a ratio.
+
+        Auto-Apply keeps writing its forecast floor to ``backup_reserve``, the
+        normal reserve that returns after a Controlled Calibration drain. The
+        solve and export guard use the drain target meanwhile, so reports of
+        the applied reserve must too.
+        """
+        reserve = self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
+        return _calibration_reserve_cap(self, reserve)
+
     def _schedule_calibration_reserve_notice(
         self, override: float | None, normal_reserve: float, state: Any,
     ) -> None:
@@ -3391,13 +3403,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 round(manual_reserve * 100)
             )
         recommendation["applied_optimizer_reserve_percent"] = int(
-            round(current_ratio * 100)
+            round(_calibration_reserve_cap(self, current_ratio) * 100)
         )
         if math.isclose(target_ratio, current_ratio, abs_tol=0.0001):
             return None
 
         recommendation["applied_optimizer_reserve_percent"] = int(
-            round(target_ratio * 100)
+            round(_calibration_reserve_cap(self, target_ratio) * 100)
         )
         return target_ratio
 
@@ -9207,8 +9219,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         final_recommendation["auto_apply_enabled"] = bool(
                             self.auto_apply_reserve_enabled
                         )
+                        # Report the Controlled Calibration drain floor the
+                        # rerun solved against, not the normal reserve.
+                        applied_report_floor = applied_reserve_floor
+                        calibration_floor_now = getattr(
+                            self, "_calibration_reserve_override", None
+                        )
+                        if calibration_floor_now is not None:
+                            applied_report_floor = min(
+                                applied_report_floor, calibration_floor_now
+                            )
                         final_recommendation["applied_optimizer_reserve_percent"] = int(
-                            round(applied_reserve_floor * 100)
+                            round(applied_report_floor * 100)
                         )
                         result.reserve_recommendation = final_recommendation
             if not self._enabled:
@@ -13317,7 +13339,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if effective_action == "idle" and not economic_hold:
                 try:
                     soc_now, _ = await self._get_battery_state()
-                    opt_reserve = self._config.backup_reserve
+                    opt_reserve = self.active_optimizer_reserve
                     if opt_reserve + 0.005 < soc_now <= opt_reserve + 0.05:
                         hw_reserve_pct = self._startup_backup_reserve or 0
                         _LOGGER.debug(
@@ -22687,6 +22709,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return None
             return percent
 
+        def _calibration_floor_percent(percent: float | None) -> float | None:
+            # A Controlled Calibration drain lowers the floor in force.
+            override = getattr(self, "_calibration_reserve_override", None)
+            if percent is None or override is None:
+                return percent
+            return min(percent, float(override) * 100.0)
+
         auto_apply_enabled = self.auto_apply_reserve_enabled
         manual_reserve = self.manual_backup_reserve
         if manual_reserve is None and not auto_apply_enabled:
@@ -22722,8 +22751,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return {
             "manual_minimum_percent": _percent(manual_reserve, ratio=True),
             "recommended_percent": recommended_percent,
-            "active_software_floor_percent": _percent(
-                getattr(self._config, "backup_reserve", None), ratio=True
+            "active_software_floor_percent": _calibration_floor_percent(
+                _percent(getattr(self._config, "backup_reserve", None), ratio=True)
             ),
             "hardware_baseline_percent": hardware_baseline_percent,
             "hardware_value_quality": (
@@ -22988,7 +23017,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             reserve_recommendation.setdefault(
                 "applied_optimizer_reserve_percent",
-                int(round(self._config.backup_reserve * 100)),
+                int(round(self.active_optimizer_reserve * 100)),
             )
 
         # Read monitoring mode from config entry

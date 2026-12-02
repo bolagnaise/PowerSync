@@ -1848,7 +1848,9 @@ def test_optimization_settings_api_splits_manual_and_auto_applied_reserve():
     assert "split_optimizer_reserve_values(" in get_source
     assert "manual_reserve=manual_backup_reserve" in get_source
     assert '"backup_reserve": round(displayed_backup_reserve * 100)' in get_source
-    assert "round(applied_backup_reserve * 100)" in get_source
+    # The read-only applied reserve follows a Controlled Calibration drain.
+    assert "round(opt_coordinator.active_optimizer_reserve * 100)" in get_source
+    assert "if applied_backup_reserve is not None" in get_source
     assert '"auto_applied_optimizer_reserve": None' in get_source
 
 
