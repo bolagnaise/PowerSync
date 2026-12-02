@@ -746,7 +746,7 @@
           "foxess_model_family": "Inverter model"
         },
         "data_description": {
-          "foxess_model_family": "H3-Pro and H3 Smart use the same register set. The H3 Smart has built-in WiFi Modbus."
+          "foxess_model_family": "H3-Pro and H3 Smart use the same register set. The H3 Smart has built-in WiFi Modbus. Choose PQ1 only for a FoxESS PQ1 (Stackable AIO / PowerQ) inverter."
         },
         "submit": "Next"
       },

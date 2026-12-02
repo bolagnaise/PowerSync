@@ -177,6 +177,20 @@ class SolarExportChargeHoldAdapter:
                 False, "incomplete_target_discovery", adapter=self.key
             )
 
+        if (
+            self.system == "foxess"
+            and (getattr(self.coordinator, "data", None) or {}).get("rate_limit_writable")
+            is False
+        ):
+            # FoxESS PQ1 exposes its current limits read-only over Modbus.
+            return SolarExportCapability(
+                False,
+                "charge_limit_not_writable",
+                export_limit_kw=export_limit_kw,
+                adapter=self.key,
+                targets=targets,
+            )
+
         if self.system in {"sigenergy", "sungrow", "foxess", "solax"}:
             if not self._has_observable_limit(held=held):
                 return SolarExportCapability(

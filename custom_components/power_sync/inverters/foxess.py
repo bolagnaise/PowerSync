@@ -1,13 +1,17 @@
 """FoxESS inverter/battery controller via Modbus TCP or RS485 serial.
 
-Supports FoxESS model families: H1, H3, H3-Pro, H3 Smart, KH (plus rebrands).
+Supports FoxESS model families: H1, H3, H3-Pro, H3 Smart, KH (plus rebrands)
+and the PQ1 (Stackable AIO / PowerQ) single-phase hybrid.
 Control includes force charge/discharge, work mode switching, backup reserve, and solar curtailment.
+PQ1 control is limited to the remote active-power registers (see REGISTER_MAPS).
 
 Reference: https://github.com/nathanmarlor/foxess_modbus
 """
 import asyncio
 import logging
+import re
 import sys
+import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional
@@ -114,6 +118,26 @@ REMOTE_CONTROL_RESEND_INTERVAL = 480  # 8 minutes
 # Remote control enable bitfield values (register 46001 / 44000)
 REMOTE_CONTROL_AC = 0x0001        # Target inverter AC output
 REMOTE_CONTROL_GRID = 0x0009      # Target grid meter (CT) — auto-adjusts for load + PV
+REMOTE_CONTROL_BATTERY = 0x0005   # PQ1: target battery port (used for 0 W IDLE hold)
+# Remote control bitfield layout used by the PQ1 (bit 0 = enable, bits 3:2 =
+# power measurement target: 0 AC, 4 Battery, 8 Grid CT/meter, 12 AC grid-first).
+REMOTE_CONTROL_ENABLE_BIT = 0x0001
+REMOTE_CONTROL_TARGET_MASK = 0x000C
+REMOTE_CONTROL_OWNED_BITS = REMOTE_CONTROL_ENABLE_BIT | REMOTE_CONTROL_TARGET_MASK
+
+# Model identification block (ASCII, one or two chars per register).
+MODEL_NAME_REGISTER = 30000
+MODEL_NAME_LENGTH = 15
+_PQ1_MODEL_PATTERN = re.compile(r"^PQ1-\d")
+
+# PQ1 IDLE hold: remote control watchdog and keepalive cadence (seconds).
+PQ1_IDLE_HOLD_TIMEOUT_SECONDS = 600
+PQ1_IDLE_HOLD_REFRESH_SECONDS = 240
+# PQ1 remote control target when idle, as shipped (AC grid-first). Used to
+# restore the target when the pre-control value was not captured in this run.
+PQ1_DEFAULT_REMOTE_TARGET = 0x000C
+# Model-name identity check attempts before the configured family is kept.
+MODEL_IDENTITY_MAX_ATTEMPTS = 3
 
 
 class FoxESSModelFamily(Enum):
@@ -123,6 +147,7 @@ class FoxESSModelFamily(Enum):
     H3_PRO = "H3-Pro"
     H3_SMART = "H3-Smart"
     KH = "KH"
+    PQ1 = "PQ1"
     UNKNOWN = "unknown"
 
 
@@ -148,6 +173,7 @@ class FoxESSRegisterMap:
     pv1_power: int = 0         # Scaled by battery_pv_gain
     pv2_power: int = 0         # Scaled by battery_pv_gain
     pv3_power: int = 0         # Scaled by battery_pv_gain
+    pv4_power: int = 0         # PQ1 (4 MPPT models); scaled by battery_pv_gain
     pv_power_is_32bit: bool = False  # H3-Pro/H3-Smart use 32-bit PV power
 
     # Grid registers
@@ -203,6 +229,19 @@ class FoxESSRegisterMap:
     # Some FoxESS families return grid CT with positive=export, negative=import.
     # Negate those families to normalize to PowerSync's positive=import convention.
     grid_sign_inverted: bool = False
+    # PQ1: work mode, minimum SOC and current-limit registers are readable but
+    # local writes are not applied by the inverter (they are set in the FoxESS
+    # app). PowerSync reads them for display and never writes them.
+    settings_read_only: bool = False
+    # PQ1: the remote enable register is a bitfield. Only the enable bit and
+    # the target bits are owned by PowerSync; other bits are preserved and the
+    # installer's original target is restored when remote control is released.
+    remote_enable_preserve_bits: bool = False
+    # PQ1: IDLE / no-discharge is a 0 W battery-target remote command that the
+    # coordinator keeps alive. It lapses on the inverter watchdog if HA stops.
+    remote_idle_hold: bool = False
+    # Target bits restored on release when the pre-control word is unknown.
+    remote_default_target: int = 0
 
     def get_work_mode_names(self) -> dict[int, str]:
         """Return model-specific work mode value→name mapping."""
@@ -215,6 +254,11 @@ class FoxESSRegisterMap:
         if self.work_mode_self_use == 1:
             names[4] = "Peak Shaving"
         return names
+
+    @property
+    def settings_readable(self) -> bool:
+        """Whether work mode / min SOC / current registers can be read."""
+        return self.supports_work_mode_rw or self.settings_read_only
 
 
 # Register maps for each model family
@@ -380,17 +424,96 @@ REGISTER_MAPS: dict[FoxESSModelFamily, FoxESSRegisterMap] = {
         all_holding=True,
         grid_sign_inverted=True,
     ),
+    # PQ1 (Stackable AIO / PowerQ, single phase, PQ1-x.x). Identified by the
+    # model string at holding 30000. All addresses are holding registers.
+    # Telemetry follows the PQ1-8.0 captures in nathanmarlor/foxess_modbus
+    # issue #1274 / PR #1278 (Fox protocol V1.05.05.00): SOC 31024, battery
+    # power S32 39237-39238 (+discharge), grid CT S32 31049-31050 (+import),
+    # PV1-PV4 S32 39279-39286. Remote control 46001 (bitfield), 46002 watchdog,
+    # 46003-46004 S32 power was exercised over native LAN. Writes to 41000
+    # were acknowledged but not applied, so settings stay read-only and the
+    # legacy charge periods (41001-41006) are never touched.
+    FoxESSModelFamily.PQ1: FoxESSRegisterMap(
+        battery_soc=31024,
+        battery_power=39238,      # 32-bit: 39237 (high) + 39238 (low), scale 0.001
+        battery_power_is_32bit=True,
+        battery_voltage=31020,    # inverter battery voltage, scale 0.1
+        battery_current=31021,
+        battery_temperature=0,    # 31023 is unconfirmed on PQ1
+        soh=37624,
+        nominal_energy_kwh=37635, # nominal capacity, scale 0.01
+        pv1_power=39280,          # 32-bit: 39279 (high) + 39280 (low), scale 0.001
+        pv2_power=39282,
+        pv3_power=39284,
+        pv4_power=39286,
+        pv_power_is_32bit=True,
+        grid_power=31050,         # 32-bit: 31049 (high) + 31050 (low), scale 0.001
+        grid_power_is_32bit=True,
+        load_power=0,             # Calculated from pv + grid + battery
+        power_gain=1000,
+        battery_pv_gain=1000,
+        min_soc=41011,            # Min SOC on grid (read-only here)
+        max_charge_current=41007,
+        max_discharge_current=41008,
+        work_mode=49203,          # Basic work mode, 1-based (read-only here)
+        work_mode_self_use=1,
+        work_mode_feed_in=2,
+        work_mode_backup=3,
+        remote_enable=46001,
+        remote_timeout=46002,
+        remote_active_power=46003,  # 32-bit: 46003 (high) + 46004 (low)
+        remote_active_power_is_32bit=True,
+        charge_energy_today=32005,    # scale 0.1 kWh
+        discharge_energy_today=32008, # scale 0.1 kWh
+        energy_gain=10,
+        supports_bms=True,
+        supports_energy_totals=True,
+        supports_work_mode_rw=False,
+        supports_charge_periods=False,
+        all_holding=True,
+        grid_sign_inverted=False,
+        settings_read_only=True,
+        remote_enable_preserve_bits=True,
+        remote_idle_hold=True,
+        remote_default_target=PQ1_DEFAULT_REMOTE_TARGET,
+    ),
 }
+
+
+def decode_model_name(registers: list[int]) -> str:
+    """Decode the FoxESS model string (one or two ASCII chars per register)."""
+    if not registers:
+        return ""
+    if (registers[0] & 0xFF00) != 0:
+        chars: list[int] = []
+        for register in registers:
+            chars.append((register >> 8) & 0xFF)
+            chars.append(register & 0xFF)
+    else:
+        chars = list(registers)
+    model = ""
+    for char in chars:
+        if 0x20 <= char < 0x7F:
+            model += chr(char)
+        else:
+            break
+    return model.strip()
+
+
+def is_pq1_model_name(model_name: str | None) -> bool:
+    """Whether a decoded FoxESS model string identifies a PQ1 inverter."""
+    return bool(model_name) and bool(_PQ1_MODEL_PATTERN.match(model_name.strip().upper()))
 
 
 class FoxESSController(InverterController):
     """FoxESS inverter/battery controller via Modbus TCP or RS485 serial.
 
     Provides battery monitoring and control for FoxESS H1, H3, H3-Pro, H3 Smart,
-    and KH model families. Supports force charge/discharge via work mode switching
-    and remote control registers.
+    KH and PQ1 model families. Supports force charge/discharge via work mode
+    switching and remote control registers.
 
     H3 Smart models have native WiFi Modbus TCP (no external adapter needed).
+    PQ1 models are controlled only through the remote active-power registers.
     """
 
     def __init__(
@@ -414,7 +537,7 @@ class FoxESSController(InverterController):
             connection_type: "tcp" or "serial"
             serial_port: Serial device path (e.g., /dev/ttyUSB0)
             baudrate: Serial baud rate (default: 9600)
-            model_family: Pre-detected model family (H1, H3, H3-Pro, H3-Smart, KH)
+            model_family: Pre-detected model family (H1, H3, H3-Pro, H3-Smart, KH, PQ1)
         """
         # HA's NumberSelector stores values as floats (e.g. port=502.0,
         # slave_id=247.0). pymodbus builds its request PDU by calling
@@ -431,6 +554,21 @@ class FoxESSController(InverterController):
         self._original_work_mode: Optional[int] = None
         self._original_min_soc: Optional[int] = None
         self._last_valid_load_power_kw: Optional[float] = None
+        # Bit-preserving remote control (PQ1): remote enable word before
+        # PowerSync first enabled remote control, restored on release.
+        self._remote_enable_baseline: Optional[int] = None
+        self._remote_timeout_baseline: Optional[int] = None
+        # PQ1 IDLE hold (0 W battery-target remote command) keepalive state.
+        self._remote_hold_active = False
+        self._remote_hold_written_at: Optional[float] = None
+        # PQ1: curtailment owns remote control; an IDLE hold it displaced is
+        # re-applied when curtailment is restored.
+        self._curtailment_active = False
+        self._resume_hold_after_curtailment = False
+        # Model string read from holding 30000 (None until read).
+        self._model_name: Optional[str] = None
+        self._identity_checked = False
+        self._identity_attempts = 0
 
         # Model detection
         if model_family:
@@ -596,7 +734,10 @@ class FoxESSController(InverterController):
         if self._register_map and self._register_map.pv_power_is_32bit:
             raw = await self._read_holding_registers(address - 1, 2)
             if raw and len(raw) == 2:
-                return ((raw[0] << 16) | raw[1]) / gain, raw
+                # The protocol defines PV string power as S32. Idle strings can
+                # report small negative values; an unsigned decode would turn
+                # -1 W into ~4.3 GW, so decode signed and clamp to zero.
+                return max(0, self._to_signed32(raw[0], raw[1])) / gain, raw
             return None, raw
 
         raw = await self._read_data_register(address, 1)
@@ -619,10 +760,64 @@ class FoxESSController(InverterController):
         result = await self._read_holding_registers(address, 1)
         return result is not None
 
+    async def read_model_name(self) -> Optional[str]:
+        """Read and decode the model string at holding 30000 (None on failure)."""
+        raw = await self._read_holding_registers(MODEL_NAME_REGISTER, MODEL_NAME_LENGTH)
+        if not raw:
+            return None
+        name = decode_model_name(raw)
+        self._model_name = name or None
+        return self._model_name
+
+    def _use_model_family(self, family: FoxESSModelFamily) -> None:
+        self._model_family = family
+        self._register_map = REGISTER_MAPS.get(family)
+
+    async def _ensure_model_identity(self) -> None:
+        """Correct a stored model family when the inverter identifies as PQ1.
+
+        Before PQ1 support, PQ1 inverters could be detected as H3 Smart (they
+        answer 37612 and reject 41001-41006). The H3 Smart map reads grid power
+        from registers the PQ1 does not use and writes the whole remote enable
+        word. Check the model string once per controller and switch to the PQ1
+        map if it matches. Other models keep their configured family.
+        """
+        if self._identity_checked:
+            return
+        if self._model_family == FoxESSModelFamily.UNKNOWN:
+            self._identity_checked = True
+            return
+        name = await self.read_model_name()
+        self._identity_attempts += 1
+        if name is None and self._identity_attempts < MODEL_IDENTITY_MAX_ATTEMPTS:
+            return  # read failed; retry on a later poll
+        self._identity_checked = True
+        if self._model_family == FoxESSModelFamily.PQ1:
+            if name and not is_pq1_model_name(name):
+                _LOGGER.warning(
+                    "FoxESS is configured as PQ1 but the inverter identifies as %s; "
+                    "check the selected FoxESS model",
+                    name,
+                )
+            return
+        if is_pq1_model_name(name):
+            _LOGGER.warning(
+                "FoxESS inverter identifies as %s but is configured as %s; "
+                "using the PQ1 register map. Reconfigure the FoxESS connection "
+                "to store the PQ1 model.",
+                name,
+                self._model_family.value,
+            )
+            self._use_model_family(FoxESSModelFamily.PQ1)
+
     async def detect_model(self) -> FoxESSModelFamily:
         """Auto-detect FoxESS model family by probing registers.
 
-        Probe order: H3-Pro/Smart (37612) → H3 (31038) → H1/KH (31024).
+        The model string (holding 30000) is read first: a PQ1 is identified
+        only by its model name, never by register probing, because it answers
+        the H3 Smart probe registers but uses a different map.
+
+        Probe order: PQ1 model name → H3-Pro/Smart (37612) → H3 (31038) → H1/KH (31024).
         H1 vs KH is distinguished by feature availability.
         H3-Pro vs H3 Smart is distinguished by 41xxx register availability
         (H3 Smart's 41001-41006 are invalid per the Modbus protocol spec).
@@ -634,6 +829,13 @@ class FoxESSController(InverterController):
         Returns:
             Detected model family enum
         """
+        model_name = await self.read_model_name()
+        self._identity_checked = True
+        if is_pq1_model_name(model_name):
+            self._use_model_family(FoxESSModelFamily.PQ1)
+            _LOGGER.info("FoxESS model detected: PQ1 (model name %s)", model_name)
+            return self._model_family
+
         # Try H3-Pro/Smart first (unique register 37612)
         if await self._probe_register(37612):
             # Both H3-Pro and H3 Smart respond on 37612.
@@ -681,6 +883,7 @@ class FoxESSController(InverterController):
 
     async def get_status(self) -> InverterState:
         """Read current inverter/battery status."""
+        await self._ensure_model_identity()
         if not self._register_map:
             return InverterState(
                 status=InverterStatus.ERROR,
@@ -694,6 +897,8 @@ class FoxESSController(InverterController):
             "connection_type": self._connection_type,
             "host": self.host if self._connection_type == "tcp" else self._serial_port,
         }
+        if self._model_name:
+            attrs["model_name"] = self._model_name
 
         try:
             # Battery SOC
@@ -726,10 +931,13 @@ class FoxESSController(InverterController):
             pv1_kw, pv1_raw = await self._read_pv_power_kw(reg.pv1_power, bp_gain)
             pv2_kw, pv2_raw = await self._read_pv_power_kw(reg.pv2_power, bp_gain)
             pv3_kw, pv3_raw = await self._read_pv_power_kw(reg.pv3_power, bp_gain)
-            total_pv_kw = (pv1_kw or 0) + (pv2_kw or 0) + (pv3_kw or 0)
+            pv4_kw, _pv4_raw = await self._read_pv_power_kw(reg.pv4_power, bp_gain)
+            total_pv_kw = (pv1_kw or 0) + (pv2_kw or 0) + (pv3_kw or 0) + (pv4_kw or 0)
             attrs["pv1_power_kw"] = pv1_kw
             attrs["pv2_power_kw"] = pv2_kw
             attrs["pv3_power_kw"] = pv3_kw
+            if reg.pv4_power:
+                attrs["pv4_power_kw"] = pv4_kw
             attrs["pv_power_kw"] = total_pv_kw
             attrs["pv_power_w"] = total_pv_kw * 1000
 
@@ -810,7 +1018,7 @@ class FoxESSController(InverterController):
             attrs["load_power_kw"] = load_power_kw
 
             # Work mode (holding register)
-            if reg.work_mode and reg.supports_work_mode_rw:
+            if reg.work_mode and reg.settings_readable:
                 wm_raw = await self._read_holding_registers(reg.work_mode, 1)
                 work_mode = wm_raw[0] if wm_raw else None
             else:
@@ -820,7 +1028,7 @@ class FoxESSController(InverterController):
             attrs["work_mode_name"] = wm_names.get(work_mode, f"Unknown ({work_mode})") if work_mode is not None else None
 
             # Min SOC / backup reserve
-            if reg.min_soc and reg.supports_work_mode_rw:
+            if reg.min_soc and reg.settings_readable:
                 ms_raw = await self._read_holding_registers(reg.min_soc, 1)
                 min_soc = ms_raw[0] if ms_raw else None
             else:
@@ -828,14 +1036,14 @@ class FoxESSController(InverterController):
             attrs["min_soc"] = min_soc
 
             # Charge/discharge current limits
-            if reg.max_charge_current and reg.supports_work_mode_rw:
+            if reg.max_charge_current and reg.settings_readable:
                 mc_raw = await self._read_holding_registers(reg.max_charge_current, 1)
                 max_charge_a = mc_raw[0] / GAIN_CURRENT if mc_raw else None
             else:
                 max_charge_a = None
             attrs["max_charge_current_a"] = max_charge_a
 
-            if reg.max_discharge_current and reg.supports_work_mode_rw:
+            if reg.max_discharge_current and reg.settings_readable:
                 md_raw = await self._read_holding_registers(reg.max_discharge_current, 1)
                 max_discharge_a = md_raw[0] / GAIN_CURRENT if md_raw else None
             else:
@@ -883,6 +1091,10 @@ class FoxESSController(InverterController):
                     ((tc_raw[0] << 16) | tc_raw[1]) / 100.0 if tc_raw and len(tc_raw) == 2 else None
                 )
 
+            if reg.remote_idle_hold:
+                attrs["remote_idle_hold_active"] = self._remote_hold_active
+            attrs["settings_writable"] = not reg.settings_read_only
+
             is_curtailed = False  # Determined by export limit state if tracked
 
             return InverterState(
@@ -916,6 +1128,12 @@ class FoxESSController(InverterController):
         if not self._register_map or not self._register_map.work_mode:
             _LOGGER.error("Work mode register not available for model %s", self._model_family.value)
             return False
+        if self._register_map.settings_read_only:
+            _LOGGER.error(
+                "FoxESS %s work mode cannot be changed over Modbus; set it in the FoxESS app",
+                self._model_family.value,
+            )
+            return False
 
         wm_names = self._register_map.get_work_mode_names()
         _LOGGER.info("FoxESS setting work mode to %d (%s)", mode, wm_names.get(mode, f"Unknown ({mode})"))
@@ -924,9 +1142,7 @@ class FoxESSController(InverterController):
         # effect. Without this, force charge/discharge continues until the
         # remote timeout even after the user changes mode.
         if not _from_force and self._register_map.remote_enable:
-            remote_cleared = await self._write_holding_register(
-                self._register_map.remote_enable, 0
-            )
+            remote_cleared = await self._disable_remote_control()
             if not remote_cleared:
                 _LOGGER.error(
                     "FoxESS failed to disable remote control before setting work mode"
@@ -934,6 +1150,84 @@ class FoxESSController(InverterController):
                 return False
 
         return await self._write_holding_register(self._register_map.work_mode, mode)
+
+    async def _remote_enable_word(
+        self, reg: 'FoxESSRegisterMap', enable_val: int
+    ) -> Optional[int]:
+        """Return the remote enable word to write for ``enable_val``.
+
+        Most families take the enable value as the whole register. Families
+        with ``remote_enable_preserve_bits`` (PQ1) own only the enable bit and
+        the target bits: read the current word, keep every other bit, and
+        remember the pre-control word so release can restore the installer's
+        target. Returns None when the current word cannot be read.
+        """
+        if not reg.remote_enable_preserve_bits:
+            return enable_val
+        current = await self._read_holding_registers(reg.remote_enable, 1)
+        if not current:
+            _LOGGER.error(
+                "FoxESS could not read remote control register %d; not sending command",
+                reg.remote_enable,
+            )
+            return None
+        word = current[0] & 0xFFFF
+        if self._remote_enable_baseline is None and not word & REMOTE_CONTROL_ENABLE_BIT:
+            self._remote_enable_baseline = word
+            if reg.remote_timeout:
+                timeout = await self._read_holding_registers(reg.remote_timeout, 1)
+                self._remote_timeout_baseline = timeout[0] if timeout else None
+        return (word & ~REMOTE_CONTROL_OWNED_BITS & 0xFFFF) | (
+            enable_val & REMOTE_CONTROL_OWNED_BITS
+        )
+
+    async def _disable_remote_control(self) -> bool:
+        """Release remote control (enable bit cleared) for the active model.
+
+        Any release attempt ends the PQ1 IDLE keepalive first, so a failed
+        release is never renewed; the inverter watchdog ends the command while
+        the caller retries the release.
+        """
+        self._remote_hold_active = False
+        self._remote_hold_written_at = None
+        self._resume_hold_after_curtailment = False
+        self._curtailment_active = False
+        reg = self._register_map
+        if not reg or not reg.remote_enable:
+            return True
+        if not reg.remote_enable_preserve_bits:
+            return await self._write_holding_register(reg.remote_enable, 0)
+
+        # Clear only the enable bit and put back the target bits; keep every
+        # other bit as currently set. The target is the pre-control value
+        # captured in this run, else the model's shipped default.
+        current = await self._read_holding_registers(reg.remote_enable, 1)
+        if not current:
+            _LOGGER.error(
+                "FoxESS could not read remote control register %d to release it",
+                reg.remote_enable,
+            )
+            return False
+        target = (
+            self._remote_enable_baseline
+            if self._remote_enable_baseline is not None
+            else reg.remote_default_target
+        ) & REMOTE_CONTROL_TARGET_MASK
+        word = (current[0] & ~REMOTE_CONTROL_OWNED_BITS & 0xFFFF) | target
+        cleared = await self._write_holding_register(reg.remote_enable, word)
+        if not cleared:
+            return False
+        self._remote_enable_baseline = None
+        if self._remote_timeout_baseline is not None and reg.remote_timeout:
+            if not await self._write_holding_register(
+                reg.remote_timeout, self._remote_timeout_baseline
+            ):
+                _LOGGER.warning(
+                    "FoxESS remote control released but the original watchdog "
+                    "timeout could not be restored"
+                )
+        self._remote_timeout_baseline = None
+        return True
 
     async def _write_remote_control(self, reg: 'FoxESSRegisterMap', power_val: int,
                                     duration_minutes: int, timeout_seconds: int,
@@ -956,8 +1250,16 @@ class FoxESSController(InverterController):
         """
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
+            enable_word = enable_val
             if reg.remote_enable:
-                await self._write_holding_register(reg.remote_enable, enable_val)
+                composed = await self._remote_enable_word(reg, enable_val)
+                if composed is None:
+                    if attempt < max_attempts:
+                        await asyncio.sleep(1)
+                        continue
+                    return False
+                enable_word = composed
+                await self._write_holding_register(reg.remote_enable, enable_word)
                 if reg.remote_timeout:
                     await self._write_holding_register(reg.remote_timeout, timeout_seconds)
                 # H3-Smart silently clears reg 46003/4 if the power setpoint
@@ -988,10 +1290,10 @@ class FoxESSController(InverterController):
             if reg.remote_enable:
                 await asyncio.sleep(0.5)
                 verify = await self._read_holding_registers(reg.remote_enable, 1)
-                if not verify or verify[0] != enable_val:
+                if not verify or verify[0] != enable_word:
                     _LOGGER.warning(
                         "FoxESS %s register verify failed: remote_enable=%s expected=%s (attempt %d/%d)",
-                        label, verify, enable_val, attempt, max_attempts,
+                        label, verify, enable_word, attempt, max_attempts,
                     )
                     if attempt < max_attempts:
                         await asyncio.sleep(1)
@@ -1074,13 +1376,7 @@ class FoxESSController(InverterController):
             cleaned = await self.restore_normal()
         else:
             reg = self._register_map
-            cleaned = bool(
-                reg
-                and (
-                    not reg.remote_enable
-                    or await self._write_holding_register(reg.remote_enable, 0)
-                )
-            )
+            cleaned = bool(reg and await self._disable_remote_control())
             if cleaned:
                 # Pro/Smart force paths do not change work mode or min SOC.
                 # Once remote control is confirmed off, their snapshots are no
@@ -1143,6 +1439,9 @@ class FoxESSController(InverterController):
 
         timeout_seconds = max(duration_minutes * 60, min_timeout_seconds)
         power_val = -int(abs(power_w))
+        # A force command replaces any PQ1 IDLE hold or curtailment on the
+        # same registers.
+        self._replace_remote_owner()
         confirmed = await self._write_remote_control(
             reg,
             power_val,
@@ -1206,6 +1505,7 @@ class FoxESSController(InverterController):
 
         timeout_seconds = max(duration_minutes * 60, min_timeout_seconds)
         power_val = int(abs(power_w))
+        self._replace_remote_owner()
         # Grid target mode: hold total grid feed-in at power_w.
         # Inverter auto-reduces battery contribution when PV is active, so the
         # export figure is precise (e.g. GloBird bonus export tariff).
@@ -1230,6 +1530,18 @@ class FoxESSController(InverterController):
             return False
 
         reg = self._register_map
+
+        if reg.settings_read_only:
+            # PQ1: PowerSync never changed work mode or minimum SOC, so normal
+            # operation is restored by releasing remote control.
+            success = await self._disable_remote_control()
+            if success:
+                self._original_work_mode = None
+                self._original_min_soc = None
+                _LOGGER.info("FoxESS %s restored to normal operation (remote control released)", self._model_family.value)
+            else:
+                _LOGGER.error("FoxESS %s failed to release remote control", self._model_family.value)
+            return success
 
         # Restore to saved mode or default Self Use (model-specific value)
         target_mode = self._original_work_mode if self._original_work_mode is not None else reg.work_mode_self_use
@@ -1272,11 +1584,18 @@ class FoxESSController(InverterController):
 
         reg = self._register_map
 
+        if reg.remote_idle_hold:
+            # As on other FoxESS families, entering IDLE ends curtailment's
+            # remote command.
+            self._curtailment_active = False
+            self._resume_hold_after_curtailment = False
+            return await self._apply_remote_idle_hold()
+
         # Disable remote control if previously enabled — the inverter may
         # reject work_mode and min_soc writes while remote control is active.
         # Matches nathanmarlor/foxess_modbus: _disable_remote_control(BACK_UP).
         if reg.remote_enable:
-            remote_cleared = await self._write_holding_register(reg.remote_enable, 0)
+            remote_cleared = await self._disable_remote_control()
             if not remote_cleared:
                 _LOGGER.error("FoxESS failed to disable remote control before Backup mode")
                 return False
@@ -1311,6 +1630,26 @@ class FoxESSController(InverterController):
         if not self._register_map:
             return False
 
+        if self._register_map.remote_idle_hold:
+            if self._curtailment_active:
+                # Curtailment owns remote control; only drop the pending hold.
+                self._resume_hold_after_curtailment = False
+                self._remote_hold_active = False
+                self._remote_hold_written_at = None
+                _LOGGER.info(
+                    "FoxESS %s IDLE hold ended while curtailment keeps remote control",
+                    self._model_family.value,
+                )
+                return True
+            success = await self._disable_remote_control()
+            if success:
+                _LOGGER.info("FoxESS %s IDLE hold released", self._model_family.value)
+            else:
+                _LOGGER.error(
+                    "FoxESS %s IDLE hold release failed; will retry", self._model_family.value
+                )
+            return success
+
         target_mode = (
             self._original_work_mode
             if self._original_work_mode is not None
@@ -1329,6 +1668,83 @@ class FoxESSController(InverterController):
             )
         return success
 
+    async def _apply_remote_idle_hold(self, *, refresh: bool = False) -> bool:
+        """Hold the battery at 0 W with a battery-target remote command (PQ1).
+
+        The PQ1 does not apply local work-mode writes, so IDLE uses remote
+        control instead of Backup mode. The command expires on the inverter
+        watchdog (``PQ1_IDLE_HOLD_TIMEOUT_SECONDS``) unless the coordinator
+        refreshes it, so the inverter returns to its own mode if HA stops.
+
+        A failed initial command is released and reported so the optimizer
+        retries. A failed keepalive stays marked active so the next poll
+        retries; meanwhile the inverter watchdog bounds the old command.
+        """
+        reg = self._register_map
+        if not reg or not reg.remote_enable:
+            return False
+        confirmed = await self._write_remote_control(
+            reg,
+            0,
+            duration_minutes=PQ1_IDLE_HOLD_TIMEOUT_SECONDS // 60,
+            timeout_seconds=PQ1_IDLE_HOLD_TIMEOUT_SECONDS,
+            label="IDLE hold",
+            enable_val=REMOTE_CONTROL_BATTERY,
+        )
+        if confirmed:
+            self._remote_hold_active = True
+            self._remote_hold_written_at = time.monotonic()
+            return True
+        if refresh:
+            _LOGGER.warning(
+                "FoxESS %s IDLE hold keepalive was not confirmed; retrying next poll",
+                self._model_family.value,
+            )
+            return False
+        _LOGGER.error("FoxESS %s IDLE hold was not confirmed; releasing", self._model_family.value)
+        self._remote_hold_active = False
+        await self._disable_remote_control()
+        return False
+
+    def _replace_remote_owner(self) -> None:
+        """A new remote command replaces any hold or curtailment state."""
+        self._remote_hold_active = False
+        self._remote_hold_written_at = None
+        self._resume_hold_after_curtailment = False
+        self._curtailment_active = False
+
+    def abandon_remote_idle_hold(self) -> None:
+        """Stop renewing an IDLE hold without writing (e.g. Monitoring Mode).
+
+        The inverter watchdog ends the last command; PowerSync no longer
+        claims the hold, so it is not renewed after Monitoring Mode ends.
+        """
+        if self._remote_hold_active or self._resume_hold_after_curtailment:
+            _LOGGER.info(
+                "FoxESS %s IDLE hold abandoned without a write; the inverter watchdog ends it",
+                self._model_family.value,
+            )
+        self._remote_hold_active = False
+        self._remote_hold_written_at = None
+        self._resume_hold_after_curtailment = False
+
+    def remote_idle_hold_due(self, now: Optional[float] = None) -> bool:
+        """Whether an active PQ1 IDLE hold needs its keepalive rewrite."""
+        if not self._remote_hold_active or self._remote_hold_written_at is None:
+            return False
+        current = time.monotonic() if now is None else now
+        return current - self._remote_hold_written_at >= PQ1_IDLE_HOLD_REFRESH_SECONDS
+
+    async def refresh_remote_idle_hold(self) -> Optional[bool]:
+        """Rewrite an active PQ1 IDLE hold before its watchdog expires.
+
+        Returns None when no refresh was due, otherwise the command result.
+        """
+        if not self.remote_idle_hold_due():
+            return None
+        _LOGGER.debug("FoxESS %s refreshing IDLE hold", self._model_family.value)
+        return await self._apply_remote_idle_hold(refresh=True)
+
     async def set_backup_reserve(self, percent: int) -> bool:
         """Set minimum SOC (backup reserve).
 
@@ -1337,6 +1753,12 @@ class FoxESSController(InverterController):
         """
         if not self._register_map or not self._register_map.min_soc:
             _LOGGER.error("Min SOC register not available for model %s", self._model_family.value)
+            return False
+        if self._register_map.settings_read_only:
+            _LOGGER.error(
+                "FoxESS %s minimum SOC cannot be changed over Modbus; set it in the FoxESS app",
+                self._model_family.value,
+            )
             return False
 
         percent = max(0, min(100, percent))
@@ -1359,6 +1781,12 @@ class FoxESSController(InverterController):
         """
         if not self._register_map or not self._register_map.max_charge_current:
             return False
+        if self._register_map.settings_read_only:
+            _LOGGER.error(
+                "FoxESS %s charge current limit cannot be changed over Modbus",
+                self._model_family.value,
+            )
+            return False
 
         raw_value = int(amps * GAIN_CURRENT)
         _LOGGER.info("FoxESS setting max charge current to %.1f A (raw=%d)", amps, raw_value)
@@ -1371,6 +1799,12 @@ class FoxESSController(InverterController):
             amps: Maximum discharge current in amps
         """
         if not self._register_map or not self._register_map.max_discharge_current:
+            return False
+        if self._register_map.settings_read_only:
+            _LOGGER.error(
+                "FoxESS %s discharge current limit cannot be changed over Modbus",
+                self._model_family.value,
+            )
             return False
 
         raw_value = int(amps * GAIN_CURRENT)
@@ -1395,6 +1829,13 @@ class FoxESSController(InverterController):
         reg = self._register_map
 
         power_w = int(home_load_w) if home_load_w is not None and home_load_w > 0 else 0
+        # Curtailment displaces a PQ1 IDLE hold; restore() re-applies it.
+        if reg.remote_idle_hold:
+            self._resume_hold_after_curtailment = (
+                self._remote_hold_active or self._resume_hold_after_curtailment
+            )
+            self._remote_hold_active = False
+            self._remote_hold_written_at = None
 
         success = await self._write_remote_control(
             reg,
@@ -1407,6 +1848,7 @@ class FoxESSController(InverterController):
         if not success:
             _LOGGER.error("FoxESS solar export curtailment failed")
             return False
+        self._curtailment_active = True
 
         if power_w > 0:
             _LOGGER.info(f"FoxESS solar export curtailed (load-following: {power_w}W)")
@@ -1419,11 +1861,28 @@ class FoxESSController(InverterController):
         if not self._register_map:
             return False
 
+        if (
+            self._register_map.remote_idle_hold
+            and self._remote_hold_active
+            and not self._curtailment_active
+        ):
+            # A later IDLE hold replaced curtailment; it is not ours to end.
+            _LOGGER.info("FoxESS solar export restore: IDLE hold already owns remote control")
+            return True
+
+        if self._register_map.remote_idle_hold and self._resume_hold_after_curtailment:
+            # Curtailment displaced an IDLE hold that is still wanted.
+            self._curtailment_active = False
+            self._resume_hold_after_curtailment = False
+            if await self._apply_remote_idle_hold():
+                _LOGGER.info("FoxESS solar export restored; IDLE hold re-applied")
+                return True
+            _LOGGER.error("FoxESS solar export restore could not re-apply the IDLE hold")
+            return False
+
         # Disable remote control — inverter returns to normal autonomous operation
         if self._register_map.remote_enable:
-            success = await self._write_holding_register(
-                self._register_map.remote_enable, 0
-            )
+            success = await self._disable_remote_control()
             if not success:
                 _LOGGER.error("FoxESS solar export restore failed to disable remote control")
                 return False

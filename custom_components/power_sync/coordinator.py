@@ -9141,6 +9141,7 @@ class FoxESSEnergyCoordinator(DataUpdateCoordinator):
             async with self._modbus_lock, self._controller:
                 status = await self._controller.get_status()
                 energy_summary = await self._controller.get_energy_summary()
+                await self._refresh_foxess_idle_hold()
 
             if not status.attributes:
                 raise UpdateFailed("No data from FoxESS controller")
@@ -9195,6 +9196,7 @@ class FoxESSEnergyCoordinator(DataUpdateCoordinator):
                 "pv1_power": attrs.get("pv1_power_kw", 0) or 0,
                 "pv2_power": attrs.get("pv2_power_kw", 0) or 0,
                 "pv3_power": attrs.get("pv3_power_kw", 0) or 0,
+                "pv4_power": attrs.get("pv4_power_kw", 0) or 0,
                 "grid_power": grid_kw,
                 "grid_power_valid": grid_power_valid,
                 "battery_power": battery_kw,
@@ -9214,6 +9216,11 @@ class FoxESSEnergyCoordinator(DataUpdateCoordinator):
                 "battery_voltage_v": attrs.get("battery_voltage_v"),
                 "battery_temperature": attrs.get("battery_temperature"),
                 "model_family": attrs.get("model_family"),
+                "model_name": attrs.get("model_name"),
+                "remote_idle_hold_active": attrs.get("remote_idle_hold_active"),
+                # PQ1 current-limit registers are read-only: charge-limit
+                # holds (Profit Max solar export) must not plan around them.
+                "rate_limit_writable": attrs.get("settings_writable", True),
                 "energy_summary": acc,
                 "battery_soh": attrs.get("soh"),
                 "nominal_power_w": attrs.get("nominal_power_w"),
@@ -9255,6 +9262,7 @@ class FoxESSEnergyCoordinator(DataUpdateCoordinator):
     _FALLBACK_PACK_VOLTAGE = {
         "H3-Pro": 500,
         "H3-Smart": 500,
+        "PQ1": 200,
         "H1": 51.2,
         "H3": 51.2,
         "KH": 51.2,
@@ -9362,6 +9370,55 @@ class FoxESSEnergyCoordinator(DataUpdateCoordinator):
         async with self._modbus_lock, self._controller:
             return await self._controller.restore_normal()
 
+    def _abandon_foxess_idle_hold(self) -> None:
+        abandon = getattr(self._controller, "abandon_remote_idle_hold", None)
+        if callable(abandon):
+            abandon()
+
+    def _foxess_monitoring_mode_active(self) -> bool:
+        """Return whether this entry is configured for read-only monitoring."""
+        entry_id = getattr(self, "_entry_id", None)
+        config_entries = getattr(getattr(self, "hass", None), "config_entries", None)
+        get_entry = getattr(config_entries, "async_get_entry", None)
+        if not entry_id or not callable(get_entry):
+            return False
+        entry = get_entry(entry_id)
+        if entry is None:
+            return False
+        return bool(
+            entry.options.get(
+                CONF_MONITORING_MODE,
+                entry.data.get(CONF_MONITORING_MODE, False),
+            )
+        )
+
+    async def _refresh_foxess_idle_hold(self) -> None:
+        """Keep a PQ1 IDLE hold alive before its inverter watchdog expires.
+
+        Called with the Modbus lock held and the controller connected. A
+        failed refresh stays pending and is retried on the next poll; the
+        inverter watchdog bounds the previous command meanwhile.
+        """
+        refresh = getattr(self._controller, "refresh_remote_idle_hold", None)
+        if refresh is None:
+            return
+        if self._foxess_monitoring_mode_active():
+            # Monitoring Mode forbids battery writes: abandon the hold (no
+            # write), including one displaced by curtailment, so the inverter
+            # watchdog ends it and it is not renewed or resumed later.
+            self._abandon_foxess_idle_hold()
+            return
+        due = getattr(self._controller, "remote_idle_hold_due", None)
+        if callable(due) and not due():
+            return
+        try:
+            result = await refresh()
+        except Exception as err:  # pragma: no cover - defensive
+            _LOGGER.warning("FoxESS IDLE hold refresh failed: %s", err)
+            return
+        if result is False:
+            _LOGGER.warning("FoxESS IDLE hold refresh was not confirmed")
+
     async def set_backup_reserve(self, percent: int) -> bool:
         """Set minimum SOC (backup reserve)."""
         async with self._modbus_lock, self._controller:
@@ -9410,6 +9467,9 @@ class FoxESSEnergyCoordinator(DataUpdateCoordinator):
     async def restore_curtailment(self) -> bool:
         """Restore FoxESS solar export after curtailment via the shared Modbus session."""
         async with self._modbus_lock, self._controller:
+            if self._foxess_monitoring_mode_active():
+                # Never resume a displaced PQ1 IDLE hold in Monitoring Mode.
+                self._abandon_foxess_idle_hold()
             return await self._controller.restore()
 
     async def async_shutdown(self) -> None:

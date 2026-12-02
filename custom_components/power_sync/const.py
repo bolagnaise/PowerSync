@@ -370,6 +370,7 @@ FOXESS_MODEL_H3 = "H3"
 FOXESS_MODEL_H3_PRO = "H3-Pro"
 FOXESS_MODEL_H3_SMART = "H3-Smart"
 FOXESS_MODEL_KH = "KH"
+FOXESS_MODEL_PQ1 = "PQ1"
 FOXESS_MODEL_UNKNOWN = "unknown"
 
 FOXESS_MODEL_FAMILIES = {
@@ -378,6 +379,7 @@ FOXESS_MODEL_FAMILIES = {
     FOXESS_MODEL_H3_PRO: "H3-Pro Series (Three Phase, Higher Power)",
     FOXESS_MODEL_H3_SMART: "H3 Smart Series (Three Phase, Native WiFi Modbus)",
     FOXESS_MODEL_KH: "KH Series (Single Phase Hybrid)",
+    FOXESS_MODEL_PQ1: "PQ1 Series (Single Phase Stackable AIO / PowerQ)",
 }
 
 # FoxESS Work Mode constants — DEPRECATED, use FoxESSRegisterMap fields instead.

@@ -171,7 +171,7 @@ The duration selectors these controls use are created automatically by the integ
 
 The Battery Health sensor (`sensor.power_sync_battery_health`) shows your battery's state of health as a percentage. How it gets populated depends on your battery system:
 
-- **Sungrow, Sigenergy, GoodWe, AlphaESS, ESY Sunhome, FoxESS H3 Smart, Neovolt/Bytewatt when exposed by the upstream integration** — State of health is read automatically. No setup required.
+- **Sungrow, Sigenergy, GoodWe, AlphaESS, ESY Sunhome, FoxESS H3 Smart and PQ1, Neovolt/Bytewatt when exposed by the upstream integration** — State of health is read automatically. No setup required.
 - **Tesla** — Complete Powerwall Local Control pairing for the TEDAPI/BMS health path, or use the capacity sensor blueprint below as a fallback.
 - **FoxESS (H1/H3/H3-Pro/KH), Solax Hybrid, SAJ H2/HS2** — Not available; the sensor shows "Unknown".
 
@@ -183,7 +183,7 @@ See [Battery System Setup](Battery-System-Setup#powerwall-local-control-pairing)
 
 If your Tesla Powerwall exposes a capacity sensor, you can use this blueprint to sync battery health data into PowerSync. It reads the current capacity, calculates degradation against the manufacturer spec, and calls `power_sync.sync_battery_health` every 6 hours.
 
-> **Note:** Sungrow, Sigenergy, GoodWe, AlphaESS, ESY Sunhome, and FoxESS H3 Smart users don't need this blueprint — state of health is read directly from the inverter.
+> **Note:** Sungrow, Sigenergy, GoodWe, AlphaESS, ESY Sunhome, and FoxESS H3 Smart and PQ1 users don't need this blueprint — state of health is read directly from the inverter.
 
 **Import:**
 

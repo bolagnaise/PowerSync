@@ -12193,6 +12193,9 @@ class FoxESSSettingsView(HomeAssistantView):
                 "battery_max_charge_power": data.get("battery_max_charge_power"),
                 "battery_max_discharge_power": data.get("battery_max_discharge_power"),
                 "model_family": data.get("model_family"),
+                "settings_read_only": bool(
+                    getattr(getattr(getattr(foxess_coordinator, "_controller", None), "_register_map", None), "settings_read_only", False)
+                ),
             }
 
             _LOGGER.info(

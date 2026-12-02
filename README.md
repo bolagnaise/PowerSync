@@ -36,7 +36,7 @@ Monitoring Mode** is explicitly enabled.
 | System | Connection | Control |
 |--------|-----------|---------|
 | **Tesla Powerwall** | PowerSync.cc, Fleet API, or Teslemetry | TOU tariff sync, force charge/discharge, export rules, **off-grid/reconnect** |
-| **FoxESS** (H1, H3, H3-Pro, H3 Smart, KH + OEM rebrands) | Modbus TCP or RS485 | Work mode, force charge/discharge, backup reserve |
+| **FoxESS** (H1, H3, H3-Pro, H3 Smart, KH + OEM rebrands; PQ1) | Modbus TCP or RS485 | Work mode, force charge/discharge, backup reserve (PQ1: force charge/discharge and IDLE hold via remote power; mode and reserve set in the FoxESS app) |
 | **Sigenergy** | Cloud API + Modbus TCP | Remote EMS control, force charge/discharge, DC solar curtailment. Smart Optimization requires Remote EMS with Sigenergy AI/native optimisation disabled; see [Sigenergy setup](https://github.com/bolagnaise/PowerSync/wiki/Battery-Sigenergy) |
 | **Solax Hybrid** (X1/X3, Gen4/Gen5/Gen6, AC Retro-Fit) | Via [Solax Modbus](https://github.com/wills106/homeassistant-solax-modbus) integration (HACS) | LP optimizer, force charge/discharge, backup reserve, export control |
 | **GoodWe** (ET, EH, BT, BH, ES, EM, BP; compatible ESA/EHA) | UDP direct control, TCP local, or the existing GoodWe Experimental HA connection for LAN/Kit-20 | Force charge/discharge, Hold SoC, backup reserve, export limiting and opt-in BuyPower load following on supported shared EMS connections, with register verification and restart recovery. Capabilities depend on the model and firmware; see [GoodWe setup](https://github.com/bolagnaise/PowerSync/wiki/Battery-GoodWe) |

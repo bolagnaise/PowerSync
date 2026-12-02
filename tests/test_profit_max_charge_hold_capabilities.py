@@ -228,6 +228,21 @@ def test_sungrow_hold_requires_authoritative_charge_limit_and_write_health():
     assert not adapter.capability().supported
 
 
+def test_foxess_read_only_current_limits_refuse_charge_hold():
+    """FoxESS PQ1 reads its current limits but cannot write them."""
+    modbus_type = type("FoxESSEnergyCoordinator", (), {})
+
+    pq1 = modbus_type()
+    pq1.data = {"max_charge_current_a": 50.0, "rate_limit_writable": False}
+    capability = resolve_solar_export_adapter("foxess", pq1).capability()
+    assert not capability.supported
+    assert capability.reason == "charge_limit_not_writable"
+
+    writable = modbus_type()
+    writable.data = {"max_charge_current_a": 50.0, "rate_limit_writable": True}
+    assert resolve_solar_export_adapter("foxess", writable).capability().supported
+
+
 def test_foxess_control_planes_are_distinct_and_fail_closed_without_readback():
     modbus_type = type("FoxESSEnergyCoordinator", (), {})
     entity_type = type("FoxESSEntityEnergyCoordinator", (), {})
