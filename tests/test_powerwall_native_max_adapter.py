@@ -3653,3 +3653,56 @@ async def test_explicit_admission_does_not_read_ineligible_managed_records(setup
     s.adapter.reconcile_managed = reconcile
     await s.adapter.prepare_admission()
     assert offered == []
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_restore_logs_the_blocking_step_once_per_cause(setup, caplog):
+    """Ticket #217: a stuck restore must say which step the gateway has not confirmed."""
+    import logging
+    s = setup
+    cloud_export_fallback(s, 'pv_only')
+    read = s.adapter.read_export_rule
+    caplog.set_level(logging.DEBUG)
+    try:
+        await s.session.start(120)
+        async def unavailable(): return None
+        s.adapter.read_export_rule = unavailable
+        for _ in range(2):
+            with pytest.raises(s.m.NativeMaxChargeError):
+                await s.session.stop()
+        blocked = [r for r in caplog.records if 'Native Max restore not confirmed' in r.getMessage()]
+        assert blocked, caplog.text
+        warnings = [r for r in blocked if r.levelno == logging.WARNING]
+        # A repeated identical cause is demoted so paced retries do not flood the log.
+        assert len(warnings) == 1
+        assert any(r.levelno == logging.DEBUG for r in blocked)
+        s.adapter.read_export_rule = read
+        caplog.clear()
+        assert await s.session.stop()
+        assert 'Native Max restore completed' in caplog.text
+    finally:
+        await s.session._cancel_watch()
+
+
+@pytest.mark.asyncio
+async def test_cloud_outage_cannot_strand_discharge_that_never_changed_export(setup):
+    """Ticket #217: original export rule was already battery_ok.
+
+    The native discharge owned no export change, so a cloud export readback
+    outage must not keep the finished session's cleanup pending forever.
+    """
+    s = setup
+    cloud_export_fallback(s, 'battery_ok')
+    try:
+        await s.session.start(120)
+        assert not [e for e in s.state.events if e[0] == 'cloud_export']
+        async def unavailable(): return None
+        s.adapter.read_export_rule = unavailable
+        assert await s.session.stop()
+        assert not s.session.pending
+        assert not s.budget.native_max_claim('site')
+        assert s.state.tariff == s.original[1]
+        assert s.state.cloud_export_rule == 'battery_ok'
+        assert not [e for e in s.state.events if e[0] == 'cloud_export']
+    finally:
+        await s.session._cancel_watch()

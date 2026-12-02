@@ -11,9 +11,12 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from copy import deepcopy
+import logging
 import math
 import time
 from uuid import uuid4
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _monitor_task(coro):
@@ -485,6 +488,7 @@ class NativeMaxChargeSession:
         if await self.adapter.release(token) is not True:
             raise NativeMaxChargeError("Native Max site release was not confirmed")
         await self._clear_record()
+        _LOGGER.info("Native Max restore completed; battery control is available again")
 
     async def _retire_after_pairing_change(self):
         """Retire a proven completed charge; never transfer old write authority."""

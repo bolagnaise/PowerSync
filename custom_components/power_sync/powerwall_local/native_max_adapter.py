@@ -1181,6 +1181,9 @@ class NativeMaxChargeAdapter:
             elif pending == "baseline" and amber_normal(previous) and retry_basis(observed):
                 retry_normal = True
             else:
+                _LOGGER.debug("Native Max normal tariff cleanup waits for an uncertain %s tariff upload; "
+                              "gateway tariff code is %s", pending,
+                              observed.get("code") if isinstance(observed, dict) else None)
                 return False
 
         result = await asyncio.wait_for(self.normal_tariff_source(), timeout=20)
@@ -1196,6 +1199,18 @@ class NativeMaxChargeAdapter:
         await write_intent("normal_tariff_retry" if retry_normal else "normal_tariff", tariff)
         return await self._upload(deepcopy(tariff), "baseline", before_normal_upload, write_intent)
 
+    def _log_restore_blocked(self, reason, **details):
+        """Say which cleanup step is still unconfirmed, once per distinct cause.
+
+        Restore retries repeat on a paced schedule; only a change of cause is
+        a warning so a long outage leaves one actionable line, not a flood.
+        """
+        summary = (reason, tuple(sorted((k, repr(v)) for k, v in details.items())))
+        level = logging.DEBUG if summary == getattr(self, "_last_restore_block", None) else logging.WARNING
+        self._last_restore_block = summary
+        _LOGGER.log(level, "Native Max restore not confirmed: %s %s", reason,
+                    " ".join(f"{k}={v}" for k, v in details.items()))
+
     async def restore(self, baseline, before_write, *, write_intent):
         """Release each owned field independently; retain uncertain cleanup.
 
@@ -1208,6 +1223,13 @@ class NativeMaxChargeAdapter:
         pending_tariff = baseline.get("_tariff_intent")
         cloud_export = baseline.get("export_rule_source") == "cloud"
         pending_export = baseline.get("_export_intent")
+        # Native discharge needs battery_ok. When that was already the
+        # original preference, no export change is owned and there is nothing
+        # to restore, so an unavailable cloud readback must not strand cleanup.
+        export_unowned = (cloud_export and baseline.get("direction", "charge") == "discharge"
+                          and baseline.get("export_rule") == "battery_ok"
+                          and baseline.get("export_permission_untracked") is not True
+                          and not pending_export and not baseline.get("_export_conflict", False))
         self._cloud_export_owned = cloud_export
         self._export_conflict = self._export_conflict or baseline.get("_export_conflict", False)
 
@@ -1274,12 +1296,15 @@ class NativeMaxChargeAdapter:
                 return
             try:
                 current = await self.client._transport.read_config(self.client._din)
-            except Exception:
+            except Exception as err:
+                _LOGGER.debug("Native Max %s: gateway config read failed (%s)", label, type(err).__name__)
                 return
             if not isinstance(current, dict):
+                _LOGGER.debug("Native Max %s: gateway config readback unavailable", label)
                 return
             observed = value(current, field)
             if observed is None or (type(owned) is bool and type(observed) is not bool):
+                _LOGGER.debug("Native Max %s: %s missing from gateway readback", label, field)
                 return
             if observed != owned or observed == original:
                 # Already restored or changed externally: relinquish this field.
@@ -1287,10 +1312,14 @@ class NativeMaxChargeAdapter:
                 return
             try:
                 success, observed = await write_field(field, original, owned)
-            except Exception:
+            except Exception as err:
+                _LOGGER.debug("Native Max %s: restore write of %s failed (%s)", label, field, type(err).__name__)
                 return
             if success or (observed is not None and observed != owned):
                 await checkpoint(**{label: True})
+            else:
+                _LOGGER.debug("Native Max %s: %s still reads %r after restore write (target %r)",
+                              label, field, observed, original)
 
         await cleanup_fence()
         if baseline.get("_grid_charge_intent") is True:
@@ -1314,6 +1343,8 @@ class NativeMaxChargeAdapter:
                     # No original preference was captured. Keep the accepted
                     # export selection and restore only settings we owned.
                     await checkpoint(export_released=True)
+            elif export_unowned:
+                await checkpoint(export_released=True)
             elif cloud_export:
                 try:
                     current = await self.client._transport.read_config(self.client._din)
@@ -1392,6 +1423,8 @@ class NativeMaxChargeAdapter:
 
         if live_tariff:
             if not await self._restore_normal_tariff(baseline, cleanup_fence, write_intent):
+                self._log_restore_blocked("normal tariff upload was not confirmed",
+                                          pending_tariff=pending_tariff, cleanup=progress)
                 return False
             await checkpoint(tariff_released=True)
             pending_tariff = None
@@ -1422,13 +1455,23 @@ class NativeMaxChargeAdapter:
             fields.append("grid_released")
         if baseline.get("direction", "charge") == "discharge":
             fields.append("export_released")
-        if cloud_export:
+        if cloud_export and not export_unowned:
             try:
                 current = await self.client._transport.read_config(self.client._din)
                 observed = await self._observe_export_rule(current, require_cloud=True)
                 await write_intent("export_conflict", self._export_conflict)
                 if observed is None:
+                    self._log_restore_blocked("cloud export rule readback unavailable", cleanup=progress)
                     return False
-            except Exception:
+            except Exception as err:
+                self._log_restore_blocked("cloud export rule check failed", error=type(err).__name__,
+                                          cleanup=progress)
                 return False
-        return not pending_tariff and not pending_export and all(progress.get(field) for field in fields)
+        unreleased = [field for field in fields if not progress.get(field)]
+        if pending_tariff or pending_export or unreleased:
+            self._log_restore_blocked("settings still unconfirmed", unreleased=unreleased,
+                                      pending_tariff=pending_tariff, pending_export=pending_export,
+                                      export_conflict=self._export_conflict)
+            return False
+        self._last_restore_block = None
+        return True
