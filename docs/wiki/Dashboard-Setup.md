@@ -12,6 +12,8 @@ In monitoring mode PowerSync plans but does not control the battery, so the **Ri
 
 When the optimiser plans a charge but no charge command is active, the headline also follows the measured battery. If the battery is discharging or idle instead, for example while the Powerwall runs its own calibration, the card shows what the battery is doing and adds "The plan is to charge now, but the battery is not charging."
 
+A planned export works the same way. Until the optimiser's discharge command is active, or after it has ended, the headline describes what the battery and grid are measured doing (for example "Solar is powering the home and charging the battery.") and adds "The plan is to export now, but the battery is not exporting." While an optimiser discharge command is running, "Next it will…" names the plan's next change, such as powering the home when the export ends.
+
 The weather chip at the top of **Right now** shows the current temperature and today's high and low. Tap it for today's summary: high and low, average cloud cover between dawn and dusk (with an hourly bar), and total daylight from dawn to dusk, with sunrise and sunset marked on the sun's path. Temperatures and cloud cover come from the Home Assistant weather entity chosen in PowerSync's weather settings (or the first available one) through `weather.get_forecasts`; dawn, sunrise, sunset and dusk come from your Home Assistant location. Without a weather entity the chip shows daylight only. If PowerSync started after dawn, the cloud average covers the forecast from that hour and says so.
 
 ## HACS Frontend Cards
