@@ -177,11 +177,15 @@ def parallel_battery_reserve_kw(
     if soc is not None and soc >= BATTERY_FULL_RESERVE_BYPASS_SOC:
         return 0.0
     battery_below_min = soc is not None and soc < get_solar_surplus_min_battery_soc(config)
-    if not battery_below_min and battery_charge_kw <= 0.05:
+    if not battery_below_min and battery_charge_kw <= BATTERY_CHARGING_THRESHOLD_KW:
         return 0.0
     if method == "direct":
         return max(0.0, max_charge_kw - battery_charge_kw)
     return max_charge_kw
+
+
+# Same "battery is charging" threshold live control uses (kW).
+BATTERY_CHARGING_THRESHOLD_KW = 0.05
 
 
 def forecast_ev_surplus_kw(
@@ -192,15 +196,17 @@ def forecast_ev_surplus_kw(
 ) -> float:
     """Return forecast solar the EV may use, withholding what live control would.
 
-    Live control only holds solar back for the home battery while the battery
-    is actually charging, up to the parallel-charge rate. With the optimizer's
-    planned battery charge for the hour, the forecast does the same. Without a
-    plan there is no battery SOC to go on, so the full parallel-charge rate is
-    withheld. Live 2026-12-02: a flat 15 kW reserve forecast no solar at all
-    for a car charging on 13 kW of real surplus.
+    Live control (``parallel_battery_reserve_kw``) withholds the full
+    parallel-charge rate while the battery is charging and nothing once it
+    stops or is full. With the optimizer's planned battery charge for the hour,
+    the forecast does the same. Without a plan there is no battery state to go
+    on, so the full rate is withheld. Live 2026-12-02: a flat 15 kW reserve in
+    every hour forecast no solar for a car charging on 13 kW of real surplus
+    while the battery was not charging.
     """
     reserve = get_parallel_charge_rate_kw(config)
     if planned_battery_charge_kw is not None:
         planned = _finite_float(planned_battery_charge_kw)
-        reserve = min(reserve, max(0.0, planned or 0.0))
+        if planned is None or planned <= BATTERY_CHARGING_THRESHOLD_KW:
+            reserve = 0.0
     return max(0.0, pv_kw - load_kw - get_household_buffer_kw(config) - reserve)

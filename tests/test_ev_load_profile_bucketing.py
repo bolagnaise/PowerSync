@@ -1206,7 +1206,7 @@ def _planned_battery_forecaster(actions):
     return forecaster
 
 
-def test_forecast_surplus_withholds_only_the_battery_charge_the_optimizer_plans(monkeypatch):
+def test_forecast_surplus_withholds_battery_reserve_only_when_the_optimizer_plans_charging(monkeypatch):
     """Live 2026-12-02: a flat 15 kW parallel reserve forecast no solar for a car
     charging on 13 kW of real surplus. The planned battery charge is withheld instead."""
     from datetime import datetime as _dt
@@ -1218,16 +1218,17 @@ def test_forecast_surplus_withholds_only_the_battery_charge_the_optimizer_plans(
         # 11:00 hour: battery full, takes nothing.
         SimpleNamespace(timestamp="2026-12-02T11:00:00", battery_charge_w=0.0),
         SimpleNamespace(timestamp="2026-12-02T11:30:00", battery_charge_w=0.0),
-        # 12:00 hour: battery plans 4 kW on average.
+        # 12:00 hour: battery plans to charge.
         SimpleNamespace(timestamp="2026-12-02T12:00:00", battery_charge_w=6000.0),
         SimpleNamespace(timestamp="2026-12-02T12:30:00", battery_charge_w=2000.0),
-        # 13:00 hour: planned charge above the parallel cap is capped at 15 kW.
+        # 13:00 hour: battery plans to charge.
         {"timestamp": "2026-12-02T13:00:00", "battery_charge_w": 20000.0},
     ]
     forecasts = _run(_planned_battery_forecaster(actions).forecast_surplus(4))
 
-    # pv 14 - load 1 - buffer 1 = 12 kW, less the planned battery charge.
-    assert [f.surplus_kw for f in forecasts] == [12.0, 8.0, 0.0, 12.0]
+    # pv 14 - load 1 - buffer 1 = 12 kW; an hour with planned battery charge
+    # withholds the full 15 kW parallel rate, as live control does.
+    assert [f.surplus_kw for f in forecasts] == [12.0, 0.0, 0.0, 12.0]
 
 
 def test_forecast_surplus_keeps_flat_reserve_without_an_optimizer_plan():
