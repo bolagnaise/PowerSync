@@ -23124,3 +23124,89 @@ def test_other_car_stop_neither_waits_for_nor_interrupts_a_bridge_recovery(vehic
         assert route != {"kind": "ha"} or route is None
     else:
         assert active.get("interrupted") is True and route == {"kind": "ha"}
+
+
+def test_every_stop_logs_its_reason_on_the_visible_decision_logger(caplog):
+    """Live 2026-12-02 a PowerSync stop left no log line on a default install."""
+    hass = _Hass([_State("switch.charger_charge_control", "on")])
+    caplog.set_level("INFO", logger="custom_components.power_sync.automations.ev_decisions")
+
+    asyncio.run(actions._action_stop_ev_charging(hass, _Entry(), {
+        "charger_type": "generic",
+        "vehicle_id": "generic_ev",
+        "charger_switch_entity": "switch.charger_charge_control",
+        "stop_reason": "Solar Surplus: optimizer planned 0 kW for this slot",
+    }))
+
+    assert any(
+        "stop requested: Solar Surplus: optimizer planned 0 kW" in record.getMessage()
+        and record.name.endswith("ev_decisions")
+        for record in caplog.records
+    )
+
+
+def test_tesla_zero_rate_stop_carries_the_caller_reason(monkeypatch):
+    seen = {}
+
+    async def fake_stop(hass, entry, params):
+        seen.update(params)
+        return True
+
+    monkeypatch.setattr(actions, "_action_stop_ev_charging", fake_stop)
+    result = asyncio.run(actions._set_vehicle_amps_unchecked(
+        _Hass([]), _Entry(), "LRWYHCEK3PC907290", 0,
+        {"charger_type": "tesla", "_amps_zero_reason": "Solar Surplus: test reason"},
+    ))
+
+    assert result is True
+    assert seen["stop_reason"] == "Solar Surplus: test reason"
+
+
+@pytest.mark.parametrize("source, expect_stop", [("unavailable_now", False), ("price_blocked", True)])
+def test_stale_unavailable_now_zero_never_stops_a_car_that_is_charging(monkeypatch, source, expect_stop):
+    """Live 2026-12-02: the solve ran while TESSY was unplugged, so the current
+    slot carried an ``unavailable_now`` zero. TESSY was plugged in and
+    charging before the next solve, and its solar session stopped it 30 s
+    after starting. Other described gates still pause."""
+    vehicle_id = "ble_snowflake"
+    now = datetime.now(timezone.utc)
+    hass = _Hass([
+        _State("sensor.snowflake_charging_state", "Charging", last_updated=now),
+        _State("sensor.snowflake_charge_current", "16", {"unit_of_measurement": "A"}, last_updated=now),
+        _State("binary_sensor.snowflake_charger", "on"),
+    ])
+    entry = _Entry()
+    current_slot = SimpleNamespace()
+    segments = [{
+        "start": (now - timedelta(minutes=3)).isoformat(),
+        "end": (now + timedelta(minutes=2)).isoformat(),
+        "window_source": source, "max_power_kw": 0.0,
+    }]
+    hass.data["power_sync"][entry.entry_id].update(
+        auto_schedule_executor=SimpleNamespace(
+            _settings={vehicle_id: SimpleNamespace(enabled=True)},
+            enabled_target_soc=lambda _vid: None,
+        ),
+        optimization_coordinator=SimpleNamespace(
+            _get_current_action=lambda: current_slot,
+            _current_schedule=SimpleNamespace(actions=[current_slot], last_updated=now),
+            _last_ev_charge_schedule_updated=now,
+            _last_ev_charge_by_vehicle_w={vehicle_id: [0]},
+            _last_ev_optimizer_policy={vehicle_id: {"segments": segments}},
+        ),
+    )
+    monkeypatch.setattr(actions.dt_util, "now", lambda: now)
+    state = _solar_surplus_state(current_amps=16)
+    state["params"].update(
+        vehicle_vin=vehicle_id, owner_mode="smart_schedule_solar_surplus",
+        household_buffer_kw=0,
+    )
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {entry.entry_id: {vehicle_id: state}})
+    set_calls = _install_solar_surplus_runtime_stubs(monkeypatch, {
+        "battery_soc": 100, "grid_power": -3840, "battery_power": 0,
+        "solar_power": 3840 + 660 + 3840, "load_power": 660 + 3840,
+    })
+
+    asyncio.run(actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, vehicle_id))
+
+    assert (0 in set_calls) is expect_stop
