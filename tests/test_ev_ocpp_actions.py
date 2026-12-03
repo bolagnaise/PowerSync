@@ -23210,3 +23210,67 @@ def test_stale_unavailable_now_zero_never_stops_a_car_that_is_charging(monkeypat
     asyncio.run(actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, vehicle_id))
 
     assert (0 in set_calls) is expect_stop
+
+
+def test_repeated_stop_request_is_logged_once_per_reason(caplog, monkeypatch):
+    """Live 2026-12-03 the Solar controller logged the same 0 A stop every 30 s,
+    with only the live figures changing."""
+    hass = _Hass([_State("switch.charger_charge_control", "on")])
+    caplog.set_level("INFO", logger="custom_components.power_sync.automations.ev_decisions")
+    clock = [1000.0]
+    monkeypatch.setattr(actions.time, "monotonic", lambda: clock[0])
+
+    def stop(reason):
+        asyncio.run(actions._action_stop_ev_charging(hass, _Entry(), {
+            "charger_type": "generic", "vehicle_id": "generic_ev",
+            "charger_switch_entity": "switch.charger_charge_control",
+            "stop_reason": reason,
+        }))
+
+    stop("Solar Surplus: Surplus: 0.0kW, Allocated: 0.0kW, Battery: 95%, Target: 0A")
+    clock[0] += 30
+    stop("Solar Surplus: Surplus: 0.1kW, Allocated: 0.0kW, Battery: 96%, Target: 0A")
+    clock[0] += 30
+    stop("Waiting for 10:00")
+    clock[0] += actions._STOP_LOG_REPEAT_SECONDS + 1
+    stop("Waiting for 10:00")
+
+    messages = [r.getMessage() for r in caplog.records if "stop requested" in r.getMessage()]
+    assert len(messages) == 3
+    assert "Battery: 95%" in messages[0] and messages[1].endswith("Waiting for 10:00")
+
+
+def test_start_authority_lost_reason_names_the_claiming_owner():
+    from power_sync.automations import ev_ownership
+
+    hass = SimpleNamespace(data={"power_sync": {"entry": {}}})
+    entry = SimpleNamespace(entry_id="entry", data={}, options={})
+    assert actions._start_authority_lost_reason(hass, entry, "VIN", "boost") == (
+        "Tesla command authority for this car changed during the start")
+    ev_ownership.claim_ev_ownership(
+        hass, entry, "VIN", owner="external", owner_mode="external",
+        reason="Awaiting telemetry confirmation of PowerSync stop")
+    assert actions._start_authority_lost_reason(hass, entry, "VIN", "boost") == (
+        "external claimed the car during the start: Awaiting telemetry confirmation of PowerSync stop")
+
+
+def test_dynamic_start_marks_the_car_while_it_runs_and_clears_after(monkeypatch):
+    from power_sync.automations import ev_ownership
+
+    hass = SimpleNamespace(data={"power_sync": {"entry": {}}})
+    entry = SimpleNamespace(entry_id="entry", data={}, options={})
+    seen = []
+
+    async def locked(_hass, _entry, params, _context):
+        seen.append(ev_ownership.powersync_start_in_progress(hass, entry, "VIN"))
+        return True
+
+    monkeypatch.setattr(actions, "_action_start_ev_charging_dynamic_locked", locked)
+    import importlib
+    shared = importlib.import_module("power_sync.automations.shared_generic_charger")
+    monkeypatch.setattr(shared, "start_allowed", lambda *_a, **_k: True)
+    start = getattr(actions._action_start_ev_charging_dynamic, "__wrapped__",
+                    actions._action_start_ev_charging_dynamic)
+    assert asyncio.run(start(hass, entry, {"vehicle_vin": "VIN", "owner_mode": "boost"})) is True
+    assert seen == [True]
+    assert ev_ownership.powersync_start_in_progress(hass, entry, "VIN") is False
