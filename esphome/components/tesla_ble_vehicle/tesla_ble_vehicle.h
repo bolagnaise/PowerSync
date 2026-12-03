@@ -6,6 +6,7 @@
 #include <vector>
 #include <queue>
 #include "stop_recovery.h"
+#include "command_result.h"
 #include "charge_on_solar.h"
 #include "cos_pairing.h"
 #include "powersync_client.h"
@@ -352,6 +353,18 @@ namespace esphome
             uint32_t recovery_last_query_{0};
             uint32_t recovery_read_started_{0};
             bool recovery_reads_parked_{false};
+            // Optional PowerSync command result: publishes a vehicle action the
+            // car explicitly refused (command_result.h) so HA can record it as
+            // refused instead of an unconfirmed command.
+            void set_command_result(text_sensor::TextSensor *sensor) { command_result_ = sensor; }
+            void publish_command_refusal(const BLECommand &command, const std::string &reason);
+            text_sensor::TextSensor *command_result_{nullptr};
+            uint32_t command_result_seq_{0};
+            // The action and parameter most recently written to the car. Only
+            // the command at the front of the queue executes, so these belong
+            // to the command awaiting its response.
+            BLE_CarServer_VehicleAction inflight_action_{BLE_CarServer_VehicleAction::DO_NOTHING};
+            int32_t inflight_param_{0};
             // Optional explicit Tesla native Charge on Solar (charge_on_solar.cpp).
             void set_charge_on_solar_state(text_sensor::TextSensor *sensor) { cos_state_ = sensor; }
             void request_charge_on_solar(const std::string &request);

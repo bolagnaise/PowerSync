@@ -119,6 +119,14 @@ packages:
       - esphome/stop-recovery.yaml
 ```
 
+The companion now also publishes `sensor.<prefix>_powersync_command_result`
+when the car refuses a vehicle action with a reason. The bridge stops retrying
+that action instead of timing out five times, and PowerSync records a refused
+Start as refused, so it creates no held command (see [Command
+confirmation](tesla-ble.md#tesla-ble-reliability)). Point both PowerSync
+references at a release containing this change to get it; keep the entity's
+default name.
+
 From v2.12.1870 the companion publishes `sensor.<prefix>_charge_current_request_max`, the highest current the car accepts from the connected charger (the Tesla app's charging-current maximum). PowerSync uses it as the BLE charger limit. Set `charging_amps_max` to `"48"` as shown: it only bounds what Home Assistant may request, and a lower value caps every BLE charging mode. A bridge built with 15 A, for example, never charges above 15 A on a 32 A charger.
 
 The v2.12.1652 recovery package also includes native charging receipt and paired-value entities automatically; do not add a second freshness package. See [BLE reliability](tesla-ble.md#tesla-ble-reliability) for firmware-family compatibility, the matching yoziru recovery adapter, and the operational recovery policy.

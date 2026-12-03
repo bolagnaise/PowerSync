@@ -155,6 +155,9 @@ TESLA_BLE_SENSOR_CHARGING = "sensor.{prefix}_charging"
 TESLA_BLE_SENSOR_CHARGER_POWER = "sensor.{prefix}_charger_power"
 TESLA_BLE_SENSOR_CHARGER_CURRENT = "sensor.{prefix}_charger_current"
 TESLA_BLE_SENSOR_RANGE = "sensor.{prefix}_range"
+# Optional PowerSync companion text sensor: the last vehicle action the car
+# explicitly refused (esphome/components/tesla_ble_vehicle/command_result.h).
+TESLA_BLE_SENSOR_COMMAND_RESULT = "sensor.{prefix}_powersync_command_result"
 # Binary sensors
 TESLA_BLE_BINARY_ASLEEP = "binary_sensor.{prefix}_asleep"
 # Optional ESPHome node-status entity from the example bridge YAML.

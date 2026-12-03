@@ -51,6 +51,7 @@ namespace esphome
       this->openNVSHandle();
       this->initializePrivateKey();
       this->loadSessionInfo();
+      command_result_seq_ = esp_random();
       if (recovery_proof_ != nullptr) setup_stop_recovery();
       publish_charge_on_solar();
       publish_cos_pairing();
@@ -876,23 +877,32 @@ namespace esphome
                 // if charging switch is turned off and reason = "is_not_charging" it's OK
                 if (static_carserver_response_.actionStatus.has_result_reason)
                 {
-                  switch (static_carserver_response_.actionStatus.result_reason.which_reason)
+                  const auto &result_reason = static_carserver_response_.actionStatus.result_reason;
+                  const bool plain_text = result_reason.which_reason == CarServer_ResultReason_plain_text_tag;
+                  if (plain_text && command_result::is_charging_status_reason(result_reason.reason.plain_text))
                   {
-                  case CarServer_ResultReason_plain_text_tag:
-                    if ((strcmp(static_carserver_response_.actionStatus.result_reason.reason.plain_text, "is_charging") == 0) ||
-                        (strcmp(static_carserver_response_.actionStatus.result_reason.reason.plain_text, "is_not_charging") == 0))
+                    ESP_LOGD(TAG, "[%s] Received charging status: %s", current_command.execute_name.c_str(), result_reason.reason.plain_text);
+                    if (current_command.state == BLECommandState::WAITING_FOR_RESPONSE)
                     {
-                      ESP_LOGD(TAG, "[%s] Received charging status: %s", current_command.execute_name.c_str(), static_carserver_response_.actionStatus.result_reason.reason.plain_text);
-                      if (current_command.state == BLECommandState::WAITING_FOR_RESPONSE)
-                      {
-                        ESP_LOGI(TAG, "[%s] Received CarServer OK message, command completed", current_command.execute_name.c_str());
-                        command_queue_.pop();
-                        return;
-                      }
+                      ESP_LOGI(TAG, "[%s] Received CarServer OK message, command completed", current_command.execute_name.c_str());
+                      command_queue_.pop();
+                      return;
                     }
-                    break;
-                  default:
-                    break;
+                  }
+                  else if (current_command.state == BLECommandState::WAITING_FOR_RESPONSE
+                           && get_action_detail(current_command.action).whichMsg == AllowedMsg::VehicleActionMessage)
+                  {
+                    // PowerSync: the car answered this action with a reason, so
+                    // it was refused, not lost. A retry gets the same answer and
+                    // the timeout hid the refusal (car already requesting charge
+                    // with no power from the charger replied "requested" 5x).
+                    const std::string reason = command_result::refusal_reason(
+                        plain_text, plain_text ? result_reason.reason.plain_text : nullptr,
+                        static_cast<unsigned>(result_reason.which_reason));
+                    ESP_LOGW(TAG, "[%s] Car refused command: %s", current_command.execute_name.c_str(), reason.c_str());
+                    publish_command_refusal(current_command, reason);
+                    command_queue_.pop();
+                    return;
                   }
                 }
                 else
@@ -933,6 +943,14 @@ namespace esphome
       }
       break;
       }
+    }
+
+    void TeslaBLEVehicle::publish_command_refusal(const BLECommand &command, const std::string &reason)
+    {
+      if (command_result_ == nullptr) return;
+      const bool param_known = inflight_action_ == command.action;
+      command_result_->publish_state(command_result::format_refusal(
+          ++command_result_seq_, command.execute_name, param_known, inflight_param_, reason));
     }
 
     void TeslaBLEVehicle::loop()
@@ -1669,6 +1687,11 @@ namespace esphome
             if (!pb_decode(&stream, UniversalMessage_RoutableMessage_fields, &sent)
                 || sent.uuid.size != 16
                 || !stop_recovery_.expect(format_hex(sent.uuid.bytes, sent.uuid.size))) return -1;
+          }
+          if (get_action_detail(action).whichMsg == AllowedMsg::VehicleActionMessage)
+          {
+            inflight_action_ = action;
+            inflight_param_ = static_cast<int32_t>(param);
           }
           return_code = writeBLE(static_message_buffer_, message_length, ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NONE);
           if (return_code != 0)

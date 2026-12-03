@@ -52,6 +52,42 @@ def _normalized_name(value: Any) -> str:
     return " ".join(str(value or "").casefold().split())
 
 
+# Firmware wire format v1 from command_result.h:
+#   1;<seq>;<command>;<param>;refused;<reason>
+_COMMAND_RESULT_FIELDS = 6
+_COMMAND_RESULT_MAX_LENGTH = 255
+
+
+def parse_tesla_ble_command_result(value: Any) -> dict[str, str] | None:
+    """Parse the companion's car-refusal report, or None when it is not one.
+
+    Unknown versions, results and malformed values return None so a newer or
+    corrupted report can never be read as a refusal.
+    """
+    if not isinstance(value, str) or len(value) > _COMMAND_RESULT_MAX_LENGTH:
+        return None
+    parts = value.strip().split(";", _COMMAND_RESULT_FIELDS - 1)
+    if len(parts) != _COMMAND_RESULT_FIELDS:
+        return None
+    version, seq, command, param, result, reason = (part.strip() for part in parts)
+    if (
+        version != "1"
+        or result != "refused"
+        or not seq.isdigit()
+        or not command
+        or not reason
+        or not (param == "?" or param.lstrip("-").isdigit())
+    ):
+        return None
+    return {
+        "seq": seq,
+        "command": command,
+        "param": param,
+        "result": result,
+        "reason": reason,
+    }
+
+
 def get_tesla_ble_companion_state(hass: Any, entity_id: str, suffix: str) -> Any | None:
     """Return the freshness companion (``_sample``/``_received``) of a raw entity.
 
