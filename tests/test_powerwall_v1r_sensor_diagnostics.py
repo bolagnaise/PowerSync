@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +26,9 @@ class _CoordinatorEntity:
     def available(self):
         return self.coordinator.last_update_success
 
+    def _handle_coordinator_update(self):
+        self.async_write_ha_state()
+
 
 def _sensor_classes():
     """Execute the real sensor classes without importing the integration."""
@@ -42,6 +45,7 @@ def _sensor_classes():
         "ConfigEntry": object,
         "Any": Any,
         "datetime": datetime,
+        "timedelta": timedelta,
         "SensorDeviceClass": SimpleNamespace(TIMESTAMP="timestamp"),
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(ROOT / "sensor.py"), "exec"), namespace)
@@ -77,6 +81,41 @@ def test_v1r_components_sensor_exposes_snapshot_timestamp_and_component_groups()
     assert attrs == {key: telemetry[key] for key in ("components", "pw3_can")}
     coordinator.last_update_success = False
     assert _ha_state(sensor) == ("unavailable", {})
+
+
+def test_v1r_components_sensor_rate_limits_recorder_writes_from_two_second_polls():
+    """Ticket 215: a new scan timestamp every 2 s wrote 344k recorder rows."""
+    coordinator = SimpleNamespace(data=SimpleNamespace(v1r_components=None), last_update_success=True)
+    sensor = SENSORS["PowerwallV1rComponentsSensor"](coordinator, SimpleNamespace(entry_id="entry"))
+    written = []
+    sensor.async_write_ha_state = lambda: written.append(_ha_state(sensor))
+    start = datetime(2026, 12, 3, 5, 0, tzinfo=timezone.utc)
+
+    def poll(seconds, value=1.0, success=True):
+        coordinator.last_update_success = success
+        coordinator.data = SimpleNamespace(v1r_components={
+            "last_scan": (start + timedelta(seconds=seconds)).isoformat(),
+            "components": {"pch": [{"signals": [{"name": "PCH_PvCurrentA", "value": value}]}]},
+        })
+        sensor._handle_coordinator_update()
+
+    for seconds in range(0, 180, 2):
+        poll(seconds, value=seconds)
+    assert [state for state, _ in written] == [start + timedelta(seconds=s) for s in (0, 60, 120)]
+    # Between writes HA keeps showing the last published scan and its readings.
+    assert _ha_state(sensor) == written[-1]
+
+    poll(182, success=False)
+    assert written[-1] == ("unavailable", {})
+    poll(184)
+    assert written[-1][0] == start + timedelta(seconds=184)
+    coordinator.data = SimpleNamespace(v1r_components=None)
+    sensor._handle_coordinator_update()
+    assert written[-1] == ("unavailable", {})
+    # A wall-clock step backwards publishes instead of freezing the sensor.
+    poll(184)
+    poll(100)
+    assert written[-1][0] == start + timedelta(seconds=100)
 
 
 @pytest.mark.parametrize("sensor_name,key", [

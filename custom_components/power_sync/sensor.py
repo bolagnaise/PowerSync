@@ -3685,21 +3685,50 @@ class PowerwallV1rComponentsSensor(_PowerwallLocalSensorBase):
     _attr_icon = "mdi:developer-board"
     _unrecorded_attributes = frozenset({"components", "pw3_can"})
 
+    # The local coordinator polls every 2 s and each component scan carries a
+    # new timestamp, so writing every poll added ~40k recorder rows per day for
+    # a display-only diagnostic. Publish a fresh scan at most once a minute;
+    # availability changes still publish immediately.
+    PUBLISH_INTERVAL = timedelta(seconds=60)
+
     def __init__(self, coordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry, "pw_v1r_components", "V1R Components")
+        self._published: dict[str, Any] | None = None
+        self._published_available: bool | None = None
+
+    @property
+    def _telemetry(self) -> dict[str, Any] | None:
+        if self._published_available is not None:
+            return self._published
+        return getattr(self._snap, "v1r_components", None) or None
+
+    def _handle_coordinator_update(self) -> None:
+        telemetry = getattr(self._snap, "v1r_components", None) or None
+        available = bool(self.coordinator.last_update_success and telemetry)
+        published = self._published
+        if available and self._published_available and published:
+            elapsed = (
+                datetime.fromisoformat(telemetry["last_scan"])
+                - datetime.fromisoformat(published["last_scan"])
+            )
+            if timedelta(0) <= elapsed < self.PUBLISH_INTERVAL:
+                return
+        self._published = telemetry
+        self._published_available = available
+        super()._handle_coordinator_update()
 
     @property
     def available(self) -> bool:
-        return super().available and bool(getattr(self._snap, "v1r_components", None))
+        return super().available and bool(self._telemetry)
 
     @property
     def native_value(self) -> datetime | None:
-        telemetry = getattr(self._snap, "v1r_components", None)
+        telemetry = self._telemetry
         return datetime.fromisoformat(telemetry["last_scan"]) if telemetry else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        telemetry = getattr(self._snap, "v1r_components", None) or {}
+        telemetry = self._telemetry or {}
         return {key: telemetry[key] for key in ("components", "pw3_can") if telemetry.get(key)}
 
 
