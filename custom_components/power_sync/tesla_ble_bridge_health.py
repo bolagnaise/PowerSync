@@ -249,6 +249,43 @@ async def async_fill_runtime_vins(hass: Any, entry: Any) -> dict[str, str]:
     return written
 
 
+def enable_runtime_link_sensors(hass: Any, entry: Any) -> list[str]:
+    """Enable the BLE link sensor on installer-image bridges.
+
+    Those bridges' ``BLE Status`` watches a placeholder address and stays off,
+    so PowerSync reads the link from ``BLE disconnected time``, which the
+    bridge firmware ships disabled by default. Only a sensor disabled by that
+    default is enabled; a sensor the user disabled is left alone.
+    """
+    from homeassistant.helpers import entity_registry as er
+
+    from .const import TESLA_BLE_SENSOR_BLE_DISCONNECTED_TIME, TESLA_BLE_TEXT_RUNTIME_VIN
+
+    config = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
+    registry = er.async_get(hass)
+    enabled: list[str] = []
+    for prefix in configured_prefixes(config, hass):
+        marker = registry.async_get(TESLA_BLE_TEXT_RUNTIME_VIN.format(prefix=prefix))
+        entity_id = TESLA_BLE_SENSOR_BLE_DISCONNECTED_TIME.format(prefix=prefix)
+        sensor = registry.async_get(entity_id)
+        if (
+            marker is None
+            or sensor is None
+            or sensor.platform != "esphome"
+            or marker.device_id is None
+            or sensor.device_id != marker.device_id
+            or sensor.disabled_by != er.RegistryEntryDisabler.INTEGRATION
+        ):
+            continue
+        registry.async_update_entity(entity_id, disabled_by=None)
+        enabled.append(entity_id)
+        _LOGGER.info(
+            "Enabled %s so PowerSync can read BLE bridge %s's connection to the car",
+            entity_id, prefix,
+        )
+    return enabled
+
+
 FIRST_CHECK_DELAY_SECONDS = 120
 CHECK_INTERVAL_SECONDS = 15 * 60
 
@@ -264,6 +301,10 @@ def start(hass: Any, entry: Any) -> None:
             await async_fill_runtime_vins(hass, entry)
         except Exception:
             _LOGGER.debug("Tesla BLE VIN fill failed", exc_info=True)
+        try:
+            enable_runtime_link_sensors(hass, entry)
+        except Exception:
+            _LOGGER.debug("Tesla BLE link sensor enable failed", exc_info=True)
         try:
             await async_check_tesla_ble_bridges(hass, entry)
         except Exception:

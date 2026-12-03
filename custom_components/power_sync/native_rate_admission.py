@@ -588,9 +588,9 @@ def _ble_reaches_vehicle(hass, prefix):
         get_tesla_ble_charging_state,
         get_tesla_ble_companion_state,
         get_tesla_ble_observed_at,
-        tesla_ble_status_entity_ids,
+        get_tesla_ble_connection_state,
     )
-    connection = hass.states.get(tesla_ble_status_entity_ids(prefix)[1])
+    connection = get_tesla_ble_connection_state(hass, prefix)
     if connection is not None and str(connection.state).lower() == "on":
         return True
     charging = get_tesla_ble_charging_state(hass, prefix)

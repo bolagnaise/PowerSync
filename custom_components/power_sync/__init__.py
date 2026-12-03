@@ -1344,6 +1344,7 @@ from .tesla_ble import (
     get_tesla_ble_observed_at,
     get_tesla_ble_charging_state,
     get_tesla_ble_plug_state,
+    get_tesla_ble_connection_state,
     get_tesla_ble_status_state,
 )
 from .monitoring import async_prepare_monitoring_handoff, finish_monitoring_handoff
@@ -3270,9 +3271,9 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
         # however, invalidate older affirmative Fleet evidence when every
         # plug/charging/location/measurement sample has expired. Keep the
         # previous possible load unknown for accounting and cleanup safety.
-        from .tesla_ble import tesla_ble_status_entity_ids
+        from .tesla_ble import get_tesla_ble_connection_state
 
-        connection = hass.states.get(tesla_ble_status_entity_ids(prefix)[1])
+        connection = get_tesla_ble_connection_state(hass, prefix)
         disconnected_at = (
             _ev_power_observed_at(connection)
             if connection is not None and connection.state == "off" else None
@@ -16987,7 +16988,7 @@ class EVVehiclesView(HomeAssistantView):
             "transport_quarantined": quarantined,
             "ble_disconnected_updated_at": (
                 observed.isoformat()
-                if (connection := self._hass.states.get(f"binary_sensor.{prefix}_ble_status"))
+                if (connection := get_tesla_ble_connection_state(self._hass, prefix))
                 is not None and connection.state == "off"
                 and (observed := _ev_power_observed_at(connection)) is not None else None
             ),

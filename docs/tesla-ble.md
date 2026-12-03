@@ -51,6 +51,13 @@ connected over BLE. When both node Status and BLE Status exist, PowerSync requir
 both to be on before using BLE readings as current plug or home evidence. Older
 bridges exposing only one of these entities remain supported.
 
+On a PowerSync installer-image bridge, the **BLE Status** entity watches a
+placeholder address and always reads off, because the bridge learns the car's
+address at runtime. PowerSync reads the bridge's connection to the car from its
+**BLE disconnected time** sensor instead (0 while connected) and turns that
+sensor on automatically if it is still disabled by the firmware's default. A
+sensor you disabled yourself is left alone.
+
 A bridge exposing neither entity gets no vehicle entry of its own, because
 PowerSync cannot tell whether its readings are current. If a Tesla Wall
 Connector reports the plugged-in car's VIN and your Tesla BLE vehicle mapping

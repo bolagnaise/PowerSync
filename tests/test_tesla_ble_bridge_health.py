@@ -199,3 +199,56 @@ def test_vin_fill_never_guesses_between_several_cars_in_ble_only_mode(monkeypatc
     mapped = SimpleNamespace(data={"ev_provider": "tesla_ble", "tesla_ble_entity_prefix": "tesla_ble",
                                    "tesla_ble_vehicle_mapping": "5YJYGDEE1LF000002=tesla_ble"}, options={})
     assert asyncio.run(health.async_fill_runtime_vins(hass, mapped)) == {"tesla_ble": "5YJYGDEE1LF000002"}
+
+
+def _link_registry(monkeypatch, entries):
+    disabler = SimpleNamespace(INTEGRATION="integration", USER="user")
+    updates = []
+
+    def update(entity_id, **changes):
+        updates.append((entity_id, changes))
+
+    registry = SimpleNamespace(async_get=entries.get, async_update_entity=update)
+    module = SimpleNamespace(async_get=lambda hass: registry, RegistryEntryDisabler=disabler)
+    helpers = SimpleNamespace(entity_registry=module)
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers", helpers)
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.entity_registry", module)
+    monkeypatch.setattr(health, "configured_prefixes", lambda config, hass=None: ["tesla_ble_4ec624"])
+    return updates
+
+
+def _registry_entry(device_id="dev1", disabled_by=None, platform="esphome"):
+    return SimpleNamespace(device_id=device_id, disabled_by=disabled_by, platform=platform)
+
+
+def test_installer_bridge_link_sensor_disabled_by_firmware_default_is_enabled(monkeypatch):
+    """Ticket 207: the installer image ships BLE disconnected time disabled."""
+    updates = _link_registry(monkeypatch, {
+        "text.tesla_ble_4ec624_tesla_vin": _registry_entry(),
+        "sensor.tesla_ble_4ec624_ble_disconnected_time": _registry_entry(disabled_by="integration"),
+    })
+    entry = SimpleNamespace(data={"ev_provider": "tesla_ble"}, options={})
+    assert health.enable_runtime_link_sensors(SimpleNamespace(), entry) == [
+        "sensor.tesla_ble_4ec624_ble_disconnected_time"
+    ]
+    assert updates == [("sensor.tesla_ble_4ec624_ble_disconnected_time", {"disabled_by": None})]
+
+
+@pytest.mark.parametrize("entries", [
+    # The user disabled it themselves.
+    {"text.tesla_ble_4ec624_tesla_vin": _registry_entry(),
+     "sensor.tesla_ble_4ec624_ble_disconnected_time": _registry_entry(disabled_by="user")},
+    # Not an installer image (no runtime VIN entity).
+    {"sensor.tesla_ble_4ec624_ble_disconnected_time": _registry_entry(disabled_by="integration")},
+    # Same-named sensor from another device.
+    {"text.tesla_ble_4ec624_tesla_vin": _registry_entry(),
+     "sensor.tesla_ble_4ec624_ble_disconnected_time": _registry_entry("dev2", "integration")},
+    # Already enabled.
+    {"text.tesla_ble_4ec624_tesla_vin": _registry_entry(),
+     "sensor.tesla_ble_4ec624_ble_disconnected_time": _registry_entry()},
+])
+def test_link_sensor_enable_leaves_other_cases_alone(monkeypatch, entries):
+    updates = _link_registry(monkeypatch, entries)
+    entry = SimpleNamespace(data={"ev_provider": "tesla_ble"}, options={})
+    assert health.enable_runtime_link_sensors(SimpleNamespace(), entry) == []
+    assert updates == []

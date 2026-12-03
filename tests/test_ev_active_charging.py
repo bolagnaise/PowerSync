@@ -150,6 +150,59 @@ def test_wifi_node_online_cannot_prove_ble_vehicle_home_or_cached_plug():
     assert ev_planner._tesla_ble_plugged_in_status(hass, "home_ble") is None
 
 
+def _installer_bridge(link_seconds: str, *, runtime_vin: bool = True) -> "_Hass":
+    """PowerSync installer-image bridge: BLE Status watches a placeholder MAC."""
+    from datetime import datetime, timezone
+
+    prefix = "tesla_ble_4ec624"
+    link = _State(f"sensor.{prefix}_ble_disconnected_time", link_seconds)
+    link.last_changed = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+    link.last_updated = datetime(2026, 12, 3, 9, 30, tzinfo=timezone.utc)
+    states = [
+        _State(f"binary_sensor.{prefix}_status", "on"),
+        _State(f"binary_sensor.{prefix}_ble_status", "off"),
+        _State(f"switch.{prefix}_ble_connection", "on"),
+        _State(f"sensor.{prefix}_charging_state", "Stopped"),
+        _State(f"binary_sensor.{prefix}_charge_flap", "on"),
+        _State(f"switch.{prefix}_charger", "off"),
+        link,
+    ]
+    if runtime_vin:
+        states.append(_State(f"text.{prefix}_tesla_vin", "5YJ3E1EA7KF000001"))
+    return _Hass(states)
+
+
+def test_installer_bridge_link_comes_from_disconnected_time_not_placeholder_presence():
+    """Ticket 207 rev 14: ESP32 connected and commanding, BLE Status stuck off."""
+    from datetime import datetime, timezone
+
+    tesla_ble = importlib.import_module("power_sync.tesla_ble")
+    prefix = "tesla_ble_4ec624"
+    hass = _installer_bridge("0")
+    assert tesla_ble.get_tesla_ble_status_state(hass, prefix).state == "on"
+    assert tesla_ble.get_tesla_ble_connected_at(hass, prefix) == datetime(
+        2026, 12, 3, 9, 0, tzinfo=timezone.utc
+    )
+    assert ev_planner._tesla_ble_presence_says_home(hass, prefix) is True
+    assert ev_planner._tesla_ble_plugged_in_status(hass, prefix) is True
+
+    hass = _installer_bridge("120")
+    link = tesla_ble.get_tesla_ble_connection_state(hass, prefix)
+    assert link.state == "off"
+    assert link.last_changed == datetime(2026, 12, 3, 9, 28, tzinfo=timezone.utc)
+    assert tesla_ble.get_tesla_ble_connected_at(hass, prefix) is None
+    assert ev_planner._tesla_ble_plugged_in_status(hass, prefix) is None
+
+    assert tesla_ble.get_tesla_ble_status_state(_installer_bridge("unavailable"), prefix).state != "on"
+
+
+def test_disconnected_time_does_not_override_ble_status_on_other_firmware():
+    tesla_ble = importlib.import_module("power_sync.tesla_ble")
+    hass = _installer_bridge("0", runtime_vin=False)
+    assert tesla_ble.get_tesla_ble_status_state(hass, "tesla_ble_4ec624").state == "off"
+    assert ev_planner._tesla_ble_plugged_in_status(hass, "tesla_ble_4ec624") is None
+
+
 def test_legacy_node_only_ble_presence_remains_supported():
     hass = _Hass([_State("binary_sensor.home_ble_status", "on")])
     assert ev_planner._tesla_ble_presence_says_home(hass, "home_ble") is True

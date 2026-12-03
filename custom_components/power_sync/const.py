@@ -164,6 +164,8 @@ TESLA_BLE_BINARY_ASLEEP = "binary_sensor.{prefix}_asleep"
 TESLA_BLE_BINARY_STATUS = "binary_sensor.{prefix}_status"
 # Tesla connection status exposed by the esphome-tesla-ble component itself.
 TESLA_BLE_BINARY_CONNECTION_STATUS = "binary_sensor.{prefix}_ble_status"
+TESLA_BLE_SENSOR_BLE_DISCONNECTED_TIME = "sensor.{prefix}_ble_disconnected_time"
+TESLA_BLE_TEXT_RUNTIME_VIN = "text.{prefix}_tesla_vin"
 TESLA_BLE_BINARY_CHARGE_FLAP = "binary_sensor.{prefix}_charge_flap"
 TESLA_BLE_BINARY_CHARGER = "binary_sensor.{prefix}_charger"
 # Controls
