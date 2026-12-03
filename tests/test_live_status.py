@@ -23,6 +23,22 @@ sys.modules["power_sync.automations"] = _automations
 from power_sync.automations.live_status import coordinator_data_to_ev_live_status  # noqa: E402
 
 
+def test_live_status_keeps_site_measurement_time_separate_from_receipt():
+    """Ticket 220: EV control needs when Tesla measured the cached aggregate."""
+    from datetime import datetime, timedelta, timezone
+
+    received = datetime(2026, 12, 3, 2, 3, 0, tzinfo=timezone.utc)
+    measured = received - timedelta(seconds=55)
+    status = coordinator_data_to_ev_live_status(
+        {"grid_power": 5.7, "last_update": received, "site_measured_at": measured}
+    )
+    assert status["site_observed_at"] == received
+    assert status["site_measured_at"] == measured
+    # Single-vintage coordinators fall back to their receipt time.
+    status = coordinator_data_to_ev_live_status({"grid_power": 1.0, "last_update": received})
+    assert status["site_measured_at"] == received
+
+
 def test_coordinator_data_to_ev_live_status_converts_kw_to_watts():
     live_status = coordinator_data_to_ev_live_status({
         "battery_level": 72,
@@ -49,6 +65,7 @@ def test_coordinator_data_to_ev_live_status_converts_kw_to_watts():
         "native_zero_export": False,
         "ac_production_curtailed": False,
         "site_observed_at": None,
+        "site_measured_at": None,
     }
 
 

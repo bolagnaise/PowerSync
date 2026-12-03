@@ -4145,6 +4145,10 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
                 "ev_power_fallback_observed_at": wall_connector_observed_at,
                 "wall_connectors_raw": wall_connectors_raw,
                 "last_update": sample_observed_at,
+                # Tesla's cloud live_status can be a minute older than its
+                # receipt. EV control must not treat a pre-command site total
+                # as a reading that already includes its last rate change.
+                "site_measured_at": wall_connector_observed_at,
                 "telemetry_observed_at": {
                     "battery_level": (
                         battery_observed_at if measured_soc is not None and 0 <= measured_soc <= 100

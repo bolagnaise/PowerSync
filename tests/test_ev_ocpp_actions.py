@@ -23322,3 +23322,97 @@ def test_dynamic_start_marks_the_car_while_it_runs_and_clears_after(monkeypatch)
     assert asyncio.run(start(hass, entry, {"vehicle_vin": "VIN", "owner_mode": "boost"})) is True
     assert seen == [True]
     assert ev_ownership.powersync_start_in_progress(hass, entry, "VIN") is False
+
+
+def test_dynamic_ev_does_not_reapply_headroom_from_cached_site_sample(monkeypatch):
+    """Ticket 220: a cached site total must not raise the car twice.
+
+    Tesla's cloud aggregate is measured up to a minute before receipt. The
+    first tick spends the measured headroom; a second tick on the same sample
+    used to add that headroom again (3.4 kW -> 6.8 kW) and stacked the car on
+    a battery grid charge until the 40 A main breaker tripped.
+    """
+    loadpoint = "generic_ev"
+    measured_at = datetime.now(timezone.utc) - timedelta(seconds=40)
+    sample = {"grid_power": 5700, "measured_at": measured_at}
+    set_calls: list[int] = []
+
+    async def keep_session(*args, **kwargs):
+        return False
+
+    async def keep_capability(*args, **kwargs):
+        return True
+
+    async def live_status(*args, **kwargs):
+        return {
+            "battery_power": -5000,
+            "grid_power": sample["grid_power"],
+            "solar_power": 0,
+            "load_power": 700,
+            "ev_power": 0,
+            "battery_soc": 60,
+            "site_observed_at": datetime.now(timezone.utc),
+            "site_measured_at": sample["measured_at"],
+        }
+
+    async def import_limit(*args, **kwargs):
+        return 8.74  # 38 A Home Power mains limit at 230 V
+
+    async def set_amps(_hass, _entry, _vehicle, amps, params):
+        set_calls.append(amps)
+        return True
+
+    monkeypatch.setattr(actions, "_release_dynamic_tesla_if_away", keep_session)
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", keep_session)
+    monkeypatch.setattr(actions, "_refresh_dynamic_tesla_charger_capability", keep_capability)
+    monkeypatch.setattr(actions, "_get_tesla_live_status", live_status)
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", import_limit)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+    monkeypatch.setattr(actions, "_optimizer_planned_battery_charge_kw", lambda *a: None)
+    monkeypatch.setattr(actions, "_optimizer_planned_ev_charge_kw", lambda *a, **k: None)
+
+    state = {
+        "active": True,
+        "charging_started": True,
+        "current_amps": 0,
+        "target_amps": 0,
+        "ownership": {"lease": loadpoint},
+        "params": {
+            "vehicle_vin": loadpoint,
+            "vehicle_id": loadpoint,
+            "dynamic_mode": "battery_target",
+            "owner_mode": "price_level",
+            "charger_type": "generic",
+            "charger_amps_entity": "number.charger_maximum_current",
+            "min_charge_amps": 6,
+            "max_charge_amps": 32,
+            "voltage": 230,
+            "phases": 1,
+            "target_battery_charge_kw": 0,
+            "reserve_battery_charge": False,
+        },
+    }
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {loadpoint: state}
+    hass = _Hass([])
+
+    # 8.74 - 5.7 kW = 3.04 kW of headroom -> 13 A.
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", loadpoint))
+    assert set_calls == [13]
+
+    # Same pre-command aggregate on the next tick: hold, never 26 A.
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", loadpoint))
+    assert set_calls == [13]
+    assert state["current_amps"] == 13
+
+    # A stale sample that shows an overload still sheds current at once.
+    sample["grid_power"] = 12_800
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", loadpoint))
+    assert set_calls[-1] == 0
+
+    # A reading measured after the change may raise again.
+    state["_ev_rate_changed_at"] = datetime.now(timezone.utc) - timedelta(seconds=60)
+    sample["grid_power"] = 5700
+    sample["measured_at"] = datetime.now(timezone.utc)
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", loadpoint))
+    assert set_calls[-1] == 13

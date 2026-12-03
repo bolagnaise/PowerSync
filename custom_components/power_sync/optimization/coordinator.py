@@ -21,7 +21,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping
 
 if TYPE_CHECKING:
     from ..flow_power import FlowPowerPlanSnapshot
@@ -157,6 +157,41 @@ from ..zerohero import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Battery grid-charge targets under the Home Power mains limit use this step.
+_MAINS_CHARGE_STEP_W = 250.0
+
+
+def _home_power_site_import_limit_w(
+    settings: Mapping[str, Any] | None,
+) -> float | None:
+    """Return the Home Power mains limit as a whole-site import ceiling in W.
+
+    ``max_grid_import_amps`` is the continuous current limit of each mains
+    phase. EV charging already plans and runs within it; any other PowerSync
+    grid load, such as battery grid charging, must stay inside the same
+    connection. The safety margin applies when phase load management is on,
+    matching the EV planner's site capacity. ``None`` means no limit is set.
+    """
+    if not isinstance(settings, Mapping):
+        return None
+    try:
+        amps = float(settings.get("max_grid_import_amps") or 0)
+        voltage = float(settings.get("default_voltage") or 240)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(amps) and amps > 0 and math.isfinite(voltage) and voltage > 0):
+        return None
+    if settings.get("phase_load_management_enabled"):
+        try:
+            margin = float(settings.get("phase_current_safety_margin_amps") or 0)
+        except (TypeError, ValueError):
+            margin = 0.0
+        if math.isfinite(margin) and 0 < margin < amps:
+            amps -= margin
+    phases = 3 if settings.get("phase_type") == "three" else 1
+    return amps * voltage * phases
+
 
 # Optimiser decision summary logger.
 #
@@ -11983,9 +12018,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
         return parsed * 1000.0
 
-    def _live_site_import_charge_limit_w(self) -> float | None:
+    def _live_site_import_charge_limit_w(
+        self, max_grid_import_w: float | None = None, *, use_optimizer_limit: bool = True
+    ) -> float | None:
         """Return live battery charge headroom under the site import cap."""
-        _, max_grid_import_w = self._effective_charge_and_import_limits()
+        if use_optimizer_limit:
+            _, max_grid_import_w = self._effective_charge_and_import_limits()
         if max_grid_import_w is None or self.energy_coordinator is None:
             return None
 
@@ -12019,8 +12057,67 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return {"grid_import_target_w": float(target)}
         return {}
 
+    def _home_power_mains_charge_limit_w(self) -> float | None:
+        """Return live battery charge headroom under the Home Power mains limit.
+
+        The optimizer's own import cap is optional, but the mains limit is the
+        physical connection that EV charging already shares. A grid charge
+        sized without it stacked a full battery charge on a running car and
+        tripped the main breaker (ticket 220). Live site load includes the car.
+        """
+        try:
+            entry_data = self.hass.data.get(DOMAIN, {}).get(self.entry_id, {})
+            store = entry_data.get("automation_store") if isinstance(entry_data, dict) else None
+            settings = (getattr(store, "_data", None) or {}).get("home_power_settings")
+            limit_w = _home_power_site_import_limit_w(settings)
+        except Exception as err:  # noqa: BLE001 - settings are optional
+            _LOGGER.debug("Optimizer: Home Power mains limit unavailable: %s", err)
+            return None
+        if limit_w is None:
+            return None
+        return self._live_site_import_charge_limit_w(limit_w, use_optimizer_limit=False)
+
+    def _mains_limit_blocks_grid_charge(self, action: Any) -> bool:
+        """Return True when the mains limit leaves no room for grid charging.
+
+        A non-positive force power means "use the configured maximum" in the
+        force services, so an exhausted mains budget must become
+        self-consumption rather than a 0 W charge command.
+        """
+        if not self._supports_target_charge_power():
+            return False
+        if self._home_power_mains_charge_limit_w() is None:
+            return False
+        if self._charge_command_power_w(action) >= _MAINS_CHARGE_STEP_W:
+            return False
+        _LOGGER.info(
+            "Optimizer: Home Power mains limit leaves no room for battery grid "
+            "charging; using self_consumption"
+        )
+        return True
+
     def _charge_command_power_w(self, action: Any) -> float:
         """Return a safe charge command power for the scheduled action."""
+        if not self._supports_target_charge_power():
+            return self._scheduled_charge_command_power_w(action)
+        command_w = self._scheduled_charge_command_power_w(action)
+        mains_w = self._home_power_mains_charge_limit_w()
+        if mains_w is not None:
+            # Round down so a target that follows live EV load does not
+            # re-send the force command on every small change.
+            mains_w = math.floor(mains_w / _MAINS_CHARGE_STEP_W) * _MAINS_CHARGE_STEP_W
+        if mains_w is not None and command_w - mains_w >= 1.0:
+            _LOGGER.info(
+                "Optimizer: Limiting charge target from %.0fW to %.0fW to keep "
+                "site import within the Home Power mains limit",
+                command_w,
+                mains_w,
+            )
+            command_w = mains_w
+        return command_w
+
+    def _scheduled_charge_command_power_w(self, action: Any) -> float:
+        """Return the charge command power before the mains-limit ceiling."""
         try:
             scheduled_w = max(0.0, float(getattr(action, "power_w", 0.0) or 0.0))
         except (TypeError, ValueError):
@@ -12843,6 +12940,22 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 "discharge failed: %s",
                                 reserve_err,
                             )
+
+                    if force_type == "charge" and self._mains_limit_blocks_grid_charge(
+                        force_window_action
+                    ):
+                        if force_state.get("scope") == "optimizer":
+                            self._clear_optimizer_force_state()
+                        elif self._force_state_clearer:
+                            self._force_state_clearer()
+                        if hasattr(battery, "restore_normal"):
+                            await battery.restore_normal()
+                        elif hasattr(battery, "set_self_consumption_mode"):
+                            await fenced_call(self, lambda: battery.set_self_consumption_mode(), 'set_self_consumption_mode')
+                        self._last_executed_planned_action = action.action
+                        self._last_executed_action = "self_consumption"
+                        publish_optimizer_action(self, action, "runtime_target", "self_consumption")
+                        return
 
                     if (
                         force_type == "charge"
@@ -13789,7 +13902,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     publish_optimizer_action(self, action, "runtime_target", "self_consumption")
                     return
                 if hasattr(battery, "force_charge"):
-                    if self._tesla_force_charge_should_yield_to_live_solar(action):
+                    if (
+                        self._tesla_force_charge_should_yield_to_live_solar(action)
+                        or self._mains_limit_blocks_grid_charge(action)
+                    ):
                         effective_action = "self_consumption"
                         if hasattr(battery, "set_self_consumption_mode"):
                             await fenced_call(self, lambda: battery.set_self_consumption_mode(), 'set_self_consumption_mode')

@@ -13635,6 +13635,30 @@ def _curtailed_full_battery_idle_ev_probe_kw(
     return max(0.0, (min_amps * voltage * phases) / 1000)
 
 
+_EV_RATE_SETTLE_SECONDS = 15.0
+
+
+def _site_sample_predates_ev_rate_change(live_status: Optional[dict], state: dict) -> bool:
+    """Return True when the site reading cannot yet include the last EV rate change.
+
+    The dynamic controller adds measured headroom to the commanded current.
+    A cached site total measured before (or just after) the last change
+    already excludes the car's new draw, so adding its headroom again counts
+    the same capacity twice. Ticket 220: 3.4 kW became 6.8 kW on the next
+    tick and stacked on a battery grid charge until the main breaker tripped.
+    Unknown timestamps keep the existing behaviour.
+    """
+    changed_at = state.get("_ev_rate_changed_at")
+    measured_at = (live_status or {}).get("site_measured_at") or (live_status or {}).get(
+        "site_observed_at"
+    )
+    if not isinstance(changed_at, datetime) or not isinstance(measured_at, datetime):
+        return False
+    if changed_at.tzinfo is None or measured_at.tzinfo is None:
+        return False
+    return measured_at < changed_at + timedelta(seconds=_EV_RATE_SETTLE_SECONDS)
+
+
 def _ev_power_drift_since_site_sample_kw(live_status: dict) -> float:
     """Return how far the EV draw has moved since the site aggregate was measured.
 
@@ -20647,6 +20671,15 @@ async def _dynamic_ev_update(
             full_rate_fits = full_rate_fits and raw_new_amps + 1e-9 >= max_amps
         new_amps = max_amps if full_rate_fits else 0
 
+    if new_amps > current_amps and _site_sample_predates_ev_rate_change(live_status, state):
+        _LOGGER.debug(
+            "Dynamic EV: holding %sA (wanted %sA) until a site reading includes "
+            "the last rate change",
+            current_amps,
+            new_amps,
+        )
+        new_amps = current_amps
+
     # In no_grid_import mode, respond immediately to grid imports (don't wait for 1A threshold)
     # Use ev_relevant_grid_kw (excludes battery charging) to avoid throttling due to
     # intentional home battery grid-charging by the LP optimizer
@@ -20665,6 +20698,7 @@ async def _dynamic_ev_update(
             success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, params)
             if success:
                 state["current_amps"] = _phase_applied_amps(params, new_amps)
+                state["_ev_rate_changed_at"] = datetime.now(dt_timezone.utc)
             return
 
     _LOGGER.debug(
@@ -20743,6 +20777,8 @@ async def _dynamic_ev_update(
                     applied_amps,
                 )
         if success:
+            if applied_amps != current_amps:
+                state["_ev_rate_changed_at"] = datetime.now(dt_timezone.utc)
             state["current_amps"] = applied_amps
             state["target_amps"] = applied_amps
             if tesla_restart_required:
@@ -22749,6 +22785,11 @@ async def _action_start_ev_charging_dynamic_locked(
         "params": full_params,
         "current_amps": initial_current_amps,
         "target_amps": initial_current_amps,
+        # The first loop tick must not re-spend headroom from a site
+        # reading measured before this start rate (ticket 220).
+        "_ev_rate_changed_at": (
+            datetime.now(dt_timezone.utc) if initial_current_amps else None
+        ),
         "cancel_timer": cancel_timer,
         "priority": priority,
         "paused": False,

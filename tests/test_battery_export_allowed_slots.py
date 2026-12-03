@@ -7719,6 +7719,133 @@ def test_free_import_charge_lowers_command_when_live_site_headroom_drops(opt_mod
     assert coordinator._optimizer_force_state["power_w"] == 8500
 
 
+def _ticket_220_mains_coordinator(opt_module, battery, price, settings):
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.25)
+    coordinator.battery_system = "goodwe"
+    coordinator._config.max_grid_import_w = None
+    coordinator._config.max_charge_w = 5000
+    coordinator._last_import_prices = [price]
+    coordinator.hass.data[opt_module.DOMAIN] = {
+        "entry-1": {
+            "automation_store": SimpleNamespace(
+                _data={"home_power_settings": settings}
+            )
+        }
+    }
+    # Ticket 220: a 7.2 kW car plus 0.5 kW house load against 3.4 kW solar.
+    coordinator.energy_coordinator = SimpleNamespace(
+        data={
+            "solar_power": 3.4,
+            "load_power": 7.7,
+            "grid_power": 4.3,
+            "battery_power": 0.0,
+        }
+    )
+    return coordinator
+
+
+@pytest.mark.parametrize("price", [0.0, 0.12])
+def test_grid_charge_stays_within_home_power_mains_limit_with_ev_running(
+    opt_module, price
+):
+    """Ticket 220: 5 kW grid charging on top of a car tripped a 40 A main."""
+    battery = _FakeBattery()
+    coordinator = _ticket_220_mains_coordinator(
+        opt_module,
+        battery,
+        price,
+        {"phase_type": "single", "max_grid_import_amps": 38, "default_voltage": 230},
+    )
+
+    asyncio.run(
+        coordinator._execute_optimizer_action(
+            SimpleNamespace(action="charge", power_w=5000)
+        )
+    )
+
+    # 38 A x 230 V = 8740 W site limit; 8740 + 3400 solar - 7700 load = 4440 W,
+    # rounded down to a 250 W step.
+    assert battery.force_charge_calls == [(10, 4250, False)]
+    assert coordinator._optimizer_force_state["power_w"] == 4250
+
+
+def test_exhausted_mains_limit_uses_self_consumption_not_zero_watt_charge(opt_module):
+    """A 0 W force charge falls back to full power, so no headroom must not charge."""
+    battery = _FakeBattery()
+    coordinator = _ticket_220_mains_coordinator(
+        opt_module,
+        battery,
+        0.0,
+        {"phase_type": "single", "max_grid_import_amps": 38, "default_voltage": 230},
+    )
+    # The car alone now fills the mains limit.
+    coordinator.energy_coordinator.data.update(
+        {"solar_power": 0.0, "load_power": 9.0, "grid_power": 9.0}
+    )
+
+    asyncio.run(
+        coordinator._execute_optimizer_action(
+            SimpleNamespace(action="charge", power_w=5000)
+        )
+    )
+
+    assert battery.force_charge_calls == []
+    assert coordinator._last_executed_action == "self_consumption"
+
+
+def test_active_grid_charge_is_released_when_mains_headroom_runs_out(opt_module):
+    """The extension path must not refresh an active charge to 0 W either."""
+    from datetime import timedelta
+
+    battery = _FakeBattery()
+    coordinator = _ticket_220_mains_coordinator(
+        opt_module,
+        battery,
+        0.0,
+        {"phase_type": "single", "max_grid_import_amps": 38, "default_voltage": 230},
+    )
+    coordinator.energy_coordinator.data.update(
+        {"solar_power": 0.0, "load_power": 9.0, "grid_power": 14.0, "battery_power": -5.0}
+    )
+    now = opt_module.dt_util.utcnow()
+    coordinator._optimizer_force_state = {
+        "active": True,
+        "type": "charge",
+        "power_w": 5000,
+        "expires_at": now + timedelta(minutes=10),
+        "hardware_expires_at": now + timedelta(minutes=10),
+        "source": "optimizer",
+        "scope": "optimizer",
+    }
+    coordinator._last_executed_planned_action = "charge"
+    coordinator._last_executed_action = "charge"
+
+    asyncio.run(
+        coordinator._execute_optimizer_action(
+            SimpleNamespace(action="charge", power_w=5000)
+        )
+    )
+
+    assert battery.force_charge_calls == []
+    assert battery.restore_normal_calls + battery.self_consumption_calls >= 1
+    assert coordinator._last_executed_action == "self_consumption"
+
+
+def test_grid_charge_without_home_power_mains_limit_keeps_scheduled_power(opt_module):
+    battery = _FakeBattery()
+    coordinator = _ticket_220_mains_coordinator(
+        opt_module, battery, 0.12, {"phase_type": "single", "max_grid_import_amps": 0}
+    )
+
+    asyncio.run(
+        coordinator._execute_optimizer_action(
+            SimpleNamespace(action="charge", power_w=5000)
+        )
+    )
+
+    assert battery.force_charge_calls == [(10, 5000, False)]
+
+
 def test_sigenergy_spread_import_keeps_scheduled_free_charge_target(opt_module):
     """Spread Import must not be widened back to free-window headroom."""
     battery = _FakeBattery()

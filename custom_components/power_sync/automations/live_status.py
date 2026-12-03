@@ -79,6 +79,8 @@ def coordinator_data_to_ev_live_status(data: dict[str, Any]) -> dict[str, Any]:
         "native_zero_export": native_zero_export,
         "ac_production_curtailed": False,
         "site_observed_at": data.get("last_update"),
+        # When the site aggregate was measured, which can precede receipt.
+        "site_measured_at": data.get("site_measured_at") or data.get("last_update"),
     }
 
 
