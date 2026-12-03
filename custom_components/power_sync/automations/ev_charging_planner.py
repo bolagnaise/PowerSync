@@ -6498,7 +6498,13 @@ class AutoScheduleExecutor:
                         break
 
         # If we got a live SoC, cache it and return
+        warned_default_soc = getattr(self, "_default_soc_warned", None)
+        if warned_default_soc is None:
+            warned_default_soc = set()
+            self._default_soc_warned = warned_default_soc
+
         if live_soc is not None:
+            warned_default_soc.discard(vehicle_id)
             await self._cache_vehicle_soc(vehicle_id, live_soc)
             return live_soc
 
@@ -6508,8 +6514,22 @@ class AutoScheduleExecutor:
             _LOGGER.info(f"Vehicle {vehicle_id} appears asleep, using cached SoC: {cached_soc}%")
             return cached_soc
 
-        # No cached value available - use default
-        _LOGGER.warning(f"Could not find SoC for vehicle {vehicle_id} and no cached value, using default 50%")
+        # No cached value available - use default. This is evaluated every
+        # planner cycle; a charger without an SoC source (for example a generic
+        # charger with no SoC sensor) would otherwise warn every 30 seconds.
+        # Warn once until an SoC is found again, then keep repeats at debug.
+        if vehicle_id in warned_default_soc:
+            _LOGGER.debug(
+                "Could not find SoC for vehicle %s and no cached value, using default 50%%",
+                vehicle_id,
+            )
+        else:
+            warned_default_soc.add(vehicle_id)
+            _LOGGER.warning(
+                "Could not find SoC for vehicle %s and no cached value, using default 50%%. "
+                "Further repeats are logged at debug level until an SoC is available",
+                vehicle_id,
+            )
         return 50
 
     async def _get_vehicle_location(self, vehicle_id: str) -> str:

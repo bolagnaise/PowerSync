@@ -13195,3 +13195,39 @@ def test_paused_owned_solar_session_is_not_reported_as_charging(monkeypatch):
     actions_module._dynamic_ev_state["entry-pause"]["VIN1"]["current_amps"] = 16
     assert ev_planner._solar_controller_pause_reason(
         None, entry, "VIN1", "smart_schedule_solar_surplus") is None
+
+
+def test_generic_charger_without_soc_warns_once_until_soc_returns(caplog):
+    """Ticket 222: a generic charger with no SoC sensor warned every 30 s."""
+    import logging
+
+    entry = SimpleNamespace(
+        entry_id="entry-1",
+        data={},
+        options={"generic_charger_enabled": True, "generic_charger_soc_entity": "sensor.car_soc"},
+    )
+    hass = _FakeHass(states={}, entries=[entry])
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=SimpleNamespace())
+    message = "Could not find SoC for vehicle generic_ev"
+
+    def warnings():
+        return [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and message in r.getMessage()
+        ]
+
+    with caplog.at_level(logging.DEBUG, logger=ev_planner._LOGGER.name):
+        for _ in range(3):
+            assert asyncio.run(executor._get_vehicle_soc("generic_ev")) == 50
+        assert len(warnings()) == 1
+        assert sum(
+            1 for r in caplog.records
+            if r.levelno == logging.DEBUG and message in r.getMessage()
+        ) == 2
+
+        # A real reading re-arms the warning for a later loss of SoC.
+        hass.states._states["sensor.car_soc"] = SimpleNamespace(
+            entity_id="sensor.car_soc", state="61", attributes={}
+        )
+        assert asyncio.run(executor._get_vehicle_soc("generic_ev")) == 61
+        assert "generic_ev" not in executor._default_soc_warned
