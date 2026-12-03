@@ -13752,6 +13752,22 @@ def _calculate_solar_surplus(
         ev_drift_kw = _ev_power_drift_since_site_sample_kw(live_status)
         if ev_drift_kw:
             ev_term_kw = max(0.0, current_ev_power_kw - ev_drift_kw)
+            # The drift is measured on the site EV reading, but the value it
+            # corrects can come from another source, such as a charger
+            # meter or the commanded amps standing in for an idle reading.
+            # When the two disagree, a downward drift would count the same car
+            # twice: once as its stand-in draw and again as the draw at the
+            # sample. The aggregate can only have netted off one of them.
+            # Discord #481.
+            try:
+                sampled_ev_kw = float(live_status.get("ev_power_at_site_sample")) / 1000
+            except (TypeError, ValueError):
+                sampled_ev_kw = 0.0
+            if not math.isfinite(sampled_ev_kw):
+                sampled_ev_kw = 0.0
+            ev_term_kw = min(
+                ev_term_kw, max(current_ev_power_kw, sampled_ev_kw, 0.0)
+            )
         # Subtract battery discharge: grid export from battery isn't solar surplus.
         # A Tesla calibration discharges the battery regardless of PowerSync, so
         # that export may go to the EV instead. The grid term still limits the EV
