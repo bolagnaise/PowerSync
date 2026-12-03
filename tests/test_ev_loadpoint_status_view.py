@@ -250,7 +250,7 @@ def test_stale_site_telemetry_reports_no_spare_solar_at_night(monkeypatch):
 
     seen = []
 
-    def calculate(live_status, ev_power_kw, config):
+    def calculate(live_status, ev_power_kw, config, **_kwargs):
         seen.append(live_status)
         return 5.4
 
@@ -272,7 +272,7 @@ def test_spare_solar_uses_the_fresh_site_sample(monkeypatch):
 
     seen = []
 
-    def calculate(live_status, ev_power_kw, config):
+    def calculate(live_status, ev_power_kw, config, **_kwargs):
         seen.append((live_status, ev_power_kw))
         return 0.0
 

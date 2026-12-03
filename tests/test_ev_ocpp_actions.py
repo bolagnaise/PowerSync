@@ -3479,6 +3479,38 @@ def test_solar_surplus_parallel_reserve_blocks_sigenergy_battery_charge_surplus(
     assert surplus_kw == 0
 
 
+def test_solar_surplus_exported_power_is_not_held_for_a_tapering_battery():
+    # Live 2026-12-03 15:30: Powerwall at 98.87% taking 0.4 kW, 7 kW exported,
+    # car stopped. The 15 kW reserve kept surplus at 0 and the car off.
+    live = {
+        "battery_soc": 98.87,
+        "grid_power": -7000,
+        "battery_power": -400,
+        "solar_power": 8330,
+        "load_power": 930,
+        "home_load_basis": "excludes_ev",
+    }
+    config = {
+        "surplus_calculation": "direct",
+        "household_buffer_kw": 1.0,
+        "allow_parallel_charging": True,
+        "max_battery_charge_rate_kw": 15.0,
+        "min_battery_soc": 0,
+    }
+    surplus_kw = actions._calculate_solar_surplus(
+        live, current_ev_power_kw=0, config=config, reserve_key="entry"
+    )
+    assert abs(surplus_kw - 6.0) < 1e-6
+
+    # The car now takes ~6 kW and export falls to the buffer and below; the
+    # battery's learned acceptance keeps the surplus instead of stopping it.
+    live_charging = {**live, "grid_power": 0, "load_power": 930}
+    surplus_kw = actions._calculate_solar_surplus(
+        live_charging, current_ev_power_kw=6.0, config=config, reserve_key="entry"
+    )
+    assert abs(surplus_kw - 6.0) < 1e-6
+
+
 def test_solar_surplus_parallel_reserve_allows_excess_above_battery_rate():
     surplus_kw = actions._calculate_solar_surplus(
         {

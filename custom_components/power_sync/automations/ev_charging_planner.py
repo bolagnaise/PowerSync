@@ -7598,6 +7598,9 @@ class AutoScheduleExecutor:
                 (live_status.get("ev_power") or 0) / 1000,
                 solar_config,
                 self.hass,
+                reserve_key=(
+                    self.config_entry.entry_id if self.config_entry is not None else None
+                ),
             )
             source = "grid_free"
             reason = (

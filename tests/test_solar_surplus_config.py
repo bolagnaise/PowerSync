@@ -162,6 +162,76 @@ def test_live_parallel_reserve_follows_battery_state():
     assert parallel_battery_reserve_kw({}, 50, 1.0, "grid_based") == 0.0      # disabled
 
 
+# Live 2026-12-03: 15 kW reserve, direct method, Powerwall holding at 98.87%.
+_TAPER_CONFIG = {"allow_parallel_charging": True, "max_battery_charge_rate_kw": 15.0, "min_battery_soc": 0}
+
+
+def test_reserve_never_withholds_power_the_site_is_exporting():
+    # Battery takes 0.4 kW while 7 kW is exported: it will not take more.
+    assert parallel_battery_reserve_kw(
+        _TAPER_CONFIG, 98.87, 0.4, "direct", grid_kw=-7.0, acceptance_key="site"
+    ) == 0.0
+    assert parallel_battery_reserve_kw(
+        _TAPER_CONFIG, 98.87, 0.4, "grid_based", grid_kw=-7.0, acceptance_key="site"
+    ) == 0.4
+    # Without a grid reading the full reserve still applies (old callers).
+    assert parallel_battery_reserve_kw(_TAPER_CONFIG, 98.87, 0.4, "direct") == 14.6
+
+
+def test_learned_acceptance_holds_once_the_ev_absorbs_the_export():
+    parallel_battery_reserve_kw(
+        _TAPER_CONFIG, 98.87, 0.4, "direct", grid_kw=-7.0, acceptance_key="site"
+    )
+    # EV now uses the export; no export left to prove acceptance again. The
+    # reserve must not jump back to 15 kW and stop the car (oscillation).
+    assert parallel_battery_reserve_kw(
+        _TAPER_CONFIG, 98.88, 0.4, "direct", grid_kw=0.0, acceptance_key="site"
+    ) == 0.0
+    # Battery starved below what it took: top it back up to that rate only.
+    assert abs(parallel_battery_reserve_kw(
+        _TAPER_CONFIG, 98.88, 0.1, "direct", grid_kw=0.0, acceptance_key="site"
+    ) - 0.3) < 1e-9
+    # Seen taking more without export: the learned rate rises with it.
+    assert parallel_battery_reserve_kw(
+        _TAPER_CONFIG, 98.88, 2.0, "grid_based", grid_kw=0.0, acceptance_key="site"
+    ) == 2.0
+    assert parallel_battery_reserve_kw(
+        _TAPER_CONFIG, 98.88, 0.5, "direct", grid_kw=0.0, acceptance_key="site"
+    ) == 1.5
+
+
+def test_learned_acceptance_is_forgotten_when_the_battery_falls():
+    parallel_battery_reserve_kw(
+        _TAPER_CONFIG, 98.9, 0.4, "direct", grid_kw=-7.0, acceptance_key="site"
+    )
+    assert parallel_battery_reserve_kw(
+        _TAPER_CONFIG, 97.0, 0.4, "direct", grid_kw=0.0, acceptance_key="site"
+    ) == 14.6
+    # Sites are independent.
+    parallel_battery_reserve_kw(
+        _TAPER_CONFIG, 98.9, 0.4, "direct", grid_kw=-7.0, acceptance_key="a"
+    )
+    assert parallel_battery_reserve_kw(
+        _TAPER_CONFIG, 98.9, 0.4, "direct", grid_kw=0.0, acceptance_key="b"
+    ) == 14.6
+
+
+def test_import_or_small_export_does_not_teach_acceptance():
+    assert parallel_battery_reserve_kw(
+        _TAPER_CONFIG, 90, 7.8, "direct", grid_kw=-0.05, acceptance_key="site"
+    ) == 7.2
+    assert parallel_battery_reserve_kw(
+        _TAPER_CONFIG, 90, 7.8, "direct", grid_kw=0.0, acceptance_key="site"
+    ) == 7.2
+
+
+def test_below_minimum_keeps_the_full_reserve_despite_export():
+    config = {**_TAPER_CONFIG, "min_battery_soc": 80}
+    assert parallel_battery_reserve_kw(
+        config, 50, 0.4, "grid_based", grid_kw=-7.0, acceptance_key="site"
+    ) == 15.0
+
+
 def test_forecast_surplus_withholds_buffer_and_parallel_rate():
     assert forecast_ev_surplus_kw(4.0, 1.0, None) == 2.5
     config = {"household_buffer_kw": 0.0, "allow_parallel_charging": True, "max_battery_charge_rate_kw": 2.0}

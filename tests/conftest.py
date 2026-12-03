@@ -157,6 +157,21 @@ def restore_real_power_sync_const():
 
 
 @pytest.fixture(autouse=True)
+def reset_learned_battery_acceptance():
+    """Keep learned battery acceptance from leaking between tests."""
+    def reset():
+        for name, module in list(sys.modules.items()):
+            if name.endswith("solar_surplus_config"):
+                reset_fn = getattr(module, "reset_battery_acceptance", None)
+                if callable(reset_fn):
+                    reset_fn()
+
+    reset()
+    yield
+    reset()
+
+
+@pytest.fixture(autouse=True)
 def complete_ha_storage_stub(monkeypatch):
     """Give lightweight HA Store fakes the async persistence API used by EV fences."""
     storage = sys.modules.get("homeassistant.helpers.storage")

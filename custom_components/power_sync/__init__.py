@@ -19543,7 +19543,9 @@ class SolarSurplusStatusView(HomeAssistantView):
 
             # Grid-based surplus adds the car's own draw back.
             surplus_kw = (
-                _calculate_solar_surplus(live_status, ev_power_kw, solar_config)
+                _calculate_solar_surplus(
+                    live_status, ev_power_kw, solar_config, reserve_key=entry_id
+                )
                 if live_status is not None else 0.0
             )
 
@@ -22787,7 +22789,12 @@ def _site_surplus_kw(
     live_status, _configured = site_live_status(entry_data, dt_util.utcnow())
     if live_status is None:
         return 0.0
-    return round(_calculate_solar_surplus(live_status, ev_power_kw, solar_config), 2)
+    return round(
+        _calculate_solar_surplus(
+            live_status, ev_power_kw, solar_config, reserve_key=entry.entry_id
+        ),
+        2,
+    )
 
 
 class EVLoadpointStatusView(HomeAssistantView):
@@ -23382,7 +23389,9 @@ class PriceRecommendationView(HomeAssistantView):
             home_battery_minimum = get_solar_surplus_min_battery_soc(solar_config)
 
             surplus_kw = (
-                _calculate_solar_surplus(live_status, current_ev_power_kw, solar_config)
+                _calculate_solar_surplus(
+                    live_status, current_ev_power_kw, solar_config, reserve_key=entry_id
+                )
                 if live_status is not None else 0.0
             )
 

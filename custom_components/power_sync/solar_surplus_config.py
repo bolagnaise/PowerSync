@@ -158,17 +158,84 @@ def get_parallel_charge_rate_kw(config: Mapping[str, Any] | None) -> float:
     return max(0.0, default if value is None else value)
 
 
+# Export at least this large (kW) shows the battery is declining spare solar.
+BATTERY_ACCEPTANCE_EXPORT_KW = 0.2
+# The learned acceptance is forgotten once the battery has fallen this many
+# SOC points below where it was learned, since a lower battery takes more.
+BATTERY_ACCEPTANCE_RELEASE_SOC_DROP = 1.0
+
+# Learned battery acceptance per site: {"cap_kw": float, "soc": float | None}.
+_battery_acceptance: dict[str, dict[str, float | None]] = {}
+
+
+def reset_battery_acceptance(key: str | None = None) -> None:
+    """Forget learned battery acceptance for one site, or for every site."""
+    if key is None:
+        _battery_acceptance.clear()
+    else:
+        _battery_acceptance.pop(key, None)
+
+
+def _battery_acceptance_cap_kw(
+    key: str | None,
+    soc: float | None,
+    battery_charge_kw: float,
+    grid_kw: float | None,
+) -> float | None:
+    """Return how much charge the battery has shown it will take, if known.
+
+    In self-consumption the battery charges before the site exports, so export
+    while the battery charges proves it is taking all it will at that moment:
+    a near-full battery tapering, or a charge rate below the configured
+    reserve. That rate is remembered, because once the EV uses the export there
+    is nothing left to prove it again. It rises if the battery is later seen
+    taking more, is replaced by the next export reading, and is forgotten once
+    the battery has fallen far enough to want more.
+    """
+    exporting = grid_kw is not None and grid_kw <= -BATTERY_ACCEPTANCE_EXPORT_KW
+    if key is None:
+        return battery_charge_kw if exporting else None
+    learned = _battery_acceptance.get(key)
+    if learned is not None:
+        learned_soc = learned.get("soc")
+        if (
+            soc is None
+            or learned_soc is None
+            or soc < learned_soc - BATTERY_ACCEPTANCE_RELEASE_SOC_DROP
+        ):
+            _battery_acceptance.pop(key, None)
+            learned = None
+    if exporting:
+        _battery_acceptance[key] = {"cap_kw": battery_charge_kw, "soc": soc}
+        return battery_charge_kw
+    if learned is None:
+        return None
+    cap_kw = max(float(learned["cap_kw"] or 0.0), battery_charge_kw)
+    learned["cap_kw"] = cap_kw
+    if soc is not None and (learned.get("soc") is None or soc > learned["soc"]):
+        learned["soc"] = soc
+    return cap_kw
+
+
 def parallel_battery_reserve_kw(
     config: Mapping[str, Any] | None,
     battery_soc: Any,
     battery_charge_kw: float,
     method: str,
+    *,
+    grid_kw: float | None = None,
+    acceptance_key: str | None = None,
 ) -> float:
     """Return the live battery reserve to withhold from EV surplus.
 
     The reserve applies only while the battery is below the configured minimum
     or is charging, and never once it is full. The direct method already counts
     measured battery charging as load, so it only tops the reserve up.
+
+    With a grid reading, the reserve never exceeds what the battery has shown
+    it will take (see ``_battery_acceptance_cap_kw``). Live 2026-12-03: a
+    Powerwall holding at 98.9% took 0.4 kW while the site exported 7 kW, and
+    the 15 kW reserve kept the EV stopped on all of it.
     """
     max_charge_kw = get_parallel_charge_rate_kw(config)
     if max_charge_kw <= 0:
@@ -179,9 +246,16 @@ def parallel_battery_reserve_kw(
     battery_below_min = soc is not None and soc < get_solar_surplus_min_battery_soc(config)
     if not battery_below_min and battery_charge_kw <= BATTERY_CHARGING_THRESHOLD_KW:
         return 0.0
+    reserve_kw = max_charge_kw
+    if not battery_below_min:
+        cap_kw = _battery_acceptance_cap_kw(
+            acceptance_key, soc, max(0.0, battery_charge_kw), _finite_float(grid_kw)
+        )
+        if cap_kw is not None:
+            reserve_kw = min(max_charge_kw, cap_kw)
     if method == "direct":
-        return max(0.0, max_charge_kw - battery_charge_kw)
-    return max_charge_kw
+        return max(0.0, reserve_kw - battery_charge_kw)
+    return reserve_kw
 
 
 # Same "battery is charging" threshold live control uses (kW).

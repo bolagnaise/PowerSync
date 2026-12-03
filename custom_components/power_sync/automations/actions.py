@@ -13751,12 +13751,20 @@ def _parallel_battery_reserve_kw(
     config: dict,
     method: str,
     battery_charge_kw: float,
+    reserve_key: str | None = None,
 ) -> float:
     """Return the extra battery charge reserve to withhold from EV surplus."""
     from ..solar_surplus_config import parallel_battery_reserve_kw
 
+    grid_power = live_status.get("grid_power")
+    grid_kw = (
+        grid_power / 1000
+        if isinstance(grid_power, (int, float)) and not isinstance(grid_power, bool)
+        else None
+    )
     return parallel_battery_reserve_kw(
         config, live_status.get("battery_soc"), battery_charge_kw, method,
+        grid_kw=grid_kw, acceptance_key=reserve_key,
     )
 
 
@@ -13901,6 +13909,7 @@ def _calculate_solar_surplus(
     hass: Optional[HomeAssistant] = None,
     *,
     calibration_drain: bool = False,
+    reserve_key: str | None = None,
 ) -> float:
     """
     Calculate available solar surplus for EV charging.
@@ -13984,7 +13993,7 @@ def _calculate_solar_surplus(
         discharge_penalty_kw = 0.0 if calibration_drain else battery_discharge_kw
         surplus = -grid_kw + ev_term_kw + battery_charge_kw - discharge_penalty_kw
         battery_reserve_kw = _parallel_battery_reserve_kw(
-            live_status, config, method, battery_charge_kw
+            live_status, config, method, battery_charge_kw, reserve_key
         )
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
         _LOGGER.debug(
@@ -14009,7 +14018,7 @@ def _calculate_solar_surplus(
             # Calibration discharge is otherwise exported; offer it to the EV.
             surplus += max(0.0, battery_kw)
         battery_reserve_kw = _parallel_battery_reserve_kw(
-            live_status, config, method, battery_charge_kw
+            live_status, config, method, battery_charge_kw, reserve_key
         )
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
         _LOGGER.debug(
@@ -17787,6 +17796,7 @@ async def _dynamic_ev_update_surplus(
         params,
         hass,
         calibration_drain=calibration_drain,
+        reserve_key=entry_id,
     )
 
     # Check if parallel charging is possible below the battery floor. At this
