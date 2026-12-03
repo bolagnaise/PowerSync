@@ -286,3 +286,46 @@ int main(int argc, char **argv) {
     "wake_unavailable", "missing_vcsec_session", "unknown_after_reboot", "unknown_wake_unavailable"])
 def test_production_recovery_query_admission_and_terminal_proof(recovery_sleep_binary, scenario):
     subprocess.run([str(recovery_sleep_binary), scenario], check=True, capture_output=True, text=True)
+
+
+def test_tesla_charger_switch_uses_acknowledged_gatt_writes(tmp_path):
+    """Start and Stop use Tesla's documented write-with-response transport."""
+    root = Path(__file__).resolve().parents[1]
+    production = (root / "esphome/components/tesla_ble_vehicle/tesla_ble_vehicle.cpp").read_text()
+    send = production.index("int TeslaBLEVehicle::sendCarServerVehicleActionMessage(")
+    write = production.index("          return_code = writeBLE(static_message_buffer_, message_length,", send)
+    start = production.rindex("\n          }\n", send, write) + len("\n          }\n")
+    end = production.index("\n          if (return_code != 0)", write)
+    (tmp_path / "charging_write.inc").write_text(production[start:end])
+    source = tmp_path / "charging_write.cpp"
+    source.write_text(r'''
+#include <cassert>
+
+enum class BLE_CarServer_VehicleAction { SET_CHARGING_SWITCH, GET_CHARGE_STATE };
+enum { ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_WRITE_TYPE_RSP, ESP_GATT_AUTH_REQ_NONE };
+
+int write_type_for([[maybe_unused]] BLE_CarServer_VehicleAction action) {
+  unsigned char static_message_buffer_[1] = {0};
+  const unsigned message_length = 1;
+  int return_code = -1;
+  auto writeBLE = [](const unsigned char *, unsigned length, int type, int auth) {
+    assert(length == 1 && auth == ESP_GATT_AUTH_REQ_NONE);
+    return type;
+  };
+#include "charging_write.inc"
+  return return_code;
+}
+
+int main() {
+  assert(write_type_for(BLE_CarServer_VehicleAction::SET_CHARGING_SWITCH)
+         == ESP_GATT_WRITE_TYPE_RSP);
+  assert(write_type_for(BLE_CarServer_VehicleAction::GET_CHARGE_STATE)
+         == ESP_GATT_WRITE_TYPE_NO_RSP);
+}
+''')
+    binary = tmp_path / "charging_write"
+    subprocess.run(
+        ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(binary)],
+        check=True, capture_output=True, text=True,
+    )
+    subprocess.run([str(binary)], check=True, capture_output=True, text=True)

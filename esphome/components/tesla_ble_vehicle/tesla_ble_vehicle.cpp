@@ -1670,7 +1670,12 @@ namespace esphome
                 || sent.uuid.size != 16
                 || !stop_recovery_.expect(format_hex(sent.uuid.bytes, sent.uuid.size))) return -1;
           }
-          return_code = writeBLE(static_message_buffer_, message_length, ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NONE);
+          // Tesla specifies acknowledged GATT writes for its vehicle write
+          // characteristic. Keep the application response and readback checks.
+          const auto write_type = action == BLE_CarServer_VehicleAction::SET_CHARGING_SWITCH
+                                      ? ESP_GATT_WRITE_TYPE_RSP
+                                      : ESP_GATT_WRITE_TYPE_NO_RSP;
+          return_code = writeBLE(static_message_buffer_, message_length, write_type, ESP_GATT_AUTH_REQ_NONE);
           if (return_code != 0)
           {
             ESP_LOGE(TAG, "[%s] Failed to send message", action_str.c_str());
