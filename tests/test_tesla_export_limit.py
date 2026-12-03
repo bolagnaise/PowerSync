@@ -30,9 +30,13 @@ coordinator_data_to_ev_live_status = _load_live_status().coordinator_data_to_ev_
 
 
 def harness_coordinator_module():
-    """The coordinator module the harness imported under its HA stubs."""
-    import sys
-    return sys.modules[harness.TeslaEnergyCoordinator.__module__]
+    """The coordinator module the harness imported under its HA stubs.
+
+    Use the harness's own module object, not whatever ``sys.modules`` names
+    now: other files (e.g. test_ev_vehicle_status) replace
+    ``power_sync.coordinator`` with a bare stub on a shared worker.
+    """
+    return harness._PS_MODULES[0]
 from power_sync.tesla_export_limit import (
     export_limit_clamped,
     export_limit_fields,
