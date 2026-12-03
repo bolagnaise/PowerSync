@@ -561,3 +561,55 @@ def test_refill_is_not_abandoned_after_72h_but_after_7_days(planner):
     plan = planner.plan_controlled_calibration(state, inputs)
     assert state.phase == planner.PHASE_COMPLETED
     assert plan.status["reason"] == "refill_abandoned_after_7d"
+
+
+def test_refill_end_is_replanned_from_measured_soc(planner):
+    """Owner site 2026-12-04 (GloBird, free 10:00-14:00).
+
+    The refill end (12:40) was chosen while draining, assuming the battery
+    would charge from solar from 05:00.  At 09:00 it was still at 14%, and the
+    stored end acted as a deadline: the optimizer imported ~8 kW at 31c before
+    the free window to be full by 12:40.  The end must follow the cheapest
+    remaining slots from the measured SOC instead.
+    """
+    n = 48
+    start = datetime(2026, 12, 4, 9, 0, tzinfo=timezone.utc)  # treat as local
+    hours = [(9 + i / 2) % 24 for i in range(n)]
+    imp = [
+        0.0 if 10 <= h < 14 else (0.51 if 18 <= h < 21 else 0.31) for h in hours
+    ]
+    exp = [0.08 if 16 <= h < 23 else 0.0 for h in hours]
+    stale_end = datetime(2026, 12, 4, 12, 40, tzinfo=timezone.utc)
+    state = planner.ControlledCalibrationState(
+        phase="refilling",
+        started_at=start - timedelta(hours=26),
+        drained_at=start - timedelta(hours=12),
+        refill_start=start - timedelta(hours=4),
+        refill_end=stale_end,
+    )
+    inputs = _inputs(
+        planner,
+        soc=0.14,
+        now=start,
+        n=n,
+        timestamps=[start + timedelta(minutes=30 * i) for i in range(n)],
+        import_prices=imp,
+        export_prices=exp,
+        solar_kw=[1.0] * n,
+        load_kw=[1.5] * n,
+        max_charge_kw=15.9,
+    )
+
+    plan = planner.plan_controlled_calibration(state, inputs)
+
+    assert state.phase == planner.PHASE_REFILLING
+    assert state.refill_end > stale_end
+    assert state.refill_end <= datetime(2026, 12, 4, 14, 0, tzinfo=timezone.utc)
+    floors = [i for i, v in enumerate(plan.soc_floor_slots) if v is not None]
+    # Not full required before 13:00 (slot boundary 8 from 09:00).
+    assert floors[0] >= 8
+    # Filling by that end costs nothing: no 31c energy is needed.
+    _, cost, _ = planner.choose_cheapest_refill(
+        planner.ControlledCalibrationInputs(**{**inputs.__dict__, "drain_soc": 0.14})
+    )
+    assert cost == pytest.approx(0.0)

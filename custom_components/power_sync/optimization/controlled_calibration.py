@@ -527,23 +527,30 @@ def plan_controlled_calibration(
 
     if state.phase == PHASE_REFILLING:
         hold_slots = max(1, int(math.ceil(inputs.hold_minutes / slot_minutes)))
-        if state.refill_end is None or state.refill_end <= now:
-            refill = choose_cheapest_refill(
-                ControlledCalibrationInputs(
-                    **{**inputs.__dict__, "drain_soc": soc}
-                ),
-            )
-            if refill is None:
-                # No Tesla deadline applies: wait for cheap energy to appear
-                # in a later forecast instead of buying it at any price.
-                state.refill_end = None
-                state.last_reason = "refill_beyond_forecast"
-                return ControlledCalibrationPlan(None, None, status())
-            end = refill[0]
-            state.refill_end = (
-                timestamps[end] if end < n
-                else timestamps[-1] + timedelta(minutes=slot_minutes)
-            )
+        # Re-plan the refill from the measured SOC on every cycle.  The end
+        # chosen while draining assumed the battery would charge from the
+        # planned start; when it did not (solar went to the house or car),
+        # keeping that end as a deadline made the optimizer buy peak-priced
+        # grid energy to meet it (owner site 2026-12-04: ~8 kW at 31c from
+        # 09:00 to be full by 12:40 instead of using the free 10:00-14:00
+        # window).  Tesla sets no refill deadline, so the cheapest remaining
+        # slots always decide.
+        refill = choose_cheapest_refill(
+            ControlledCalibrationInputs(
+                **{**inputs.__dict__, "drain_soc": soc}
+            ),
+        )
+        if refill is None:
+            # No Tesla deadline applies: wait for cheap energy to appear
+            # in a later forecast instead of buying it at any price.
+            state.refill_end = None
+            state.last_reason = "refill_beyond_forecast"
+            return ControlledCalibrationPlan(None, None, status())
+        end = refill[0]
+        state.refill_end = (
+            timestamps[end] if end < n
+            else timestamps[-1] + timedelta(minutes=slot_minutes)
+        )
         state.last_reason = "refilling"
         full_from = _slot_index_at(timestamps, state.refill_end, slot_minutes)
         ceilings, floors = _targets(
