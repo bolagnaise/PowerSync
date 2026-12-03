@@ -21396,6 +21396,15 @@ class ChargingBoostView(HomeAssistantView):
     def _boost_observation(self, vehicle_id: str, after: str | None = None) -> str | None:
         return _passive_ev_cleanup_observation(self._hass, self._config_entry, vehicle_id, after)
 
+    def _boost_confirmed_charging(self, vehicle_id: str, after: str | None) -> bool:
+        """Whether a fresh report newer than ``after`` shows the car charging."""
+        if not after:
+            return False
+        try:
+            return self._boost_observation(vehicle_id, after) == "charging"
+        except (TypeError, ValueError):
+            return False
+
     async def _independent_boost_stopped(self, vehicle_id, after, *, authorize, cached_only=False):
         from .tesla_ev_observation import async_read_stopped_tesla_cleanup
 
@@ -21808,6 +21817,13 @@ class ChargingBoostView(HomeAssistantView):
 
         # A second unknown attempt cannot overwrite the only durable cleanup
         # evidence for a prior in-flight start.
+        if (prior is not None and prior.get("unknown_start_outcome")
+                and not prior.get("pending_intent") and not prior.get("start_in_flight")
+                and self._boost_confirmed_charging(vehicle_id, prior.get("attempted_at"))):
+            # The car's own bridge has reported it charging since that start,
+            # so its outcome is known. Live 2026-12-03 a second Boost press was
+            # refused while the first Boost's car was already charging.
+            prior["unknown_start_outcome"] = False
         if prior is not None and (prior.get("pending_intent") or prior.get("start_in_flight")
                                   or prior.get("unknown_start_outcome")):
             return recovery_pending("Previous Boost start recovery remains pending")
@@ -21957,6 +21973,45 @@ class ChargingBoostView(HomeAssistantView):
                     await self._save_boost_state(record)
                     arm_pending(retry=True)
                     return recovery_pending(reason)
+                _, live_lease = get_ev_ownership(self._hass, self._config_entry, vehicle_id)
+                if (not record.get("superseded")
+                        and (live_lease is None or live_lease.get("owner_mode") == "boost")
+                        and self._boost_confirmed_charging(vehicle_id, record.get("attempted_at"))):
+                    # The car's own report after this start shows it charging,
+                    # so the Boost did start. Own it with its finite deadline
+                    # instead of leaving an unowned charge and a stale
+                    # unknown-outcome record that refuses the next Boost. A
+                    # genuine replacement owner keeps the car.
+                    records[vehicle_id] = record
+                    if prior is not None and prior.get("pending_intent") is record:
+                        prior.pop("pending_intent")
+                    ownership = claim_ev_ownership(
+                        self._hass, self._config_entry, vehicle_id, owner_mode="boost",
+                        command="start_boost",
+                        reason=f"Boost charge for {duration_minutes} minutes (charging confirmed by the car)",
+                        extra={"duration_minutes": duration_minutes, "expires_at": original_deadline,
+                               "target_soc": target_soc, "recovery_pending": False})
+                    record.update(status="active", unknown_start_outcome=False,
+                                  ownership_generation=ownership["ownership_generation"])
+                    saved = await self._save_boost_state(record)
+                    if not current():
+                        return {"success": False, "error": "Boost was superseded"}
+                    expired = dt_util.utcnow() >= deadline
+                    if not saved or expired:
+                        # Same as the normal start path: an unsaved or expired
+                        # acknowledgement is compensated now, not at the deadline.
+                        record["stop_required"] = True
+                        callback = self._arm_boost_stop(vehicle_id, record, None, ownership,
+                            at=dt_util.utcnow() + timedelta(seconds=30))
+                        await callback(dt_util.utcnow())
+                        return {"success": False,
+                                "error": "Boost deadline expired or could not be saved; stop recovery remains pending",
+                                "stops_at": original_deadline, "recovery_pending": True}
+                    self._arm_boost_stop(vehicle_id, record, None, ownership, at=deadline)
+                    return {"success": True, "message": "Boost charge started",
+                            "charging_confirmed": True, "recovery_pending": False,
+                            "duration_minutes": duration_minutes, "target_soc": target_soc,
+                            "stops_at": original_deadline, "warnings": warnings}
                 record.update(unknown_start_outcome=True, status="pending_start_readback")
                 await self._save_boost_state(record)
                 return {"success": False, "message": "Failed to start boost charge",

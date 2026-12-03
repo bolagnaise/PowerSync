@@ -221,7 +221,7 @@ class BoostHarness:
             namespace,
         )
         for name in ("_boost_pairing_identity", "_is_valid_boost_vehicle_id",
-                     "_boost_observation", "_independent_boost_stopped", "_save_boost_state",
+                     "_boost_observation", "_boost_confirmed_charging", "_independent_boost_stopped", "_save_boost_state",
                      "_arm_boost_stop", "restore_boost_sessions", "_start_finite_boost"):
             method = compile_node(
                 StripImports().visit(source_node(INIT, name, parent="ChargingBoostView")),
@@ -1724,3 +1724,94 @@ async def test_slow_boost_start_replies_accepted_and_finishes_in_background():
             break
     assert VIN_A in h.runtime["ev_boost_timers"]
     assert h.owner(VIN_A)["owner_mode"] == "boost"
+
+
+@pytest.mark.asyncio
+async def test_failed_start_with_fresh_charging_report_is_owned_as_boost():
+    """Live 2026-12-03: the Boost start reached the car and it charged, but the
+    dynamic start returned False. Boost reported failure and left an unowned
+    charge plus an unknown record that refused the next press."""
+    h = BoostHarness()
+    h.ambiguous_start.add(VIN_A)
+
+    def report_charging_after_start(vin, params):
+        h.now += timedelta(seconds=5)
+        h.observation_overrides.setdefault(vin, {})["_charging_observed_at"] = h.now
+
+    h.start_hook = report_charging_after_start
+    response = await h.start(VIN_A)
+
+    assert response["success"] is True and response["charging_confirmed"] is True
+    record = h.runtime["ev_boost_sessions"][VIN_A]
+    assert record["status"] == "active" and record["unknown_start_outcome"] is False
+    assert h.owner(VIN_A)["owner_mode"] == "boost"
+    # The finite deadline still stops the car.
+    h.now = datetime.fromisoformat(response["stops_at"]) + timedelta(seconds=1)
+    await h.due()
+    assert h.stops() == [VIN_A]
+
+
+@pytest.mark.asyncio
+async def test_second_press_proceeds_once_the_car_reports_charging_after_unknown_start():
+    h = BoostHarness()
+    h.ambiguous_start.add(VIN_A)
+    first = await h.start(VIN_A)
+    assert first["success"] is False and first["recovery_pending"] is True
+    # The car's own report then shows it charging after that start.
+    h.now += timedelta(seconds=10)
+    h.observation_overrides.setdefault(VIN_A, {})["_charging_observed_at"] = h.now
+    h.ambiguous_start.discard(VIN_A)
+
+    second = await h.start(VIN_A)
+
+    assert second["success"] is True
+    assert "Previous Boost start recovery remains pending" not in str(second)
+    assert h.owner(VIN_A)["owner_mode"] == "boost"
+
+
+@pytest.mark.asyncio
+async def test_unknown_start_without_a_fresh_charging_report_still_refuses_second_press():
+    h = BoostHarness()
+    h.ambiguous_start.add(VIN_A)
+    first = await h.start(VIN_A)
+    assert first["success"] is False
+    h.ambiguous_start.discard(VIN_A)
+
+    second = await h.start(VIN_A)
+
+    assert second["success"] is False
+    assert second["error"] == "Previous Boost start recovery remains pending"
+
+
+@pytest.mark.asyncio
+async def test_confirmed_charge_is_not_adopted_from_a_replacement_owner():
+    h = BoostHarness()
+    h.ambiguous_start.add(VIN_A)
+
+    def replaced_while_starting(vin, params):
+        h.now += timedelta(seconds=5)
+        h.observation_overrides.setdefault(vin, {})["_charging_observed_at"] = h.now
+        own.claim_ev_ownership(h.hass, h.entry, vin, owner_mode="manual")
+
+    h.start_hook = replaced_while_starting
+    response = await h.start(VIN_A)
+
+    assert response["success"] is False
+    assert h.owner(VIN_A)["owner_mode"] == "manual"
+
+
+@pytest.mark.asyncio
+async def test_confirmed_charge_with_unsaved_acknowledgement_is_compensated_now():
+    h = BoostHarness()
+    h.ambiguous_start.add(VIN_A)
+
+    def report_charging_after_start(vin, params):
+        h.now += timedelta(seconds=5)
+        h.observation_overrides.setdefault(vin, {})["_charging_observed_at"] = h.now
+        h.store.fail = True
+
+    h.start_hook = report_charging_after_start
+    response = await h.start(VIN_A)
+
+    assert response["success"] is False and response["recovery_pending"] is True
+    assert h.stops() == [VIN_A]

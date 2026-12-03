@@ -1110,3 +1110,43 @@ def test_bridge_stop_reading_ends_the_stop_settling_hold(monkeypatch, bridge_aft
     assert can_claim is released
     if not released:
         assert reason == "Awaiting telemetry confirmation of PowerSync stop"
+
+
+def test_powersync_start_in_progress_is_not_latched_as_external():
+    """Live 2026-12-03: Boost tore down the Solar session (a PowerSync stop),
+    then the car started from Boost's own start before Boost claimed its lease.
+    The latch read that as the car ignoring the stop, claimed it as external
+    and revoked the Boost start after the car had already started."""
+    hass = _Hass()
+    vehicle_id = "5YJTEST0000000001"
+    command = ev_ownership.record_ev_command(
+        hass, _Entry(), vehicle_id, command="stop_smart_schedule_solar_surplus", success=True,
+    )
+    hass.data["power_sync"]["entry-1"][ev_ownership.EV_STARTS_IN_PROGRESS_KEY] = {vehicle_id: 1}
+
+    claimed = ev_ownership.ensure_external_ev_ownership(
+        hass, _Entry(), vehicle_id, session_id="boost-start",
+        observed_at=datetime.fromisoformat(command["at"]) + timedelta(seconds=1),
+    )
+
+    assert claimed is False
+    assert ev_ownership.get_ev_ownership(hass, _Entry(), vehicle_id)[1] is None
+
+
+def test_finished_start_marker_allows_the_stop_settling_latch_again():
+    hass = _Hass()
+    vehicle_id = "5YJTEST0000000001"
+    command = ev_ownership.record_ev_command(
+        hass, _Entry(), vehicle_id, command="stop_smart_schedule", success=True,
+    )
+    hass.data["power_sync"]["entry-1"][ev_ownership.EV_STARTS_IN_PROGRESS_KEY] = {}
+    # A Boost journal restored after a restart may still say start_in_flight
+    # with no start running; it must not suppress the latch.
+    hass.data["power_sync"]["entry-1"]["ev_boost_sessions"] = {
+        vehicle_id: {"start_in_flight": True, "pending_intent": {"start_in_flight": True}}}
+
+    assert ev_ownership.ensure_external_ev_ownership(
+        hass, _Entry(), vehicle_id,
+        observed_at=datetime.fromisoformat(command["at"]) + timedelta(seconds=1),
+    ) is True
+    assert ev_ownership.get_ev_ownership(hass, _Entry(), vehicle_id)[1]["stop_settling"] is True

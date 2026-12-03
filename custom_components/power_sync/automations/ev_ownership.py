@@ -39,6 +39,7 @@ RECOVERED_OWNERSHIP_MAX_AGE_SECONDS = 15 * 60
 EXTERNAL_COMMAND_SETTLE_SECONDS = 90
 POWERSYNC_STOP_CONFIRM_SECONDS = 15 * 60
 EV_QUICK_OBLIGATIONS_KEY = "ev_quick_control_obligations"
+EV_STARTS_IN_PROGRESS_KEY = "_ev_starts_in_progress"
 _EV_QUICK_TIMERS_KEY = "_ev_quick_control_timers"
 _LOGGER = logging.getLogger(__name__)
 # Why a car is or is not charging must be visible on a default (WARNING)
@@ -534,6 +535,18 @@ def _entry_data(hass: Any, entry_id: str) -> dict[str, Any]:
     from ..const import DOMAIN
 
     return hass.data.setdefault(DOMAIN, {}).setdefault(entry_id, {})
+
+
+def powersync_start_in_progress(hass: Any, config_entry: Any, vehicle_id: Any) -> bool:
+    """Whether a PowerSync dynamic start (including Boost's) is running now.
+
+    Only the live in-memory marker counts: a Boost journal restored after a
+    restart can still say ``start_in_flight`` with no start actually running.
+    """
+    entry = _entry_data(hass, config_entry.entry_id)
+    vid = str(vehicle_id or DEFAULT_VEHICLE_ID)
+    starting = entry.get(EV_STARTS_IN_PROGRESS_KEY)
+    return isinstance(starting, dict) and bool(starting.get(vid) or starting.get(DEFAULT_VEHICLE_ID))
 
 
 def _discard_recovered_ev_ownership(entry: dict[str, Any], vehicle_id: Any) -> None:
@@ -1646,6 +1659,11 @@ def ensure_external_ev_ownership(
     external lease.  Once external ownership is established it remains until
     an explicit unplug or a direct manual/Boost takeover.
     """
+    if powersync_start_in_progress(hass, config_entry, vehicle_id):
+        # PowerSync's own start is running; its session claims the car when
+        # the start finishes. Charging seen meanwhile is that start, not an
+        # external session ignoring the hand-over stop before it.
+        return False
     yield_external_control = (
         get_external_control_policy(hass, config_entry, vehicle_id)
         == EXTERNAL_CONTROL_POLICY_YIELD
