@@ -181,6 +181,10 @@ AUTO_SCHEDULE_START_RETRY_MAX_SECONDS = 15 * 60
 PRICE_LEVEL_START_RETRY_BASE_SECONDS = 30
 PRICE_LEVEL_START_RETRY_MAX_SECONDS = 15 * 60
 FREE_GRID_PRICE_EPSILON_CENTS = 0.001
+# Tariffs arrive in dollars and are scaled to cents, so a 0.066 $/kWh rate
+# becomes 6.6000000000000005c.  Compare against a user's price limit with a
+# tolerance far below any displayed precision so an equal tariff still counts.
+PRICE_LIMIT_TOLERANCE_CENTS = 1e-6
 DEFAULT_MAX_GRID_PRICE_CENTS = 25.0
 # The optimizer's fixed schedule interval is five minutes.  EPEX schedules
 # normally carry the next timestamp explicitly, but the final returned slot
@@ -211,11 +215,17 @@ def is_smart_schedule_grid_price_allowed(
         return True
 
     try:
-        return finite_price_cents(price_cents, "price_cents", legacy=True) <= finite_price_cents(
-            max_grid_price_cents, "max_grid_price_cents", legacy=True
+        return price_within_limit_cents(
+            finite_price_cents(price_cents, "price_cents", legacy=True),
+            finite_price_cents(max_grid_price_cents, "max_grid_price_cents", legacy=True),
         )
     except ValueError:
         return False
+
+
+def price_within_limit_cents(price_cents: float, limit_cents: float) -> bool:
+    """Return whether a price is at or below an inclusive limit, ignoring float noise."""
+    return float(price_cents) <= float(limit_cents) + PRICE_LIMIT_TOLERANCE_CENTS
 
 
 def _format_price_log_value(price_cents: Optional[float]) -> str:
@@ -14043,7 +14053,7 @@ class ScheduledChargingExecutor:
                 return False, reason, ""
         missing_data_grace_expired(self._state.missing_data, "retail_price", missing=False)
 
-        if current_price_cents <= max_price:
+        if price_within_limit_cents(current_price_cents, max_price):
             reason = f"Scheduled: {start_time}-{end_time}, price {current_price_cents:.1f}c <= {max_price}c"
             self._state.last_decision = "wants_charge"
             self._state.last_decision_reason = reason
