@@ -1781,3 +1781,37 @@ async def test_unknown_start_without_a_fresh_charging_report_still_refuses_secon
 
     assert second["success"] is False
     assert second["error"] == "Previous Boost start recovery remains pending"
+
+
+@pytest.mark.asyncio
+async def test_confirmed_charge_is_not_adopted_from_a_replacement_owner():
+    h = BoostHarness()
+    h.ambiguous_start.add(VIN_A)
+
+    def replaced_while_starting(vin, params):
+        h.now += timedelta(seconds=5)
+        h.observation_overrides.setdefault(vin, {})["_charging_observed_at"] = h.now
+        own.claim_ev_ownership(h.hass, h.entry, vin, owner_mode="manual")
+
+    h.start_hook = replaced_while_starting
+    response = await h.start(VIN_A)
+
+    assert response["success"] is False
+    assert h.owner(VIN_A)["owner_mode"] == "manual"
+
+
+@pytest.mark.asyncio
+async def test_confirmed_charge_with_unsaved_acknowledgement_is_compensated_now():
+    h = BoostHarness()
+    h.ambiguous_start.add(VIN_A)
+
+    def report_charging_after_start(vin, params):
+        h.now += timedelta(seconds=5)
+        h.observation_overrides.setdefault(vin, {})["_charging_observed_at"] = h.now
+        h.store.fail = True
+
+    h.start_hook = report_charging_after_start
+    response = await h.start(VIN_A)
+
+    assert response["success"] is False and response["recovery_pending"] is True
+    assert h.stops() == [VIN_A]

@@ -538,19 +538,15 @@ def _entry_data(hass: Any, entry_id: str) -> dict[str, Any]:
 
 
 def powersync_start_in_progress(hass: Any, config_entry: Any, vehicle_id: Any) -> bool:
-    """Whether a PowerSync start (dynamic session or Boost) is running for this car."""
+    """Whether a PowerSync dynamic start (including Boost's) is running now.
+
+    Only the live in-memory marker counts: a Boost journal restored after a
+    restart can still say ``start_in_flight`` with no start actually running.
+    """
     entry = _entry_data(hass, config_entry.entry_id)
     vid = str(vehicle_id or DEFAULT_VEHICLE_ID)
     starting = entry.get(EV_STARTS_IN_PROGRESS_KEY)
-    if isinstance(starting, dict) and (starting.get(vid) or starting.get(DEFAULT_VEHICLE_ID)):
-        return True
-    sessions = entry.get("ev_boost_sessions")
-    record = sessions.get(vid) if isinstance(sessions, dict) else None
-    if not isinstance(record, dict):
-        return False
-    intent = record.get("pending_intent")
-    return record.get("start_in_flight") is True or (
-        isinstance(intent, dict) and intent.get("start_in_flight") is True)
+    return isinstance(starting, dict) and bool(starting.get(vid) or starting.get(DEFAULT_VEHICLE_ID))
 
 
 def _discard_recovered_ev_ownership(entry: dict[str, Any], vehicle_id: Any) -> None:

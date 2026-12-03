@@ -21973,11 +21973,15 @@ class ChargingBoostView(HomeAssistantView):
                     await self._save_boost_state(record)
                     arm_pending(retry=True)
                     return recovery_pending(reason)
-                if self._boost_confirmed_charging(vehicle_id, record.get("attempted_at")):
+                _, live_lease = get_ev_ownership(self._hass, self._config_entry, vehicle_id)
+                if (not record.get("superseded")
+                        and (live_lease is None or live_lease.get("owner_mode") == "boost")
+                        and self._boost_confirmed_charging(vehicle_id, record.get("attempted_at"))):
                     # The car's own report after this start shows it charging,
                     # so the Boost did start. Own it with its finite deadline
                     # instead of leaving an unowned charge and a stale
-                    # unknown-outcome record that refuses the next Boost.
+                    # unknown-outcome record that refuses the next Boost. A
+                    # genuine replacement owner keeps the car.
                     records[vehicle_id] = record
                     if prior is not None and prior.get("pending_intent") is record:
                         prior.pop("pending_intent")
@@ -21987,20 +21991,27 @@ class ChargingBoostView(HomeAssistantView):
                         reason=f"Boost charge for {duration_minutes} minutes (charging confirmed by the car)",
                         extra={"duration_minutes": duration_minutes, "expires_at": original_deadline,
                                "target_soc": target_soc, "recovery_pending": False})
-                    record.pop("superseded", None)
-                    record.pop("status_before_supersession", None)
                     record.update(status="active", unknown_start_outcome=False,
                                   ownership_generation=ownership["ownership_generation"])
                     saved = await self._save_boost_state(record)
                     if not current():
                         return {"success": False, "error": "Boost was superseded"}
-                    self._arm_boost_stop(vehicle_id, record, None, ownership,
-                        at=deadline if saved else dt_util.utcnow() + timedelta(seconds=30))
+                    expired = dt_util.utcnow() >= deadline
+                    if not saved or expired:
+                        # Same as the normal start path: an unsaved or expired
+                        # acknowledgement is compensated now, not at the deadline.
+                        record["stop_required"] = True
+                        callback = self._arm_boost_stop(vehicle_id, record, None, ownership,
+                            at=dt_util.utcnow() + timedelta(seconds=30))
+                        await callback(dt_util.utcnow())
+                        return {"success": False,
+                                "error": "Boost deadline expired or could not be saved; stop recovery remains pending",
+                                "stops_at": original_deadline, "recovery_pending": True}
+                    self._arm_boost_stop(vehicle_id, record, None, ownership, at=deadline)
                     return {"success": True, "message": "Boost charge started",
-                            "charging_confirmed": True, "recovery_pending": not saved,
+                            "charging_confirmed": True, "recovery_pending": False,
                             "duration_minutes": duration_minutes, "target_soc": target_soc,
-                            "stops_at": original_deadline,
-                            "warnings": warnings}
+                            "stops_at": original_deadline, "warnings": warnings}
                 record.update(unknown_start_outcome=True, status="pending_start_readback")
                 await self._save_boost_state(record)
                 return {"success": False, "message": "Failed to start boost charge",
