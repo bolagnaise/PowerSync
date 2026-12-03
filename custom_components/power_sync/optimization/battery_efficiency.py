@@ -42,6 +42,9 @@ MIN_DIRECTIONAL_CAPACITY_FRACTION = 0.08
 MIN_SAMPLE_GAP_SECONDS = 30
 MAX_SAMPLE_GAP_SECONDS = 15 * 60
 MAX_CYCLE_DURATION = timedelta(hours=72)
+# A discarded loop spanning at least this much SOC re-anchors at its midpoint,
+# which the same charge/discharge pattern crosses in both directions.
+MIN_PENDING_ANCHOR_SPAN = 2 * MIN_SOC_EXCURSION
 
 MAX_UPWARD_ONE_WAY_STEP = 0.002
 MAX_DOWNWARD_ONE_WAY_STEP = 0.004
@@ -352,6 +355,9 @@ class BatteryEfficiencyLearner:
     last_accepted_cycle: str | None = None
     last_rejection_reason: str | None = None
     _active: _ActiveCycle | None = field(default=None, init=False, repr=False)
+    _pending_anchor_soc: float | None = field(default=None, init=False, repr=False)
+    _pending_last_soc: float | None = field(default=None, init=False, repr=False)
+    _pending_since: datetime | None = field(default=None, init=False, repr=False)
 
     @property
     def state(self) -> str:
@@ -361,6 +367,23 @@ class BatteryEfficiencyLearner:
         reason = reason or "invalid_observation"
         self.rejections[reason] += 1
         self.last_rejection_reason = reason
+        active = self._active
+        if (
+            active is not None
+            and active.max_soc - active.min_soc + 1e-9 >= MIN_PENDING_ANCHOR_SPAN
+        ):
+            # Re-anchoring at whatever SOC follows a rejection often lands on
+            # a daily extreme (an overnight reserve floor), which later days
+            # need not recross; the 72 h timeout then re-anchors at the same
+            # time of day and repeats.  Wait for the discarded loop's
+            # midpoint instead.
+            self._pending_anchor_soc = _clamp(
+                (active.max_soc + active.min_soc) * 0.5,
+                ANCHOR_SOC_MIN,
+                ANCHOR_SOC_MAX,
+            )
+            self._pending_last_soc = active.last_soc
+            self._pending_since = active.last_timestamp
         self._active = None
         if len(self.rejections) > MAX_REJECTION_REASONS:
             for key, _ in self.rejections.most_common()[MAX_REJECTION_REASONS:]:
@@ -380,9 +403,15 @@ class BatteryEfficiencyLearner:
         self.applied_one_way_efficiency = DEFAULT_ONE_WAY_EFFICIENCY
         self.topology_fingerprint = topology_fingerprint
         self._active = None
+        self._clear_pending_anchor()
         self.rejections["topology_changed"] += 1
         self.last_rejection_reason = "topology_changed"
         return True
+
+    def _clear_pending_anchor(self) -> None:
+        self._pending_anchor_soc = None
+        self._pending_last_soc = None
+        self._pending_since = None
 
     def _start_anchor(
         self,
@@ -396,6 +425,7 @@ class BatteryEfficiencyLearner:
     ) -> bool:
         if not ANCHOR_SOC_MIN <= soc <= ANCHOR_SOC_MAX:
             return False
+        self._clear_pending_anchor()
         self._active = _ActiveCycle(
             state="anchored",
             anchor_timestamp=timestamp,
@@ -485,6 +515,9 @@ class BatteryEfficiencyLearner:
     ) -> ObservationResult:
         """Discard a stale loop while seeding a new loop from this sample."""
         result = self._reject(reason)
+        if self._pending_anchor_soc is not None:
+            self._pending_last_soc = soc
+            return result
         self._start_anchor(
             timestamp=timestamp,
             soc=soc,
@@ -563,6 +596,20 @@ class BatteryEfficiencyLearner:
 
         self._prune(timestamp)
         active = self._active
+        if (
+            active is None
+            and self._pending_anchor_soc is not None
+            and self._pending_since is not None
+            and timestamp - self._pending_since > MAX_CYCLE_DURATION
+        ):
+            # The cycling pattern no longer reaches the old midpoint.
+            self._clear_pending_anchor()
+        if active is None and self._pending_anchor_soc is not None:
+            target = self._pending_anchor_soc
+            previous = self._pending_last_soc
+            self._pending_last_soc = soc_value
+            if previous is None or (previous - target) * (soc_value - target) > 0:
+                return ObservationResult(False)
         if active is None:
             if not self._start_anchor(
                 timestamp=timestamp,
@@ -866,6 +913,16 @@ class BatteryEfficiencyLearner:
             "equivalent_full_cycles": round(equivalent_cycles, 3),
             "last_accepted_cycle": self.last_accepted_cycle,
             "last_rejection_reason": self.last_rejection_reason,
+            "anchor_soc": (
+                round(self._active.anchor_soc, 4)
+                if self._active is not None
+                else None
+            ),
+            "pending_anchor_soc": (
+                round(self._pending_anchor_soc, 4)
+                if self._pending_anchor_soc is not None
+                else None
+            ),
             "rejections": dict(self.rejections.most_common(MAX_REJECTION_REASONS)),
             "energy_source": "integrated_ac_power",
             "measurement_boundary": "ac_system",
@@ -886,6 +943,12 @@ class BatteryEfficiencyLearner:
             "last_accepted_cycle": self.last_accepted_cycle,
             "last_rejection_reason": self.last_rejection_reason,
             "active_cycle": self._active.to_dict() if self._active is not None else None,
+            "pending_anchor_soc": self._pending_anchor_soc,
+            "pending_anchor_since": (
+                self._pending_since.isoformat()
+                if self._pending_since is not None
+                else None
+            ),
         }
 
     @classmethod
@@ -942,4 +1005,14 @@ class BatteryEfficiencyLearner:
         learner._active = _ActiveCycle.from_dict(
             data.get("active_cycle"), learner.topology_fingerprint
         )
+        pending = _finite(data.get("pending_anchor_soc"))
+        pending_since = _parse_datetime(data.get("pending_anchor_since"))
+        if (
+            learner._active is None
+            and pending is not None
+            and ANCHOR_SOC_MIN <= pending <= ANCHOR_SOC_MAX
+            and pending_since is not None
+        ):
+            learner._pending_anchor_soc = pending
+            learner._pending_since = pending_since
         return learner

@@ -150,7 +150,10 @@ end is not a loss.
 cycle can charge to 100%, discharge to 0%, or keep moving without a quiet pause.
 Its measurement starts and finishes at a charge level away from those limits.
 Missing or stale measurements, changed battery configuration and contradictory
-power/charge-level readings invalidate the unfinished cycle. Learning does not
+power/charge-level readings invalidate the unfinished cycle. After a long cycle is
+discarded, the next measurement starts at the middle of that cycle's charge range,
+which a normal daily pattern passes through again, rather than at an overnight
+reserve level that later days may stay just above. Learning does not
 send battery commands or change your charge limits to collect evidence.
 
 The plan distinguishes the **measured estimate** from the **planning efficiency**.

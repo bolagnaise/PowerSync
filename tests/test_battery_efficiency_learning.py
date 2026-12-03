@@ -657,3 +657,95 @@ def test_energy_update_listener_feeds_learner_and_skips_unusable_samples():
     coordinator._observe_battery_efficiency = lambda **kw: 1 / 0
     on_update(coordinator)
     assert calls == [True] * 5
+
+
+def _drifting_floor_profile(start, floors, capacity=46.8):
+    """Daily reserve -> 100% -> reserve loops whose overnight floor creeps up."""
+    rows = []
+    for day_index in range(len(floors) - 1):
+        day = start + timedelta(days=day_index)
+        low, next_low = floors[day_index], floors[day_index + 1]
+        rows.extend((day + timedelta(minutes=5 * i), low, 0.0) for i in range(96))
+        for i in range(1, 61):
+            before, soc = low + (1 - low) * (i - 1) / 60, low + (1 - low) * i / 60
+            rows.append((day + timedelta(minutes=480 + 5 * i), round(soc, 6),
+                         -(soc - before) * capacity * 12 / 0.95))
+        rows.extend((day + timedelta(minutes=780 + 5 * i), 1.0, 0.0) for i in range(1, 48))
+        for i in range(1, 73):
+            before = 1 - (1 - next_low) * (i - 1) / 72
+            soc = 1 - (1 - next_low) * i / 72
+            rows.append((day + timedelta(minutes=1020 + 5 * i), round(soc, 6),
+                         (before - soc) * capacity * 12 * 0.95))
+        rows.extend((day + timedelta(minutes=1380 + 5 * i), next_low, 0.0) for i in range(1, 12))
+    return rows
+
+
+def _feed_sigenergy(learner, rows):
+    accepted = 0
+    for at, soc, power in rows:
+        result = learner.observe(timestamp=at, soc=soc, battery_power_kw=power,
+            capacity_kwh=46.8, topology_fingerprint="sigenergy|integrated_ac_power|ac_system|46800")
+        accepted += result.accepted_cycle
+    return accepted
+
+
+def test_timeout_reanchors_at_loop_midpoint_not_overnight_floor():
+    """Ticket 182: an anchor on the overnight floor must not stall learning.
+
+    The floor creeps up by a fraction of a percent each night, so the floor
+    anchor is never recrossed.  Before the fix the 72 h timeout re-anchored at
+    the same time of day (the floor again): 0 accepts in 9 days.
+    """
+    floors = [0.20, 0.205, 0.21, 0.212, 0.215, 0.218, 0.22, 0.222, 0.225, 0.228]
+    learner = BatteryEfficiencyLearner()
+    accepted = _feed_sigenergy(
+        learner, _drifting_floor_profile(datetime(2026, 11, 25, tzinfo=timezone.utc), floors)
+    )
+    assert learner.rejections["cycle_timeout"] == 1
+    assert accepted >= 10
+    candidate = learner.candidate_round_trip_efficiency()
+    assert candidate == pytest.approx(0.95 ** 2, abs=0.02)
+
+
+def test_rejected_full_loop_waits_for_midpoint_and_survives_store():
+    start = datetime(2026, 11, 25, tzinfo=timezone.utc)
+    rows = _drifting_floor_profile(start, [0.20, 0.20, 0.20, 0.20])
+    learner = BatteryEfficiencyLearner()
+    # Run up to the first afternoon at 100%, then inject a direction mismatch.
+    cut = next(i for i, row in enumerate(rows) if row[0] >= start + timedelta(hours=14))
+    _feed_sigenergy(learner, rows[:cut])
+    mismatch = learner.observe(timestamp=rows[cut][0], soc=0.97, battery_power_kw=-5.0,
+        capacity_kwh=46.8, topology_fingerprint="sigenergy|integrated_ac_power|ac_system|46800")
+    assert mismatch.rejection_reason == "power_soc_direction_mismatch"
+    assert learner.diagnostics()["pending_anchor_soc"] == pytest.approx(0.6)
+
+    restored = BatteryEfficiencyLearner.from_dict(json.loads(json.dumps(learner.to_dict())))
+    assert restored.diagnostics()["pending_anchor_soc"] == pytest.approx(0.6)
+    before = sum(restored.rejections.values())
+    accepted = _feed_sigenergy(restored, rows[cut + 1:])
+    # No arbitrary re-anchor and no further rejections while waiting.
+    assert sum(restored.rejections.values()) == before
+    assert accepted >= 4
+    assert restored.history[0].round_trip_efficiency == pytest.approx(0.95 ** 2, abs=0.03)
+
+
+def test_pending_midpoint_expires_when_cycling_pattern_narrows():
+    start = datetime(2026, 11, 25, tzinfo=timezone.utc)
+    learner = BatteryEfficiencyLearner()
+    common = {"capacity_kwh": 10.0, "topology_fingerprint": "narrow"}
+    learner.observe(timestamp=start, soc=0.20, battery_power_kw=0.0, **common)
+    for i in range(1, 13):
+        learner.observe(timestamp=start + timedelta(minutes=5 * i),
+                        soc=0.20 + 0.05 * i, battery_power_kw=-6.0, **common)
+    mismatch = learner.observe(timestamp=start + timedelta(minutes=65), soc=0.75,
+                               battery_power_kw=-6.0, **common)
+    assert mismatch.rejection_reason == "power_soc_direction_mismatch"
+    assert learner.diagnostics()["pending_anchor_soc"] == pytest.approx(0.5)
+    # Pattern now stays at 20-40%, never reaching the 50% midpoint.
+    at = start + timedelta(minutes=65)
+    while at < start + timedelta(hours=73):
+        at += timedelta(minutes=10)
+        learner.observe(timestamp=at, soc=0.30, battery_power_kw=0.0, **common)
+    assert learner.diagnostics()["pending_anchor_soc"] is None
+    assert learner.state == "anchored"
+    assert learner.diagnostics()["anchor_soc"] == pytest.approx(0.30)
