@@ -12,6 +12,14 @@ text_sensor:
     name: "PowerSync Recovery Proof"
     entity_category: diagnostic
     update_interval: never
+  # A vehicle action the car refused (for example Start while the car is
+  # already requesting charge and the charger supplies no power). PowerSync
+  # records that attempt as refused instead of unconfirmed.
+  - platform: template
+    id: powersync_command_result
+    name: "PowerSync Command Result"
+    entity_category: diagnostic
+    update_interval: never
 
 text:
   - platform: template
@@ -28,6 +36,7 @@ text:
 
 tesla_ble_vehicle:
   recovery_proof: powersync_recovery_proof
+  command_result: powersync_command_result
   # The car-reported charging current limit for the connected charger.
   # PowerSync uses it as the BLE charger limit (sensor.<bridge>_charge_current_request_max).
   charge_current_request_max:

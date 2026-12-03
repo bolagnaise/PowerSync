@@ -160,6 +160,7 @@ schema_dict = {
 }
 
 schema_dict[cv.Optional("recovery_proof")] = cv.use_id(text_sensor.TextSensor)
+schema_dict[cv.Optional("command_result")] = cv.use_id(text_sensor.TextSensor)
 schema_dict[cv.Optional("charge_on_solar_state")] = cv.use_id(text_sensor.TextSensor)
 schema_dict[cv.Optional("cos_pairing_state")] = cv.use_id(text_sensor.TextSensor)
 
@@ -191,6 +192,9 @@ async def to_code(config):
     if "recovery_proof" in config:
         proof = await cg.get_variable(config["recovery_proof"])
         cg.add(var.set_recovery_proof(proof))
+    if "command_result" in config:
+        result = await cg.get_variable(config["command_result"])
+        cg.add(var.set_command_result(result))
     if "charge_on_solar_state" in config:
         state = await cg.get_variable(config["charge_on_solar_state"])
         cg.add(var.set_charge_on_solar_state(state))

@@ -17475,6 +17475,211 @@ def test_ble_start_complete_after_dispatch_keeps_unknown_history(monkeypatch):
     assert outcomes == ["sent_unknown"]
     assert hass.services.calls == [("switch", "turn_on", {"entity_id": "switch.car_charger"})]
 
+_REFUSAL_SENSOR = "sensor.car_powersync_command_result"
+
+
+def _add_ble_command_result(hass, value="1;7;setChargingSwitch;1;refused;requested", *,
+                            device_id=None, age=timedelta(minutes=5)):
+    """Register the companion refusal sensor on the Charger's ESPHome device."""
+    anchor = hass.entity_registry.entities["switch.car_charger"]
+    hass.entity_registry.entities[_REFUSAL_SENSOR] = SimpleNamespace(
+        entity_id=_REFUSAL_SENSOR, platform="esphome",
+        config_entry_id=anchor.config_entry_id,
+        device_id=device_id or anchor.device_id,
+        unique_id=_REFUSAL_SENSOR, disabled_by=None,
+    )
+    hass.states._states[_REFUSAL_SENSOR] = _State(
+        _REFUSAL_SENSOR, value, last_updated=datetime.now(timezone.utc) - age)
+
+
+def _run_ble_start_with_bridge_reply(monkeypatch, hass, reply):
+    """Run a journaled BLE Start whose bridge publishes ``reply`` after the write."""
+    from power_sync import tesla_ev_recovery as recovery
+
+    original_call = hass.services.async_call
+
+    async def call(domain, service, data, **kwargs):
+        await original_call(domain, service, data, **kwargs)
+        if domain == "switch" and service == "turn_on" and reply is not None:
+            hass.states._states[_REFUSAL_SENSOR] = _State(
+                _REFUSAL_SENSOR, reply, last_updated=datetime.now(timezone.utc))
+
+    hass.services.async_call = call
+    outcomes = []
+
+    async def finish(_ticket, outcome):
+        outcomes.append(outcome)
+
+    monkeypatch.setattr(recovery, "async_begin_attempt", AsyncMock(return_value=object()))
+    monkeypatch.setattr(recovery, "async_finish_attempt", finish)
+    monkeypatch.setattr(actions, "_wake_tesla_ble", AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, "_TESLA_BLE_COMMAND_CONFIRMATION_SECONDS", 0)
+    monkeypatch.setattr(actions, "_TESLA_BLE_SESSION_PROBE_SECONDS", 0)
+    monkeypatch.setattr(actions, "prepare_ev_submission", AsyncMock(return_value=True))
+    params = {"vehicle_vin": "5YJTEST0000000001", "_boost_start_result": {}}
+    result = asyncio.run(actions._run_ble_transport_command(
+        hass, _Entry(), params, "car", "start",
+        lambda: actions._start_ev_charging_ble(hass, "car"),
+    ))
+    return result, outcomes, params
+
+
+def test_ble_start_refused_by_car_is_rejected_not_unknown(monkeypatch):
+    """Ticket #150: the car answered Start with "requested"; no recovery hold."""
+    hass = _Hass([_State("switch.car_charger", "off")])
+    _add_ble_session_snapshot(hass, charging_state="Stopped", current="0")
+    _add_ble_command_result(hass, "1;6;setChargingSwitch;1;refused;requested")
+
+    result, outcomes, params = _run_ble_start_with_bridge_reply(
+        monkeypatch, hass, "1;7;setChargingSwitch;1;refused;requested")
+
+    assert result == (False, False)
+    assert outcomes == ["rejected"]
+    assert params["_tesla_ble_car_refusal"] == "car refused Start: requested"
+    # Boost sees a Start that did not take effect, not a pending unknown one.
+    assert params["_boost_start_result"] == {"not_submitted": "car refused Start: requested"}
+    assert actions._tesla_ble_start_refusal_backoff(hass, "car") == "car refused Start: requested"
+    assert hass.services.calls == [("switch", "turn_on", {"entity_id": "switch.car_charger"})]
+
+
+@pytest.mark.parametrize("scenario", [
+    "old_firmware", "no_report", "other_device", "unchanged", "stop_report",
+    "other_command", "malformed", "disabled",
+])
+def test_ble_start_without_a_correlated_refusal_keeps_unknown_history(monkeypatch, scenario):
+    """Only a fresh refusal of this Start from the Charger's own bridge counts."""
+    hass = _Hass([_State("switch.car_charger", "off")])
+    _add_ble_session_snapshot(hass, charging_state="Stopped", current="0")
+    previous = "1;7;setChargingSwitch;1;refused;requested"
+    reply = "1;8;setChargingSwitch;1;refused;requested"
+    if scenario != "old_firmware":
+        _add_ble_command_result(
+            hass, previous, device_id="other-bridge" if scenario == "other_device" else None)
+    if scenario == "disabled":
+        hass.entity_registry.entities[_REFUSAL_SENSOR].disabled_by = "user"
+    reply = {
+        "old_firmware": None,
+        "no_report": None,
+        "unchanged": previous,
+        "stop_report": "1;8;setChargingSwitch;0;refused;requested",
+        "other_command": "1;8;setChargingAmps;1;refused;requested",
+        "malformed": "2;8;setChargingSwitch;1;refused;requested",
+    }.get(scenario, reply)
+
+    result, outcomes, params = _run_ble_start_with_bridge_reply(monkeypatch, hass, reply)
+
+    assert result == (None, False)
+    assert outcomes == ["sent_unknown"]
+    assert "_tesla_ble_car_refusal" not in params
+    assert actions._tesla_ble_start_refusal_backoff(hass, "car") is None
+
+
+def test_ble_start_confirmed_charging_wins_over_a_refusal_report(monkeypatch):
+    hass = _Hass([_State("switch.car_charger", "off")])
+    _add_ble_session_snapshot(hass, charging_state="Stopped", current="0")
+    _add_ble_command_result(hass, "1;7;setChargingSwitch;1;refused;requested")
+    original_call = hass.services.async_call
+
+    async def call(domain, service, data, **kwargs):
+        await original_call(domain, service, data, **kwargs)
+        if domain == "switch" and service == "turn_on":
+            _add_ble_session_snapshot(hass, charging_state="Charging", current="16")
+
+    hass.services.async_call = call
+    result, outcomes, _params = _run_ble_start_with_bridge_reply(
+        monkeypatch, hass, "1;8;setChargingSwitch;1;refused;requested")
+
+    assert result == (True, False)
+    assert outcomes == ["confirmed"]
+
+
+def test_ble_start_refusal_ends_the_readback_wait_early(monkeypatch):
+    """A refused Start does not wait out the 35 s window or press Force Data Update."""
+    hass = _Hass([_State("switch.car_charger", "off")])
+    _add_ble_session_snapshot(hass, charging_state="Stopped", current="0")
+    _add_ble_force_data_update(hass)
+    _add_ble_command_result(hass, "1;7;setChargingSwitch;1;refused;requested")
+    original_call = hass.services.async_call
+
+    async def call(domain, service, data, **kwargs):
+        await original_call(domain, service, data, **kwargs)
+        if domain == "switch" and service == "turn_on":
+            hass.states._states[_REFUSAL_SENSOR] = _State(
+                _REFUSAL_SENSOR, "1;8;setChargingSwitch;1;refused;requested",
+                last_updated=datetime.now(timezone.utc))
+
+    hass.services.async_call = call
+    monkeypatch.setattr(actions, "_wake_tesla_ble", AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, "_TESLA_BLE_SESSION_PROBE_SECONDS", 0)
+    monkeypatch.setattr(actions, "prepare_ev_submission", AsyncMock(return_value=True))
+    sleep = AsyncMock()
+    monkeypatch.setattr(actions.asyncio, "sleep", sleep)
+
+    assert asyncio.run(actions._start_ev_charging_ble(hass, "car")) is False
+    sleep.assert_not_awaited()
+    assert hass.services.calls == [("switch", "turn_on", {"entity_id": "switch.car_charger"})]
+
+
+@pytest.mark.parametrize("user_initiated", [False, True])
+def test_tesla_start_backs_off_after_car_refusal(monkeypatch, user_initiated):
+    """Automatic control does not re-send a refused Start every cycle, on any route."""
+    from power_sync.automations import ev_ownership
+
+    hass = _Hass([_State("switch.car_charger", "off")])
+    entry = _Entry()
+    monkeypatch.setattr(actions, "_get_ev_config",
+                        lambda _entry: {"ev_provider": actions.EV_PROVIDER_BOTH})
+    monkeypatch.setattr(actions, "_resolve_ble_prefix_for_vehicle", lambda *_args: "car")
+    monkeypatch.setattr(actions, "_tesla_reconcile_native_history", AsyncMock())
+    monkeypatch.setattr(actions, "_tesla_transport_authority", lambda *_a, **_k: (lambda: True))
+    monkeypatch.setattr(actions, "_tesla_transport_route", AsyncMock(return_value=None))
+    monkeypatch.setattr(actions, "_is_ble_available", lambda *_args: True)
+    attempts = []
+
+    async def ble_transport(_hass, _entry, params, prefix, operation, _send, **_kwargs):
+        attempts.append(operation)
+        if len(attempts) == 1:
+            reason = "car refused Start: requested"
+            params["_tesla_ble_car_refusal"] = reason
+            actions._tesla_ble_note_start_refusal(_hass, prefix, reason)
+            return False, False
+        return True, False
+
+    async def no_fallback(*_args, **_kwargs):
+        raise AssertionError("a car refusal must not fall back to another route")
+
+    monkeypatch.setattr(actions, "_run_ble_transport_command", ble_transport)
+    monkeypatch.setattr(actions, "_run_modern_teslemetry_bluetooth", no_fallback)
+    monkeypatch.setattr(actions, "_tesla_ha_command_entity", no_fallback)
+
+    params = {"charger_type": "tesla", "vehicle_vin": "5YJTEST0000000001"}
+    assert asyncio.run(actions._action_start_ev_charging(hass, entry, dict(params))) is False
+    refusal = ev_ownership.latest_ev_refusal(hass, entry, "5YJTEST0000000001")
+    assert refusal["reason"] == "car refused Start: requested"
+    assert refusal["source"] == "vehicle"
+
+    second = {**params, "_user_initiated": user_initiated}
+    result = asyncio.run(actions._action_start_ev_charging(hass, entry, second))
+    if user_initiated:
+        assert result is True
+        assert attempts == ["start", "start"]
+        assert actions._tesla_ble_start_refusal_backoff(hass, "car") is None
+    else:
+        assert result is False
+        assert attempts == ["start"]
+        assert second["_tesla_ble_car_refusal"] == "car refused Start: requested"
+
+
+def test_tesla_start_refusal_backoff_expires(monkeypatch):
+    hass = _Hass([])
+    clock = [1000.0]
+    monkeypatch.setattr(actions.time, "monotonic", lambda: clock[0])
+    actions._tesla_ble_note_start_refusal(hass, "car", "car refused Start: requested")
+    assert actions._tesla_ble_start_refusal_backoff(hass, "car") == "car refused Start: requested"
+    assert actions._tesla_ble_start_refusal_backoff(hass, "other") is None
+    clock[0] += actions._TESLA_BLE_START_REFUSAL_BACKOFF_SECONDS
+    assert actions._tesla_ble_start_refusal_backoff(hass, "car") is None
+
 
 @pytest.mark.parametrize("kind", ["amps", "limit"])
 def test_ble_number_commands_do_not_send_after_failed_wake(monkeypatch, kind):

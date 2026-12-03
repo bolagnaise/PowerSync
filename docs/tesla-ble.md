@@ -157,6 +157,20 @@ declines to restart a vehicle already at its charge limit. Stale completion
 readings still require the normal fresh-data check. This prevention does not
 clear existing retained commands; use the supported recovery action for those.
 
+When the car itself refuses a BLE Start, PowerSync records the attempt as
+refused rather than unconfirmed, so no recovery hold is created. The car
+refuses Start with `requested`, for example, when it is already asking for
+charge but the charger supplies no power. The EV status then shows
+`car refused Start: requested`. Automatic control waits 15 minutes before
+asking that car again, on any route; a Start you press yourself is sent at
+once. This needs the PowerSync companion firmware with the
+`sensor.<prefix>_powersync_command_result` entity on the same ESPHome device
+as the Charger switch (see [Install the companion
+component](ev-command-recovery.md#install-the-companion-component)). The bridge
+now stops retrying any vehicle action the car refused with a reason, and logs
+the reason as a warning. Without that entity a refused Start stays
+unconfirmed, as before.
+
 A car that stays awake and stopped never produces a new charging-state or
 Asleep update, because Home Assistant suppresses equal values. After a Wake,
 PowerSync therefore also accepts a paired `<sensor>_sample` power packet stamped

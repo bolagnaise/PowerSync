@@ -77,6 +77,7 @@ from ..const import (
     TESLA_BLE_BUTTON_WAKE_UP,
     TESLA_BLE_BINARY_ASLEEP,
     TESLA_BLE_SENSOR_CHARGING_STATE,
+    TESLA_BLE_SENSOR_COMMAND_RESULT,
     TESLA_BLE_SENSOR_CHARGING,
     TESLA_BLE_SENSOR_CHARGE_CURRENT,
     TESLA_BLE_SENSOR_CHARGER_CURRENT,
@@ -4031,11 +4032,14 @@ async def _wait_for_ble_command_readback(
     idle_power_proof: bool = False,
     rate_before: float | None = None,
     on_clamped: Optional[Callable[[float], None]] = None,
+    refusal_probe: Optional[Callable[[], Any]] = None,
 ) -> bool:
     """Acquire readback without repeating a write or extending its authority.
 
     ``idle_power_proof`` (Stop only) lets an unchanged expected state confirm
     when a pinned paired native power packet after the command shows no draw.
+    ``refusal_probe`` ends the wait unconfirmed once the bridge reports that
+    the car refused this command; the caller decides what that means.
     """
     from ..tesla_ble import get_tesla_ble_charge_current_state, get_tesla_ble_charge_power_state
 
@@ -4166,6 +4170,9 @@ async def _wait_for_ble_command_readback(
                     prefix=charge_binding_prefix)
                 and _ble_limit_receipted(hass, charge_binding_prefix, expected, command_started_at)):
             return True
+        # Checked after the readback above, so a confirmed Start still wins.
+        if refusal_probe is not None and refusal_probe() is not None:
+            return False
         remaining = deadline - loop.time()
         if remaining <= 0:
             break
@@ -5442,6 +5449,115 @@ def _tesla_ble_start_withheld(hass: HomeAssistant, ble_prefix: str, reason: str)
         _LOGGER.warning("Tesla BLE %s: start not sent - %s", ble_prefix, reason)
 
 
+# A car that refused Start (for example "requested": it already asks for charge
+# but the charger supplies no power) refuses every retry the same way. Automatic
+# control waits this long before asking again; an explicit user command does not.
+_TESLA_BLE_START_REFUSAL_BACKOFF_SECONDS = 900.0
+_TESLA_BLE_START_REFUSALS_KEY = "_ev_ble_start_refused"
+_TESLA_BLE_CHARGING_SWITCH_COMMAND = "setChargingSwitch"
+
+
+def _tesla_ble_command_result_binding(
+    hass: HomeAssistant, ble_prefix: str, charger_entity: str
+) -> tuple[tuple[Any, ...], ...] | None:
+    """Pin the companion refusal sensor on the same ESPHome device as Charger.
+
+    Bridges without the sensor (older firmware, yoziru) return None and keep
+    the existing unconfirmed-command behaviour.
+    """
+    entity_id = TESLA_BLE_SENSOR_COMMAND_RESULT.format(prefix=ble_prefix)
+    if hass.states.get(entity_id) is None:
+        return None
+    identity = _tesla_legacy_entity_identity(hass, (entity_id,))
+    charger = _tesla_legacy_entity_identity(hass, (charger_entity,))
+    if (
+        not identity or not charger
+        or len(identity) != 1 or len(charger) != 1
+        or len(identity[0]) != 6 or len(charger[0]) != 6
+    ):
+        return None
+    result_row, charger_row = identity[0], charger[0]
+    if (
+        result_row[1] != "esphome"
+        or charger_row[1] != "esphome"
+        or not result_row[2]
+        or not result_row[3]
+        or result_row[2:4] != charger_row[2:4]
+        or result_row[5] is not None
+    ):
+        return None
+    return identity
+
+
+def _tesla_ble_car_refusal(
+    hass: HomeAssistant,
+    ble_prefix: str,
+    binding: tuple[tuple[Any, ...], ...] | None,
+    value_before: str | None,
+    since: datetime,
+    *,
+    param: str,
+) -> dict[str, str] | None:
+    """Return the car's refusal of this exact attempt, if the bridge reported one.
+
+    The report must come from the sensor pinned before the write, change after
+    the write, and name the same command and parameter.
+    """
+    from ..tesla_ble import parse_tesla_ble_command_result
+
+    if binding is None:
+        return None
+    entity_id = TESLA_BLE_SENSOR_COMMAND_RESULT.format(prefix=ble_prefix)
+    if _tesla_legacy_entity_identity(hass, (entity_id,)) != binding:
+        return None
+    state = hass.states.get(entity_id)
+    if state is None or str(state.state) == value_before:
+        return None
+    if not _ble_state_observed_after(state, since):
+        return None
+    parsed = parse_tesla_ble_command_result(str(state.state))
+    if (
+        parsed is None
+        or parsed["command"] != _TESLA_BLE_CHARGING_SWITCH_COMMAND
+        or parsed["param"] != param
+    ):
+        return None
+    return parsed
+
+
+def _tesla_ble_mark_car_refusal(refusal: Mapping[str, str]) -> None:
+    """Carry a correlated car refusal to the journaled BLE transport wrapper."""
+    phase = _tesla_ble_mutation_phase.get()
+    if phase is not None:
+        phase["car_refusal"] = dict(refusal)
+
+
+def _tesla_ble_note_start_refusal(hass: HomeAssistant, ble_prefix: str, reason: str) -> None:
+    hass.data.setdefault(DOMAIN, {}).setdefault(_TESLA_BLE_START_REFUSALS_KEY, {})[ble_prefix] = {
+        "until": time.monotonic() + _TESLA_BLE_START_REFUSAL_BACKOFF_SECONDS,
+        "reason": reason,
+    }
+
+
+def _tesla_ble_clear_start_refusal(hass: HomeAssistant, ble_prefix: str | None) -> None:
+    if ble_prefix:
+        hass.data.get(DOMAIN, {}).get(_TESLA_BLE_START_REFUSALS_KEY, {}).pop(ble_prefix, None)
+
+
+def _tesla_ble_start_refusal_backoff(hass: HomeAssistant, ble_prefix: str | None) -> str | None:
+    """Return the car's last Start refusal reason while its backoff lasts."""
+    if not ble_prefix:
+        return None
+    refusals = hass.data.get(DOMAIN, {}).get(_TESLA_BLE_START_REFUSALS_KEY, {})
+    record = refusals.get(ble_prefix)
+    if not isinstance(record, dict):
+        return None
+    if time.monotonic() >= float(record.get("until") or 0):
+        refusals.pop(ble_prefix, None)
+        return None
+    return str(record.get("reason") or "unspecified")
+
+
 async def _start_ev_charging_ble(
     hass: HomeAssistant,
     ble_prefix: str,
@@ -5546,7 +5662,19 @@ async def _start_ev_charging_ble(
         if charge_binding is None:
             _tesla_ble_start_withheld(hass, ble_prefix, "charge telemetry binding changed during admission")
             return False
+        # Pin the optional refusal report before the write so only a report
+        # produced after it, by this bridge, can classify this attempt.
+        refusal_binding = _tesla_ble_command_result_binding(hass, ble_prefix, charger_entity)
+        refusal_state = hass.states.get(TESLA_BLE_SENSOR_COMMAND_RESULT.format(prefix=ble_prefix))
+        refusal_before = None if refusal_state is None else str(refusal_state.state)
         command_started_at = datetime.now(dt_timezone.utc)
+
+        def car_refusal():
+            return _tesla_ble_car_refusal(
+                hass, ble_prefix, refusal_binding, refusal_before,
+                command_started_at, param="1",
+            )
+
         confirmation_deadline = (asyncio.get_running_loop().time()
                                  + _TESLA_BLE_COMMAND_CONFIRMATION_SECONDS)
         hass.data.setdefault(DOMAIN, {}).setdefault("_ev_ble_start_dispatched_at", {})[ble_prefix] = command_started_at
@@ -5578,8 +5706,20 @@ async def _start_ev_charging_ble(
             expected_identity=expected_identity,
             stock_token=stock_token,
             confirmation_deadline=confirmation_deadline,
+            refusal_probe=car_refusal if refusal_binding is not None else None,
         )
-        return True if confirmed else None
+        if confirmed:
+            return True
+        refusal = car_refusal()
+        if refusal is not None:
+            # The car answered this Start and refused it: a known outcome, not
+            # an unconfirmed one. The transport wrapper records it as rejected.
+            _LOGGER.warning(
+                "Tesla BLE %s: car refused Start: %s", ble_prefix, refusal["reason"]
+            )
+            _tesla_ble_mark_car_refusal(refusal)
+            return False
+        return None
     except Exception as e:
         if getattr(e, "site_import_admission_denied", False):
             raise
@@ -7188,6 +7328,17 @@ async def _run_ble_transport_command(
                     str(err) if getattr(err, "site_import_admission_denied", False)
                     else "Start was refused before reaching the car")
             raise
+        car_refusal = phase.get("car_refusal") if operation == "start" else None
+        if isinstance(car_refusal, Mapping) and result is not True:
+            # The bridge correlated an explicit car refusal with this exact
+            # Start: the car did not apply it. Retire the attempt as rejected
+            # so no unconfirmed-command hold is created.
+            reason = f"car refused Start: {car_refusal.get('reason') or 'unspecified'}"
+            await async_finish_attempt(ticket, "rejected")
+            _unmark_boost_start_submitted(params, operation, reason)
+            params["_tesla_ble_car_refusal"] = reason
+            _tesla_ble_note_start_refusal(hass, prefix, reason)
+            return False, False
         if result is False and handoff["handed_off"]:
             # A helper may return False after a prior service handoff (for
             # example, an unstructured range exception followed by a refused
@@ -11466,6 +11617,28 @@ async def _action_start_ev_charging(
 
     # Prefer the free, explicitly paired ESPHome BLE control path.
     if ev_provider in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
+        params.pop("_tesla_ble_car_refusal", None)
+        refused = _tesla_ble_start_refusal_backoff(hass, ble_prefix)
+        if refused is not None:
+            if params.get("_user_initiated"):
+                _tesla_ble_clear_start_refusal(hass, ble_prefix)
+            else:
+                # The car refused the last Start itself; any route would get
+                # the same answer. Wait out the backoff instead of re-sending.
+                if _ble_block_report_due(hass, ble_prefix, "start_refusal_backoff"):
+                    _LOGGER.info(
+                        "Tesla BLE %s: start not sent - %s; retrying later",
+                        ble_prefix, refused,
+                    )
+                params["_tesla_ble_car_refusal"] = refused
+                _unmark_boost_start_submitted(params, "start", refused)
+                from .ev_ownership import record_ev_refusal
+
+                record_ev_refusal(
+                    hass, config_entry, _ev_action_loadpoint_id(params),
+                    command="start", reason=refused, source="vehicle",
+                )
+                return False
         if _is_ble_available(hass, ble_prefix):
             hass.data.setdefault(DOMAIN, {}).setdefault("_ev_ble_start_dispatched_at", {}).pop(ble_prefix, None)
             command_started_at = datetime.now(dt_timezone.utc)
@@ -11502,6 +11675,18 @@ async def _action_start_ev_charging(
                     return None
             if result:
                 charging_started = True
+                _tesla_ble_clear_start_refusal(hass, ble_prefix)
+            elif params.get("_tesla_ble_car_refusal"):
+                # The car itself refused: a cloud or other fallback route
+                # would be refused the same way, so do not try one.
+                from .ev_ownership import record_ev_refusal
+
+                record_ev_refusal(
+                    hass, config_entry, _ev_action_loadpoint_id(params),
+                    command="start", reason=params["_tesla_ble_car_refusal"],
+                    source="vehicle",
+                )
+                return False
             elif ev_provider == EV_PROVIDER_TESLA_BLE:
                 return False
 
@@ -22435,7 +22620,7 @@ async def _action_start_ev_charging_dynamic_locked(
                     vehicle_id,
                     command=f"start_{owner_mode}",
                     success=False,
-                    reason="physical start failed",
+                    reason=start_params.get("_tesla_ble_car_refusal") or "physical start failed",
                 )
                 return False
 
