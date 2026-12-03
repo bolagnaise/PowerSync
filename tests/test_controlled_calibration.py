@@ -170,16 +170,39 @@ def test_phases_drain_refill_hold_complete(planner):
     assert state.phase == planner.PHASE_COMPLETED
     assert plan.soc_ceiling_slots is None and plan.soc_floor_slots is None
 
-    # A request that lingers is retried once, after a day.
-    plan = planner.plan_controlled_calibration(
-        state, _inputs(planner, soc=0.9, now=full_at + timedelta(hours=2))
-    )
-    assert plan.status["reason"] == "waiting_for_tesla_to_clear_request"
-    planner.plan_controlled_calibration(
-        state, _inputs(planner, soc=0.9, now=full_at + timedelta(hours=26))
-    )
-    assert state.phase == planner.PHASE_DRAINING
+    # A request that lingers after its cycle is shown, never re-cycled
+    # (owner evidence 2026-11-26..12-04: full cycles don't clear it).
+    for later_h in (2, 26, 24 * 5):
+        plan = planner.plan_controlled_calibration(
+            state, _inputs(planner, soc=0.9, now=full_at + timedelta(hours=later_h))
+        )
+        assert plan.status["reason"] == "request_lingering_after_cycle"
+        assert plan.status["lingering"] is True
+        assert plan.soc_ceiling_slots is None and plan.soc_floor_slots is None
+    assert state.phase == planner.PHASE_COMPLETED
     assert state.cycles_this_request == 1
+
+
+def test_no_cycle_after_teslas_own_calibration(planner):
+    state = planner.ControlledCalibrationState(tesla_took_over_at=START)
+    plan = planner.plan_controlled_calibration(state, _inputs(planner, soc=0.72))
+    assert state.phase == planner.PHASE_IDLE
+    assert plan.soc_ceiling_slots is None and plan.soc_floor_slots is None
+    assert plan.status["reason"] == "request_lingering_after_tesla_calibration"
+    restored = planner.ControlledCalibrationState.from_dict(state.to_dict())
+    assert restored.tesla_took_over_at == START and restored.lingering
+
+
+def test_reset_cycle_keeps_request_history(planner):
+    state = planner.ControlledCalibrationState(
+        phase="refilling", started_at=START, cycles_this_request=1,
+        tesla_took_over_at=START,
+    )
+    state.reset_cycle()
+    assert state.phase == planner.PHASE_IDLE and state.started_at is None
+    assert state.cycles_this_request == 1 and state.tesla_took_over_at == START
+    state.reset()
+    assert state.cycles_this_request == 0 and state.tesla_took_over_at is None
 
 
 def test_hold_restarts_when_soc_drops_out(planner):

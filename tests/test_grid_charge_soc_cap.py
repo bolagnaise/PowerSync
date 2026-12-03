@@ -1017,3 +1017,45 @@ def test_controlled_calibration_cycle_survives_restart(opt_module):
     disabled._controlled_calibration_state = opt_module.ControlledCalibrationState()
     asyncio.run(disabled._async_load_controlled_calibration_state())
     assert disabled._controlled_calibration_state.phase == "idle"
+
+
+def test_controlled_calibration_never_follows_teslas_own_calibration(opt_module):
+    """Tesla takes over once per request; the request then lingers for days
+    while commands work (owner site 2026-11-26..12-04).  A takeover seen
+    with the switch off still stops a later controlled cycle."""
+    entry = {"calibration_request_raised": True, "calibration_suspected": True}
+    coordinator = _controlled_calibration_coordinator(opt_module, entry, enabled=False)
+    assert _controlled_calibration_call(opt_module, coordinator) == (None, None)
+    assert coordinator._controlled_calibration_state.tesla_took_over_at is not None
+
+    entry["calibration_suspected"] = False
+    coordinator._config.controlled_calibration_enabled = True
+    assert _controlled_calibration_call(opt_module, coordinator) == (None, None)
+    status = coordinator._last_controlled_calibration
+    assert status["reason"] == "request_lingering_after_tesla_calibration"
+    assert status["active"] is False
+
+    # Clearing the request forgets it; the next request may be planned.
+    entry["calibration_request_raised"] = False
+    _controlled_calibration_call(opt_module, coordinator)
+    entry["calibration_request_raised"] = True
+    ceilings, floors = _controlled_calibration_call(opt_module, coordinator)
+    assert ceilings is not None and floors is not None
+
+
+def test_controlled_calibration_toggle_does_not_restart_a_finished_cycle(opt_module):
+    coordinator = _controlled_calibration_coordinator(
+        opt_module, {"calibration_request_raised": True}
+    )
+    coordinator._entry = None
+    coordinator.hass = SimpleNamespace(data={"power_sync": {"entry-1": {"calibration_request_raised": True}}})
+    coordinator._controlled_calibration_state = opt_module.ControlledCalibrationState(
+        phase="completed", cycles_this_request=1,
+    )
+    coordinator.set_controlled_calibration_enabled(False)
+    coordinator.set_controlled_calibration_enabled(True)
+    assert _controlled_calibration_call(opt_module, coordinator) == (None, None)
+    assert (
+        coordinator._last_controlled_calibration["reason"]
+        == "request_lingering_after_cycle"
+    )

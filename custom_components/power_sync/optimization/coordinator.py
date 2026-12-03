@@ -1764,7 +1764,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         self._config.controlled_calibration_enabled = enabled
         if not enabled:
-            self._controlled_calibration_state = ControlledCalibrationState()
+            # Keep what the raised request has already had (a cycle or a
+            # Tesla takeover) so toggling the switch can't restart cycles.
+            state = getattr(self, "_controlled_calibration_state", None)
+            if isinstance(state, ControlledCalibrationState):
+                state.reset_cycle()
+            else:
+                self._controlled_calibration_state = ControlledCalibrationState()
             self._last_controlled_calibration = {"enabled": False}
         _LOGGER.info(
             "Controlled Powerwall calibration %s",
@@ -1812,11 +1818,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception:
             _LOGGER.exception("Controlled calibration state could not be loaded")
             return
-        if not isinstance(raw, dict) or not self.controlled_calibration_enabled:
+        if not isinstance(raw, dict):
             return
         restored = ControlledCalibrationState.from_dict(raw)
+        if not self.controlled_calibration_enabled:
+            restored.reset_cycle()
         self._controlled_calibration_saved = restored.to_dict()
-        if restored.phase != CONTROLLED_CALIBRATION_IDLE:
+        if (
+            restored.phase != CONTROLLED_CALIBRATION_IDLE
+            or restored.cycles_this_request
+            or restored.tesla_took_over_at is not None
+        ):
             self._controlled_calibration_state = restored
             _LOGGER.info(
                 "Controlled calibration: restored %s phase (refill window %s to %s)",
@@ -1861,11 +1873,34 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         state = getattr(self, "_controlled_calibration_state", None)
         if state is None:
             state = self._controlled_calibration_state = ControlledCalibrationState()
-        if (
-            getattr(self, "battery_system", None) != "tesla"
-            or not self.controlled_calibration_enabled
-        ):
+        from ..const import DOMAIN as _CAL_DOMAIN
+
+        hass = getattr(self, "hass", None)
+        entry_data = (
+            hass.data.get(_CAL_DOMAIN, {}).get(self.entry_id, {})
+            if hass is not None and isinstance(getattr(hass, "data", None), dict)
+            else {}
+        )
+        if not isinstance(entry_data, dict):
+            entry_data = {}
+        is_tesla = getattr(self, "battery_system", None) == "tesla"
+        requested = is_tesla and bool(entry_data.get("calibration_request_raised"))
+        tesla_running = is_tesla and bool(entry_data.get("calibration_suspected"))
+        if not requested:
+            # A cleared request ends everything it had; the next one starts fresh.
             state.reset()
+        elif tesla_running and state.tesla_took_over_at is None:
+            # Tesla takes over once per request: remember it, even while the
+            # switch is off, so no controlled cycle follows the request's own
+            # calibration (it lingers afterwards).
+            state.reset_cycle()
+            state.tesla_took_over_at = dt_util.now()
+            _LOGGER.info(
+                "Controlled calibration: Tesla is running its own calibration "
+                "for this request; no controlled cycle will follow it"
+            )
+        if not is_tesla or not self.controlled_calibration_enabled:
+            state.reset_cycle()
             self._calibration_reserve_override = None
             self._last_controlled_calibration = {
                 "enabled": self.controlled_calibration_enabled,
@@ -1877,22 +1912,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 None, self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0, state,
             )
             return None, None
-        from ..const import DOMAIN as _CAL_DOMAIN
-
-        entry_data = self.hass.data.get(_CAL_DOMAIN, {}).get(self.entry_id, {})
-        if not isinstance(entry_data, dict):
-            entry_data = {}
-        requested = bool(entry_data.get("calibration_request_raised"))
-        tesla_running = bool(entry_data.get("calibration_suspected"))
         if not requested or tesla_running:
-            if state.phase != CONTROLLED_CALIBRATION_IDLE:
-                _LOGGER.info(
-                    "Controlled calibration: %s — clearing the planned cycle",
-                    "Tesla is running its own calibration"
-                    if tesla_running
-                    else "calibration request cleared",
-                )
-            state.reset()
             self._last_controlled_calibration = {
                 "enabled": True,
                 "active": False,

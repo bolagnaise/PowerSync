@@ -661,11 +661,14 @@ Calibration** (off by default) plans that cycle for you instead. The switch
 appears only while Smart Optimization is on, in the dashboard's **Optimiser
 settings** card and under **Configuration** on the LP Optimizer device:
 
-1. **Drain.** The plan discharges the battery to 10% before the cheapest refill
-   window in the forecast, spending the energy on household load and, where
-   battery export is allowed, on export at the best prices before that window.
-2. **Refill.** The battery charges to 100% in that window, from solar first and
-   from the grid where grid charging is allowed.
+1. **Drain.** The plan discharges the battery to 10% before the refill
+   starts, spending the energy on household load and, where battery export is
+   allowed, on export at the best prices before then.
+2. **Refill.** The battery charges to 100% in the cheapest slots in the
+   forecast, the same ones the optimizer would charge in: solar (valued at the
+   export price it gives up) and grid power where grid charging is allowed. If
+   the forecast can't fill the battery, no deadline is set and the plan waits
+   for cheaper energy in later forecasts.
 3. **Hold.** The battery stays full for one hour, then normal planning resumes.
 
 PowerSync never drains below your hardware backup reserve. If the reserve is
@@ -674,8 +677,17 @@ price-cap and blackout settings still apply. If they make 10% or 100%
 unreachable in the forecast, the plan gets as close as it can rather than
 breaking. The cycle only runs while a paired gateway reports the request on
 the local network. It stops as soon as Tesla starts its own calibration or
-the request clears. A request still raised a day after a completed cycle gets
-one more attempt.
+the request clears. The cycle and its planned refill survive a Home Assistant
+restart.
+
+Each request gets at most one cycle. Tesla takes over the battery once per
+request. After that, or after a controlled cycle, the gateway can keep
+CalibrationRequested raised for days while following every command, and
+further full cycles don't clear it. PowerSync then shows the request as
+lingering (`request_lingering_after_tesla_calibration` or
+`request_lingering_after_cycle`) and plans normally. Turning the switch off
+and on doesn't start another cycle for the same request. A new request, raised
+after the old one clears, gets its own cycle.
 
 The switch's attributes show the current phase (`draining`, `refilling`,
 `holding` or `completed`), the planned refill window, and the reason for any

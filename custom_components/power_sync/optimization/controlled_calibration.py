@@ -37,10 +37,12 @@ DRAIN_REACHED_MARGIN = 0.02
 FULL_REACHED_MARGIN = 0.025
 # Never plan a refill that starts sooner than this; the drain needs time.
 MIN_REFILL_LEAD = timedelta(hours=1)
-# A completed cycle is not repeated for the same raised request until this
-# long has passed, and at most this many cycles run per raised request.
-RETRY_AFTER_COMPLETION = timedelta(hours=24)
-MAX_CYCLES_PER_REQUEST = 2
+# One controlled cycle per raised request.  Owner evidence (2026-11-26 to
+# 2026-12-04): Tesla takes over the battery once per request; afterwards
+# CalibrationRequested can stay raised for days through repeated full
+# drains and hours held at 100%, while every command works.  Further cycles
+# cannot clear it, so a lingering request is shown, not acted on.
+MAX_CYCLES_PER_REQUEST = 1
 # A phase that never progresses is abandoned rather than holding the plan
 # hostage indefinitely.
 MAX_CYCLE_DURATION = timedelta(hours=72)
@@ -79,7 +81,25 @@ class ControlledCalibrationState:
     full_since: datetime | None = None
     completed_at: datetime | None = None
     cycles_this_request: int = 0
+    # When Tesla was seen running its own calibration for this request.
+    tesla_took_over_at: datetime | None = None
     last_reason: str | None = None
+
+    @property
+    def lingering(self) -> bool:
+        """The request has had its calibration; a new cycle won't clear it."""
+        return (
+            self.tesla_took_over_at is not None
+            or self.cycles_this_request >= MAX_CYCLES_PER_REQUEST
+        )
+
+    def reset_cycle(self) -> None:
+        """Drop the cycle in progress but keep what this request has had."""
+        cycles = self.cycles_this_request
+        took_over = self.tesla_took_over_at
+        self.reset()
+        self.cycles_this_request = cycles
+        self.tesla_took_over_at = took_over
 
     def reset(self) -> None:
         self.phase = PHASE_IDLE
@@ -90,6 +110,7 @@ class ControlledCalibrationState:
         self.full_since = None
         self.completed_at = None
         self.cycles_this_request = 0
+        self.tesla_took_over_at = None
         self.last_reason = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -105,6 +126,7 @@ class ControlledCalibrationState:
             "full_since": iso(self.full_since),
             "completed_at": iso(self.completed_at),
             "cycles_this_request": self.cycles_this_request,
+            "tesla_took_over_at": iso(self.tesla_took_over_at),
         }
 
     @classmethod
@@ -133,6 +155,7 @@ class ControlledCalibrationState:
         state.drained_at = parse(raw.get("drained_at"))
         state.full_since = parse(raw.get("full_since"))
         state.completed_at = parse(raw.get("completed_at"))
+        state.tesla_took_over_at = parse(raw.get("tesla_took_over_at"))
         try:
             state.cycles_this_request = max(0, int(raw.get("cycles_this_request") or 0))
         except (TypeError, ValueError):
@@ -410,18 +433,13 @@ def plan_controlled_calibration(
             **extra,
         }
 
-    if state.phase == PHASE_COMPLETED:
-        if (
-            state.completed_at is not None
-            and now - state.completed_at >= RETRY_AFTER_COMPLETION
-            and state.cycles_this_request < MAX_CYCLES_PER_REQUEST
-        ):
-            cycles = state.cycles_this_request
-            state.reset()
-            state.cycles_this_request = cycles
-        else:
-            state.last_reason = "waiting_for_tesla_to_clear_request"
-            return ControlledCalibrationPlan(None, None, status())
+    if state.phase in (PHASE_IDLE, PHASE_COMPLETED) and state.lingering:
+        state.last_reason = (
+            "request_lingering_after_tesla_calibration"
+            if state.tesla_took_over_at is not None
+            else "request_lingering_after_cycle"
+        )
+        return ControlledCalibrationPlan(None, None, status(lingering=True))
 
     if state.phase == PHASE_IDLE:
         state.phase = PHASE_DRAINING
