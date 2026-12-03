@@ -226,12 +226,20 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict,
         value = _number(software_export, "site export limit")
         if value < 0:
             raise ValueError("Invalid site export limit")
-        exported = value if exported is None else min(exported, value)
-    # An unrecognised/unset native bound never grants permission to export.
-    exported = 0 if exported is None else exported
-    info = (getattr(snapshot, "raw", {}) or {}).get("config", {}).get("site_info", {})
-    if info.get("customer_preferred_export_rule") != "battery_ok" or config.get("optimization_allow_battery_export") is False:
-        exported = 0
+        if output_mode != "up_to":
+            exported = value if exported is None else min(exported, value)
+    if output_mode == "up_to":
+        # Up-to output never exceeds home demand after solar, so it adds no
+        # export. Battery-export permission and PowerSync's export setting do
+        # not apply; any export is solar's own. Only an explicit gateway site
+        # limit is still enforced, exactly as it is for an idle hold.
+        exported = math.inf if exported is None else exported
+    else:
+        # An unrecognised/unset native bound never grants permission to export.
+        exported = 0 if exported is None else exported
+        info = (getattr(snapshot, "raw", {}) or {}).get("config", {}).get("site_info", {})
+        if info.get("customer_preferred_export_rule") != "battery_ok" or config.get("optimization_allow_battery_export") is False:
+            exported = 0
     reserve = _percent(config.get("hardware_backup_reserve", 0), "backup reserve")
     if snapshot.backup_reserve_percent is not None:
         reserve = max(reserve, _number(snapshot.backup_reserve_percent, "gateway reserve"))

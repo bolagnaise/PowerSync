@@ -266,6 +266,31 @@ def test_up_to_output_never_needs_battery_export_permission(rule):
                                 target_basis="battery_output", output_mode="up_to") == 0
 
 
+@pytest.mark.parametrize("rule", ["never", "pv_only", "battery_ok"])
+def test_up_to_output_idles_through_solar_surplus_without_export_permission(rule):
+    # Solar above load exports on its own; the battery at 0 W adds none, so
+    # an unset site limit, no battery-export permission and a zero export
+    # setting must not end the operation exactly when it should idle.
+    sample = snapshot(load_w=2000, solar_w=6000, grid_w=-4000, raw={"config": {"site_info": {
+        "max_site_meter_power_ac": 14.9, "min_site_meter_power_ac": -1e9,
+        "customer_preferred_export_rule": rule}}})
+    options = fixed_config(optimization_max_grid_export_w=0, optimization_allow_battery_export=False)
+    assert module.battery_watts("discharge", 1800, sample, options,
+                                target_basis="battery_output", output_mode="up_to") == 0
+    # Fixed power and the idle hold keep their existing whole-site check.
+    with pytest.raises(ValueError, match="export"):
+        module.battery_watts("discharge", 1800, sample, options, target_basis="battery_output")
+
+
+def test_up_to_output_still_enforces_an_explicit_gateway_export_limit():
+    sample = fixed_snapshot(load=2000, solar=6000, exported=1)
+    with pytest.raises(ValueError, match="export"):
+        module.battery_watts("discharge", 1800, sample, fixed_config(),
+                             target_basis="battery_output", output_mode="up_to")
+    assert module.battery_watts("discharge", 1800, fixed_snapshot(load=2000, solar=2500, exported=1),
+                                fixed_config(), target_basis="battery_output", output_mode="up_to") == 0
+
+
 def test_up_to_output_treats_negative_gateway_home_load_as_no_demand():
     sample = fixed_snapshot(load=-24.25, solar=0)
     assert module.battery_watts("discharge", 1800, sample, fixed_config(),

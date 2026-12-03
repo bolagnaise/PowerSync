@@ -15078,8 +15078,11 @@ def _automation_battery_action_validation_error(data, previous=None):
             (item.get("parameters", {}).get("power_w") == 0 or "target_soc" in item.get("parameters", {})) for item in rows)
         unbound_limits = lambda rows: any(isinstance(item, dict) and item.get("action_type") == "native_site_limits" and
             "approval_revision" not in item.get("parameters", {}) for item in rows)
-        minimum = 2 if extended(actions) or extended(previous_actions) or unbound_limits(actions) or unbound_limits(previous_actions) else 1
-        if data.get("battery_action_contract_version") not in (1, 2) or data["battery_action_contract_version"] < minimum:
+        output_mode = lambda rows: any(isinstance(item, dict) and item.get("action_type") == "battery_output" and
+            "output_mode" in item.get("parameters", {}) for item in rows)
+        minimum = (3 if output_mode(actions) or output_mode(previous_actions) else
+                   2 if extended(actions) or extended(previous_actions) or unbound_limits(actions) or unbound_limits(previous_actions) else 1)
+        if data.get("battery_action_contract_version") not in (1, 2, 3) or data["battery_action_contract_version"] < minimum:
             return "Update this client before editing versioned battery actions"
         return validate_actions(actions)
     return None
@@ -15119,7 +15122,7 @@ class AutomationsView(HomeAssistantView):
             return web.json_response({
                 "success": True,
                 "automations": automations,
-                "battery_action_contract_version": 2,
+                "battery_action_contract_version": 3,
                 "available_vehicles": available_vehicles,
                 "automation_trigger_capabilities": {
                     "grid_import_energy": True,

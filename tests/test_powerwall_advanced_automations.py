@@ -135,3 +135,55 @@ async def test_real_scheduler_retries_a_refused_run_but_retains_unknown_request(
         assert calls[0]["request_id"] != calls[1]["request_id"]
         key = "expected_control_revision" if action is OUTPUT else "expected_config_revision"
         assert calls[1][key] == revision[0]
+
+
+# Ticket-172: automations can run "Discharge up to" through contract version 3.
+UP_TO = {"action_type": "battery_output",
+         "parameters": {"schema_version": 1, "power_w": 2500, "duration_seconds": 60, "output_mode": "up_to"}}
+
+
+@pytest.mark.parametrize("params,valid", [
+    ({"output_mode": "up_to"}, True), ({"output_mode": "fixed"}, True), ({"output_mode": "up_to", "target_soc": 30}, True),
+    ({"output_mode": "maximum"}, False), ({"output_mode": "up_to", "power_w": -2500}, False),
+    ({"output_mode": "up_to", "power_w": 0}, False),
+])
+def test_up_to_automation_action_validation(params, valid):
+    action = {**UP_TO, "parameters": {**UP_TO["parameters"], **params}}
+    assert (m.validate_actions([action]) is None) is valid
+
+
+@pytest.mark.asyncio
+async def test_up_to_automation_request_carries_the_output_mode():
+    journal, calls = {}, []
+
+    async def save():
+        pass
+
+    async def dispatch(data):
+        calls.append(deepcopy(data))
+        return {"success": True}
+
+    control = SimpleNamespace(load=AsyncMock(return_value={}), read=AsyncMock(return_value={"control_revision": "a" * 64}),
+                              dispatch=dispatch)
+    hass = SimpleNamespace(data={"power_sync": {"entry": {"battery_output_control": control}}})
+    context = {"battery_run_id": "run", "battery_run_started": time.time(), "battery_request_journal": journal,
+               "save_battery_request_journal": save, "action_index": 0}
+    assert await m.execute(hass, SimpleNamespace(entry_id="entry"), "battery_output", UP_TO["parameters"], context)
+    assert calls[0]["output_mode"] == "up_to" and calls[0]["power_w"] == 2500
+    assert await m.execute(hass, SimpleNamespace(entry_id="entry"), "battery_output", OUTPUT["parameters"],
+                           {**context, "battery_run_id": "fixed-run"})
+    assert "output_mode" not in calls[1]
+
+
+def test_up_to_automation_needs_contract_three_and_older_clients_cannot_overwrite_it():
+    from conftest import load_power_sync_function
+    package = "advanced_automation_contract_test"
+    load_power_sync_submodule("powerwall_local.automation_controls", package)
+    validate = load_power_sync_function("_automation_battery_action_validation_error",
+                                        {"__package__": package, "__name__": f"{package}.probe"})
+    assert validate({"actions": [UP_TO], "battery_action_contract_version": 3}) is None
+    for version in (1, 2, None):
+        assert validate({"actions": [UP_TO], "battery_action_contract_version": version})
+        # A version-2 client editing an automation that holds an up-to action is refused.
+        assert validate({"actions": [OUTPUT], "battery_action_contract_version": version}, previous={"actions": [UP_TO]})
+    assert validate({"actions": [OUTPUT], "battery_action_contract_version": 1}) is None

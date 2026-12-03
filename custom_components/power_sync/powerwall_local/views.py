@@ -243,7 +243,7 @@ def _local_access_status(
         "local_access_configured": configured,
         "local_available": local_available,
         "power_control_supported": local_battery_dispatch_configured(entry.data),
-        "battery_action_contract_version": 2 if local_battery_dispatch_configured(entry.data) else None,
+        "battery_action_contract_version": 3 if local_battery_dispatch_configured(entry.data) else None,
         "dispatch_max_discharge_w": getattr(getattr(coordinator, "client", None), "dispatch_discharge_limit_w", None),
         "dispatch_max_charge_w": getattr(getattr(coordinator, "client", None), "dispatch_charge_limit_w", None),
         "local_reachable": local_reachable,

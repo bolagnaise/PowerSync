@@ -21,12 +21,15 @@ def validate_actions(actions):
     if not isinstance(params, dict) or params.get("schema_version") != 1:
         return "Unsupported battery action version"
     if action["action_type"] == "battery_output":
-        if (set(params) - {"schema_version", "power_w", "duration_seconds", "target_soc"}
+        if (set(params) - {"schema_version", "power_w", "duration_seconds", "target_soc", "output_mode"}
                 or type(params.get("power_w")) is not int or not 0 <= abs(params["power_w"]) <= 10000
                 or type(params.get("duration_seconds")) is not int or not 1 <= params["duration_seconds"] <= 86400):
             return "Invalid fixed battery output action"
         if "target_soc" in params and (type(params["target_soc"]) is not int or not 1 <= params["target_soc"] <= 100 or params["power_w"] == 0):
             return "Invalid battery target percentage"
+        if "output_mode" in params and (params["output_mode"] not in ("fixed", "up_to")
+                                        or params["output_mode"] == "up_to" and params["power_w"] <= 0):
+            return "Invalid battery output mode"
     else:
         revision = params.get("approval_revision")
         values = [params[key] for key in ("import_limit_w", "export_limit_w") if key in params]
@@ -59,7 +62,8 @@ async def execute(hass, entry, action_type, params, context):
                 return False
             payload = {"request_id": request_id, "expected_control_revision": status["control_revision"],
                        "power_w": params["power_w"], "duration_seconds": seconds,
-                       **({"target_soc": params["target_soc"]} if "target_soc" in params else {})}
+                       **({"target_soc": params["target_soc"]} if "target_soc" in params else {}),
+                       **({"output_mode": params["output_mode"]} if "output_mode" in params else {})}
         else:
             if "approval_revision" in params and status["approval_revision"] != params["approval_revision"]:
                 return False
