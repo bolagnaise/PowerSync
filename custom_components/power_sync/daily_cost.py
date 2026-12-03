@@ -109,6 +109,25 @@ def forecast_export_value_prices(config, timestamps, export_w, base_prices,
     return result
 
 
+# Plain-language dashboard text for each daily ZeroHero credit status. The
+# raw status stays stable for automations; only this label is user-facing.
+ZEROHERO_CREDIT_RESULT_TEXT = {
+    "pending": "Pending (window not finished)",
+    "unverified": "Qualified on meter (awaiting GloBird)",
+    "missed": "Missed (grid import over limit)",
+    "unknown": "Unknown (window not fully measured)",
+    "confirmed": "Confirmed by GloBird",
+    "not_awarded": "Not awarded by GloBird",
+}
+
+
+def zerohero_credit_result_text(status: Any) -> str | None:
+    """Return the dashboard label for a credit status, or None when disabled."""
+    if status in (None, "", "disabled"):
+        return None
+    return ZEROHERO_CREDIT_RESULT_TEXT.get(str(status), str(status))
+
+
 class DailyCostTracker:
     """Persist separate bonus and fixed-charge adjustments to base energy costs."""
 
@@ -318,6 +337,8 @@ class DailyCostTracker:
         })
         result.update(zerohero_credit_today=round(credit, 4),
                       zerohero_credit_status=today_credit.get("status", "disabled"),
+                      zerohero_credit_result=zerohero_credit_result_text(
+                          today_credit.get("status", "disabled")),
                       zerohero_credit_verification="GloBird complete next-day API cost data required",
                       mtd_zerohero_credit=round(mtd_credit, 4),
                       zerohero_credit_days={day: {"amount": record.get("amount", 0.0),

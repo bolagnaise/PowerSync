@@ -9219,10 +9219,12 @@ class PowerSyncStrategy {
       }
       if (hasEntityE('daily_net_cost')) {
         costEntities.push({ entity: e('daily_net_cost'), name: 'Estimated Net Cost Today (incl. supply)', icon: 'mdi:cash' });
-        const creditStatus = hass.states[e('daily_net_cost')]?.attributes?.zerohero_credit_status;
+        const creditAttrs = hass.states[e('daily_net_cost')]?.attributes || {};
+        const creditStatus = creditAttrs.zerohero_credit_status;
         if (creditStatus && creditStatus !== 'disabled') {
           costEntities.push({ type: 'attribute', entity: e('daily_net_cost'),
-            attribute: 'zerohero_credit_status', name: 'ZeroHero Credit', icon: 'mdi:cash-check' });
+            attribute: creditAttrs.zerohero_credit_result ? 'zerohero_credit_result' : 'zerohero_credit_status',
+            name: 'ZeroHero Credit', icon: 'mdi:cash-check' });
         }
       }
       if (hasEntityE('daily_avg_cost_per_kwh')) {
@@ -9505,7 +9507,9 @@ function _boardCards(ctx) {
         { entity: se('amber_usage_today_cost'), name: 'Amber metered cost (partial)' },
         ...(['', 'disabled', undefined].includes(states[e('daily_net_cost')]?.attributes?.zerohero_credit_status)
           ? []
-          : [{ entity: e('daily_net_cost'), attribute: 'zerohero_credit_status', name: 'ZeroHero credit' }]),
+          : [{ entity: e('daily_net_cost'),
+            attribute: states[e('daily_net_cost')]?.attributes?.zerohero_credit_result ? 'zerohero_credit_result' : 'zerohero_credit_status',
+            name: 'ZeroHero credit' }]),
       ].filter(r => r.entity) },
     });
   }

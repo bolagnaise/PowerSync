@@ -438,3 +438,36 @@ def test_plan_change_mid_window_cannot_claim_credit():
     tracker.observe(_time(19), _time(21), 0, 0.05, True, import_kw=0)
     assert tracker.summary(_cost_base())["zerohero_credit_status"] == "unknown"
     assert tracker.summary(_cost_base())["zerohero_credit_today"] == 0
+
+
+def test_ticket_221_credit_status_has_plain_dashboard_result():
+    """A meter-qualified credit must not read as a failure ("unverified")."""
+    tracker = _module().DailyCostTracker(_config(), 0)
+    start = _time(17, 55)
+    tracker.observe(None, start, 0, 0.05, True, import_kw=0.0)
+    cursor = start
+    for _ in range(40):
+        nxt = cursor + timedelta(minutes=5)
+        tracker.observe(cursor, nxt, 0, 0.05, True, import_kw=0.0)
+        cursor = nxt
+    summary = tracker.summary(_cost_base())
+    assert summary["zerohero_credit_status"] == "unverified"
+    assert summary["zerohero_credit_result"] == "Qualified on meter (awaiting GloBird)"
+
+
+@pytest.mark.parametrize("status, text", [
+    ("pending", "Pending (window not finished)"),
+    ("missed", "Missed (grid import over limit)"),
+    ("unknown", "Unknown (window not fully measured)"),
+    ("confirmed", "Confirmed by GloBird"),
+    ("not_awarded", "Not awarded by GloBird"),
+    ("disabled", None),
+])
+def test_ticket_221_every_credit_status_has_dashboard_text(status, text):
+    assert _module().zerohero_credit_result_text(status) == text
+
+
+def test_ticket_221_dashboard_rows_prefer_plain_credit_result():
+    source = (Path(__file__).resolve().parents[1] / "custom_components" / "power_sync"
+              / "frontend" / "power-sync-strategy.js").read_text()
+    assert source.count("zerohero_credit_result ? 'zerohero_credit_result' : 'zerohero_credit_status'") == 2
