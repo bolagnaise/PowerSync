@@ -10,7 +10,7 @@
   "source_state": {
     "components": {
       "config_flow.py": "2c59a54960cd7e0726c924b55d8e272a37b8886615c18f1b57bdd5f324bdfef3",
-      "const.py": "63178bab9b467eb5f9fa5b6656870a3369888868a5453012e679f8c9f75e8bd8",
+      "const.py": "0d7390f6f8cf3747bed0a6d1a0bb601a1fa7730da2c2da869d57b4383c952829",
       "battery_backend/profiles.py": "d308ecc78740d8dfc9cd895e4b9750a02859d46e5f0863dd5c098b8aaab2bcc2",
       "battery_backend/discovery.py": "3a8c88c00d6c57f6101d55056968524d7971d1ac3b8e16365923bca978f9489b",
       "settings_metadata.py": "913295806df38f52982803891aae03a9c5493545011d98c2d6ad0631eb24d0a8",
