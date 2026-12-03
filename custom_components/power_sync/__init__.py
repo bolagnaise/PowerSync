@@ -15209,7 +15209,7 @@ class AutomationDetailView(HomeAssistantView):
             )
 
         try:
-            automation = store.get(int(automation_id))
+            automation = store.get_by_id(int(automation_id))
             if not automation:
                 return web.json_response(
                     {"success": False, "error": "Automation not found"},
@@ -15240,7 +15240,7 @@ class AutomationDetailView(HomeAssistantView):
         try:
             data = await request.json()
             trigger = data.get('trigger', {})
-            if error := _automation_battery_action_validation_error(data, store.get(int(automation_id))):
+            if error := _automation_battery_action_validation_error(data, store.get_by_id(int(automation_id))):
                 return web.json_response({"success": False, "error": error}, status=409)
             _LOGGER.debug(f"📱 Updating automation {automation_id} with data: name={data.get('name')}, trigger={trigger}, actions={data.get('actions')}, conditions={data.get('conditions')}")
             if "trigger" in data:
