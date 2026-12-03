@@ -19583,6 +19583,54 @@ def test_solar_surplus_restores_a_downward_ev_ramp_symmetrically():
     )
 
 
+# Discord #481: 2026-11-30 17:24 on a Powerwall site whose generic charger
+# wraps the Wall Connector. The aggregate was recorded while the connector
+# still read 3.14 kW. The connector then read ~0 kW, the generic power sensor
+# read 0.002 kW, and the commanded 5 A (1.20 kW) or 9 A (2.16 kW) stood in.
+_T481_SITE = {
+    "battery_soc": 84,
+    "solar_power": 940,
+    "grid_power": 0,
+    "battery_power": 1710,
+    "load_power": 2650,
+    "ev_power": 2,
+    "ev_power_at_site_sample": 3140,
+}
+_T481_CONFIG = {"surplus_calculation": "grid_based", "household_buffer_kw": 0.5}
+
+
+@pytest.mark.parametrize("stand_in_kw", [1.20, 2.16])
+def test_solar_surplus_does_not_count_a_stand_in_ev_draw_on_top_of_drift(stand_in_kw):
+    """A commanded stand-in must not be added to the draw at the site sample.
+
+    Before the fix the EV term was 4.34 kW (1.20 + 3.14) and offered 2.13 kW,
+    so the controller raised 5 A to 9 A and then 13 A while the Powerwall
+    discharged. The aggregate netted off at most the 3.14 kW it was sampled
+    with, which leaves 0.93 kW.
+    """
+    measured = actions._calculate_solar_surplus(
+        dict(_T481_SITE), current_ev_power_kw=0.002, config=_T481_CONFIG,
+    )
+    with_stand_in = actions._calculate_solar_surplus(
+        dict(_T481_SITE), current_ev_power_kw=stand_in_kw, config=_T481_CONFIG,
+    )
+
+    assert measured == pytest.approx(0.93, abs=0.01)
+    assert with_stand_in == pytest.approx(measured, abs=0.01)
+
+
+def test_solar_surplus_keeps_a_stand_in_larger_than_the_sampled_draw():
+    """The cap never drops below the present EV value itself."""
+    site = dict(_T481_SITE, battery_power=0, ev_power_at_site_sample=1000)
+
+    surplus = actions._calculate_solar_surplus(
+        site, current_ev_power_kw=2.16, config=_T481_CONFIG,
+    )
+
+    # The EV term stays at 2.16 kW instead of 3.16 kW; minus the 0.5 kW buffer.
+    assert surplus == pytest.approx(2.16 - 0.5, abs=0.01)
+
+
 @pytest.fixture
 def solar_credit_replay(monkeypatch):
     """Advance real surplus decisions without sleeping or contacting a car."""
