@@ -30,6 +30,7 @@ def request_identity(value):
 def validate_output_request(data):
     if not isinstance(data, dict) or set(data) - {
         "power_w", "duration_seconds", "request_id", "expected_control_revision", "takeover", "entry_id", "target_soc",
+        "output_mode",
     }:
         raise BatteryOutputError("invalid_battery_output_request")
     power, seconds = data.get("power_w"), data.get("duration_seconds")
@@ -37,6 +38,8 @@ def validate_output_request(data):
         raise BatteryOutputError("invalid_power_w")
     if "target_soc" in data:
         validate_target_soc(power, data["target_soc"])
+    if "output_mode" in data:
+        validate_output_mode(power, data["output_mode"])
     if type(seconds) is not int or not 1 <= seconds <= 86400:
         raise BatteryOutputError("invalid_duration_seconds")
     request_identity(data.get("request_id"))
@@ -47,12 +50,22 @@ def validate_output_request(data):
         raise BatteryOutputError("invalid_takeover")
     return {key: data[key] for key in (
         "power_w", "duration_seconds", "request_id", "expected_control_revision", "takeover", "target_soc",
+        "output_mode",
     ) if key in data}
 
 
 def validate_target_soc(power, target):
     if type(target) is not int or not 1 <= target <= 100 or power == 0:
         raise BatteryOutputError("invalid_target_soc")
+
+
+def validate_output_mode(power, mode):
+    """``up_to`` caps discharge at power_w and covers only home demand.
+
+    ``fixed`` (the default when absent) keeps the exact-watts contract.
+    """
+    if mode not in ("fixed", "up_to") or (mode == "up_to" and power <= 0):
+        raise BatteryOutputError("invalid_output_mode")
 
 
 def check_target_soc(power, target, soc):
@@ -86,6 +99,7 @@ class BatteryOutputControl:
         return {"schema_version": 1, "control_revision": self.revision(),
                 "capabilities": {"battery_output": {"version": 2,
                     "supported": self.allowed(), "zero_hold_supported": self.allowed(), "target_soc_supported": self.allowed(),
+                    "up_to_supported": self.allowed(),
                     "max_power_w": 10000}},
                 "operation": self._operation(state.get("operation"), current)}
 

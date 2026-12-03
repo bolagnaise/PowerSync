@@ -181,3 +181,24 @@ def test_strict_contract_rejects_lossy_values(field, value):
     _, request, *_ = fixture()
     with pytest.raises(m.BatteryOutputError):
         m.validate_output_request({**request, field: value})
+
+
+@pytest.mark.parametrize("power,mode", [(1800, "maximum"), (-1800, "up_to"), (0, "up_to"), (1800, None)])
+def test_output_mode_accepts_only_positive_up_to_or_fixed(power, mode):
+    _, request, *_ = fixture()
+    with pytest.raises(m.BatteryOutputError, match="output mode"):
+        m.validate_output_request({**request, "power_w": power, "output_mode": mode})
+
+
+@pytest.mark.asyncio
+async def test_up_to_request_is_journaled_and_capability_is_advertised():
+    controller, request, *_rest = fixture()
+    calls = _rest[2]
+    c = controller()
+    assert (await c.read())["capabilities"]["battery_output"]["up_to_supported"] is True
+    assert m.validate_output_request({**request, "output_mode": "fixed"})["output_mode"] == "fixed"
+    result = await c.dispatch({**request, "output_mode": "up_to", "target_soc": 40})
+    assert result["operation"]["output_mode"] == "up_to"
+    assert calls[0][1]["output_mode"] == "up_to" and calls[0][1]["power_w"] == 1800
+    # Absent mode keeps legacy fixed requests byte-identical.
+    assert "output_mode" not in m.validate_output_request(request)

@@ -10,6 +10,8 @@ Monitoring Mode prevents automatic battery actions. It does not prevent delibera
 
 Choose **Fixed power**, **Idle**, **Charge to %** or **Discharge to %**. Fixed power uses battery watts: positive discharges, negative charges. Idle sends exactly zero watts. It does not mean maximum charging. The legacy Force Charge and Force Discharge controls retain their existing meaning and units.
 
+Home Assistant also offers **Discharge up to**. It discharges only what the home needs after solar, never more than the watts you enter, so the battery does not export when solar rises. If solar covers the home, the battery idles. It recalculates at each lease renewal (about every 10 seconds), so brief import or export can still happen when load or solar changes quickly. An optional target battery level stops it at that percentage. Fixed power is unchanged and still holds the exact watts you set.
+
 Charge/discharge targets run at the chosen battery power until the requested percentage or maximum duration is reached. PowerSync supervises the percentage using fresh telemetry; the gateway command itself specifies power and a short lease. Percentages are whole values from 1 to 100. The existing maximum is 10,000 W in either direction, and duration is 1–1440 whole minutes. Requests outside the configured reserve or charge ceiling are refused rather than silently changed.
 
 Stop ends the selected operation and returns control to Tesla. Loss of permission to start a new operation does not hide the owned Stop control. Leases renew only while telemetry, site limits, ownership and policy remain valid. On restart, PowerSync cleans up an interrupted dispatch rather than replaying its power request.
@@ -21,6 +23,7 @@ With V1R selected for optimiser control, a true idle slot uses the same bounded 
 | Setting | PowerSync input range | Meaning |
 | --- | --- | --- |
 | Fixed battery power | Whole watts from −10,000 to +10,000; the gateway can impose a lower limit | Total battery-system power for the controlled gateway, not watts per battery or phase. Negative charges, positive discharges, and zero holds idle. |
+| Discharge-up-to power | Positive whole watts from 1 to 10,000, subject to lower limits | The most the battery may discharge. Each renewal covers household load less solar, up to this value. |
 | Charge/discharge-to-% power | Positive whole watts from 1 to 10,000, subject to lower limits | The selected action sets the direction. A target must be on the requested side of the current battery percentage. |
 | Duration / maximum duration | 1–1440 whole minutes in the app | PowerSync renews short device leases while the operation remains eligible. The underlying dispatch API uses 1–86,400 seconds. |
 | Target battery level | 1–100 whole percent | Discharge must stay above the effective reserve; charging must stay within the charge ceiling. |

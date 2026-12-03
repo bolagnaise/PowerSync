@@ -171,13 +171,19 @@ def manual_power_limits_kw(snapshot: Any, config: dict, learned_discharge_w: flo
             "grid_export_max_kw": math.floor(max(0, export) + 1e-6) / 1000}
 
 
-def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict) -> float:
+def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, output_mode: str = "fixed") -> float:
     """Admit exact battery watts; never reinterpret them as a grid target.
 
     An infeasible fixed target is refused, including on renewal. Native limits
     and preferences may not be enforced by a real-power dispatch, so admission
     checks the resulting whole-site flow independently of the gateway ACK.
+
+    ``output_mode="up_to"`` (discharge only) treats target_w as a ceiling: each
+    command covers home load less solar, never more than target_w, so the
+    battery does not export when solar rises.
     """
+    if output_mode not in ("fixed", "up_to") or (output_mode == "up_to" and mode != "discharge"):
+        raise ValueError("Invalid battery output mode")
     if type(target_w) not in (int, float) or not math.isfinite(target_w) or target_w < 0:
         raise ValueError("Fixed battery output requires finite non-negative watts")
     policy = dict(config)
@@ -198,10 +204,11 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict)
     load, solar = _number(snapshot.load_w, "home power"), _number(snapshot.solar_w, "solar power")
     # Signed PV meters include standby consumption. Preserve that draw in
     # the site-flow calculation rather than rejecting it or clamping it away.
-    if load < 0 and target_w == 0:
+    if load < 0 and (target_w == 0 or output_mode == "up_to"):
         # A 0 W hold commands no battery power whatever the home draws, so a
         # negative gateway reading cannot change it. Count it as zero load,
-        # which can only overstate site import in the checks below.
+        # which can only overstate site import in the checks below. An up-to
+        # discharge follows home demand, so a negative reading means none.
         load = 0.0
     elif load < 0:
         raise ValueError(
@@ -234,7 +241,7 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict)
         reserve = max(reserve, _percent(config.get("optimization_backup_reserve", .2), "reserve floor"))
         if soc <= reserve:
             raise ValueError("Battery is at its discharge reserve floor")
-        watts = target_w
+        watts = min(target_w, max(0.0, load - solar)) if output_mode == "up_to" else target_w
     else:
         if soc >= _percent(config.get("optimization_grid_charge_soc_cap", 1), "charge ceiling"):
             raise _ChargeCeilingReached("Battery is at its charge ceiling")
@@ -271,7 +278,8 @@ def check_battery_soc_target(power, target, snapshot, config):
     check_target_soc(power, target, snapshot.soc)
 
 
-def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, target_basis: str = "battery") -> float:
+def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, target_basis: str = "battery",
+                  output_mode: str = "fixed") -> float:
     """Convert a grid-export target or charging rate into safe battery watts.
 
     Zero target is the existing manual 'device maximum' sentinel, resolved by
@@ -279,7 +287,9 @@ def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, ta
     The export envelope clamps target_w before this function is called.
     """
     if target_basis == "battery_output":
-        return fixed_battery_watts(mode, target_w, snapshot, config)
+        return fixed_battery_watts(mode, target_w, snapshot, config, output_mode=output_mode)
+    if output_mode != "fixed":
+        raise ValueError("Battery output mode requires a battery output target")
     validate_dispatch_config(mode, config)
     if (target_basis not in ("battery", "grid_import", "grid_export")
             or (target_basis == "grid_import" and mode != "charge")
@@ -372,6 +382,7 @@ class LocalBatteryDispatch:
         self._mode = ""
         self._target = 0.0
         self._target_basis = "battery"
+        self._output_mode = "fixed"
         self.grid_import_estimate_w = None
         self.pending = False
         self.releasing = False
@@ -503,13 +514,17 @@ class LocalBatteryDispatch:
                 return False
         return True
 
-    async def start(self, mode: str, target_w: float, duration_seconds: int, *, allowed=None, guarded_write=None, target_basis="battery", prepare_grid_charging=False, snapshot_check=None, deadline_monotonic=None) -> dict:
+    async def start(self, mode: str, target_w: float, duration_seconds: int, *, allowed=None, guarded_write=None, target_basis="battery", prepare_grid_charging=False, snapshot_check=None, deadline_monotonic=None,
+                    output_mode="fixed") -> dict:
         if type(duration_seconds) is not int or not 1 <= duration_seconds <= 86400:
             raise ValueError("Invalid local dispatch duration")
         if (target_basis not in ("battery", "grid_import", "grid_export", "battery_output")
                 or (target_basis == "grid_import" and mode != "charge")
                 or (target_basis == "grid_export" and mode != "discharge")):
             raise ValueError("Invalid dispatch target basis")
+        if output_mode not in ("fixed", "up_to") or (output_mode == "up_to" and (
+                target_basis != "battery_output" or mode != "discharge")):
+            raise ValueError("Invalid battery output mode")
         # Discharge has always targeted grid export. Keep the original default
         # as an input alias while reporting the physical quantity accurately.
         if mode == "discharge" and target_basis == "battery":
@@ -528,6 +543,7 @@ class LocalBatteryDispatch:
             self.guarded_write = guarded_write
             self._mode, self._target = mode, target_w
             self._target_basis = target_basis
+            self._output_mode = output_mode
             self.completion_reason = None
             self._deadline = time.monotonic() + duration_seconds
             if deadline_monotonic is not None:
@@ -546,6 +562,7 @@ class LocalBatteryDispatch:
             self._task = asyncio.create_task(self._renew())
             return {"success": True, "command_status": "accepted", "battery_power_w": watts,
                     "requested_power_w": target_w, "power_target_basis": target_basis,
+                    "output_mode": output_mode,
                     "gateway_charge_limit_w": self._device_limit("charge") if mode == "charge" and math.isfinite(self._device_limit("charge")) else None,
                     "gateway_discharge_limit_w": self._device_discharge_limit() if mode == "discharge" and math.isfinite(self._device_discharge_limit()) else None,
                     "control_path": "powerwall_local_dispatch"}
@@ -826,7 +843,8 @@ class LocalBatteryDispatch:
                 _number(current_config.get(limit_key, 5000), f"{self._mode} limit"),
                 self._device_limit(self._mode),
             )
-            watts = battery_watts(self._mode, target, snapshot, current_config, target_basis=self._target_basis)
+            watts = battery_watts(self._mode, target, snapshot, current_config, target_basis=self._target_basis,
+                                  output_mode=self._output_mode)
             self._command_may_have_reached = True
             self._resume_confirmed = False
             self._pending_watts = watts
@@ -878,8 +896,11 @@ class LocalBatteryDispatch:
             controlled_export = max(0.0, min(battery, -grid))
             if self._target_basis == "battery_output":
                 desired = battery_watts(self._mode, self._target, snapshot, config,
-                                       target_basis=self._target_basis)
-                requested_export = max(0.0, desired + snapshot.solar_w - snapshot.load_w)
+                                       target_basis=self._target_basis, output_mode=self._output_mode)
+                # Up-to output never exceeds home demand after solar, so any
+                # site export is solar's own, not battery export to approve.
+                requested_export = (0.0 if self._output_mode == "up_to"
+                                    else max(0.0, desired + snapshot.solar_w - snapshot.load_w))
 
                 async def fixed_write(approved_export):
                     if approved_export + 1e-6 < requested_export:

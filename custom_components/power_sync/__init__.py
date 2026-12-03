@@ -38308,7 +38308,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                                 prepare_grid_charging=source == "optimizer" and target != 0,
                                                 snapshot_check=check_fixed_output_snapshot if fixed_output is not None else
                                                 check_optimizer_export_snapshot if source == "optimizer" and mode == "discharge" else None,
-                                                **({"deadline_monotonic": time.monotonic() + max(0, fixed_output["expires_at"] - time.time())}
+                                                **({"deadline_monotonic": time.monotonic() + max(0, fixed_output["expires_at"] - time.time()),
+                                                    "output_mode": fixed_output.get("output_mode", "fixed")}
                                                    if fixed_output is not None else {}))
             except Exception as err:
                 from .powerwall_local.battery_dispatch import DispatchCommandFailed, GridChargingPermissionError
@@ -38501,7 +38502,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             sample = await client.get_snapshot()
             from .powerwall_local.battery_dispatch import check_battery_soc_target
             check_battery_soc_target(operation["power_w"], operation.get("target_soc"), sample, _local_powerwall_dispatch_config())
-            fixed_battery_watts("discharge" if operation["power_w"] > 0 else "charge", abs(operation["power_w"]), sample, _local_powerwall_dispatch_config())
+            fixed_battery_watts("discharge" if operation["power_w"] > 0 else "charge", abs(operation["power_w"]), sample,
+                                _local_powerwall_dispatch_config(), output_mode=operation.get("output_mode", "fixed"))
             if operation["expected_control_revision"] != _battery_output_revision() or not allowed():
                 raise BatteryOutputError("battery_output_authority_changed")
             manager = hass.data.get("power_sync_license_manager")

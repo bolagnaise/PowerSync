@@ -236,3 +236,93 @@ async def test_zero_hold_renewal_survives_negative_gateway_home_load():
         assert client.dispatch_battery_power.await_count == 2
     finally:
         await controller.stop()
+
+
+# Ticket-172: "Discharge up to" caps discharge at the requested watts and
+# covers only home demand after solar, so rising solar never becomes export.
+@pytest.mark.parametrize("load,solar,expected", [
+    (5000, 1000, 1800),   # demand above the cap: hold the cap
+    (2000, 1000, 1000),   # demand below the cap: cover demand only
+    (1000, 4000, 0),      # solar covers the home: battery idles
+    (3000, 3000, 0),
+])
+def test_up_to_output_follows_home_demand_under_its_cap(load, solar, expected):
+    sample = fixed_snapshot(load=load, solar=solar)
+    assert module.battery_watts("discharge", 1800, sample, fixed_config(),
+                                target_basis="battery_output", output_mode="up_to") == expected
+    # Fixed power keeps its exact-watts contract unchanged.
+    if solar <= load:
+        assert module.battery_watts("discharge", 1800, sample, fixed_config(),
+                                    target_basis="battery_output") == 1800
+
+
+@pytest.mark.parametrize("rule", ["never", "pv_only", None])
+def test_up_to_output_never_needs_battery_export_permission(rule):
+    # Fixed 1800 W with 1000 W solar into a 1000 W home would export; up-to idles.
+    sample = fixed_snapshot(load=1000, solar=1000, exported=0, export_rule=rule)
+    with pytest.raises(ValueError, match="export"):
+        module.battery_watts("discharge", 1800, sample, fixed_config(), target_basis="battery_output")
+    assert module.battery_watts("discharge", 1800, sample, fixed_config(optimization_max_grid_export_w=0),
+                                target_basis="battery_output", output_mode="up_to") == 0
+
+
+def test_up_to_output_treats_negative_gateway_home_load_as_no_demand():
+    sample = fixed_snapshot(load=-24.25, solar=0)
+    assert module.battery_watts("discharge", 1800, sample, fixed_config(),
+                                target_basis="battery_output", output_mode="up_to") == 0
+
+
+@pytest.mark.parametrize("sample,options,reason", [
+    ({"soc": 20}, {}, "reserve"),
+    ({}, {"optimization_max_discharge_w": 1000}, "discharge limit"),
+    ({"grid_status": "SystemIslandedActive"}, {}, "grid connection"),
+])
+def test_up_to_output_keeps_fixed_output_safety_refusals(sample, options, reason):
+    with pytest.raises(ValueError, match=reason):
+        module.battery_watts("discharge", 1800, fixed_snapshot(**sample), {**fixed_config(), **options},
+                             target_basis="battery_output", output_mode="up_to")
+
+
+@pytest.mark.parametrize("mode,basis", [("charge", "battery_output"), ("discharge", "grid_export")])
+def test_up_to_output_is_discharge_battery_output_only(mode, basis):
+    with pytest.raises(ValueError, match="mode"):
+        module.battery_watts(mode, 1800, fixed_snapshot(), fixed_config(),
+                             target_basis=basis, output_mode="up_to")
+
+
+@pytest.mark.asyncio
+async def test_up_to_renewal_recomputes_watts_as_solar_changes():
+    client = SimpleNamespace(get_snapshot=AsyncMock(return_value=fixed_snapshot(load=5000, solar=1000)),
+        dispatch_battery_power=AsyncMock(return_value=True),
+        resume_battery_operation=AsyncMock(return_value=True))
+    controller = module.LocalBatteryDispatch(client, fixed_config, lambda mode: True,
+        AsyncMock(), AsyncMock())
+    exports = []
+
+    async def guarded_write(write, _controlled_export, *, requested_export_w):
+        exports.append(requested_export_w)
+        return await write(requested_export_w)
+
+    try:
+        result = await controller.start("discharge", 1800, 600, target_basis="battery_output",
+                                        guarded_write=guarded_write, output_mode="up_to")
+        assert result["battery_power_w"] == 1800 and result["output_mode"] == "up_to"
+        client.get_snapshot.return_value = fixed_snapshot(load=2000, solar=1500)
+        assert await controller._write() == 500
+        client.get_snapshot.return_value = fixed_snapshot(load=2000, solar=6000)
+        assert await controller._write() == 0
+        assert [call.args[0] for call in client.dispatch_battery_power.await_args_list] == [1800, 500, 0]
+        assert exports == [0, 0, 0]
+    finally:
+        await controller.stop()
+
+
+@pytest.mark.asyncio
+async def test_up_to_start_rejects_charge_and_non_output_bases():
+    client = SimpleNamespace(get_snapshot=AsyncMock(return_value=fixed_snapshot()),
+        dispatch_battery_power=AsyncMock(return_value=True), resume_battery_operation=AsyncMock(return_value=True))
+    controller = module.LocalBatteryDispatch(client, fixed_config, lambda mode: True, AsyncMock(), AsyncMock())
+    for mode, basis in (("charge", "battery_output"), ("discharge", "grid_export")):
+        with pytest.raises(ValueError, match="mode"):
+            await controller.start(mode, 1800, 600, target_basis=basis, output_mode="up_to")
+    client.dispatch_battery_power.assert_not_awaited()

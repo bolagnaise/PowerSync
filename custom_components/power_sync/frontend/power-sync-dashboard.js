@@ -3261,7 +3261,7 @@ class PsAdvancedBatteryControls extends HTMLElement {
     const { mode, power_w, minutes, target_soc, takeover } = this._newDraft();
     Object.assign(this._draft, { mode, power_w, minutes, target_soc, takeover });
     const saved = psStore(key, null);
-    if (!saved || !['power', 'idle', 'charge', 'discharge'].includes(saved.mode)) return;
+    if (!saved || !['power', 'up_to', 'idle', 'charge', 'discharge'].includes(saved.mode)) return;
     if (!Number.isInteger(saved.minutes) || saved.minutes < 1 || saved.minutes > 1440) return;
     if (!Number.isInteger(saved.power_w) || Math.abs(saved.power_w) > 10000) return;
     if (saved.power_w === 0 && !capability.zero_hold_supported) return;
@@ -3269,7 +3269,8 @@ class PsAdvancedBatteryControls extends HTMLElement {
         !Number.isInteger(saved.target_soc) || saved.target_soc < 1 || saved.target_soc > 100)) return;
     if ((saved.mode === 'idle' && saved.power_w !== 0) ||
         (saved.mode === 'charge' && (saved.power_w >= 0 || saved.target_soc === undefined)) ||
-        (saved.mode === 'discharge' && (saved.power_w <= 0 || saved.target_soc === undefined))) return;
+        (saved.mode === 'discharge' && (saved.power_w <= 0 || saved.target_soc === undefined)) ||
+        (saved.mode === 'up_to' && (saved.power_w <= 0 || !capability.up_to_supported))) return;
     Object.assign(this._draft, {
       mode: saved.mode,
       power_w: saved.mode === 'idle' ? power_w : String(saved.mode === 'power' ? saved.power_w : Math.abs(saved.power_w)),
@@ -3325,6 +3326,10 @@ class PsAdvancedBatteryControls extends HTMLElement {
           const target = integer(d.target_soc);
           if (!output.capabilities.battery_output.target_soc_supported || power === 0 || !Number.isInteger(target) || target < 1 || target > 100) throw Error('Use a target from 1 to 100% with nonzero battery watts.');
           body.target_soc = target;
+        }
+        if (d.mode === 'up_to') {
+          if (!output.capabilities.battery_output.up_to_supported || power <= 0) throw Error('Enter the maximum discharge power in whole watts above zero.');
+          body.output_mode = 'up_to';
         }
       } else if (action.startsWith('backup_')) {
         resource = 'backup_preparation'; body = {};
@@ -3394,12 +3399,12 @@ class PsAdvancedBatteryControls extends HTMLElement {
     const notice = Object.keys(this._errors).map(path => `<p class="hint" role="alert">${psEsc(path.replace(/_/g, ' '))}: ${psEsc(this._errors[path])}. Use Refresh control state to retry.</p>`).join('');
     const max = Math.min(10000, o?.capabilities?.battery_output?.max_power_w ?? 10000);
     this.innerHTML = `<section aria-label="Battery controls">${this._loading.size ? '<p class="hint" role="status">Loading control state…</p>' : ''}${notice}
-      ${o?.capabilities?.battery_output?.supported || o?.operation?.active ? `<details class="control-group" data-advanced-section="battery"><summary>Advanced battery controls<small>Exact power, idle and battery-level targets</small></summary><div class="control-group-body"><h4>Battery power and targets</h4><p class="hint">Positive battery watts discharge; negative watts charge; zero holds idle. Total battery power, not per battery or phase: −${max} to ${max} whole W (1000 W = 1 kW). Lower inverter/gateway limits and current solar/load can make an exact target too high or too low, including zero. Reserve and charging limits still apply.</p>
-      <label class="field"><span class="lab">Battery control</span><select style="width:100%;min-height:44px" data-advanced-field="mode" ${disabled}>${[['power','Fixed power'], ...(o.capabilities.battery_output.zero_hold_supported ? [['idle','Idle']] : []), ...(o.capabilities.battery_output.target_soc_supported ? [['charge','Charge to %'],['discharge','Discharge to %']] : [])].map(([value,label]) => `<option value="${value}" ${d.mode === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
-      ${d.mode === 'idle' ? '' : field('power_w', 'Battery power (W)')}${field('minutes', 'Maximum duration (1–1440 minutes)')}${d.mode !== 'idle' && o.capabilities.battery_output.target_soc_supported ? field('target_soc', d.mode === 'charge' || d.mode === 'discharge' ? 'Target battery level (1–100%)' : 'Target battery level (1–100%) — optional') : ''}
+      ${o?.capabilities?.battery_output?.supported || o?.operation?.active ? `<details class="control-group" data-advanced-section="battery"><summary>Advanced battery controls<small>Exact power, idle and battery-level targets</small></summary><div class="control-group-body"><h4>Battery power and targets</h4><p class="hint">Positive battery watts discharge; negative watts charge; zero holds idle. Total battery power, not per battery or phase: −${max} to ${max} whole W (1000 W = 1 kW). Lower inverter/gateway limits and current solar/load can make an exact target too high or too low, including zero.${o?.capabilities?.battery_output?.up_to_supported ? ' Discharge up to covers only what the home needs after solar, never more than the watts you set, so the battery does not export. It adjusts every few seconds, so brief import or export can still occur.' : ''} Reserve and charging limits still apply.</p>
+      <label class="field"><span class="lab">Battery control</span><select style="width:100%;min-height:44px" data-advanced-field="mode" ${disabled}>${[['power','Fixed power'], ...(o.capabilities.battery_output.up_to_supported ? [['up_to','Discharge up to']] : []), ...(o.capabilities.battery_output.zero_hold_supported ? [['idle','Idle']] : []), ...(o.capabilities.battery_output.target_soc_supported ? [['charge','Charge to %'],['discharge','Discharge to %']] : [])].map(([value,label]) => `<option value="${value}" ${d.mode === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+      ${d.mode === 'idle' ? '' : field('power_w', d.mode === 'up_to' ? 'Maximum discharge power (W)' : 'Battery power (W)')}${field('minutes', 'Maximum duration (1–1440 minutes)')}${d.mode !== 'idle' && o.capabilities.battery_output.target_soc_supported ? field('target_soc', d.mode === 'charge' || d.mode === 'discharge' ? 'Target battery level (1–100%)' : 'Target battery level (1–100%) — optional') : ''}
       <label><input type="checkbox" data-advanced-field="takeover" ${d.takeover ? 'checked' : ''} ${disabled}> Replace an active battery target</label>${btn('target', 'Apply battery target', !o.capabilities.battery_output.supported || !!this._errors.battery_dispatch || this._loading.has('battery_dispatch'))}
       </div></details>` : ''}
-      ${o?.operation ? `<p class="hint">Battery target: ${psEsc(o.operation.power_w)} W${o.operation.target_soc === undefined ? '' : ` · ${psEsc(o.operation.target_soc)}%`} · ${psEsc(o.operation.phase.replace(/_/g, ' '))}</p>${o.operation.active ? btn('stop', 'Stop this battery target') : ''}` : ''}
+      ${o?.operation ? `<p class="hint">Battery target: ${o.operation.output_mode === 'up_to' ? 'up to ' : ''}${psEsc(o.operation.power_w)} W${o.operation.target_soc === undefined ? '' : ` · ${psEsc(o.operation.target_soc)}%`} · ${psEsc(o.operation.phase.replace(/_/g, ' '))}</p>${o.operation.active ? btn('stop', 'Stop this battery target') : ''}` : ''}
       ${n ? `<details class="control-group" data-advanced-section="limits" ${n.transaction && ['prepared','submitted','recovery_required'].includes(n.transaction.phase) ? 'open' : ''}><summary>Site limits<small>Advanced · persistent grid import and export limits</small></summary><div class="control-group-body"><p class="hint">Current import ${psEsc(n.limits.import_limit_w.value_w ?? 'unknown')} W · export ${psEsc(n.limits.export_limit_w.value_w ?? 'unknown')} W. Zero is a hard limit. Blank fields stay unchanged. These limits persist. Whole-site net watts at the gateway meter, not per battery or phase. Each accepts 0–1,000,000 whole W (5000 W = 5 kW); hardware and connection limits can be lower. Import and export are independent ceilings.</p>
       ${n.capabilities.identity_rebaseline_required ? `<p class="hint">Pairing changed. Controls are blocked. Confirm the new gateway to use these controls.</p>${btn('rebaseline', 'Confirm new gateway')}` : ''}${field('import_limit_w', 'Import limit (W)')}${field('export_limit_w', 'Export limit (W)')}${btn('set', 'Apply persistent limits', !n.capabilities.writable || !!this._errors.native_site_limits || this._loading.has('native_site_limits'))}
       ${!n.capabilities.writable ? `<p class="hint" role="status">${psEsc(this._siteLimitBlockMessage(n.capabilities))}</p>` : ''}

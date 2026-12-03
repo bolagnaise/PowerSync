@@ -2481,6 +2481,88 @@ def test_advanced_battery_remembers_only_the_last_successful_target_for_the_user
     assert out['otherUser'] == out['otherSite'] == '1800'
 
 
+def test_advanced_battery_up_to_discharge_posts_a_capped_request_only_when_supported():
+    # Ticket-172: "Discharge up to" is an extra option; Fixed power is unchanged.
+    out = _run_board(r"""
+      (async () => {
+        const Control = registry.get('power-sync-advanced-controls');
+        const posts = [];
+        let upTo = true;
+        function open() {
+          const card = new Control();
+          card.hass = {user: {id: 'owner'}, callApi: async (method, path, body) => {
+            if (method === 'POST') { posts.push(body); return {success: true}; }
+            if (!path.startsWith('power_sync/powerwall/battery_dispatch')) return {schema_version: 0};
+            return {schema_version: 1, entry_id: 'entry-up', control_revision: 'rev',
+              capabilities: {battery_output: {supported: true, zero_hold_supported: true,
+                target_soc_supported: true, up_to_supported: upTo}},
+              operation: posts.length ? {active: true, operation_id: 'op', phase: 'active', power_w: 2500,
+                output_mode: posts[posts.length - 1].output_mode} : null};
+          }};
+          return card;
+        }
+        const card = open();
+        await card._refresh();
+        const offered = card.innerHTML.includes('value="up_to"');
+        Object.assign(card._draft, {mode: 'up_to', power_w: '2500', minutes: '120', target_soc: '30'});
+        await card._act('target'); await card._act('target');
+        const label = card.innerHTML.includes('Maximum discharge power (W)');
+        const status = card.innerHTML.includes('Battery target: up to 2500 W');
+        Object.assign(card._draft, {mode: 'up_to', power_w: '0', target_soc: ''});
+        const before = posts.length;
+        await card._act('target'); await card._act('target');
+        const zeroRejected = posts.length === before;
+        Object.assign(card._draft, {mode: 'power', power_w: '1800', target_soc: ''});
+        await card._act('target'); await card._act('target');
+        const reopened = open();
+        await reopened._refresh();
+        posts.length = 0;
+        upTo = false;
+        const legacy = open();
+        await legacy._refresh();
+        const hidden = !legacy.innerHTML.includes('value="up_to"');
+        Object.assign(legacy._draft, {mode: 'up_to', power_w: '2500', minutes: '30', target_soc: ''});
+        await legacy._act('target'); await legacy._act('target');
+        console.log(JSON.stringify({offered, label, status, zeroRejected, hidden,
+          legacyPosts: posts.length, reopenedMode: reopened._draft.mode}));
+      })().catch(e => {console.error(e);process.exitCode=1});
+    """)
+    assert out == {'offered': True, 'label': True, 'status': True, 'zeroRejected': True, 'hidden': True,
+                   'legacyPosts': 0, 'reopenedMode': 'power'}
+
+
+def test_advanced_battery_up_to_request_body_and_restore():
+    out = _run_board(r"""
+      (async () => {
+        const Control = registry.get('power-sync-advanced-controls');
+        const posts = [];
+        function open() {
+          const card = new Control();
+          card.hass = {user: {id: 'owner'}, callApi: async (method, path, body) => {
+            if (method === 'POST') { posts.push(body); return {success: true}; }
+            if (!path.startsWith('power_sync/powerwall/battery_dispatch')) return {schema_version: 0};
+            return {schema_version: 1, entry_id: 'entry-body', control_revision: 'rev',
+              capabilities: {battery_output: {supported: true, zero_hold_supported: true,
+                target_soc_supported: true, up_to_supported: true}}};
+          }};
+          return card;
+        }
+        const card = open();
+        await card._refresh();
+        Object.assign(card._draft, {mode: 'up_to', power_w: '2500', minutes: '120', target_soc: '30'});
+        await card._act('target'); await card._act('target');
+        const restored = open();
+        await restored._refresh();
+        console.log(JSON.stringify({posts, restored: {mode: restored._draft.mode, power_w: restored._draft.power_w,
+          target_soc: restored._draft.target_soc}}));
+      })().catch(e => {console.error(e);process.exitCode=1});
+    """)
+    body = out['posts'][0]
+    assert {k: body[k] for k in ('power_w', 'duration_seconds', 'output_mode', 'target_soc')} == {
+        'power_w': 2500, 'duration_seconds': 7200, 'output_mode': 'up_to', 'target_soc': 30}
+    assert out['restored'] == {'mode': 'up_to', 'power_w': '2500', 'target_soc': '30'}
+
+
 def test_advanced_stop_and_backup_recovery_survive_lost_acquisition_support():
     out = _run_board(r"""
       (async () => {
