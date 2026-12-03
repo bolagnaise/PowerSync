@@ -5035,6 +5035,20 @@ class PowerSyncAIPlanExplanation extends HTMLElement {
       headline.textContent = summary.headline;
       body.append(headline);
     }
+    const dayAhead = summary.day_ahead && typeof summary.day_ahead.text === 'string'
+      ? summary.day_ahead.text.trim()
+      : '';
+    if (dayAhead) {
+      // Grounded server story: every number and time is from the plan facts.
+      const story = document.createElement('section');
+      story.className = 'day-ahead';
+      const storyHeading = document.createElement('h4');
+      storyHeading.textContent = 'The day ahead';
+      const storyText = document.createElement('p');
+      storyText.textContent = dayAhead;
+      story.append(storyHeading, storyText);
+      body.append(story);
+    }
     if (hasDecisionContract) {
       this._appendTextBlock(body, 'Right now', summary.now);
       this._appendTextBlock(body, 'Next', summary.next);
@@ -5095,6 +5109,9 @@ class PowerSyncAIPlanExplanation extends HTMLElement {
         .headline { font-size:16px; font-weight:700; line-height:1.4; }
         .summary-row { margin:8px 0; line-height:1.5; }
         .explanation-details { margin-top:12px; }
+        .day-ahead { margin:8px 0 12px; padding:10px 12px; border-radius:10px; background:rgba(var(--rgb-primary-color, 3, 169, 244), 0.08); }
+        .day-ahead h4 { margin:0 0 4px; }
+        .day-ahead p { margin:0; line-height:1.45; }
         .forecast-window { margin-inline-start:10px; }
         .forecast-window > summary { font-weight:400; font-size:13px; }
         summary { cursor:pointer; padding:6px 0; font-weight:600; }

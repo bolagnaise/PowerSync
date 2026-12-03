@@ -118,6 +118,12 @@ EV, tariff, or hardware.
 
 The explanation opens with a short headline and four compact answers: **Right now**, **Next**, **Why this plan**, and **Expected outcome**. Every AI provider uses the same brevity limits. Cost comparisons use the supplied plan figures: a higher estimated cost is described as more than the baseline, rather than negative savings. Monitoring-only operation and important forecast limitations stay visible.
 
+### The day ahead
+
+Above those answers, **The day ahead** tells the story of the next 24 hours in two or three sentences, for example: "Export prices are forecast to spike to $3.50/kWh around 6:00 pm. The plan charges the battery to 92% by 3:00 pm, then exports about 10 kWh between 6:00 pm and 8:00 pm, worth about $23.50."
+
+PowerSync works out every fact in the story from the saved plan: price spikes and the export price peak, the main charge and export phases with their battery levels and energy, and the day's lowest and highest battery level. The AI provider only puts these facts into words. It must cite the facts it used, and if its story contains a number or time that is not in those facts, PowerSync replaces it with a plain story built from the same facts. A spike means a price far above the day's typical price, not just a higher evening rate. Times on a later day show the weekday, such as "8:30 am Sat". Forecast prices and the plan can still change, so the story describes the current plan, not a guarantee.
+
 Expand **Details** to see the optional timeline. **Forecast windows** stays collapsed separately; opening it shows only each window’s average solar and home-use power. Expand an individual window for its forecast range and, where available, **Five-minute readings**. These are forecast inputs for the saved plan, not proof of battery activity or the cause of a decision.
 
 If a provider returns a valid but overlong answer, PowerSync shows a short **Plan summary** built from the supplied plan facts without another AI request. Invalid or truncated answers retain the previous explanation or show an error. Generate or refresh an explanation after updating to use the new wording; an older cached explanation is still identified as an older plan.

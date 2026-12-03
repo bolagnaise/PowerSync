@@ -45,9 +45,9 @@ AI_SUMMARY_MODELS = {
     "chatgpt": "gpt-6.1-sol",
     "local_openai_compatible": "",
 }
-EXPLAINER_CONTRACT_VERSION = "powersync.optimizer-explainer.v3"
-PROMPT_VERSION = "3"
-SCHEMA_VERSION = "3"
+EXPLAINER_CONTRACT_VERSION = "powersync.optimizer-explainer.v4"
+PROMPT_VERSION = "4"
+SCHEMA_VERSION = "4"
 MAX_CONTEXT_WINDOWS = 24
 MAX_ACTION_EXPLANATIONS = 3
 MAX_NARRATIVE_WORDS = 140
@@ -59,7 +59,25 @@ SUMMARY_TEXT_LIMITS = {
     "expected_outcome": 180,
 }
 MAX_FORECAST_EVIDENCE_SLOTS = 24
+# "The day ahead" story.  PowerSync computes every number and time label in
+# the story facts; the provider only phrases them and must cite the facts it
+# used.  Any number or time that is not in a cited fact discards the provider
+# story in favour of a deterministic template built from the same facts.
+DAY_STORY_HORIZON_HOURS = 24
+MAX_DAY_STORY_MILESTONES = 6
+MAX_DAY_STORY_SPIKES_PER_KIND = 3
+MAX_DAY_STORY_NEGATIVE_RUNS = 2
+DAY_AHEAD_MAX_CHARS = 480
+DAY_AHEAD_MAX_WORDS = 75
+MAX_DAY_AHEAD_FACT_IDS = 10
+# Spike thresholds in major currency per kWh.  A slot is a spike only when it
+# is both far above the horizon median and above an absolute floor, so an
+# ordinary evening shoulder price is not narrated as a spike.
+EXPORT_SPIKE_MIN_PRICE = 0.50
+IMPORT_SPIKE_MIN_PRICE = 1.00
+SPIKE_MEDIAN_RATIO = 3.0
 LOCAL_OPENAI_MAX_TOKENS = 2048
+PROVIDER_MAX_OUTPUT_TOKENS = 1600
 DEFAULT_LOCAL_AI_TIMEOUT_SECONDS = 120
 MIN_LOCAL_AI_TIMEOUT_SECONDS = 30
 MAX_LOCAL_AI_TIMEOUT_SECONDS = 600
@@ -121,6 +139,20 @@ MODEL_OUTPUT_SCHEMA: dict[str, Any] = {
             "maxItems": 2,
             "items": {"type": "string", "maxLength": 160},
         },
+        "day_ahead": {
+            "type": "object",
+            "description": "A short conversational story of the day ahead, built only from cited day_story facts.",
+            "properties": {
+                "text": {"type": "string", "maxLength": DAY_AHEAD_MAX_CHARS},
+                "fact_ids": {
+                    "type": "array",
+                    "maxItems": MAX_DAY_AHEAD_FACT_IDS,
+                    "items": {"type": "string"},
+                },
+            },
+            "required": ["text", "fact_ids"],
+            "additionalProperties": False,
+        },
     },
     "required": [
         "headline",
@@ -130,6 +162,7 @@ MODEL_OUTPUT_SCHEMA: dict[str, Any] = {
         "expected_outcome",
         "action_explanations",
         "caveats",
+        "day_ahead",
     ],
     "additionalProperties": False,
 }
@@ -150,34 +183,48 @@ forecast values to a window only when that evidence says the matching plan snaps
 is available. Do not create a forecast-to-decision link from any other fact.
 
 Write in this priority order:
-1. What is happening now.
-2. What happens next and when.
-3. The strongest reason supported by supplied prices, forecasts, constraints, or
+1. day_ahead: a short, friendly story of the day ahead in two or three
+   sentences (at most 70 words), built only from day_story. Say what is coming
+   (for example a supplied price spike or the supplied export price peak), what
+   the plan does to prepare (for example charging to a supplied battery charge
+   by a supplied time), and what it expects (for example exporting a supplied
+   amount of energy in a supplied window, worth a supplied value). Put the id of
+   every day_story fact you used in fact_ids. Use only numbers, prices and times
+   that appear in the facts you cite; you may round them naturally, such as
+   "about 8 kWh". Any other number or time causes PowerSync to discard the
+   story. Do not mention anything the facts do not show. If day_story.status
+   is not "available", return an empty text and empty fact_ids.
+2. What is happening now.
+3. What happens next and when.
+4. The strongest reason supported by supplied prices, forecasts, constraints, or
    verified feedback. Do not assume the plan is better or cheaper.
-4. The expected supplied outcome.
-5. Caveats, unavailable inputs, and what verified inputs may change the plan.
-6. Only then, an optional short timeline using at most three supplied window IDs.
+5. The expected supplied outcome.
+6. Caveats, unavailable inputs, and what verified inputs may change the plan.
+7. Only then, an optional short timeline using at most three supplied window IDs.
 
-Target 80-120 words across the headline, now, next, why_it_matters,
-expected_outcome and caveats combined; never exceed 140 words. Use a headline of
-at most eight words, one short sentence each for now, next and expected_outcome,
-and at most two short sentences for why_it_matters. Do not repeat facts across
-fields. Return empty action_explanations and caveats arrays unless they add useful
-information. Include at most two material caveats; do not list disabled optional
-features. Never enumerate raw forecast intervals.
+Apart from day_ahead, target 80-120 words across the headline, now, next,
+why_it_matters, expected_outcome and caveats combined; never exceed 140 words.
+Use a headline of at most eight words, one short sentence each for now, next and
+expected_outcome, and at most two short sentences for why_it_matters. Do not
+repeat facts across fields. Return empty action_explanations and caveats arrays
+unless they add useful information. Include at most two material caveats; do not
+list disabled optional features. Never enumerate raw forecast intervals.
 
-Say "power the home from the battery" instead of "perform self-consumption", and
-"battery charge" instead of "State of Charge". Describe what the plan calls for;
-planned power is not a measured output and window peak power is not a constant
-rate. If monitoring_mode is true, say PowerSync sends no commands. Negative
-savings mean a higher cost than the baseline, not a saving. Use an explicit local
-date for the next action so a cached "tomorrow" cannot silently change meaning.
+Describe actions with the supplied action_label wording, for example "power the
+home from the battery" rather than "self-consumption", and say "battery charge"
+instead of "State of Charge". Describe what the plan calls for; planned power is
+not a measured output and window peak power is not a constant rate. If
+monitoring_mode is true, say PowerSync sends no commands. Negative savings mean a
+higher cost than the baseline, not a saving. Write times with the supplied
+time_label, start_label and end_label values; a label that ends in a weekday
+refers to that later day. Never write ISO dates or raw timestamps.
 
-Use plain homeowner-oriented wording. Use local times and the supplied currency and
-unit metadata. Round unnecessary precision naturally. Prefer comparative reasons
-such as a supplied higher export price versus a supplied lower-value period. Do not
-recite every interval. Describe a recent plan change or its cause only when the
-verified feedback record supplies that evidence; never infer a cause from timing.
+Use plain, warm homeowner-oriented wording. Use the supplied currency and unit
+metadata and the supplied price and money text. Round unnecessary precision
+naturally. Prefer comparative reasons such as a supplied higher export price
+versus a supplied lower-value period. Do not recite every interval. Describe a
+recent plan change or its cause only when the verified feedback record supplies
+that evidence; never infer a cause from timing.
 
 Return only JSON matching the provided schema."""
 
@@ -795,6 +842,531 @@ def forecast_evidence_for_display(
     return result
 
 
+ACTION_LABELS = {
+    "charge": "charge the battery",
+    "export": "export from the battery to the grid",
+    "discharge": "power the home from the battery",
+    "self_consumption": "power the home from the battery",
+    "consume": "power the home from the battery",
+    "idle": "hold the battery",
+}
+_CURRENCY_SYMBOLS = {"AUD": "$", "NZD": "$", "USD": "$", "CAD": "$", "GBP": "£", "EUR": "€"}
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _clock_text(moment: datetime) -> str:
+    hour = moment.hour % 12 or 12
+    suffix = "am" if moment.hour < 12 else "pm"
+    return f"{hour}:{moment.minute:02d} {suffix}"
+
+
+def _time_label(moment: datetime, first_date: Any) -> str:
+    """Site-local clock label; a later day carries its weekday, never a date."""
+    label = _clock_text(moment)
+    if moment.date() != first_date:
+        label = f"{label} {_WEEKDAYS[moment.weekday()]}"
+    return label
+
+
+def _first_local_date(timestamps: Any) -> Any:
+    if isinstance(timestamps, list):
+        for value in timestamps:
+            if (parsed := _parse_timestamp(value)) is not None:
+                return parsed.date()
+    return None
+
+
+def _label_for(value: Any, first_date: Any) -> str | None:
+    parsed = _parse_timestamp(value)
+    if parsed is None or first_date is None:
+        return None
+    return _time_label(parsed, first_date)
+
+
+def _minor_symbol(units: Mapping[str, Any]) -> str | None:
+    minor = units.get("minor_price_unit")
+    if isinstance(minor, str) and "/" in minor:
+        symbol = minor.split("/", 1)[0].strip()
+        if symbol and len(symbol) <= 3:
+            return symbol
+    return None
+
+
+def _price_text(value: float | None, units: Mapping[str, Any]) -> str | None:
+    """Format a major-currency price the way a homeowner reads it."""
+    if value is None:
+        return None
+    currency = units.get("currency")
+    symbol = _CURRENCY_SYMBOLS.get(currency) if isinstance(currency, str) else None
+    minor = _minor_symbol(units)
+    if minor and abs(value) < 1:
+        return f"{value * 100:.0f}{minor}/kWh"
+    sign = "-" if value < 0 else ""
+    if symbol:
+        return f"{sign}{symbol}{abs(value):.2f}/kWh"
+    if isinstance(currency, str) and currency:
+        return f"{currency} {value:.2f}/kWh"
+    return None
+
+
+def _money_text(value: float | None, units: Mapping[str, Any]) -> str | None:
+    if value is None:
+        return None
+    currency = units.get("currency")
+    symbol = _CURRENCY_SYMBOLS.get(currency) if isinstance(currency, str) else None
+    sign = "-" if value < 0 else ""
+    if symbol:
+        return f"{sign}{symbol}{abs(value):.2f}"
+    if isinstance(currency, str) and currency:
+        return f"{currency} {value:.2f}"
+    return None
+
+
+def _aligned_series(schedule: Mapping[str, Any], key: str, length: int) -> list[float | None] | None:
+    values = schedule.get(key)
+    if not isinstance(values, list) or len(values) != length:
+        return None
+    return [_finite_number(value, 4) for value in values]
+
+
+def _slot_runs(indices: list[int]) -> list[list[int]]:
+    runs: list[list[int]] = []
+    for index in indices:
+        if runs and runs[-1][-1] == index - 1:
+            runs[-1].append(index)
+        else:
+            runs.append([index])
+    return runs
+
+
+def build_day_story(
+    snapshot: Mapping[str, Any],
+    windows: list[Mapping[str, Any]],
+    units: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compute the facts behind "The day ahead" from the deterministic plan.
+
+    Every number and label here is calculated by PowerSync from the supplied
+    schedule.  Providers may only phrase these facts and must cite their ids.
+    """
+    schedule = snapshot.get("schedule")
+    if not isinstance(schedule, Mapping):
+        return {"status": "unavailable", "reason": "no_schedule"}
+    raw_timestamps = schedule.get("timestamps")
+    if not isinstance(raw_timestamps, list) or len(raw_timestamps) < 2:
+        return {"status": "unavailable", "reason": "no_schedule"}
+    moments = [_parse_timestamp(value) for value in raw_timestamps]
+    if any(moment is None for moment in moments):
+        return {"status": "unavailable", "reason": "invalid_timestamps"}
+    count = len(moments)
+    slot_hours: list[float] = []
+    for index in range(count):
+        if index + 1 < count:
+            delta = (moments[index + 1] - moments[index]).total_seconds() / 3600
+        else:
+            delta = slot_hours[-1]
+        if not 0 < delta <= 2:
+            return {"status": "unavailable", "reason": "invalid_timestamps"}
+        slot_hours.append(delta)
+    first = moments[0]
+    first_date = first.date()
+    horizon_end = first.timestamp() + DAY_STORY_HORIZON_HOURS * 3600
+    in_horizon = [index for index, moment in enumerate(moments) if moment.timestamp() < horizon_end]
+
+    def label(index: int, *, end: bool = False) -> str:
+        moment = moments[index]
+        if end:
+            moment = moment + (moments[1] - moments[0]) if index + 1 >= count else moments[index + 1]
+        return _time_label(moment, first_date)
+
+    imports = _aligned_series(schedule, "import_price", count)
+    exports = _aligned_series(schedule, "export_price", count)
+    soc = _aligned_series(schedule, "soc", count)
+    grid_import = _aligned_series(schedule, "grid_import_w", count)
+    grid_export = _aligned_series(schedule, "grid_export_w", count)
+    charge = _aligned_series(schedule, "charge_w", count)
+    discharge = _aligned_series(schedule, "discharge_w", count)
+
+    def energy_kwh(series: list[float | None] | None, indices: list[int]) -> float | None:
+        if series is None:
+            return None
+        total = sum(max(series[i] or 0.0, 0.0) / 1000 * slot_hours[i] for i in indices)
+        return round(total, 1)
+
+    def value_of(series: list[float | None] | None, prices: list[float | None] | None, indices: list[int]) -> float | None:
+        if series is None or prices is None:
+            return None
+        if any(prices[i] is None for i in indices if (series[i] or 0) > 0):
+            return None
+        total = sum(max(series[i] or 0.0, 0.0) / 1000 * slot_hours[i] * (prices[i] or 0.0) for i in indices)
+        return round(total, 2)
+
+    def soc_percent(index: int) -> float | None:
+        if soc is None or soc[index] is None:
+            return None
+        return round(soc[index] * 100)
+
+    events: list[dict[str, Any]] = []
+
+    def price_events(prices: list[float | None] | None, kind: str, floor: float) -> None:
+        if prices is None:
+            return
+        valid = [i for i in in_horizon if prices[i] is not None]
+        if not valid:
+            return
+        ordered = sorted(prices[i] for i in valid)
+        median = ordered[len(ordered) // 2]
+        if kind == "export":
+            peak = max(valid, key=lambda i: (prices[i], -i))
+            events.append({
+                "kind": "export_price_peak",
+                "time_label": label(peak),
+                "price": round(prices[peak], 3),
+                "price_text": _price_text(prices[peak], units),
+                "typical_price_text": _price_text(median, units),
+            })
+        else:
+            low = min(valid, key=lambda i: (prices[i], i))
+            events.append({
+                "kind": "import_price_low",
+                "time_label": label(low),
+                "price": round(prices[low], 3),
+                "price_text": _price_text(prices[low], units),
+                "typical_price_text": _price_text(median, units),
+            })
+        threshold = max(floor, SPIKE_MEDIAN_RATIO * max(median, 0.0))
+        spike_runs = _slot_runs([i for i in valid if prices[i] >= threshold])
+        spike_runs = sorted(spike_runs, key=lambda run: -max(prices[i] for i in run))[:MAX_DAY_STORY_SPIKES_PER_KIND]
+        for run in spike_runs:
+            peak = max(run, key=lambda i: prices[i])
+            events.append({
+                "kind": f"{kind}_price_spike",
+                "start_label": label(run[0]),
+                "end_label": label(run[-1], end=True),
+                "peak_time_label": label(peak),
+                "peak_price": round(prices[peak], 3),
+                "peak_price_text": _price_text(prices[peak], units),
+                "typical_price_text": _price_text(median, units),
+            })
+        if kind == "import":
+            negative_runs = _slot_runs([i for i in valid if prices[i] < 0])[:MAX_DAY_STORY_NEGATIVE_RUNS]
+            for run in negative_runs:
+                lowest = min(run, key=lambda i: prices[i])
+                events.append({
+                    "kind": "negative_import_price",
+                    "start_label": label(run[0]),
+                    "end_label": label(run[-1], end=True),
+                    "lowest_price": round(prices[lowest], 3),
+                    "lowest_price_text": _price_text(prices[lowest], units),
+                })
+
+    price_events(exports, "export", EXPORT_SPIKE_MIN_PRICE)
+    price_events(imports, "import", IMPORT_SPIKE_MIN_PRICE)
+    for number, event in enumerate(events, start=1):
+        event["id"] = f"e{number}"
+
+    # Merge consecutive windows with the same action into plan phases.
+    index_by_timestamp = {value: index for index, value in enumerate(raw_timestamps)}
+    phases: list[dict[str, Any]] = []
+    for window in windows:
+        start_index = index_by_timestamp.get(window.get("start"))
+        if start_index is None or start_index not in in_horizon:
+            continue
+        end_moment = _parse_timestamp(window.get("end"))
+        if end_moment is None:
+            continue
+        indices = [
+            i for i in in_horizon
+            if i >= start_index and moments[i] < end_moment
+        ]
+        if not indices:
+            continue
+        if phases and phases[-1]["action"] == window.get("action") and phases[-1]["indices"][-1] + 1 == indices[0]:
+            phases[-1]["indices"].extend(indices)
+            phases[-1]["window_ids"].append(window.get("window_id"))
+        else:
+            phases.append({
+                "action": window.get("action"),
+                "indices": indices,
+                "window_ids": [window.get("window_id")],
+            })
+
+    milestones: list[dict[str, Any]] = []
+    for phase in phases:
+        indices = phase["indices"]
+        action = phase["action"]
+        milestone: dict[str, Any] = {
+            "action": action,
+            "action_label": ACTION_LABELS.get(action, str(action).replace("_", " ")),
+            "start_label": label(indices[0]),
+            "end_label": label(indices[-1], end=True),
+            "window_ids": phase["window_ids"],
+        }
+        # Schedule SOC values are end-of-slot.  The phase that starts now has
+        # no planned start value; the live reading is deliberately not used
+        # because it would make the in-flight plan guard drift with SOC.
+        start_soc = soc_percent(indices[0] - 1) if indices[0] > 0 else None
+        end_soc = soc_percent(indices[-1])
+        if start_soc is not None:
+            milestone["start_battery_percent"] = round(start_soc)
+        if end_soc is not None:
+            milestone["end_battery_percent"] = end_soc
+        energies = {
+            "battery_charge_kwh": energy_kwh(charge, indices),
+            "battery_discharge_kwh": energy_kwh(discharge, indices),
+            "grid_import_kwh": energy_kwh(grid_import, indices),
+            "grid_export_kwh": energy_kwh(grid_export, indices),
+        }
+        milestone.update({key: value for key, value in energies.items() if value})
+        export_value = value_of(grid_export, exports, indices)
+        if export_value and energies["grid_export_kwh"]:
+            milestone["export_value_text"] = _money_text(export_value, units)
+            milestone["average_export_price_text"] = _price_text(
+                export_value / energies["grid_export_kwh"], units
+            )
+        import_cost = value_of(grid_import, imports, indices)
+        if import_cost and energies["grid_import_kwh"]:
+            milestone["import_cost_text"] = _money_text(import_cost, units)
+        soc_moved = (
+            start_soc is not None and end_soc is not None and abs(end_soc - start_soc) >= 2
+        )
+        material = soc_moved or any((value or 0) >= 0.3 for value in energies.values())
+        has_energy_series = any(series is not None for series in (charge, discharge, grid_import, grid_export))
+        if material or (not has_energy_series and action in {"charge", "export"}):
+            milestones.append(milestone)
+    milestones = milestones[:MAX_DAY_STORY_MILESTONES]
+    for number, milestone in enumerate(milestones, start=1):
+        milestone["id"] = f"m{number}"
+
+    summary: dict[str, Any] = {
+        "id": "d1",
+        "hours": DAY_STORY_HORIZON_HOURS,
+        "from_label": label(in_horizon[0]),
+        "to_label": label(in_horizon[-1], end=True),
+    }
+    totals = {
+        "grid_import_kwh": energy_kwh(grid_import, in_horizon),
+        "grid_export_kwh": energy_kwh(grid_export, in_horizon),
+    }
+    summary.update({key: value for key, value in totals.items() if value is not None})
+    if (export_total := value_of(grid_export, exports, in_horizon)) is not None:
+        summary["export_value_text"] = _money_text(export_total, units)
+    if (import_total := value_of(grid_import, imports, in_horizon)) is not None:
+        summary["import_cost_text"] = _money_text(import_total, units)
+    if soc is not None and all(soc[i] is not None for i in in_horizon):
+        lowest = min(in_horizon, key=lambda i: (soc[i], i))
+        highest = max(in_horizon, key=lambda i: (soc[i], -i))
+        summary.update({
+            "lowest_battery_percent": soc_percent(lowest),
+            "lowest_battery_time_label": label(lowest, end=True),
+            "highest_battery_percent": soc_percent(highest),
+            "highest_battery_time_label": label(highest, end=True),
+            "end_battery_percent": soc_percent(in_horizon[-1]),
+        })
+    if not milestones and len(events) == 0:
+        return {"status": "unavailable", "reason": "no_material_facts"}
+    return {
+        "status": "available",
+        "price_events": events,
+        "milestones": milestones,
+        "day_summary": summary,
+    }
+
+
+def _day_story_facts(story: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    facts: dict[str, Mapping[str, Any]] = {}
+    if not isinstance(story, Mapping) or story.get("status") != "available":
+        return facts
+    for key in ("price_events", "milestones"):
+        for fact in story.get(key) or []:
+            if isinstance(fact, Mapping) and isinstance(fact.get("id"), str):
+                facts[fact["id"]] = fact
+    summary = story.get("day_summary")
+    if isinstance(summary, Mapping) and isinstance(summary.get("id"), str):
+        facts[summary["id"]] = summary
+    return facts
+
+
+_TIME_TOKEN = re.compile(
+    r"\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?|o['’]?\s?clock)(?![a-z])",
+    re.IGNORECASE,
+)
+_CLOCK_24_TOKEN = re.compile(r"\b(\d{1,2}):(\d{2})\b")
+_NUMBER_TOKEN = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
+_ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_TIME_RANGE = re.compile(
+    r"\b(\d{1,2})(:\d{2})?(\s*(?:-|–|—|to|and|until|till)\s*)(\d{1,2})(:\d{2})?\s*(a\.?m\.?|p\.?m\.?)(?![a-z])",
+    re.IGNORECASE,
+)
+
+
+def _expand_time_ranges(text: str) -> str:
+    """Give the first hour of "6 to 8 pm" its own marker: "6 pm to 8 pm"."""
+
+    def expand(match: re.Match[str]) -> str:
+        first, second = int(match.group(1)), int(match.group(4))
+        marker = match.group(6)
+        first_marker = marker
+        if first % 12 > second % 12:  # "11 to 2 pm" starts in the morning
+            first_marker = "am" if marker.lower().startswith("p") else "pm"
+        return (
+            f"{match.group(1)}{match.group(2) or ''} {first_marker}{match.group(3)}"
+            f"{match.group(4)}{match.group(5) or ''} {marker}"
+        )
+
+    return _TIME_RANGE.sub(expand, text)
+
+
+def _fact_times(facts: list[Mapping[str, Any]]) -> set[tuple[int, int]]:
+    """Return (hour 0-23, minute) for every time label in the cited facts."""
+    times: set[tuple[int, int]] = set()
+    for fact in facts:
+        for key, value in fact.items():
+            if not isinstance(value, str) or not key.endswith("label"):
+                continue
+            for match in _TIME_TOKEN.finditer(value):
+                hour = int(match.group(1)) % 12
+                if match.group(3).lower().startswith("p"):
+                    hour += 12
+                times.add((hour, int(match.group(2) or 0)))
+    return times
+
+
+def _fact_numbers(facts: list[Mapping[str, Any]]) -> list[float]:
+    numbers: list[float] = []
+
+    def collect(value: Any, key: str = "") -> None:
+        if isinstance(value, bool):
+            return
+        if isinstance(value, (int, float)) and math.isfinite(value):
+            numbers.append(float(value))
+            if "price" in key:
+                numbers.append(float(value) * 100)
+        elif isinstance(value, str) and not key.endswith("label") and key not in {"id", "action"}:
+            for match in _NUMBER_TOKEN.finditer(value):
+                numbers.append(float(match.group(0).replace(",", "")))
+        elif isinstance(value, list):
+            for item in value:
+                if not isinstance(item, str):
+                    collect(item, key)
+
+    for fact in facts:
+        for key, value in fact.items():
+            collect(value, key)
+    return numbers
+
+
+def day_ahead_grounded(text: str, fact_ids: list[str], story: Mapping[str, Any]) -> bool:
+    """Accept a provider story only when every number and time is cited."""
+    facts_by_id = _day_story_facts(story)
+    if not text or not fact_ids or any(fact_id not in facts_by_id for fact_id in fact_ids):
+        return False
+    if _ISO_DATE.search(text):
+        return False
+    cited = [facts_by_id[fact_id] for fact_id in fact_ids]
+    allowed_times = _fact_times(cited)
+    allowed_numbers = _fact_numbers(cited)
+    text = _expand_time_ranges(text)
+    remainder = text
+    for match in list(_TIME_TOKEN.finditer(text)):
+        hour = int(match.group(1))
+        minute = int(match.group(2) or 0)
+        marker = match.group(3).lower()
+        if hour > 12 or minute > 59:
+            return False
+        if marker.startswith("o"):
+            candidates = {(hour % 12, minute), (hour % 12 + 12, minute)}
+        else:
+            candidates = {(hour % 12 + (12 if marker.startswith("p") else 0), minute)}
+        if not candidates & allowed_times:
+            return False
+        remainder = remainder.replace(match.group(0), " ", 1)
+    for match in list(_CLOCK_24_TOKEN.finditer(remainder)):
+        if (int(match.group(1)), int(match.group(2))) not in allowed_times:
+            return False
+        remainder = remainder.replace(match.group(0), " ", 1)
+    for match in _NUMBER_TOKEN.finditer(remainder):
+        value = float(match.group(0).replace(",", ""))
+        if not any(
+            abs(value - allowed) <= max(0.06 * abs(allowed), 0.051)
+            for allowed in allowed_numbers
+        ):
+            return False
+    return True
+
+
+def _template_day_ahead(story: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Plain story built only from computed facts, for any provider failure."""
+    facts = _day_story_facts(story)
+    if not facts:
+        return None
+    events = story.get("price_events") or []
+    milestones = story.get("milestones") or []
+    sentences: list[str] = []
+    used: list[str] = []
+    spike = next((e for e in events if e.get("kind") == "export_price_spike" and e.get("peak_price_text")), None)
+    import_spike = next((e for e in events if e.get("kind") == "import_price_spike" and e.get("peak_price_text")), None)
+    peak = next((e for e in events if e.get("kind") == "export_price_peak" and e.get("price_text")), None)
+    if spike:
+        sentences.append(f"Export prices are forecast to spike to {spike['peak_price_text']} around {spike['peak_time_label']}.")
+        used.append(spike["id"])
+    elif import_spike:
+        sentences.append(f"Grid prices are forecast to spike to {import_spike['peak_price_text']} around {import_spike['peak_time_label']}.")
+        used.append(import_spike["id"])
+    elif peak and peak.get("price_text") != peak.get("typical_price_text"):
+        sentences.append(f"Export prices peak at {peak['price_text']} around {peak['time_label']}.")
+        used.append(peak["id"])
+    charge = next((m for m in milestones if m.get("action") == "charge" and m.get("end_battery_percent") is not None), None)
+    export = next((m for m in milestones if m.get("action") == "export" and m.get("grid_export_kwh")), None)
+    plan_parts: list[str] = []
+    if charge:
+        plan_parts.append(f"charges the battery to {charge['end_battery_percent']:.0f}% by {charge['end_label']}")
+        used.append(charge["id"])
+    if export:
+        part = f"exports about {export['grid_export_kwh']:g} kWh between {export['start_label']} and {export['end_label']}"
+        if export.get("export_value_text"):
+            part += f", worth about {export['export_value_text']}"
+        plan_parts.append(part)
+        used.append(export["id"])
+    if plan_parts:
+        sentences.append("The plan " + ", then ".join(plan_parts) + ".")
+    summary = story.get("day_summary") or {}
+    if summary.get("end_battery_percent") is not None:
+        sentences.append(f"The battery is planned to be at {summary['end_battery_percent']:.0f}% by {summary['to_label']}.")
+        used.append(summary["id"])
+    if not sentences:
+        return None
+    return {"text": " ".join(sentences[:3]), "fact_ids": list(dict.fromkeys(used)), "source": "plan"}
+
+
+def finalize_day_ahead(candidate: Any, context: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Keep a grounded provider story, else the deterministic template."""
+    story = context.get("day_story") or {}
+    if isinstance(candidate, Mapping):
+        text = candidate.get("text")
+        fact_ids = candidate.get("fact_ids")
+        if (
+            isinstance(text, str)
+            and isinstance(fact_ids, list)
+            and all(isinstance(item, str) for item in fact_ids)
+            and len(text) <= DAY_AHEAD_MAX_CHARS
+            and len(text.split()) <= DAY_AHEAD_MAX_WORDS
+            and day_ahead_grounded(text, list(dict.fromkeys(fact_ids)), story)
+        ):
+            return {"text": text, "fact_ids": list(dict.fromkeys(fact_ids)), "source": "ai"}
+    return _template_day_ahead(story)
+
+
 def build_compact_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     """Build canonical, privacy-bounded context from an optimizer API snapshot."""
     if not snapshot.get("optimizer_available"):
@@ -826,6 +1398,7 @@ def build_compact_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             http_status=409,
         )
 
+    first_date = _first_local_date(timestamps)
     windows: list[dict[str, Any]] = []
     for index, item in enumerate(action_ranges[:MAX_CONTEXT_WINDOWS]):
         if not isinstance(item, Mapping):
@@ -840,6 +1413,9 @@ def build_compact_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             "start": start,
             "end": end,
             "action": action,
+            "action_label": ACTION_LABELS.get(action, action.replace("_", " ")),
+            "start_label": _label_for(start, first_date),
+            "end_label": _label_for(end, first_date),
             # Consolidated API ranges retain the peak slot power. Name and
             # normalize it explicitly so providers cannot describe it as a
             # constant interval-wide value.
@@ -1086,7 +1662,11 @@ def build_compact_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         },
         "next_material_action": {
             "action": snapshot.get("next_action"),
+            "action_label": ACTION_LABELS.get(snapshot.get("next_action"))
+            if isinstance(snapshot.get("next_action"), str)
+            else None,
             "time": snapshot.get("next_action_time"),
+            "time_label": _label_for(snapshot.get("next_action_time"), first_date),
             "power_kw": (
                 round(next_power_w / 1000, 1)
                 if (
@@ -1099,6 +1679,7 @@ def build_compact_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             ),
         },
         "action_windows": windows,
+        "day_story": build_day_story(snapshot, windows, units),
         "price_summary": {
             "import": import_price_summary,
             "export": export_price_summary,
@@ -1203,6 +1784,7 @@ def _fingerprint_payload(
             "current_status",
             "next_material_action",
             "action_windows",
+            "day_story",
             "price_summary",
             "forecast",
             "forecast_evidence",
@@ -1299,10 +1881,25 @@ def validate_model_output(
         "action_explanations",
         "caveats",
     }
-    if set(value) != required:
+    # day_ahead is validated and grounded separately; a provider that omits it
+    # still gets the deterministic template story.
+    if set(value) not in (required, required | {"day_ahead"}):
         raise AISummaryError(
             "invalid_provider_response",
             "The AI provider returned an unexpected response shape.",
+        )
+    day_ahead = value.get("day_ahead")
+    if day_ahead is not None and (
+        not isinstance(day_ahead, Mapping)
+        or set(day_ahead) != {"text", "fact_ids"}
+        or not isinstance(day_ahead.get("text"), str)
+        or len(day_ahead["text"]) > 2 * DAY_AHEAD_MAX_CHARS
+        or not isinstance(day_ahead.get("fact_ids"), list)
+        or len(day_ahead["fact_ids"]) > 2 * MAX_DAY_AHEAD_FACT_IDS
+    ):
+        raise AISummaryError(
+            "invalid_provider_response",
+            "The AI provider returned an invalid day-ahead story.",
         )
 
     headline = _strict_output_text(value.get("headline"), 180)
@@ -1384,6 +1981,11 @@ def validate_model_output(
         "expected_outcome": expected_outcome,
         "important_actions": important_actions,
         "caveats": safe_caveats,
+        "day_ahead": (
+            {"text": " ".join(day_ahead["text"].split()), "fact_ids": list(day_ahead["fact_ids"])}
+            if isinstance(day_ahead, Mapping)
+            else None
+        ),
         # Compatibility aliases for older mobile/dashboard clients. New clients
         # render the decision-first fields above; existing clients still receive
         # the key now/next and outcome information instead of losing v2 fields.
@@ -1496,7 +2098,11 @@ def prepare_model_output(value: Any, context: Mapping[str, Any]) -> dict[str, An
     """Apply one presentation policy to every provider without paid retries."""
     windows = list(context["action_windows"])
     validated = validate_model_output(value, windows)
+    day_ahead = finalize_day_ahead(validated.get("day_ahead"), context)
     validated["expected_outcome"] = _cost_outcome(context)
+    if _ISO_DATE.search(validated["next"]):
+        # A raw ISO date is unreadable; use the deterministic next-action text.
+        validated["next"] = _plan_summary(context)["next"]
     if context.get("forecast_evidence", {}).get("status") != "available":
         notice = "Forecast evidence is unavailable for this plan snapshot."
         if notice not in validated["caveats"]:
@@ -1511,6 +2117,7 @@ def prepare_model_output(value: Any, context: Mapping[str, Any]) -> dict[str, An
         source = "plan"
     if not _concise_enough(validated):
         raise AISummaryError("invalid_provider_response", "A concise explanation could not be prepared safely.")
+    validated["day_ahead"] = day_ahead
     # Keep older clients on the same final wording as the decision-first UI.
     validated["overview"] = " ".join(validated[key] for key in ("headline", "now", "next"))
     validated["strategy"] = " ".join(validated[key] for key in ("why_it_matters", "expected_outcome"))
@@ -1632,7 +2239,7 @@ class GeminiAISummaryProvider:
                 "model": model,
                 "input": f"{SYSTEM_PROMPT}\n\nPLAN_CONTEXT_JSON:\n{canonical_context_json(context)}",
                 "store": False,
-                "generation_config": {"max_output_tokens": 1200},
+                "generation_config": {"max_output_tokens": PROVIDER_MAX_OUTPUT_TOKENS},
                 "response_format": {
                     "type": "text",
                     "mime_type": "application/json",
@@ -1687,7 +2294,7 @@ class GrokAISummaryProvider:
                     },
                 ],
                 "temperature": 0.2,
-                "max_tokens": 1200,
+                "max_tokens": PROVIDER_MAX_OUTPUT_TOKENS,
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": {
@@ -1736,7 +2343,7 @@ class OpenRouterAISummaryProvider:
                 ],
                 # Temperature is optional and unsupported by some reasoning
                 # routes. Requiring it excludes otherwise schema-capable models.
-                "max_tokens": 1200,
+                "max_tokens": PROVIDER_MAX_OUTPUT_TOKENS,
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": {

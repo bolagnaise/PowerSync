@@ -197,7 +197,7 @@ def test_context_is_compact_deterministic_and_excludes_private_fields():
         "predicted_savings_today": 2.3,
         "baseline_cost_today": 3.5,
     }
-    assert context["instruction_contract_version"] == "powersync.optimizer-explainer.v3"
+    assert context["instruction_contract_version"] == "powersync.optimizer-explainer.v4"
     assert context["units"] == {
         "power": "kW",
         "energy": "kWh",
@@ -338,11 +338,15 @@ def test_context_treats_configured_ev_without_active_plan_as_valid_empty_state()
     assert "ev_plan" not in context["missing_inputs"]
 
 
-def test_v3_prompt_is_provider_neutral_decision_first_and_descriptive_only():
+def test_v4_prompt_is_provider_neutral_decision_first_and_descriptive_only():
     module = _load_module()
 
-    assert module.PROMPT_VERSION == "3"
-    assert module.SCHEMA_VERSION == "3"
+    assert module.PROMPT_VERSION == "4"
+    assert module.SCHEMA_VERSION == "4"
+    assert "day_ahead" in module.SYSTEM_PROMPT
+    assert "fact_ids" in module.SYSTEM_PROMPT
+    assert "Never write ISO dates" in module.SYSTEM_PROMPT
+    assert "day_ahead" in module.MODEL_OUTPUT_SCHEMA["required"]
     assert "PowerSync Optimizer Explainer contract" in module.SYSTEM_PROMPT
     assert "What is happening now" in module.SYSTEM_PROMPT
     assert "What happens next and when" in module.SYSTEM_PROMPT
@@ -460,7 +464,7 @@ def test_model_output_is_strict_and_server_owns_action_metadata():
     context = module.build_compact_context(_snapshot())
     output = module.validate_model_output(_model_output(), context["action_windows"])
 
-    assert output["contract_version"] == "powersync.optimizer-explainer.v3"
+    assert output["contract_version"] == "powersync.optimizer-explainer.v4"
     assert output["overview"] == " ".join(
         _model_output()[key] for key in ("headline", "now", "next")
     )
@@ -1860,3 +1864,239 @@ def test_concise_fallback_preserves_local_date_and_forecast_assumptions():
     assert 'no commands' in result['now']
     assert any('away mode and no solar generation' in text for text in result['caveats'])
     assert module._concise_enough(result)
+
+
+# --- "The day ahead" story -------------------------------------------------
+
+
+def _spike_day_snapshot() -> dict:
+    """An Amber-style day: cheap morning, solar charge, 6 pm export spike."""
+    from datetime import datetime, timedelta
+
+    start = datetime.fromisoformat("2026-12-04T08:30:00+10:00")
+    count = 48  # 24 hours of 30-minute slots
+    timestamps = [(start + timedelta(minutes=30 * i)).isoformat() for i in range(count)]
+    import_price, export_price, soc = [], [], []
+    charge_w, discharge_w, grid_import_w, grid_export_w = [], [], [], []
+    level = 0.20
+    for i in range(count):
+        hour = 8.5 + i / 2
+        if hour < 15:  # charge 8:30 am - 3:00 pm
+            charge, export, imp = 5000.0, 0.0, 1000.0
+            level = min(0.92, level + 0.055)
+        elif 18 <= hour < 20:  # export 6:00 pm - 8:00 pm
+            charge, export, imp = 0.0, 5000.0, 0.0
+            level = max(0.15, level - 0.08)
+        else:
+            charge, export, imp = 0.0, 0.0, 0.0
+        soc.append(round(level, 4))
+        charge_w.append(charge)
+        discharge_w.append(export)
+        grid_import_w.append(imp)
+        grid_export_w.append(export)
+        import_price.append(0.12 if hour < 15 else 0.30)
+        export_price.append(3.5 if 18 <= hour < 19 else 1.2 if 19 <= hour < 20 else 0.05)
+    snapshot = _snapshot()
+    snapshot.update(
+        last_optimization=timestamps[0],
+        battery_soc_percent=20.4,
+        planned_current_action="charge",
+        planned_current_power_w=8000,
+        current_action_end_time=timestamps[1],
+        next_action="self_consumption",
+        next_action_time="2026-12-04T15:00:00+10:00",
+    )
+    snapshot["schedule"] = {
+        "timestamps": timestamps,
+        "import_price": import_price,
+        "export_price": export_price,
+        "soc": soc,
+        "charge_w": charge_w,
+        "discharge_w": discharge_w,
+        "grid_import_w": grid_import_w,
+        "grid_export_w": grid_export_w,
+    }
+    snapshot["next_actions"] = [
+        {"timestamp": timestamps[0], "end_time": "2026-12-04T15:00:00+10:00", "action": "charge", "power_w": 8000},
+        {"timestamp": "2026-12-04T15:00:00+10:00", "end_time": "2026-12-04T18:00:00+10:00", "action": "self_consumption", "power_w": 0},
+        {"timestamp": "2026-12-04T18:00:00+10:00", "end_time": "2026-12-04T20:00:00+10:00", "action": "export", "power_w": 5000},
+        {"timestamp": "2026-12-04T20:00:00+10:00", "end_time": "2026-12-05T08:30:00+10:00", "action": "self_consumption", "power_w": 0},
+    ]
+    return snapshot
+
+
+def _fact(story, kind=None, action=None):
+    if kind:
+        return next(e for e in story["price_events"] if e["kind"] == kind)
+    return next(m for m in story["milestones"] if m["action"] == action)
+
+
+def test_day_story_computes_spike_charge_and_export_facts_deterministically():
+    module = _load_module()
+    context = module.build_compact_context(_spike_day_snapshot())
+    story = context["day_story"]
+
+    assert story["status"] == "available"
+    spike = _fact(story, kind="export_price_spike")
+    assert spike["start_label"] == "6:00 pm"
+    assert spike["end_label"] == "8:00 pm"
+    assert spike["peak_time_label"] == "6:00 pm"
+    assert spike["peak_price_text"] == "$3.50/kWh"
+    assert spike["typical_price_text"] == "5c/kWh"
+    charge = _fact(story, action="charge")
+    assert charge["start_label"] == "8:30 am"
+    assert charge["end_label"] == "3:00 pm"
+    assert "start_battery_percent" not in charge  # live SOC never enters the guard
+    assert charge["end_battery_percent"] == 92
+    assert charge["grid_import_kwh"] == 6.5
+    export = _fact(story, action="export")
+    assert export["grid_export_kwh"] == 10.0
+    assert export["export_value_text"] == "$23.50"
+    assert export["average_export_price_text"] == "$2.35/kWh"
+    assert story["day_summary"]["to_label"] == "8:30 am Sat"
+    # Labels replace raw dates everywhere the provider is asked to write times.
+    assert context["next_material_action"]["time_label"] == "3:00 pm"
+    assert context["next_material_action"]["action_label"] == "power the home from the battery"
+    assert context["action_windows"][3]["end_label"] == "8:30 am Sat"
+    # Deterministic and part of the cache fingerprint.
+    assert module.build_compact_context(_spike_day_snapshot())["day_story"] == story
+    drifted = _spike_day_snapshot()
+    drifted["battery_soc_percent"] = 21.3
+    assert module.plan_guard_fingerprint(
+        module.build_compact_context(drifted), "gemini", "m"
+    ) == module.plan_guard_fingerprint(context, "gemini", "m")
+    other = _spike_day_snapshot()
+    other["schedule"]["export_price"][20] = 9.0
+    assert module.context_fingerprint(
+        module.build_compact_context(other), "gemini", "m"
+    ) != module.context_fingerprint(context, "gemini", "m")
+
+
+def test_day_story_does_not_call_an_ordinary_evening_price_a_spike():
+    module = _load_module()
+    snapshot = _spike_day_snapshot()
+    snapshot["schedule"]["export_price"] = [
+        0.25 if 18 <= 8.5 + i / 2 < 20 else 0.08 for i in range(48)
+    ]
+    story = module.build_compact_context(snapshot)["day_story"]
+    kinds = {event["kind"] for event in story["price_events"]}
+    assert "export_price_spike" not in kinds
+    assert "export_price_peak" in kinds
+
+
+def _grounded_story(context):
+    story = context["day_story"]
+    spike = _fact(story, kind="export_price_spike")
+    charge = _fact(story, action="charge")
+    export = _fact(story, action="export")
+    return {
+        "text": (
+            "There's a big export price spike on the horizon, up to $3.50/kWh around 6 pm. "
+            "So the plan charges the battery to 92% by 3 pm, then sells about 10 kWh "
+            "between 6 and 8 pm, worth roughly $23.50."
+        ),
+        "fact_ids": [spike["id"], charge["id"], export["id"]],
+    }
+
+
+def test_grounded_provider_story_is_kept_and_rendered():
+    module = _load_module()
+    context = module.build_compact_context(_spike_day_snapshot())
+    output = _model_output()
+    output["day_ahead"] = _grounded_story(context)
+    result = module.prepare_model_output(output, context)
+    assert result["day_ahead"]["source"] == "ai"
+    assert "92% by 3 pm" in result["day_ahead"]["text"]
+    assert result["summary_source"] == "ai"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        ("92%", "100%"),  # battery target not in the plan
+        ("about 10 kWh", "about 14 kWh"),  # export amount inflated
+        ("$23.50", "$40"),  # invented revenue
+        ("around 6 pm", "around 5 pm"),  # spike time not in cited facts
+        ("by 3 pm", "by 2026-12-04 3 pm"),  # raw date
+    ],
+)
+def test_ungrounded_provider_story_falls_back_to_template(mutation):
+    module = _load_module()
+    context = module.build_compact_context(_spike_day_snapshot())
+    output = _model_output()
+    story = _grounded_story(context)
+    story["text"] = story["text"].replace(*mutation)
+    output["day_ahead"] = story
+    result = module.prepare_model_output(output, context)
+    assert result["day_ahead"]["source"] == "plan"
+    assert mutation[1] not in result["day_ahead"]["text"]
+    # The rest of the provider explanation is unaffected.
+    assert result["summary_source"] == "ai"
+
+
+def test_story_citing_unknown_or_uncited_facts_is_rejected():
+    module = _load_module()
+    context = module.build_compact_context(_spike_day_snapshot())
+    story = _grounded_story(context)
+    assert module.day_ahead_grounded(story["text"], story["fact_ids"], context["day_story"])
+    assert not module.day_ahead_grounded(story["text"], story["fact_ids"] + ["m99"], context["day_story"])
+    # Numbers from a fact that was not cited do not count as grounded.
+    assert not module.day_ahead_grounded(story["text"], story["fact_ids"][:1], context["day_story"])
+    assert not module.day_ahead_grounded(story["text"], [], context["day_story"])
+
+
+def test_template_story_uses_only_computed_facts():
+    module = _load_module()
+    context = module.build_compact_context(_spike_day_snapshot())
+    result = module.prepare_model_output(_model_output(), context)
+    text = result["day_ahead"]["text"]
+    assert result["day_ahead"]["source"] == "plan"
+    assert text == (
+        "Export prices are forecast to spike to $3.50/kWh around 6:00 pm. "
+        "The plan charges the battery to 92% by 3:00 pm, then exports about 10 kWh "
+        "between 6:00 pm and 8:00 pm, worth about $23.50. "
+        "The battery is planned to be at 60% by 8:30 am Sat."
+    )
+    assert module.day_ahead_grounded(text, result["day_ahead"]["fact_ids"], context["day_story"])
+
+
+def test_raw_iso_date_in_next_uses_deterministic_label():
+    module = _load_module()
+    context = module.build_compact_context(_spike_day_snapshot())
+    output = _model_output()
+    output["next"] = "The next material plan change is self consumption at 3:00 pm on local date 2026-12-04."
+    result = module.prepare_model_output(output, context)
+    assert "2026-12-04" not in result["next"]
+    assert "3:00 pm" in result["next"]
+
+
+def test_missing_schedule_series_leaves_story_unavailable_not_invented():
+    module = _load_module()
+    snapshot = _spike_day_snapshot()
+    snapshot["schedule"]["timestamps"][5] = "not-a-time"
+    context = module.build_compact_context(snapshot)
+    assert context["day_story"]["status"] == "unavailable"
+    result = module.prepare_model_output(_model_output(), context)
+    assert result["day_ahead"] is None
+
+
+def test_short_immaterial_blips_do_not_crowd_out_the_real_milestones():
+    module = _load_module()
+    snapshot = _spike_day_snapshot()
+    ts = snapshot["schedule"]["timestamps"]
+    # Six one-slot export blips with no energy, then the real windows.
+    blips = []
+    for i in range(6):
+        snapshot["schedule"]["grid_export_w"][i] = 0.0
+        blips.append({"timestamp": ts[i], "end_time": ts[i + 1], "action": "export" if i % 2 else "idle", "power_w": 0})
+    snapshot["schedule"]["charge_w"][:6] = [0.0] * 6
+    snapshot["schedule"]["grid_import_w"][:6] = [0.0] * 6
+    for i in range(6):
+        snapshot["schedule"]["soc"][i] = 0.2
+    snapshot["next_actions"] = blips + [
+        {"timestamp": ts[6], "end_time": "2026-12-04T15:00:00+10:00", "action": "charge", "power_w": 8000},
+        *snapshot["next_actions"][1:],
+    ]
+    story = module.build_compact_context(snapshot)["day_story"]
+    actions = [m["action"] for m in story["milestones"]]
+    assert actions[:2] == ["charge", "export"]

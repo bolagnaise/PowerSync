@@ -1070,3 +1070,46 @@ def test_ai_explanation_details_hide_raw_readings_and_keep_aggregate_windows():
         capture_output=True, text=True, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_day_ahead_story_renders_first_as_plain_text():
+    """The grounded day-ahead story leads the explanation and is never HTML."""
+    runtime_checks = r"""
+      const fs = require('fs'); const vm = require('vm');
+      const source = fs.readFileSync(process.argv[1], 'utf8');
+      const start = source.indexOf('class PowerSyncAIPlanExplanation');
+      const end = source.indexOf("if (!customElements.get('power-sync-ai-plan-explanation'))", start);
+      class Element {
+        constructor(tag = 'div') { this.tag = tag; this.children = []; this.textContent = ''; this.attrs = {}; this.listeners = {}; this.classList = { toggle() {} }; }
+        append(...nodes) { this.children.push(...nodes); }
+        setAttribute(key, value) { this.attrs[key] = value; }
+        addEventListener(name, listener) { this.listeners[name] = listener; }
+        get childElementCount() { return this.children.length; }
+        set innerHTML(value) { throw new Error('summary content must not use innerHTML'); }
+      }
+      function flatten(node) { return [node, ...node.children.flatMap(flatten)]; }
+      class Host extends Element { attachShadow() { return this.shadowRoot = new Element(); } }
+      const context = { HTMLElement: Host, document: { createElement: tag => new Element(tag) }, URL, console, setTimeout, clearTimeout };
+      vm.createContext(context);
+      vm.runInContext(source.slice(start, end) + '\nglobalThis.Card = PowerSyncAIPlanExplanation;', context);
+      const expect = (condition, message) => { if (!condition) throw new Error(message); };
+      const card = new context.Card();
+      const story = 'Export prices spike to $3.50/kWh around 6 pm. <b>The plan</b> charges to 92% by 3 pm.';
+      card._summary = { headline: 'Big evening ahead', now: 'Charging now.', next: 'At 3:00 pm, power the home.',
+        why_it_matters: 'Evening export prices are higher.', expected_outcome: 'Estimated cost today: AUD -9.83.',
+        caveats: [], important_actions: [], day_ahead: { text: story, fact_ids: ['e1', 'm1'], source: 'ai' } };
+      card._meta = {};
+      const body = new Element();
+      card._renderContent(body);
+      const all = flatten(body);
+      const texts = all.map(node => node.textContent);
+      const storyIndex = texts.indexOf('The day ahead');
+      const nowIndex = texts.findIndex(text => text === 'Right now: ');
+      expect(storyIndex > 0 && nowIndex > storyIndex, 'day-ahead story missing or not before Right now');
+      expect(texts.includes(story), 'story text not rendered verbatim as text');
+      const empty = new Element();
+      card._summary = { ...card._summary, day_ahead: null };
+      card._renderContent(empty);
+      expect(!flatten(empty).some(node => node.textContent === 'The day ahead'), 'empty story rendered a heading');
+    """
+    subprocess.run(["node", "-e", runtime_checks, str(STRATEGY_PATH)], check=True)
