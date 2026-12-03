@@ -1064,6 +1064,8 @@ ACTION_THRESHOLD_W = 100.0
 # Automatic Cost Neutral exports below half a kilowatt are not worth a forced
 # mode change. Keep this separate from flow detection and user-owned controls.
 COST_NEUTRAL_MIN_BATTERY_EXPORT_W = 500.0
+# Monotonic time of the last export buy-back warning (rate limit, not plan state).
+_EXPORT_BUYBACK_WARNED_AT = [-1e9]
 COST_NEUTRAL_EXPORT_REMOVED_REASON = "cost_neutral_export_removed"
 
 # Default fallback prices when no price data is available ($/kWh)
@@ -1560,12 +1562,16 @@ class BatteryOptimizer:
             initial_solar_energy_kwh=initial_solar_energy_kwh,
             )
 
+        def _checked(result: OptimizerResult) -> OptimizerResult:
+            self._annotate_export_buyback(result, import_prices, export_prices)
+            return result
+
         targets = self._normalize_soc_targets(
             soc_ceiling_slots, soc_floor_slots, len(import_prices or [])
         )
         if targets is None:
             self._soc_target_bounds = None
-            return _core()
+            return _checked(_core())
         self._soc_target_bounds = targets
         try:
             result = _core()
@@ -1582,7 +1588,7 @@ class BatteryOptimizer:
             and (not reason or reason.endswith("projected_highs"))
         ):
             result.lp_stats["soc_targets_applied"] = len(targets)
-            return result
+            return _checked(result)
         _LOGGER.warning(
             "Optimizer: calibration SOC targets left no usable plan (%s); "
             "re-planning without them",
@@ -1590,7 +1596,72 @@ class BatteryOptimizer:
         )
         fallback = _core()
         fallback.lp_stats["soc_targets_dropped"] = True
-        return fallback
+        return _checked(fallback)
+
+    def _annotate_export_buyback(
+        self,
+        result: OptimizerResult,
+        import_prices: list[float],
+        export_prices: list[float],
+    ) -> None:
+        """Record battery export the same plan buys back at a higher price.
+
+        Energy the battery exports would otherwise have served a later load
+        with the same discharge loss. Grid import for load at a higher price
+        before the battery next charges therefore marks export that cost the
+        household money: the plan believed that energy was spare. This is a
+        diagnostic, not a constraint; it catches a plan that disagrees with
+        what the hardware will draw (live 2026-12-03: an EV the plan modelled
+        as grid-only while the battery fed it).
+        """
+        try:
+            exported = list(result.battery_to_grid_w or [])
+            imported = list(result.grid_import_w or [])
+            actions = list(getattr(result.schedule, "actions", None) or [])
+            n = min(
+                len(exported), len(imported), len(actions),
+                len(import_prices or []), len(export_prices or []),
+            )
+        except Exception:  # pragma: no cover - diagnostics never break a plan
+            return
+        lots: list[list[float]] = []  # [price, kWh] exported since last charge
+        bought_back_kwh = 0.0
+        lost_value = 0.0
+        for index in range(n):
+            charge_w = max(0.0, float(getattr(actions[index], "battery_charge_w", 0.0) or 0.0))
+            if charge_w > 50.0:
+                lots.clear()
+                continue
+            export_kwh = max(0.0, float(exported[index] or 0.0)) * self.dt_hours / 1000.0
+            if export_kwh > 1e-6:
+                lots.append([float(export_prices[index] or 0.0), export_kwh])
+            import_kwh = max(0.0, float(imported[index] or 0.0)) * self.dt_hours / 1000.0
+            price = float(import_prices[index] or 0.0)
+            for lot in lots:
+                if import_kwh <= 1e-9:
+                    break
+                if price <= lot[0] + 1e-6 or lot[1] <= 1e-9:
+                    continue
+                matched = min(lot[1], import_kwh)
+                lot[1] -= matched
+                import_kwh -= matched
+                bought_back_kwh += matched
+                lost_value += matched * (price - lot[0])
+        result.lp_stats["export_bought_back_kwh"] = round(bought_back_kwh, 3)
+        result.lp_stats["export_bought_back_cost"] = round(lost_value, 4)
+        now = time.monotonic()
+        if (
+            bought_back_kwh >= 0.5
+            and now - _EXPORT_BUYBACK_WARNED_AT[0] >= 6 * 3600
+        ):
+            _EXPORT_BUYBACK_WARNED_AT[0] = now
+            _LOGGER.warning(
+                "Optimizer: plan exports %.1f kWh of battery energy that it buys "
+                "back later at a higher price (extra cost %.2f); a load the "
+                "battery will serve is probably modelled as grid-only",
+                bought_back_kwh,
+                lost_value,
+            )
 
     def _optimize_core(
         self,

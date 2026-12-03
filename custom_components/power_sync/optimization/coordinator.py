@@ -10441,10 +10441,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             active_window is not None and not is_solar and not is_battery
                         )
                         solar_values.append(active_window is not None)
+                        # Only Preserve Home Battery stops the home battery
+                        # discharging into the car (the executor's no-discharge
+                        # hold). Without it the battery feeds the car in self
+                        # consumption whatever the window source, so the plan
+                        # must count that drain. Planning a grid window as
+                        # grid-only treated that energy as spare: live
+                        # 2026-12-03 the battery exported ~16 kWh at 8c in the
+                        # evening, then ran empty under the car overnight and
+                        # the house bought it back at 31c.
                         battery_values.append(
                             active_window is not None
                             and not is_solar
-                            and (is_battery or consume_floor > 0.0 or limit_grid)
                             and not preserve
                         )
                         floor_values.append(consume_floor)

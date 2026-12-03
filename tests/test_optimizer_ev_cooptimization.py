@@ -1895,3 +1895,201 @@ def test_away_car_with_no_expected_return_adds_no_home_demand(build_ev_charge_pl
     live = method(coordinator, times)
     assert len(live) == 1 and not live[0].forecast_only
     assert live[0].energy_needed_kwh == pytest.approx(13.75)
+
+
+# --- The plan must count the drain the home battery really takes -------------
+#
+# Live 2026-12-03 (GloBird, 55.9 kWh Powerwall): TESSY's Smart Schedule grid
+# window at 02:45-05:00 was planned grid-only because the car had no battery
+# floor, no grid limit and no Preserve Home Battery. Nothing stopped the
+# Powerwall discharging into the car, so the plan counted ~16 kWh the car would
+# take as spare. It exported that at 8c in the evening and the battery ran empty
+# under the car overnight, buying it back at 31c. Every battery goal did this.
+
+
+@pytest.mark.parametrize("preserve", [False, True])
+def test_grid_window_lets_battery_serve_car_unless_preserved(
+    build_ev_charge_plan, preserve,
+):
+    method, holder, warnings = build_ev_charge_plan
+    charging_plan = types.SimpleNamespace(
+        target_time="2026-08-20T15:00:00+08:00",
+        energy_needed_kwh=7.0,
+        priority="time_critical",
+        max_grid_price_cents=31.0,
+        windows=[
+            types.SimpleNamespace(
+                start_time="2026-08-20T06:00:00+08:00",
+                end_time="2026-08-20T10:00:00+08:00",
+                source="grid_peak",
+                estimated_power_kw=7.36,
+                price_cents_kwh=31.0,
+            )
+        ],
+    )
+    settings = types.SimpleNamespace(
+        enabled=True,
+        max_charge_amps=32,
+        voltage=230,
+        phases=1,
+        min_charge_amps=1,
+        max_grid_price_cents=31.0,
+        priority="time_critical",
+        consume_battery_level=0,
+        limit_grid_import=False,
+        preserve_home_battery=preserve,
+    )
+    holder["executor"] = types.SimpleNamespace(
+        config_entry=_ENTRY,
+        _state={
+            "veh-1": types.SimpleNamespace(
+                current_plan=charging_plan, is_charging=False,
+            )
+        },
+        _settings={"veh-1": settings},
+    )
+
+    plan = method(
+        types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True),
+        _solve_timestamps(),
+    )[0]
+
+    grid_slots = [
+        index for index, source in enumerate(plan.window_source)
+        if source == "grid_peak"
+    ]
+    assert grid_slots
+    assert all(plan.allow_grid[index] for index in grid_slots)
+    assert all(plan.allow_battery[index] is (not preserve) for index in grid_slots)
+
+
+_BRISBANE = timezone(timedelta(hours=10))
+
+
+def _evening_case(
+    optimizer_module, *, battery_serves_car, goal, calibration, with_stats=False,
+):
+    """Thursday 16:00 -> Friday 16:00, hourly, at 100% before the 8c export."""
+    n = 24
+    start = datetime(2026, 12, 3, 16, 0, tzinfo=_BRISBANE)
+    timestamps = [start + timedelta(hours=i) for i in range(n)]
+
+    def buy(hour):
+        if hour < 10:
+            return 0.31
+        if hour < 14:
+            return 0.0
+        if hour < 18:
+            return 0.31
+        if hour < 21:
+            return 0.51
+        return 0.31
+
+    import_prices = [buy(t.hour) for t in timestamps]
+    export_prices = [0.08 if 16 <= t.hour < 23 else 0.0 for t in timestamps]
+    solar = [
+        (2.0 if t.hour == 16 else 0.8 if t.hour == 17 else 0.0)
+        if t.day == 3 else (12.0 if 8 <= t.hour < 16 else 0.0)
+        for t in timestamps
+    ]
+    house = [1.8] * n
+    # TESSY's grid window 02:00-05:00 Friday.
+    window = tuple(t.day == 4 and 2 <= t.hour < 5 for t in timestamps)
+    car = optimizer_module.EVChargePlan(
+        vehicle_id="TESSY",
+        max_power_kw=tuple(7.36 if w else 0.0 for w in window),
+        energy_needed_kwh=16.5,
+        charge_efficiency=1.0,
+        allow_grid=window,
+        allow_solar=window,
+        allow_battery=tuple(w and battery_serves_car for w in window),
+        window_source=tuple("grid_peak" if w else "" for w in window),
+    )
+    optimizer = optimizer_module.BatteryOptimizer(
+        capacity_wh=55_900,
+        max_charge_w=15_700,
+        max_discharge_w=13_273,
+        backup_reserve=0.10,
+        interval_minutes=60,
+        horizon_hours=n,
+    )
+    kwargs = dict(
+        import_prices=import_prices,
+        export_prices=export_prices,
+        solar_forecast=solar,
+        load_forecast=house,
+        current_soc=1.0,
+        allow_battery_export=[price > 0 for price in export_prices],
+        schedule_timestamps=timestamps,
+        ev_plan=car,
+    )
+    if calibration:
+        ceiling = [None] * n
+        ceiling[12] = 0.10  # end of 04:00-05:00 Friday
+        floor = [None] * n
+        floor[21] = 1.0  # full by 14:00 Friday
+        kwargs.update(soc_ceiling_slots=ceiling, soc_floor_slots=floor)
+    if goal == "cost_neutral":
+        day_ids = [t.date().isoformat() for t in timestamps]
+        days = sorted(set(day_ids))
+        # Thursday carries a large morning import still to recover.
+        caps = {days[0]: 15.8, days[1]: 6.0}
+        kwargs["cost_neutral_plan"] = optimizer_module.CostNeutralPlan(
+            day_ids=day_ids,
+            earnings_caps_by_day=caps,
+            forecast_import_costs_by_day={day: 0.0 for day in days},
+            fixed_cost_allowances_by_day=dict(caps),
+            current_day=days[0],
+            timezone="Australia/Brisbane",
+            settlement_import_prices=list(import_prices),
+            settlement_export_prices=list(export_prices),
+            forecast_natural_export_earnings_by_day={day: 0.0 for day in days},
+        )
+    elif goal == "profit_max":
+        kwargs["profit_max_solar_export_slots"] = [
+            solar[i] > house[i] and export_prices[i] > 0 for i in range(n)
+        ]
+    result = optimizer.optimize(**kwargs)
+    assert result.feasible
+    thursday = [i for i, t in enumerate(timestamps) if t.day == 3]
+    before_free = [i for i, t in enumerate(timestamps) if t.day == 4 and t.hour < 10]
+    exported_kwh = sum(result.battery_to_grid_w[i] for i in thursday) / 1000
+    bought_back_kwh = sum(result.grid_import_w[i] for i in before_free) / 1000
+    if with_stats:
+        return exported_kwh, bought_back_kwh, result.lp_stats
+    return exported_kwh, bought_back_kwh
+
+
+@pytest.mark.parametrize("calibration", [False, True])
+@pytest.mark.parametrize("goal", ["standard", "cost_neutral", "profit_max"])
+def test_battery_never_exports_at_8c_what_the_car_buys_back_at_31c(
+    optimizer_module, goal, calibration,
+):
+    exported, bought_back = _evening_case(
+        optimizer_module, battery_serves_car=True, goal=goal, calibration=calibration,
+    )
+    # The battery covers the house and the car overnight; anything it exports
+    # in the evening is genuinely spare, so nothing is bought back at 31c.
+    assert bought_back < 0.5, (exported, bought_back)
+
+    old_exported, old_bought_back = _evening_case(
+        optimizer_module, battery_serves_car=False, goal=goal, calibration=calibration,
+    )
+    # The old grid-only model sold the car's energy at 8c and bought it back.
+    assert old_bought_back > 10.0
+    assert old_exported > exported + 10.0
+
+
+def test_plan_flags_battery_export_it_buys_back(optimizer_module):
+    """The post-solve check names the grid-only mismatch and is quiet once fixed."""
+    _, _, old_stats = _evening_case(
+        optimizer_module, battery_serves_car=False, goal="standard",
+        calibration=False, with_stats=True,
+    )
+    _, _, new_stats = _evening_case(
+        optimizer_module, battery_serves_car=True, goal="standard",
+        calibration=False, with_stats=True,
+    )
+    assert old_stats["export_bought_back_kwh"] > 10.0
+    assert old_stats["export_bought_back_cost"] > 2.0
+    assert new_stats["export_bought_back_kwh"] < 0.5
