@@ -2100,3 +2100,17 @@ def test_short_immaterial_blips_do_not_crowd_out_the_real_milestones():
     story = module.build_compact_context(snapshot)["day_story"]
     actions = [m["action"] for m in story["milestones"]]
     assert actions[:2] == ["charge", "export"]
+
+
+def test_grounding_accepts_natural_ranges_and_rounding():
+    module = _load_module()
+    context = module.build_compact_context(_spike_day_snapshot())
+    story = context["day_story"]
+    ids = [_fact(story, kind="export_price_spike")["id"], _fact(story, action="export")["id"]]
+    for text in (
+        "Prices spike to $3.50 from 6-8 pm, so the plan sells about 10 kWh for around $23.",
+        "Between 6:00 pm and 8:00 pm the battery exports roughly 10 kWh at about $2.35/kWh.",
+        "Expect a spike at 6 o'clock worth about 350c/kWh.",
+    ):
+        assert module.day_ahead_grounded(text, ids, story), text
+    assert not module.day_ahead_grounded("The plan sells 9-14 kWh from 6 pm.", ids, story)

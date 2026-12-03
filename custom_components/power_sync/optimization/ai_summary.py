@@ -1202,7 +1202,8 @@ _TIME_TOKEN = re.compile(
     re.IGNORECASE,
 )
 _CLOCK_24_TOKEN = re.compile(r"\b(\d{1,2}):(\d{2})\b")
-_NUMBER_TOKEN = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
+# A minus sign counts only when it is not a range dash ("10-12 kWh").
+_NUMBER_TOKEN = re.compile(r"(?:(?<![\w.])-)?\d+(?:,\d{3})*(?:\.\d+)?")
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _TIME_RANGE = re.compile(
     r"\b(\d{1,2})(:\d{2})?(\s*(?:-|–|—|to|and|until|till)\s*)(\d{1,2})(:\d{2})?\s*(a\.?m\.?|p\.?m\.?)(?![a-z])",
