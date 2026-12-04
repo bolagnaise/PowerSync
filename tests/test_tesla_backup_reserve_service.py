@@ -42,7 +42,7 @@ def test_export_reserve_then_grid_charging_waits_for_reserve(reserve_fails):
                 raise RuntimeError("reserve service failed")
             completed.append("reserve 75")
 
-        async def service(domain, name, data, *, blocking):
+        async def service(domain, name, data, *, blocking, return_response=False):
             assert domain == "power_sync"
             if name == "set_grid_export":
                 assert data["rule"] == "never"

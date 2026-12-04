@@ -6,6 +6,7 @@ from typing import Any
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -331,12 +332,21 @@ class TeslaGridExportRuleSelect(_TeslaSiteSelectBase):
         return "battery_ok"
 
     async def async_select_option(self, option: str) -> None:
-        await self.hass.services.async_call(
+        result = await self.hass.services.async_call(
             DOMAIN,
             "set_grid_export",
             {"rule": option, "source": "user"},
             blocking=True,
+            return_response=True,
         )
+        # The service reports refusals (unresolved signed update, monitoring
+        # mode, export protection, unconfirmed write) as success=False rather
+        # than raising. Surface them so the UI and automations see the failure.
+        if isinstance(result, dict) and result.get("success") is False:
+            raise HomeAssistantError(
+                f"Grid export rule {option} was not applied: "
+                f"{result.get('error') or 'refused'}"
+            )
 
 
 class TeslaControlMethodSelect(SelectEntity):

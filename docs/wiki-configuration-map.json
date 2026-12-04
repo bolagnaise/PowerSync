@@ -18,7 +18,7 @@
       "translations/en.json": "a15f0b6b6d180ac1b21316351ae0d214447279d4006fcb342da698a5bbb0dc35",
       "services.yaml": "591f4772cd92a0e3893837e432b5ce274a6b8d467262b0ae75a1253479e5ace0",
       "switch.py": "dd6651ab5bb1b3558b468b6bd9422142deb5ff833bb79ed5b4e9d4191499fbe5",
-      "select.py": "8d5d7dbd06e0919d3ba84b52660f342dde1583bf9d8d57c2bb5bcbd2ca655d99",
+      "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
       "number.py": "40580ccd7a21f43aa78d46c101c83f1da6a6eaf2f178d2ea8e2ecd299da14263",
       "sensor.py": "708404eed4212c68dc06240fc1eaca26e0b967cce059bb2a3d6b7c19608c06a7",
       "binary_sensor.py": "2a35b3dadb1a63f97f5ec8a1094c470d563717b87cceeb844b252894ccb049ae",
