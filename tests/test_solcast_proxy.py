@@ -775,6 +775,30 @@ def test_settings_get_exposes_proxy_weather_and_status_fields():
     json.dumps(payload)
 
 
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"solar_forecast_provider": "open_meteo"}, "open_meteo"),
+        ({"solar_forecast_provider": "solcast"}, "open_meteo"),
+        (
+            {
+                "solar_forecast_provider": "solcast",
+                "solcast_enabled": True,
+                "solcast_api_key": "k",
+                "solcast_resource_id": "site-a",
+            },
+            "builtin",
+        ),
+    ],
+)
+def test_settings_get_reports_open_meteo_as_active_source(options, expected):
+    view = _settings_view(_hass(options))
+
+    payload = asyncio.run(view.get(_Request({})))
+
+    assert payload["solar_forecast_source"] == expected
+    assert payload["solar_forecast_active"] is True
+
 def test_settings_post_normalizes_proxy_url_and_reloads():
     hass = _hass({"solcast_enabled": True, "solcast_api_key": "k", "solcast_resource_id": "site-a"})
     view = _settings_view(hass)

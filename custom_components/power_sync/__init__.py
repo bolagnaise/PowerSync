@@ -926,6 +926,7 @@ from .const import (
     CONF_SOLAR_FORECAST_PROVIDER,
     DEFAULT_SOLAR_FORECAST_PROVIDER,
     SOLAR_FORECAST_PROVIDER_VOLCAST,
+    SOLAR_FORECAST_PROVIDER_OPEN_METEO,
     SOLAR_FORECAST_PROVIDERS,
     CONF_SOLCAST_ENABLED,
     CONF_SOLCAST_API_KEY,
@@ -16225,16 +16226,25 @@ class WeatherSolcastSettingsView(HomeAssistantView):
         # Detect supported external Home Assistant forecast integrations.
         external_solcast = _has_external_solcast_integration(self._hass)
         external_volcast = _has_external_volcast_integration(self._hass)
+        open_meteo_installed = _has_open_meteo_solar_forecast(self._hass)
         solcast_source = "none"
         if (
             selected_provider == SOLAR_FORECAST_PROVIDER_VOLCAST
             and external_volcast
         ):
             solcast_source = "volcast"
+        elif (
+            selected_provider == SOLAR_FORECAST_PROVIDER_OPEN_METEO
+            and open_meteo_installed
+        ):
+            solcast_source = "open_meteo"
         elif external_solcast:
             solcast_source = "integration"
         elif builtin_configured:
             solcast_source = "builtin"
+        elif open_meteo_installed:
+            # No Solcast source: the optimiser falls back to Open-Meteo.
+            solcast_source = "open_meteo"
 
         # Pick up any init error the coordinator cached at setup so the app
         # can display the real failure reason (e.g. "API key does not match
@@ -16314,7 +16324,7 @@ class WeatherSolcastSettingsView(HomeAssistantView):
             ],
             "solar_forecast_integrations": {
                 "solcast": external_solcast,
-                "open_meteo": _has_open_meteo_solar_forecast(self._hass),
+                "open_meteo": open_meteo_installed,
                 "volcast": external_volcast,
             },
             "solar_forecast_status": _solar_forecast_runtime_status(
