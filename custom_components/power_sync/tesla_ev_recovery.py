@@ -4795,6 +4795,84 @@ async def async_expire_native_stops_from_bridge(
         return True, f"retired {len(pending)} unconfirmed cloud stop(s); the car's BLE bridge reads it {reading['charging_state']}"
 
 
+async def async_expire_native_rate_attempts(
+    hass: Any, entry: Any, vehicle_id: Any, *, authorize: Any = None,
+) -> tuple[bool, str]:
+    """Retire unconfirmed cloud charge-current writes straight away.
+
+    As for BLE, a rate write cannot start or stop charging: landed or not, the
+    car runs at its old or its new amps, both inside the configured range, and
+    the next start or adjustment writes its own rate. Native recovery otherwise
+    waits for fresh reports of a stopped car, so one lost write held every
+    command while the car charged and Solar Surplus stopped it after five
+    minutes of zero allocation (ticket 410, live 2026-12-04, Tessie "Failed to
+    connect"). Applies only when every unresolved liability for the car is a
+    native ("ha") rate attempt with a submission time and no hazard or open
+    recovery incident remains; anything else stays held.
+    """
+    vid = str(vehicle_id or "")
+    runtime = _runtime(hass, entry)
+    if runtime is None or runtime.get(_RECOVERY_STOPPING_KEY) is True:
+        return False, "recovery runtime unavailable"
+    async with _journal_lock(runtime):
+        if authorize is not None and not authorize():
+            return False, "recovery authority changed"
+        if _journal_malformed(runtime, vid) or not _sidecar_ready(runtime):
+            return False, "the durable recovery journal is not usable"
+        ledger = _ledger(runtime, vid, migrate=False)
+        if not isinstance(ledger, dict):
+            return False, "no retained attempts"
+        if any(not hazard.get("recovery_retired") for hazard in _hazards(ledger)):
+            return False, "a recovery hazard is retained"
+        attempts = ledger.get("attempts", {})
+        pending = [
+            (str(key), record)
+            for key, record in (attempts.items() if isinstance(attempts, Mapping) else ())
+            if isinstance(record, Mapping) and not record.get("recovery_retired")
+            and record.get("outcome", "pending") in ("pending", "sent_unknown")
+        ]
+        if not pending or len(_unresolved_routes(ledger)) != len(pending):
+            return False, "no unresolved native rate attempts"
+        state = runtime[_SIDECAR_STATE_KEY]
+        incidents = state.get("incidents", {}) if isinstance(state, Mapping) else {}
+        if any(isinstance(incident, Mapping) and incident.get("phase") != "released"
+               and _incident_covers_vehicle(incident, vid)
+               for incident in (incidents.values() if isinstance(incidents, Mapping) else ())):
+            return False, "a recovery incident is open"
+        for key, record in pending:
+            route = record.get("route")
+            if (not isinstance(route, Mapping) or route.get("kind") != "ha"
+                    or str(record.get("operation") or "").strip().lower() != "rate"
+                    or _epoch(record.get("submitted_epoch")) is None):
+                return False, f"attempt {key} is not a submitted native rate write"
+        before = _snapshot_recovery(runtime)
+        state_before = deepcopy(state)
+        evidence = {"kind": "native_rate_attempt_expiry", "vehicle_id": vid,
+                    "attempts": [key for key, _ in pending],
+                    "reason": "a rate write cannot start or stop charging"}
+        _retire_recovery_liabilities(
+            runtime,
+            [{"vehicle_id": vid, "attempt_id": key} for key, _ in pending],
+            f"settled:{vid}:{uuid4().hex}",
+            evidence,
+        )
+        history = [*ledger.get("attempts", {}).values(), *_hazards(ledger)]
+        if all(isinstance(item, Mapping) and item.get("recovery_retired") for item in history):
+            # Nothing is left unresolved: return to the configured route choice.
+            ledger["route"] = None
+        try:
+            saved = await _persist_recovery_sidecar(hass, entry, runtime)
+        except BaseException:
+            _restore_recovery(runtime, before)
+            _restore_sidecar_state(state, state_before)
+            raise
+        if not saved:
+            _restore_recovery(runtime, before)
+            _restore_sidecar_state(state, state_before)
+            return False, "the recovery journal could not be saved"
+        return True, f"retired {len(pending)} unconfirmed cloud charge-current write(s)"
+
+
 def get_vehicle_route(
     hass: Any, entry: Any, vehicle_id: Any, *, include_in_flight: bool = True,
 ) -> dict[str, Any] | None:
