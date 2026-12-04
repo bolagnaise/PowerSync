@@ -2093,3 +2093,130 @@ def test_plan_flags_battery_export_it_buys_back(optimizer_module):
     assert old_stats["export_bought_back_kwh"] > 10.0
     assert old_stats["export_bought_back_cost"] > 2.0
     assert new_stats["export_bought_back_kwh"] < 0.5
+
+
+# --- The optimiser decides whether the battery feeds a grid-charging car -----
+#
+# Ticket 477 (GoodWe, Nord Pool): the car's cheap night grid window drained the
+# home battery, which the house then needed in the dearer morning. The plan now
+# holds the battery while the car charges when its energy is worth more later,
+# and otherwise lets it serve the car first, as self-consumption really does.
+
+_CET = timezone(timedelta(hours=1))
+
+
+def _night_window_case(
+    optimizer_module,
+    prices,
+    *,
+    disable_idle=False,
+    preserve=False,
+    soc=0.8,
+    max_grid_import_w=None,
+):
+    n = len(prices)
+    start = datetime(2026, 12, 5, 0, 0, tzinfo=_CET)
+    timestamps = [start + timedelta(hours=i) for i in range(n)]
+    window = tuple(i < 4 for i in range(n))
+    car = optimizer_module.EVChargePlan(
+        vehicle_id="car",
+        max_power_kw=tuple(7.0 if w else 0.0 for w in window),
+        energy_needed_kwh=20.0,
+        charge_efficiency=1.0,
+        allow_grid=window,
+        allow_solar=window,
+        allow_battery=tuple(w and not preserve for w in window),
+        preserve_home_battery=tuple(w and preserve for w in window),
+        window_source=tuple("grid_cheapest" if w else "" for w in window),
+    )
+    extra = {}
+    if max_grid_import_w is not None:
+        extra["max_grid_import_w"] = max_grid_import_w
+    optimizer = optimizer_module.BatteryOptimizer(
+        capacity_wh=10_000,
+        max_charge_w=5_000,
+        max_discharge_w=5_000,
+        backup_reserve=0.10,
+        interval_minutes=60,
+        horizon_hours=n,
+        **extra,
+    )
+    result = optimizer.optimize(
+        import_prices=prices,
+        export_prices=[0.0] * n,
+        solar_forecast=[0.0] * n,
+        load_forecast=[1.0] * n,
+        current_soc=soc,
+        schedule_timestamps=timestamps,
+        ev_plan=car,
+        disable_idle=disable_idle,
+    )
+    assert result.feasible
+    return result
+
+
+def _held(result, optimizer_module, slots):
+    return [
+        result.schedule.actions[i].action == "idle"
+        and result.schedule.actions[i].reason
+        == optimizer_module.EV_GRID_BATTERY_HOLD_REASON
+        for i in slots
+    ]
+
+
+_NIGHT_THEN_DEAR_MORNING = [0.05] * 4 + [0.20] * 2 + [0.40] * 6 + [0.20] * 12
+
+
+def test_cheap_window_holds_battery_for_dearer_morning(optimizer_module):
+    result = _night_window_case(optimizer_module, _NIGHT_THEN_DEAR_MORNING)
+    window = range(4)
+    actions = [(a.action, a.reason) for a in result.schedule.actions[:6]]
+    held = _held(result, optimizer_module, window)
+    # Every window slot keeps the battery for later: held, or even topped up
+    # from the 5c grid. None lets it feed the car.
+    assert all(
+        held[i] or result.schedule.actions[i].action == "charge" for i in window
+    ), actions
+    assert sum(held) >= 2, actions
+    sources = result.ev_source_by_vehicle_w["car"]
+    assert sum(sources["battery"][i] for i in window) < 1.0
+    assert sum(sources["grid"][i] for i in window) / 1000 > 19.0
+    # The energy kept overnight serves the 40c morning instead.
+    morning = range(6, 12)
+    assert sum(result.schedule.actions[i].battery_discharge_w for i in morning) / 1000 > 4.0
+    assert result.schedule.actions[2].soc >= 0.79
+
+
+def test_flat_prices_let_battery_help_the_car(optimizer_module):
+    result = _night_window_case(optimizer_module, [0.30] * 24)
+    window = range(4)
+    assert not any(_held(result, optimizer_module, window))
+    sources = result.ev_source_by_vehicle_w["car"]
+    # Without a hold the battery runs in self-consumption: it spends its
+    # usable 7 kWh on the house and the car during the window.
+    assert sum(sources["battery"][i] for i in window) / 1000 > 3.0
+    discharged = sum(result.schedule.actions[i].battery_discharge_w for i in window)
+    assert discharged / 1000 > 6.0
+
+
+def test_brands_without_a_hold_keep_the_free_source_choice(optimizer_module):
+    result = _night_window_case(
+        optimizer_module, _NIGHT_THEN_DEAR_MORNING, disable_idle=True
+    )
+    assert not any(_held(result, optimizer_module, range(24)))
+
+
+def test_preserve_home_battery_stays_the_hard_never(optimizer_module):
+    result = _night_window_case(
+        optimizer_module, [0.30] * 24, preserve=True
+    )
+    assert not any(_held(result, optimizer_module, range(24)))
+    sources = result.ev_source_by_vehicle_w["car"]
+    assert sum(sources["battery"]) < 1.0
+
+
+def test_hold_respects_the_site_import_limit(optimizer_module):
+    result = _night_window_case(
+        optimizer_module, _NIGHT_THEN_DEAR_MORNING, max_grid_import_w=7_500
+    )
+    assert max(result.grid_import_w) <= 7_500 + 1.0
