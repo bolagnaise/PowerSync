@@ -469,6 +469,24 @@ def test_proxy_discovery_then_read_follows_schedule_without_local_budget():
     ]
 
 
+def test_proxy_elapsed_periods_are_not_remaining_production():
+    rows = [
+        # Yesterday 18:00 local and earlier today: already elapsed at 00:05.
+        {"period_end": "2026-10-09T08:00:00Z", "pv_estimate": 8.0},
+        {"period_end": "2026-10-09T14:00:00Z", "pv_estimate": 7.0},
+        *_forecast_rows(2.0),
+    ]
+    coordinator = _make_coordinator(_routes(
+        discovery=_discovery_response(),
+        resources={"site-a": _Response(200, {"forecasts": rows}, _resource_headers())},
+    ))
+
+    result = _run(coordinator)
+
+    assert result["today_remaining_kwh"] == 2.0
+    assert result["current_estimate_kw"] == 2.0
+    assert result["today_peak_kw"] == 2.0
+
 def test_proxy_combines_split_arrays():
     coordinator = _make_coordinator(
         _routes(

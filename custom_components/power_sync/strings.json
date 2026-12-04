@@ -1531,7 +1531,7 @@
       "zaptec_auth_failed": "Zaptec Cloud login failed. Check that your email and password are correct.",
       "zaptec_installation_unavailable": "Zaptec Cloud did not report an installation for the selected charger. Check the charger and its installation in the Zaptec Portal.",
       "zaptec_missing_credentials": "Both email and password are required for Zaptec Cloud authentication.",
-      "invalid_solcast_api_url": "Enter a full proxy address such as https://solcast-proxy.example.workers.dev, or leave it blank to call Solcast directly."
+      "invalid_solcast_api_url": "Enter the proxy's full web address (http or https, without a ? query), or leave it blank to call Solcast directly."
     },
     "step": {
       "optimizer_access": {

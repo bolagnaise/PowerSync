@@ -14115,6 +14115,14 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
                 period_end = datetime.fromisoformat(period_end_str.replace("Z", "+00:00"))
                 period_end_local = dt_util.as_local(period_end)
 
+                # A cached proxy response can include periods that have
+                # already ended (even yesterday's). They are not remaining
+                # production and must not become the current estimate. Fresh
+                # direct responses start with the current period, so this
+                # never drops a direct-API row.
+                if period_end_local <= now:
+                    continue
+
                 # Set current estimate to first forecast period
                 if current_estimate is None:
                     current_estimate = pv_estimate
