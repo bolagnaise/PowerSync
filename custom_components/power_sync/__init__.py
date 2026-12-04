@@ -4598,6 +4598,22 @@ def _active_battery_system(
     return None
 
 
+def _entry_is_goodwe(
+    entry: ConfigEntry,
+    hass: HomeAssistant | None = None,
+) -> bool:
+    """Return whether an entry's controls belong to the GoodWe backend.
+
+    The Home Assistant GoodWe profile controls the upstream integration's EMS
+    entities and stores no CONF_GOODWE_HOST. Detecting GoodWe from that key sent
+    its restore, self-consumption, reserve and manual force commands to the
+    Tesla fallback, leaving the inverter in its last forced EMS mode. HTTP views
+    use this; service handlers compare the setup-scope active_battery_system,
+    which comes from the same resolver and built the GoodWe coordinator.
+    """
+    return _active_battery_system(entry, hass) == BATTERY_SYSTEM_GOODWE
+
+
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,
     Platform.SWITCH,
@@ -9409,7 +9425,7 @@ class PowerwallSettingsView(HomeAssistantView):
                     "capabilities": {},
                 }
             )
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = _entry_is_goodwe(entry, self._hass)
         if is_goodwe:
             # Return current export rule derived from curtailment state
             entry_data = self._hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
@@ -12454,7 +12470,7 @@ class GoodWeSettingsView(HomeAssistantView):
                 status=503
             )
 
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = _entry_is_goodwe(entry, self._hass)
         if not is_goodwe:
             return web.json_response(
                 {"success": False, "error": "Not a GoodWe battery system", "reason": "not_goodwe"},
@@ -12507,7 +12523,7 @@ class GoodWeSettingsView(HomeAssistantView):
                 status=503
             )
 
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = _entry_is_goodwe(entry, self._hass)
         if not is_goodwe:
             return web.json_response(
                 {"success": False, "error": "Not a GoodWe battery system"},
@@ -12636,7 +12652,7 @@ class AEMOSpikeView(HomeAssistantView):
                     battery_system = "sungrow"
                 elif entry.data.get(CONF_FOXESS_HOST) or entry.data.get(CONF_FOXESS_SERIAL_PORT):
                     battery_system = "foxess"
-                elif entry.data.get(CONF_GOODWE_HOST):
+                elif _entry_is_goodwe(entry, self._hass):
                     battery_system = "goodwe"
 
                 status = {
@@ -39716,7 +39732,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 return
 
         # Check if this is a GoodWe system
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = active_battery_system == BATTERY_SYSTEM_GOODWE
         if is_goodwe:
             try:
                 entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
@@ -41697,7 +41713,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 return
 
         # Check if this is a GoodWe system
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = active_battery_system == BATTERY_SYSTEM_GOODWE
         if is_goodwe:
             try:
                 entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
@@ -43204,7 +43220,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # when a prior Tesla write was accepted without readback.
             force_discharge_state["scope"] = "external"
             force_discharge_state["commitment_eligible"] = False
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = active_battery_system == BATTERY_SYSTEM_GOODWE
         is_tesla = bool(
             hass.data.get(DOMAIN, {})
             .get(entry.entry_id, {})
@@ -45729,7 +45745,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 ) from e
 
         # Check if this is a GoodWe system
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = active_battery_system == BATTERY_SYSTEM_GOODWE
         if is_goodwe:
             try:
                 entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
@@ -46217,7 +46233,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         is_foxess = bool(entry.data.get(CONF_BATTERY_SYSTEM) == BATTERY_SYSTEM_FOXESS or entry.data.get(CONF_FOXESS_HOST) or entry.data.get(CONF_FOXESS_SERIAL_PORT))
         is_sungrow = bool(entry.data.get(CONF_SUNGROW_HOST))
         is_sigenergy = bool(entry.data.get(CONF_SIGENERGY_STATION_ID))
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = active_battery_system == BATTERY_SYSTEM_GOODWE
         is_alphaess = entry.options.get(
             CONF_BATTERY_SYSTEM,
             entry.data.get(CONF_BATTERY_SYSTEM),
@@ -46369,7 +46385,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Check if this is a Sungrow system
         is_sungrow = bool(entry.data.get(CONF_SUNGROW_HOST))
         # Check if this is a GoodWe system
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = active_battery_system == BATTERY_SYSTEM_GOODWE
 
         if is_goodwe:
             # GoodWe via goodwe library (DOD)

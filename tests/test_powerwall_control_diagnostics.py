@@ -41,6 +41,10 @@ class Reply:
 def settings_view_type():
     tree = ast.parse((ROOT / "__init__.py").read_text())
     node = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PowerwallSettingsView")
+    # The view resolves the battery brand through the real module helpers.
+    helpers = [next(item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == name)
+               for name in ("_active_battery_system", "_entry_is_goodwe")]
+    module = ast.Module([*helpers, node], type_ignores=[])
     namespace = {
         "__package__": PKG, "HomeAssistantView": object, "web": web, "aiohttp": aiohttp,
         "DOMAIN": "power_sync", "_LOGGER": logging.getLogger(__name__),
@@ -53,12 +57,12 @@ def settings_view_type():
         "confirmed_local_powerwall_setting": lambda *_args, **_kwargs: None,
         "TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS": 30,
     }
-    for item in ast.walk(node):
+    for item in ast.walk(module):
         if isinstance(item, ast.Name) and item.id.startswith("CONF_"):
             namespace[item.id] = item.id[5:].lower()
         elif isinstance(item, ast.Name) and item.id.startswith("BATTERY_SYSTEM_"):
             namespace[item.id] = item.id[15:].lower()
-    exec(compile(ast.fix_missing_locations(ast.Module([node], type_ignores=[])), "<actual settings GET>", "exec",
+    exec(compile(ast.fix_missing_locations(module), "<actual settings GET>", "exec",
                  flags=__import__("__future__").annotations.compiler_flag), namespace)
     return namespace["PowerwallSettingsView"]
 
