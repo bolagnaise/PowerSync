@@ -226,6 +226,37 @@ normal schedule checks.
 Cycle diagnostics include all solve attempts, including discarded passes, and
 identify the selected result and fallback reason.
 
+## Fresh 5-minute prices on slower hosts
+
+Amber prices can change every 5 minutes. On smaller hosts such as Home
+Assistant Green or a Raspberry Pi, a full 48-hour plan can take longer than
+that, especially with Cost Neutral or EV charging.
+
+A price update that arrives while a plan is still calculating is queued. As
+soon as that calculation finishes, PowerSync plans again with the newest
+prices instead of skipping the update.
+
+While a full plan is calculating, or when the last one took 20 seconds or
+more, PowerSync also re-plans the next two hours of the current plan against
+the new live price, usually in well under a second. That short update:
+
+- uses the live price only for the current price interval and keeps the
+  forecast for the rest of the two hours;
+- ends the two hours at the battery level the full plan expected;
+- leaves the planned EV charging unchanged;
+- under Cost Neutral, never exports more from the battery than the full plan
+  already planned for each 5-minute slot.
+
+The next full plan replaces the short update. If a new price interval starts
+while a full plan is calculating, the short update is applied to the finished
+plan before its first action is sent. Plans older than an hour are not
+updated this way.
+
+The short update is used only with Amber prices. It is skipped while Manual
+Control, Controlled Calibration, spread import or export, GloBird ZeroHero or
+ZeroCharge allowances, free-import windows, Amber SmartShift or a planned
+backup/V2X energy source applies; the full plan decides, as before.
+
 
 ## Core controls
 

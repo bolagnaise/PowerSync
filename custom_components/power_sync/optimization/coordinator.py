@@ -15,12 +15,13 @@ import calendar
 import hashlib
 import json
 import logging
+import copy
 import math
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
-from functools import cached_property
+from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping
 
 if TYPE_CHECKING:
@@ -63,6 +64,16 @@ from .external_energy_resource import (
     expand_external_energy_sessions,
     reduce_external_energy_ledger,
     resolve_external_energy_sessions,
+)
+from .near_term import (
+    NEAR_TERM_MAX_PLAN_AGE,
+    NEAR_TERM_SLOW_CYCLE_SECONDS,
+    NearTermSnapshot,
+    build_near_term_inputs,
+    near_term_result_usable,
+    patch_schedule,
+    patch_series,
+    prepare_near_term_optimizer,
 )
 from .planning_run import OptimizationRun, OptimizerPlanSuperseded
 from .schedule_reader import OptimizationSchedule, ScheduleAction
@@ -1080,6 +1091,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # complete and re-command the battery after disable() already
         # restored normal operation.
         self._price_reoptimize_task: asyncio.Task | None = None
+        self._price_replan_pending = False
+        # Near-term repair of the committed plan against a fresh live price.
+        self._near_term_task: asyncio.Task | None = None
+        self._near_term_pending = False
+        self._near_term_snapshot: NearTermSnapshot | None = None
+        self._near_term_status: dict[str, Any] | None = None
+        self._plan_revision = 0
+        self._last_full_cycle_s: float | None = None
 
     def _monitoring_mode_active(self) -> bool:
         """Return True when monitoring mode should block hardware writes."""
@@ -2608,6 +2627,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             run.superseded.set()
         self._current_schedule = None
         self._last_optimizer_result = None
+        self._near_term_snapshot = None
+        self._near_term_status = None
         self._last_update_time = None
         self._last_published_optimizer_parameters = None
         self._last_ev_charge_by_vehicle_w = None
@@ -6537,8 +6558,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         while crossing into the next billing interval must not be discarded by
         the elapsed-time duplicate guard.
         """
-        data = getattr(self.price_coordinator, "data", None)
-        if type(self.price_coordinator).__name__ == "OctopusPriceCoordinator" and isinstance(data, dict):
+        source = getattr(self, "price_coordinator", None)
+        data = getattr(source, "data", None)
+        if type(source).__name__ == "OctopusPriceCoordinator" and isinstance(data, dict):
             if data.get("revision"):
                 return ("octopus", data["revision"])
             # The REST fallback has no upstream revision, but an in-window
@@ -6646,13 +6668,33 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_price_triggered_optimization = now
         self._last_price_triggered_generation = generation
 
-        # Re-optimize with new prices and update dashboard sensors. Track the
-        # task handle so disable() can cancel it — otherwise a price-solve
-        # already in flight when disable() runs would complete afterwards
-        # and re-command the battery (see OB-10).
-        self._price_reoptimize_task = self.hass.async_create_background_task(
-            self._run_optimization(), "powersync_price_reoptimize"
-        )
+        # A full solve can outlast a 5-minute interval on small hosts. Repair
+        # the committed plan's next two hours against this price right away;
+        # the full solve below still replaces it when it finishes.
+        self._schedule_near_term_refresh()
+
+        # Re-optimize with new prices and update dashboard sensors. A price
+        # that arrives while another solve holds the lock is queued, never
+        # dropped: the drain loop re-solves with the newest prices as soon as
+        # the lock frees. Track the task handle so disable() can cancel it —
+        # otherwise a price-solve already in flight when disable() runs would
+        # complete afterwards and re-command the battery (see OB-10).
+        self._price_replan_pending = True
+        task = getattr(self, "_price_reoptimize_task", None)
+        if task is None or task.done():
+            self._price_reoptimize_task = self.hass.async_create_background_task(
+                self._run_price_updates(), "powersync_price_reoptimize"
+            )
+
+    async def _run_price_updates(self) -> None:
+        """Drain queued price generations through the ordinary guarded solve."""
+        while getattr(self, "_price_replan_pending", False) and self._enabled:
+            self._price_replan_pending = False
+            if getattr(self, "_economic_replan_pending", False):
+                # A queued settings re-plan has not read prices yet and will
+                # use the newest ones; a second full solve would only repeat it.
+                continue
+            await self._run_optimization(force=True, execution_trigger="price_update")
 
     async def _run_octopus_price_updates(self) -> None:
         """Drain the newest rate revision through the ordinary guarded solve."""
@@ -7151,6 +7193,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for attr in (
             "_polling_task", "_initial_opt_task", "_deferred_restore_task",
             "_settings_reoptimize_task", "_price_reoptimize_task",
+            "_near_term_task",
         ):
             task = getattr(self, attr, None)
             if task is not None and task is not asyncio.current_task() and not task.done():
@@ -7162,6 +7205,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self._current_schedule = None
         self._last_optimizer_result = None
+        self._near_term_snapshot = None
+        self._near_term_status = None
         self._last_update_time = None
         self._last_ev_charge_by_vehicle_w = None
         self._last_ev_charge_schedule_updated = None
@@ -8448,6 +8493,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._settings_reoptimize_requested = False
             self._economic_replan_pending = False
             self._planning_started_at = dt_util.now()
+            cycle_started = time.monotonic()
             self._solve_live_prices_c = self._live_current_prices_c()
             self._optimizer.terminal_weight = self._profit_max_terminal_weight()
             octopus_revision = (
@@ -8536,6 +8582,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # applied to this solve's display series.
             self._last_priced_import_mask = None
             self._last_optimizer_price_valid_slots = None
+            # Record the raw rows and interval this solve prices against, in
+            # the same synchronous step as the price read, so a near-term
+            # repair can apply only the live change since this solve.
+            run_price_generation = self._price_update_generation_key()
+            solve_price_rows = self._amber_price_rows()
             prices = await self._get_price_forecast()
             if prices:
                 self._last_acquisition_reference_import_prices = (
@@ -9660,6 +9711,32 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._apply_auto_reserve_recommendation(reference_result)
             self._current_schedule = result.schedule
             self._last_optimizer_result = result
+            self._plan_revision = getattr(self, "_plan_revision", 0) + 1
+            self._last_full_cycle_s = time.monotonic() - cycle_started
+            self._near_term_status = None
+            self._near_term_snapshot = self._capture_near_term_snapshot(
+                result,
+                timestamps=schedule_timestamps,
+                import_prices=import_prices,
+                export_prices=export_prices,
+                solar_kw=solar_forecast,
+                load_kw=load_forecast,
+                acquisition_cost_kwh=acq_cost,
+                battery_export_allowed=battery_export_allowed,
+                battery_charge_blocked=battery_charge_blocked,
+                grid_charge_allowed=grid_charge_allowed,
+                priority_export_slots=priority_export_slots,
+                grid_export_limits_w=grid_export_limits_w,
+                profit_max_solar_export_slots=profit_max_solar_export_slots,
+                cost_neutral_active=cost_neutral_plan is not None,
+                manual_control_active=manual_control_payload is not None,
+                calibration_active=any(
+                    value is not None
+                    for series in (calibration_soc_ceilings, calibration_soc_floors)
+                    for value in (series or ())
+                ),
+                price_rows=solve_price_rows,
+            )
             self._cost_neutral_status = cost_neutral_status
             self._planning_started_at = None
             self._last_published_optimizer_parameters = resolved_parameters
@@ -9928,6 +10005,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._octopus_price_pending = True
                 _LOGGER.info("Octopus rates changed during solve; discarding superseded execution")
                 return False
+            if run_price_generation != self._price_update_generation_key():
+                # A newer price interval settled while this plan was solving.
+                # Repair its next two hours against that price before acting,
+                # rather than executing a decision that is already stale.
+                if await self._apply_near_term_refresh(reason="solve_commit"):
+                    current_action = self._get_current_action()
             await self._execute_current_action_and_publish(
                 current_action,
                 execution_trigger=execution_trigger,
@@ -9983,6 +10066,293 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # includes the hardware target just accepted. The finally preserves
             # the successfully computed plan if a hardware write raises.
             self.async_set_updated_data(self.get_api_data())
+
+    def _amber_price_rows(self) -> list[dict[str, Any]]:
+        """Copy the raw Amber-format current and forecast rows."""
+        data = getattr(getattr(self, "price_coordinator", None), "data", None)
+        if not isinstance(data, dict):
+            return []
+        rows: list[dict[str, Any]] = []
+        for key in ("current", "forecast"):
+            values = data.get(key)
+            if isinstance(values, list):
+                rows.extend(dict(row) for row in values if isinstance(row, dict))
+        return rows
+
+    def _near_term_exclusion(
+        self,
+        result: OptimizerResult,
+        *,
+        manual_control_active: bool,
+        calibration_active: bool,
+    ) -> str | None:
+        """Why a committed plan cannot be repaired locally, or ``None``.
+
+        The repair re-solves two hours with the plan's end state. Anything
+        whose policy depends on more than that window, or that post-processes
+        the solved schedule, keeps waiting for the full solve.
+        """
+        if self._electricity_provider() != "amber":
+            return "provider_not_amber"
+        if (
+            getattr(result, "degraded", False)
+            or getattr(result, "solver_used", None) != "highs"
+            or not getattr(result, "feasible", False)
+        ):
+            return "plan_not_solved"
+        if manual_control_active:
+            return "manual_control"
+        if calibration_active or getattr(self, "_calibration_reserve_override", None) is not None:
+            return "controlled_calibration"
+        if getattr(self, "battery_system", None) == "amber_smartshift":
+            return "amber_smartshift"
+        if self._should_spread_import_schedule() or self._should_spread_export_schedule():
+            return "spread_schedule"
+        if (
+            getattr(self, "_last_import_bonus_group_ids", None)
+            or getattr(self, "_last_export_bonus_group_ids", None)
+            or any(getattr(self, "_last_zerohero_bonus_prices", None) or ())
+            or any(getattr(self, "_last_zerocharge_bonus_prices", None) or ())
+            or any(getattr(result, "free_import_command_slots", None) or ())
+        ):
+            return "provider_quota"
+        if self._external_energy_resource_config() is not None:
+            return "external_energy"
+        return None
+
+    def _capture_near_term_snapshot(
+        self,
+        result: OptimizerResult,
+        *,
+        timestamps: list[datetime],
+        import_prices: list[float],
+        export_prices: list[float],
+        solar_kw: list[float],
+        load_kw: list[float],
+        acquisition_cost_kwh: float,
+        battery_export_allowed: bool | list[bool],
+        battery_charge_blocked: list[bool],
+        grid_charge_allowed: list[bool],
+        priority_export_slots: list[bool],
+        grid_export_limits_w: list[float | None] | None,
+        profit_max_solar_export_slots: list[bool],
+        cost_neutral_active: bool,
+        manual_control_active: bool,
+        calibration_active: bool,
+        price_rows: list[dict[str, Any]],
+    ) -> NearTermSnapshot | None:
+        """Record the committed plan's inputs for later near-term repairs."""
+        try:
+            reason = self._near_term_exclusion(
+                result,
+                manual_control_active=manual_control_active,
+                calibration_active=calibration_active,
+            )
+            if reason is not None:
+                self._near_term_status = {"state": "unavailable", "reason": reason}
+                return None
+            optimizer = self._optimizer
+            price_valid_slots = getattr(self, "_last_optimizer_price_valid_slots", None)
+            return NearTermSnapshot(
+                committed_at=dt_util.now(),
+                interval_minutes=max(1, int(self._config.interval_minutes or 5)),
+                timestamps=list(timestamps),
+                import_prices=list(import_prices),
+                export_prices=list(export_prices),
+                solar_kw=list(solar_kw),
+                load_kw=list(load_kw),
+                cost_function=self._cost_function.value,
+                acquisition_cost_kwh=float(acquisition_cost_kwh or 0.0),
+                battery_export_allowed=(
+                    battery_export_allowed
+                    if isinstance(battery_export_allowed, bool)
+                    else list(battery_export_allowed)
+                ),
+                battery_charge_blocked=list(battery_charge_blocked),
+                allow_grid_charge=bool(self._config.allow_grid_charge),
+                grid_charge_allowed=list(grid_charge_allowed),
+                priority_export_slots=list(priority_export_slots),
+                disable_idle=self._should_disable_idle_schedule(),
+                grid_export_limits_w=(
+                    list(grid_export_limits_w)
+                    if grid_export_limits_w is not None
+                    else None
+                ),
+                prevent_simultaneous_grid_flow=False,
+                profit_max_solar_export_slots=list(profit_max_solar_export_slots),
+                price_valid_slots=(
+                    list(price_valid_slots) if price_valid_slots is not None else None
+                ),
+                acquisition_cost_known_zero=bool(
+                    getattr(self, "_last_acquisition_cost_known_zero", False)
+                ),
+                cost_neutral_active=bool(cost_neutral_active),
+                backup_reserve=result.modeled_backup_reserve,
+                export_reserve_floor=result.modeled_export_reserve_floor,
+                export_reserve_floor_slots=(
+                    list(result.modeled_export_reserve_floor_slots)
+                    if result.modeled_export_reserve_floor_slots is not None
+                    else None
+                ),
+                pre_window_slot=getattr(optimizer, "pre_window_slot", None),
+                pre_window_soc_target=float(
+                    getattr(optimizer, "pre_window_soc_target", 0.0) or 0.0
+                ),
+                plan_actions=list(result.schedule.actions),
+                plan_battery_to_grid_w=list(result.battery_to_grid_w or []),
+                plan_grid_export_w=list(result.grid_export_w or []),
+                price_rows=list(price_rows or []),
+                optimizer_template=copy.copy(optimizer),
+                plan_revision=getattr(self, "_plan_revision", 0),
+            )
+        except Exception as err:  # Diagnostic capability only.
+            _LOGGER.debug("Near-term plan refresh unavailable: %s", err)
+            self._near_term_status = {"state": "unavailable", "reason": "capture_failed"}
+            return None
+
+    def _schedule_near_term_refresh(self) -> None:
+        """Queue a near-term repair when a full solve is busy or slow."""
+        if not getattr(self, "_enabled", False):
+            return
+        if getattr(self, "_near_term_snapshot", None) is None:
+            return
+        lock = getattr(self, "_optimization_lock", None)
+        busy = lock is not None and lock.locked()
+        slow = (getattr(self, "_last_full_cycle_s", None) or 0.0) >= NEAR_TERM_SLOW_CYCLE_SECONDS
+        if not busy and not slow:
+            return
+        self._near_term_pending = True
+        task = getattr(self, "_near_term_task", None)
+        if task is None or task.done():
+            self._near_term_task = self.hass.async_create_background_task(
+                self._run_near_term_refreshes(), "powersync_near_term_refresh"
+            )
+
+    async def _run_near_term_refreshes(self) -> None:
+        """Apply queued near-term repairs, then act on the repaired slot."""
+        while getattr(self, "_near_term_pending", False) and getattr(self, "_enabled", False):
+            self._near_term_pending = False
+            if await self._apply_near_term_refresh(reason="price_update"):
+                await self._execute_cached_current_action_if_changed(
+                    allow_during_solve=True
+                )
+                self.async_set_updated_data(self.get_api_data())
+
+    async def _apply_near_term_refresh(self, *, reason: str) -> bool:
+        """Repair the committed plan's next two hours against the live price.
+
+        Returns True when the current schedule was replaced. Any failure keeps
+        the committed plan unchanged; the full solve remains the fallback.
+        """
+        snapshot = getattr(self, "_near_term_snapshot", None)
+        if (
+            snapshot is None
+            or not getattr(self, "_enabled", False)
+            or getattr(self, "_current_schedule", None) is None
+            or getattr(self, "_last_optimizer_result", None) is None
+        ):
+            return False
+        now = dt_util.now()
+        if now - snapshot.committed_at > NEAR_TERM_MAX_PLAN_AGE:
+            self._near_term_status = {"state": "skipped", "reason": "plan_too_old"}
+            return False
+        if not self._energy_telemetry_ready():
+            return False
+        soc, _capacity = await self._get_battery_state()
+        initial_solar = (
+            self._battery_provenance_solar_kwh
+            if self._battery_provenance_is_usable()
+            else 0.0
+        )
+        inputs = build_near_term_inputs(
+            snapshot,
+            now=now,
+            soc=soc,
+            live_rows=self._amber_price_rows(),
+            initial_solar_energy_kwh=initial_solar,
+        )
+        if inputs is None:
+            return False
+        optimizer = prepare_near_term_optimizer(snapshot, inputs.start, inputs.window)
+        if optimizer is None:
+            return False
+        economic_revision = getattr(self, "_economic_mode_revision", 0)
+        started = time.monotonic()
+        try:
+            result = await self.hass.async_add_executor_job(
+                partial(optimizer.optimize, **inputs.kwargs)
+            )
+        except Exception as err:
+            _LOGGER.warning(
+                "Near-term plan refresh failed; keeping the committed plan: %s", err
+            )
+            self._near_term_status = {"state": "failed", "reason": type(err).__name__}
+            return False
+        elapsed = time.monotonic() - started
+        problem = near_term_result_usable(result, inputs)
+        if problem is not None:
+            _LOGGER.info(
+                "Near-term plan refresh discarded (%s); keeping the committed plan",
+                problem,
+            )
+            self._near_term_status = {"state": "discarded", "reason": problem}
+            return False
+        committed = self._last_optimizer_result
+        if (
+            not getattr(self, "_enabled", False)
+            or self._near_term_snapshot is not snapshot
+            or getattr(self, "_plan_revision", 0) != snapshot.plan_revision
+            or getattr(self, "_economic_mode_revision", 0) != economic_revision
+            or committed is None
+            or self._current_schedule is None
+        ):
+            # A newer full plan or a settings change won while this solved.
+            return False
+        start = inputs.start
+        previous = self._current_schedule.actions[start]
+        schedule = patch_schedule(
+            self._current_schedule,
+            snapshot.plan_actions,
+            start,
+            result.schedule.actions,
+        )
+        current = schedule.actions[start]
+        status = {
+            "state": "applied",
+            "reason": reason,
+            "applied_at": now.isoformat(),
+            "start_slot": start,
+            "window_slots": inputs.window,
+            "import_price_change_c": round(inputs.import_delta * 100.0, 2),
+            "export_price_change_c": round(inputs.export_delta * 100.0, 2),
+            "terminal_soc_floor": round(inputs.terminal_floor, 4),
+            "solve_time_s": round(elapsed, 3),
+            "planned_action": previous.action,
+            "current_action": current.action,
+        }
+        self._current_schedule = schedule
+        self._last_optimizer_result = dataclass_replace(
+            committed,
+            schedule=schedule,
+            grid_import_w=patch_series(committed.grid_import_w, start, result.grid_import_w),
+            grid_export_w=patch_series(committed.grid_export_w, start, result.grid_export_w),
+            battery_to_grid_w=patch_series(
+                committed.battery_to_grid_w, start, result.battery_to_grid_w
+            ),
+            lp_stats={**(committed.lp_stats or {}), "near_term_refresh": status},
+        )
+        self._near_term_status = status
+        _DECISION_LOGGER.info(
+            "Near-term plan refresh (%s, %.2fs): import %+.1fc, export %+.1fc; "
+            "current slot %s -> %s",
+            reason,
+            elapsed,
+            inputs.import_delta * 100.0,
+            inputs.export_delta * 100.0,
+            previous.action,
+            current.action,
+        )
+        return True
 
     async def _wait_for_restart_force_restore(self) -> bool:
         """Wait for stale optimizer force cleanup before dispatching hardware."""
@@ -10074,8 +10444,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await asyncio.sleep(60)
 
     @optimizer_work
-    async def _execute_cached_current_action_if_changed(self) -> None:
-        """Apply the cached schedule action when coordinator refresh crosses a boundary."""
+    async def _execute_cached_current_action_if_changed(
+        self,
+        *,
+        allow_during_solve: bool = False,
+    ) -> None:
+        """Apply the cached schedule action when coordinator refresh crosses a boundary.
+
+        ``allow_during_solve`` lets a near-term repair of the committed plan
+        act while a slow full solve holds the optimisation lock. Execution is
+        still serialised on ``_execute_lock`` with the solve's own commit.
+        """
         if not getattr(self, "_enabled", False):
             return
         if not getattr(self, "_executor", None):
@@ -10083,7 +10462,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         revision = getattr(self, "_economic_mode_revision", 0)
 
         optimization_lock = getattr(self, "_optimization_lock", None)
-        if optimization_lock is not None and optimization_lock.locked():
+        if (
+            not allow_during_solve
+            and optimization_lock is not None
+            and optimization_lock.locked()
+        ):
             return
 
         current_action = self._get_current_action()
