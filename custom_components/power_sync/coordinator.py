@@ -12828,14 +12828,10 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
         self._custom_url = bool(custom_url)
         self._base_url = custom_url or self.SOLCAST_API_URL
         self._proxy_states = {}
-        if self._custom_url and not verify_ssl:
-            from homeassistant.helpers.aiohttp_client import (
-                async_get_clientsession as raw_clientsession,
-            )
-
-            self._session = controlled_session(hass, raw_clientsession(hass, verify_ssl=False))
-        else:
-            self._session = async_get_clientsession(hass)
+        # Certificate checks can only be relaxed for a custom endpoint.
+        self._session = async_get_clientsession(
+            hass, verify_ssl=not (self._custom_url and not verify_ssl)
+        )
 
         # Cache for full-day forecast (stored on first fetch of the day)
         self._daily_forecast_date: str | None = None  # Date string (YYYY-MM-DD)
