@@ -1246,8 +1246,56 @@ async def test_setup_install_cannot_recreate_old_gate_while_terminal_receipt_sav
     assert ns["hass"].data["power_sync"]["entry"]["powerwall_settings_pending"] is None
 
 
+class _FakeIssueRegistry:
+    """HA semantics: re-creating an existing issue ID keeps dismissed_version."""
+
+    def __init__(self):
+        self.issues = {}
+        self.IssueSeverity = SimpleNamespace(WARNING="warning")
+
+    def async_get(self, hass):
+        return self
+
+    def async_get_issue(self, domain, issue_id):
+        return self.issues.get((domain, issue_id))
+
+    def async_create_issue(self, hass, domain, issue_id, **kwargs):
+        previous = self.issues.get((domain, issue_id))
+        self.issues[(domain, issue_id)] = SimpleNamespace(
+            dismissed_version=previous.dismissed_version if previous else None,
+            translation_placeholders=kwargs["translation_placeholders"])
+
+    def async_delete_issue(self, hass, domain, issue_id):
+        self.issues.pop((domain, issue_id), None)
+
+    def async_ignore_issue(self, hass, domain, issue_id):
+        self.issues[(domain, issue_id)].dismissed_version = "2026.12.0"
+
+
+def test_new_incident_is_not_hidden_by_ignored_recovered_notice():
+    # Ticket 206: the informational "resumed under supervision" notice was
+    # ignored, then a new unresolved write reused the issue ID and stayed
+    # hidden, so its incident ID for resume_powerwall_settings was unavailable.
+    ir = _FakeIssueRegistry()
+    ns = dict(ir=ir, DOMAIN="power_sync", json=__import__("json"))
+    sync = load_function(ROOT / "__init__.py", "_sync_powerwall_settings_issue", ns, strip_imports=True)
+    hass = SimpleNamespace(data={})
+    recovered = {"id": "old", "site_id": "site", "updates": {},
+                 "supervised_local_recovery": {"policy": "supervised_local_settings_v1"}}
+    sync(hass, "entry", recovered)
+    ir.async_ignore_issue(hass, "power_sync", "powerwall_settings_entry")
+    sync(hass, "entry", recovered)  # same incident keeps the user's dismissal
+    assert ir.issues[("power_sync", "powerwall_settings_entry")].dismissed_version
+    sync(hass, "entry", {"id": "new", "site_id": "site", "updates": {"default_real_mode": "self_consumption"}})
+    issue = ir.issues[("power_sync", "powerwall_settings_entry")]
+    assert issue.dismissed_version is None
+    assert issue.translation_placeholders["incident_id"] == "new"
+    assert issue.translation_placeholders["status"] == "Settings are waiting for supervised recovery."
+
+
 def test_repair_notice_is_persistent_and_cannot_release_by_dismissal():
     ir = SimpleNamespace(async_create_issue=Mock(), async_delete_issue=Mock(),
+                         async_get=lambda hass: SimpleNamespace(async_get_issue=lambda *a: None),
                          IssueSeverity=SimpleNamespace(WARNING="warning"))
     ns = dict(ir=ir, DOMAIN="power_sync", json=__import__("json"))
     sync = load_function(ROOT / "__init__.py", "_sync_powerwall_settings_issue", ns, strip_imports=True)
