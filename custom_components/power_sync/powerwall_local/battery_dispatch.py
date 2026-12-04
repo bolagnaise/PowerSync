@@ -151,6 +151,23 @@ def site_grid_limits_w(snapshot: Any, limits_config: dict | None = None) -> tupl
 
 
 
+def export_discharge_ceiling_w(config: dict, learned_w: Any = None) -> float:
+    """Battery-watt ceiling for a local discharge toward a grid-export target.
+
+    The configured maximum is the planning rate. Automatic runs sustained
+    exports at Tesla's full rate, which never holds the battery to that rate,
+    so its local leg may also cover home load up to the timed-command and
+    learned gateway ceilings. Local V1R keeps the configured rate as its hard
+    battery limit, and zero still blocks discharge in every mode.
+    """
+    ceiling = min(TIMED_DISPATCH_MAX_W, _number(config.get("optimization_max_discharge_w", 5000), "discharge limit"))
+    if ceiling > 0 and config.get("tesla_control_method") == "auto":
+        ceiling = TIMED_DISPATCH_MAX_W
+    if learned_w is not None:
+        ceiling = min(ceiling, _number(learned_w, "gateway discharge limit"))
+    return ceiling
+
+
 def manual_power_limits_kw(snapshot: Any, config: dict, learned_discharge_w: float | None = None, learned_charge_w: float | None = None) -> dict[str, float]:
     """UI bounds include both the site limit and available battery output."""
     site_import, site_export = site_grid_limits_w(snapshot, config)
@@ -158,7 +175,7 @@ def manual_power_limits_kw(snapshot: Any, config: dict, learned_discharge_w: flo
     charge = min(TIMED_DISPATCH_MAX_W, _number(config.get("optimization_max_charge_w", 5000), "charge limit"))
     if learned_charge_w is not None:
         charge = min(charge, _number(learned_charge_w, "gateway charge limit"))
-    discharge = min(TIMED_DISPATCH_MAX_W, _number(config.get("optimization_max_discharge_w", 5000), "discharge limit"))
+    discharge = export_discharge_ceiling_w(config, learned_discharge_w)
     user_import = config.get("optimization_max_grid_import_w")
     if user_import not in (None, 0):
         site_import = min(site_import if site_import is not None else math.inf, _number(user_import, "import limit"))
@@ -167,8 +184,6 @@ def manual_power_limits_kw(snapshot: Any, config: dict, learned_discharge_w: flo
     user_export = config.get("optimization_max_grid_export_w")
     if user_export is not None:
         site_export = min(site_export if site_export is not None else math.inf, _number(user_export, "export limit"))
-    if learned_discharge_w is not None:
-        discharge = min(discharge, _number(learned_discharge_w, "gateway discharge limit"))
     export = min(TIMED_DISPATCH_MAX_W, site_export if site_export is not None else math.inf,
                  discharge + solar - load) if discharge > 0 else 0
     return {"charge_input_max_kw": math.floor(max(0, charge) + 1e-6) / 1000,
@@ -343,7 +358,7 @@ def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, ta
             target = min(target, site_export)
         if target <= 0:
             raise ValueError("Grid export limit blocks force discharge")
-        maximum = min(TIMED_DISPATCH_MAX_W, _number(config.get("optimization_max_discharge_w", 5000), "discharge limit"))
+        maximum = export_discharge_ceiling_w(config, config.get("gateway_discharge_limit_w"))
         if maximum <= 0:
             raise ValueError("Discharge limit must be positive")
         return max(0.0, min(maximum, target + load - solar))
@@ -868,6 +883,10 @@ class LocalBatteryDispatch:
                 _number(current_config.get(limit_key, 5000), f"{self._mode} limit"),
                 self._device_limit(self._mode),
             )
+            # An Automatic export ceiling replaces the planning rate, so it
+            # needs the learned gateway limit separately.
+            if math.isfinite(self._device_limit(self._mode)):
+                current_config[f"gateway_{self._mode}_limit_w"] = self._device_limit(self._mode)
             watts = battery_watts(self._mode, target, snapshot, current_config, target_basis=self._target_basis,
                                   output_mode=self._output_mode)
             self._command_may_have_reached = True

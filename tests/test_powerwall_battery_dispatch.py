@@ -277,6 +277,44 @@ async def test_discharge_reports_grid_export_target_separately_from_battery_watt
         await c.stop()
 
 
+def test_automatic_export_covers_home_load_above_the_planning_rate():
+    # Ticket #439: 5 kW export limit, 5 kW planning rate, 450 W home load.
+    night = site_snapshot(export_kw=-5, load_w=450, solar_w=0)
+    for method in ('local', 'tariff', None):
+        cfg = config(**({} if method is None else {'tesla_control_method': method}))
+        assert module.battery_watts('discharge', 20000, night, cfg) == 5000
+    auto = config(tesla_control_method='auto')
+    assert module.battery_watts('discharge', 20000, night, auto) == 5450
+    assert module.battery_watts('discharge', 20000, night, {**auto, 'gateway_discharge_limit_w': 5200}) == 5200
+    # The timed command ceiling still bounds Automatic.
+    big = site_snapshot(export_kw=-12, load_w=3000, solar_w=0)
+    assert module.battery_watts('discharge', 20000, big, auto) == 10000
+    # Zero planning rate still blocks discharge in Automatic.
+    with pytest.raises(ValueError):
+        module.battery_watts('discharge', 20000, night, {**auto, 'optimization_max_discharge_w': 0})
+    # Explicit battery output keeps the configured rate as its limit.
+    with pytest.raises(ValueError, match='exceeds the discharge limit'):
+        module.battery_watts('discharge', 5450, night, auto, target_basis='battery_output')
+    assert module.manual_power_limits_kw(night, config(tesla_control_method='local'))['grid_export_max_kw'] == 4.55
+    assert module.manual_power_limits_kw(night, auto)['grid_export_max_kw'] == 5
+    assert module.manual_power_limits_kw(night, auto, 5200)['grid_export_max_kw'] == 4.75
+
+
+@pytest.mark.asyncio
+async def test_automatic_local_export_command_applies_the_learned_gateway_ceiling():
+    c, client, _ = controller()
+    c.config = lambda: config(tesla_control_method='auto')
+    client.get_snapshot.return_value = site_snapshot(export_kw=-5, load_w=450, solar_w=0)
+    try:
+        result = await c.start('discharge', 20000, 60)
+        assert result['battery_power_w'] == 5450
+        client.dispatch_discharge_limit_w = 5200
+        assert await c._write() == 5200
+        assert client.dispatch_battery_power.call_args.args[0] == 5200
+    finally:
+        await c.stop()
+
+
 @pytest.mark.asyncio
 async def test_grid_export_basis_cannot_be_used_for_charging():
     c, client, events = controller()

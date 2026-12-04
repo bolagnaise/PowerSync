@@ -181,6 +181,13 @@ def select_route(config, direction, snapshot=None, *, local_available=False, loc
             configured = config.get("optimization_max_grid_export_w")
             bound = min(exported if exported is not None else math.inf,
                         configured if configured is not None else math.inf)
+            if (exported is not None and 0 < exported == bound
+                    and bound + load - solar > maximum):
+                # A planned local export is held to the planning battery rate,
+                # so home load would come out of the export. Tesla's full-rate
+                # tariff exports to the gateway's own site limit, as Tariff
+                # control does. A software-only cap still needs local watts.
+                return "tariff"
             required = min(maximum, max(0, bound + load - solar))
             inverter_flow = min(bound + load, maximum + max(0, solar))
         elif direction == "charge":
