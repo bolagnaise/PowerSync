@@ -229,6 +229,12 @@ def _sync_powerwall_settings_issue(hass, entry_id, record):
     if not record:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
         return
+    existing = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    if (existing is not None and (existing.translation_placeholders or {}).get("incident_id")
+            != str(record.get("id", "unknown"))):
+        # HA keeps an ignored issue ignored when the same ID is re-created.
+        # A different incident must not inherit dismissal of an older notice.
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
     basis = (record.get("restore_basis") or {}).get("force_mode_state") or {}
     restore_summary = {label: basis[key] for key, label in (
         ("saved_operation_mode", "Mode"), ("saved_backup_reserve", "Backup reserve (%)"),
