@@ -1967,6 +1967,7 @@ function psOptimizerStatus(hass, en, data) {
 const PS_COMMAND_FAILURE_TEXT = {
   gateway_unreachable: 'Gateway unreachable',
   ev_headroom_reserved: 'EV reservation held',
+  managed_ev_charging: 'Car charging, battery held',
   monitoring_mode: 'Monitoring mode',
 };
 function psCommandFailureChip(failure) {

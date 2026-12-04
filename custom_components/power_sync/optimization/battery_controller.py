@@ -37,6 +37,8 @@ def classify_command_failure(message: str | None) -> str:
         return "gateway_unreachable"
     if "ev headroom" in text:
         return "ev_headroom_reserved"
+    if "managed_ev_ownership_present" in text:
+        return "managed_ev_charging"
     if "monitoring mode" in text:
         return "monitoring_mode"
     return "command_failed"

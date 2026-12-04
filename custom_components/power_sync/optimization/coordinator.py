@@ -1308,6 +1308,55 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         return True
 
+    @staticmethod
+    def _managed_ev_charge_refusal(battery) -> dict[str, Any] | None:
+        """Return a fresh Tesla charge refusal caused by a managed EV session."""
+        recent = getattr(battery, "recent_command_failure", None)
+        try:
+            failure = recent() if callable(recent) else None
+        except Exception:  # noqa: BLE001 - a diagnostic read must not stop control
+            return None
+        if (
+            isinstance(failure, dict)
+            and failure.get("command") == "force_charge"
+            and failure.get("reason") == "managed_ev_charging"
+        ):
+            return failure
+        return None
+
+    async def _hold_after_managed_ev_charge_refusal(self, battery, action) -> bool:
+        """Hold the Powerwall when its planned charge is refused for a managed EV.
+
+        Native Tesla charging is refused while PowerSync charges a car on the
+        same site and the gateway enforces no site import cap. Keeping the
+        previous action marker left the Powerwall in self-consumption, so it
+        discharged into the car during the cheap window it was meant to fill
+        (ticket 223). The battery cannot charge, so hold it at its current SOC
+        through the Preserve Home Battery no-discharge path (backup reserve)
+        and let the grid serve the house and the car.
+        """
+        if self.battery_system != "tesla":
+            return False
+        if self._managed_ev_charge_refusal(battery) is None:
+            return False
+        if await self._set_idle_hold_mode(battery, preserve_charge=True) is False:
+            _LOGGER.warning(
+                "Optimizer: Tesla charge was refused for a managed EV and the "
+                "battery hold was not confirmed; the next cycle retries"
+            )
+            return False
+        from ..action_events import publish_optimizer_action
+
+        self._managed_ev_refusal_hold = True
+        self._last_executed_planned_action = action.action
+        self._last_executed_action = "idle"
+        publish_optimizer_action(self, action, "runtime_target", "idle")
+        _LOGGER.info(
+            "Optimizer: Tesla charge refused while PowerSync charges a car on "
+            "this site; holding the battery so it does not feed the car"
+        )
+        return True
+
     @restoration_work
     async def _release_scheduled_ev_no_discharge_mode(self, reason: str = "") -> bool:
         """Release scheduled EV no-discharge mode when preserve is no longer active."""
@@ -13853,6 +13902,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # what IDLE did (restore work mode and backup_reserve) before
             # executing the new LP action.
             prev = self._last_executed_action
+            if (
+                prev == "idle"
+                and effective_action == "charge"
+                and getattr(self, "_managed_ev_refusal_hold", False)
+                and self.battery_system == "tesla"
+                and self._managed_ev_charge_refusal(battery) is not None
+            ):
+                # Retrying would restore the reserve and let the battery feed
+                # the car until the same refusal returns. Retry once the
+                # refusal is no longer recent (the car may have stopped).
+                self._last_executed_planned_action = action.action
+                publish_optimizer_action(self, action, "runtime_target", "idle")
+                return
             if prev == "idle" and effective_action == "charge":
                 charge_headroom_blocked = getattr(self, "_cloud_tariff_charge_headroom_blocked", None)
                 if self.battery_system == "tesla" and charge_headroom_blocked is not None:
@@ -13868,6 +13930,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         publish_optimizer_action(self, action, "runtime_target", "idle")
                         return
             if prev == "idle" and effective_action != "idle":
+                self._managed_ev_refusal_hold = False
                 if getattr(self, "_idle_no_discharge_active", False):
                     if not await self._restore_idle_no_discharge_mode(
                         "optimizer action transition"
@@ -14195,6 +14258,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             **self._charge_grid_target_kwargs(action),
                         ), 'force_charge')
                         if force_result is False:
+                            if await self._hold_after_managed_ev_charge_refusal(
+                                battery, action
+                            ):
+                                return
                             _LOGGER.warning(
                                 "Optimizer: force-charge command failed — keeping "
                                 "previous action marker so the next cycle retries"
@@ -14218,6 +14285,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             **self._charge_grid_target_kwargs(action),
                         ), 'force_charge')
                         if force_result is False:
+                            if await self._hold_after_managed_ev_charge_refusal(
+                                battery, action
+                            ):
+                                return
                             _LOGGER.warning(
                                 "Optimizer: force-charge command failed — keeping "
                                 "previous action marker so the next cycle retries"
