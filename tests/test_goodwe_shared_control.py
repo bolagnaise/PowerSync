@@ -389,6 +389,19 @@ def test_discharge_fallback_must_be_advertised(env):
     assert len(env.inverter.frames) == 1
 
 
+def test_force_discharge_regulates_grid_export_not_fixed_battery_output(env):
+    """Ticket 222: a 100 W discharge must not import the rest of a 6 kW house load."""
+    rated = env.inverter.rated_power
+    assert run(env.controller.force_discharge(power_pct=int(100 * 1000 / rated) if rated >= 1000 else 100))
+    mode, _power = env.inverter.frames[-1][1]
+    assert mode == 10  # sell_power: battery covers load, then exports the target
+
+    options = env.states["select.goodwe_ems_mode"].attributes["options"]
+    options.remove("sell_power")
+    assert run(env.controller.force_discharge(power_pct=100))
+    assert env.inverter.frames[-1][1][0] == 12  # advertised fallback only
+
+
 def test_reserve_acknowledgement_without_readback_is_not_success(env):
     async def ignored(value):
         pass
@@ -424,7 +437,10 @@ def test_actual_coordinator_routes_all_native_commands_through_verified_shared_c
         assert await coordinator.force_charge(power_w=1500)
         assert env.inverter.frames[-1] == (47511, [2, 1500])
         assert await coordinator.force_discharge(power_w=2000)
-        assert env.inverter.frames[-1] == (47511, [12, 2000])
+        # Ticket 222: the requested power is a grid-export target, so the
+        # shared client must regulate export (sell_power, mode 10), not fix
+        # battery output (discharge_battery, mode 12) and import house load.
+        assert env.inverter.frames[-1] == (47511, [10, 2000])
         assert await coordinator.set_backup_mode()
         assert env.inverter.frames[-1] == (47511, [6, 2000])
         assert await coordinator.restore_normal()

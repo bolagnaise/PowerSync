@@ -10968,8 +10968,9 @@ class GoodWeEnergyCoordinator(
         if self._ems_prefix:
             if power_w <= 0:
                 power_w = (self.data or {}).get("rated_power_w", 5000)
-            if getattr(getattr(self, "_controller", None), "entity_ems_control", False):
-                return await self._ems_set_mode("discharge_battery", power_w, fallback_option="sell_power")
+            # PowerSync discharge power is the grid-export target. sell_power
+            # regulates grid export, so the battery also covers house load;
+            # discharge_battery fixes battery output and imports the rest.
             return await self._ems_set_mode("sell_power", power_w, fallback_option="discharge_battery")
         if self._controller is None:
             return False

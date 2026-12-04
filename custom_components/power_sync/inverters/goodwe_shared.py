@@ -483,7 +483,7 @@ class GoodWeSharedController(GoodWeBatteryController):
     async def force_discharge(self, power_pct: int = 100, soc_floor: int = 10) -> bool:
         inverter, _binding = self._resolve()
         power = float(getattr(inverter, "rated_power", 0) or 0) * power_pct / 100
-        return await self.set_ems_mode("discharge_battery", power, fallback_option="sell_power")
+        return await self.set_ems_mode("sell_power", power, fallback_option="discharge_battery")
 
     async def restore_normal(self) -> bool:
         return await self.set_ems_mode("auto", 0, reset_power_limit=True)
