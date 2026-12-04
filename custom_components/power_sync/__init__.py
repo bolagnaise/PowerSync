@@ -933,6 +933,9 @@ from .const import (
     CONF_SOLCAST_ESTIMATE_TYPE,
     DEFAULT_SOLCAST_ESTIMATE_TYPE,
     SOLCAST_ESTIMATE_TYPES,
+    CONF_SOLCAST_API_URL,
+    CONF_SOLCAST_VERIFY_SSL,
+    DEFAULT_SOLCAST_VERIFY_SSL,
     AMBER_API_BASE_URL,
     AMBER_WEBSOCKET_START_TIMEOUT_SECONDS,
     # Flow Power configuration
@@ -16056,6 +16059,8 @@ _SOLCAST_SETTINGS_KEYS = (
     CONF_SOLCAST_API_KEY,
     CONF_SOLCAST_RESOURCE_ID,
     CONF_SOLCAST_ESTIMATE_TYPE,
+    CONF_SOLCAST_API_URL,
+    CONF_SOLCAST_VERIFY_SSL,
     CONF_SOLAR_FORECAST_PROVIDER,
 )
 
@@ -16113,6 +16118,36 @@ def _normalize_solar_forecast_provider(value: Any) -> str:
     return DEFAULT_SOLAR_FORECAST_PROVIDER
 
 
+def _has_open_meteo_solar_forecast(hass: HomeAssistant) -> bool:
+    """Return whether the Open-Meteo Solar Forecast integration is loaded."""
+    components = getattr(getattr(hass, "config", None), "components", set())
+    return "open_meteo_solar_forecast" in components
+
+
+def _weather_entity_choices(hass: HomeAssistant) -> list[dict[str, str]]:
+    """List Home Assistant weather entities for the app's picker."""
+    choices: list[dict[str, str]] = []
+    try:
+        states = hass.states.async_all("weather")
+    except Exception:  # pragma: no cover - defensive for test doubles
+        return choices
+    for state in states:
+        name = state.attributes.get("friendly_name") if state.attributes else None
+        choices.append({"entity_id": state.entity_id, "name": str(name or state.entity_id)})
+    return sorted(choices, key=lambda item: item["name"].lower())
+
+
+def _solar_forecast_runtime_status(hass: HomeAssistant, entry_id: str) -> dict[str, Any]:
+    """Return the optimiser's last provider selection, if it has run."""
+    entry_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
+    if not isinstance(entry_data, dict):
+        return {}
+    optimizer = entry_data.get("optimization_coordinator")
+    forecaster = getattr(optimizer, "_solar_forecaster", None)
+    status = getattr(forecaster, "forecast_status", None)
+    return dict(status) if isinstance(status, dict) else {}
+
+
 class WeatherTodayView(HomeAssistantView):
     """HTTP view for today's weather summary (dashboard Right now card)."""
 
@@ -16166,7 +16201,12 @@ class WeatherSolcastSettingsView(HomeAssistantView):
 
     async def get(self, request: web.Request) -> web.Response:
         """Get current weather/solcast settings."""
-        from .const import CONF_WEATHER_LOCATION, CONF_OPENWEATHERMAP_API_KEY
+        from .const import (
+            CONF_OPENWEATHERMAP_API_KEY,
+            CONF_WEATHER_DISPLAY_LOCATION,
+            CONF_WEATHER_ENTITY,
+            CONF_WEATHER_LOCATION,
+        )
         entry = None
         for config_entry in self._hass.config_entries.async_entries(DOMAIN):
             entry = config_entry
@@ -16247,11 +16287,55 @@ class WeatherSolcastSettingsView(HomeAssistantView):
             ),
             "solcast_active": solar_forecast_active,
             "solcast_error": solcast_init_error,
+            # Solcast-compatible endpoint (caching proxy) support.
+            "solcast_proxy_supported": True,
+            "solcast_api_url": opts.get(CONF_SOLCAST_API_URL, "") or "",
+            "solcast_verify_ssl": opts.get(
+                CONF_SOLCAST_VERIFY_SSL, DEFAULT_SOLCAST_VERIFY_SSL
+            ) is not False,
+            "solcast_status": (
+                solcast_coord.endpoint_status
+                if solcast_coord is not None and hasattr(solcast_coord, "endpoint_status")
+                else None
+            ),
+            # Lets clients show "saved" without displaying the secret. The
+            # plain values above remain for older app builds that resend them.
+            "solcast_api_key_set": bool(str(opts.get(CONF_SOLCAST_API_KEY) or "").strip()),
+            "openweathermap_api_key_set": bool(
+                str(opts.get(CONF_OPENWEATHERMAP_API_KEY) or "").strip()
+            ),
+            "solcast_estimate_types": [
+                {"value": value, "label": label}
+                for value, label in SOLCAST_ESTIMATE_TYPES.items()
+            ],
+            "solar_forecast_providers": [
+                {"value": value, "label": label}
+                for value, label in SOLAR_FORECAST_PROVIDERS.items()
+            ],
+            "solar_forecast_integrations": {
+                "solcast": external_solcast,
+                "open_meteo": _has_open_meteo_solar_forecast(self._hass),
+                "volcast": external_volcast,
+            },
+            "solar_forecast_status": _solar_forecast_runtime_status(
+                self._hass, entry.entry_id
+            ),
+            # Weather options previously only in the HA options form.
+            "weather_entity_supported": True,
+            "weather_entity": opts.get(CONF_WEATHER_ENTITY) or "",
+            "weather_entities": _weather_entity_choices(self._hass),
+            "weather_display_location": opts.get(CONF_WEATHER_DISPLAY_LOCATION) or "",
         })
 
     async def post(self, request: web.Request) -> web.Response:
         """Update weather/solcast settings."""
-        from .const import CONF_WEATHER_LOCATION, CONF_OPENWEATHERMAP_API_KEY
+        from .const import (
+            CONF_OPENWEATHERMAP_API_KEY,
+            CONF_WEATHER_DISPLAY_LOCATION,
+            CONF_WEATHER_ENTITY,
+            CONF_WEATHER_LOCATION,
+        )
+        from .solcast_proxy import SolcastUrlError, normalize_solcast_api_url
         entry = None
         for config_entry in self._hass.config_entries.async_entries(DOMAIN):
             entry = config_entry
@@ -16303,6 +16387,55 @@ class WeatherSolcastSettingsView(HomeAssistantView):
                     estimate_type = DEFAULT_SOLCAST_ESTIMATE_TYPE
                 new_options[CONF_SOLCAST_ESTIMATE_TYPE] = estimate_type
                 new_data.pop(CONF_SOLCAST_ESTIMATE_TYPE, None)
+            if "solcast_api_url" in data:
+                raw_url = data["solcast_api_url"]
+                if raw_url is not None and not isinstance(raw_url, str):
+                    return web.json_response({
+                        "success": False,
+                        "error": "solcast_api_url must be a string",
+                    }, status=400)
+                try:
+                    new_options[CONF_SOLCAST_API_URL] = normalize_solcast_api_url(raw_url)
+                except SolcastUrlError as err:
+                    return web.json_response({
+                        "success": False,
+                        "error": f"Solcast API URL: {err}",
+                    }, status=400)
+                new_data.pop(CONF_SOLCAST_API_URL, None)
+            if "solcast_verify_ssl" in data:
+                if type(data["solcast_verify_ssl"]) is not bool:
+                    return web.json_response({
+                        "success": False,
+                        "error": "solcast_verify_ssl must be a boolean",
+                    }, status=400)
+                new_options[CONF_SOLCAST_VERIFY_SSL] = data["solcast_verify_ssl"]
+                new_data.pop(CONF_SOLCAST_VERIFY_SSL, None)
+            if "weather_entity" in data:
+                weather_entity = data["weather_entity"]
+                if weather_entity is not None and not isinstance(weather_entity, str):
+                    return web.json_response({
+                        "success": False,
+                        "error": "weather_entity must be a string",
+                    }, status=400)
+                weather_entity = (weather_entity or "").strip()
+                if weather_entity and not weather_entity.startswith("weather."):
+                    return web.json_response({
+                        "success": False,
+                        "error": "weather_entity must be a weather.* entity",
+                    }, status=400)
+                if weather_entity:
+                    new_options[CONF_WEATHER_ENTITY] = weather_entity
+                else:
+                    new_options.pop(CONF_WEATHER_ENTITY, None)
+                new_data.pop(CONF_WEATHER_ENTITY, None)
+            if "weather_display_location" in data:
+                display_location = data["weather_display_location"]
+                if display_location is not None and not isinstance(display_location, str):
+                    return web.json_response({
+                        "success": False,
+                        "error": "weather_display_location must be a string",
+                    }, status=400)
+                new_options[CONF_WEATHER_DISPLAY_LOCATION] = (display_location or "").strip()
 
             # Determine whether any solcast-related setting changed OR whether the
             # coordinator is missing despite valid config. Either case requires a
@@ -27500,6 +27633,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         CONF_SOLCAST_ESTIMATE_TYPE,
         entry.data.get(CONF_SOLCAST_ESTIMATE_TYPE, DEFAULT_SOLCAST_ESTIMATE_TYPE)
     )
+    solcast_api_url = (entry.options.get(
+        CONF_SOLCAST_API_URL,
+        entry.data.get(CONF_SOLCAST_API_URL, "")
+    ) or "").strip()
+    solcast_verify_ssl = entry.options.get(
+        CONF_SOLCAST_VERIFY_SSL,
+        entry.data.get(CONF_SOLCAST_VERIFY_SSL, DEFAULT_SOLCAST_VERIFY_SSL)
+    ) is not False
 
     solcast_init_error: str | None = None
     if entry.options.get(CONF_NO_SOLAR_INSTALLED, entry.data.get(CONF_NO_SOLAR_INSTALLED, False)) is True:
@@ -27517,6 +27658,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             api_key=solcast_api_key,
             resource_id=solcast_resource_id,
             estimate_type=solcast_estimate_type,
+            api_url=solcast_api_url,
+            verify_ssl=solcast_verify_ssl,
         )
         try:
             await solcast_coordinator.async_config_entry_first_refresh()

@@ -526,6 +526,9 @@ from .const import (
     CONF_SOLCAST_ESTIMATE_TYPE,
     DEFAULT_SOLCAST_ESTIMATE_TYPE,
     SOLCAST_ESTIMATE_TYPES,
+    CONF_SOLCAST_API_URL,
+    CONF_SOLCAST_VERIFY_SSL,
+    DEFAULT_SOLCAST_VERIFY_SSL,
     # Octopus Energy UK configuration
     CONF_OCTOPUS_PRODUCT,
     CONF_OCTOPUS_REGION,
@@ -685,6 +688,7 @@ from .const import (
     NZ_RETAILERS,
     NZ_DISTRIBUTION_ZONES,
 )
+from .solcast_proxy import SolcastUrlError, normalize_solcast_api_url
 from .battery_goal import battery_goal_flags, battery_goal_from_flags
 from .battery_backend.profiles import (
     PROFILE_REGISTRY,
@@ -16080,7 +16084,16 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Weather and solar forecast configuration in options flow."""
+        errors: dict[str, str] = {}
+        solcast_api_url = ""
         if user_input is not None:
+            try:
+                solcast_api_url = normalize_solcast_api_url(
+                    user_input.get(CONF_SOLCAST_API_URL)
+                )
+            except SolcastUrlError:
+                errors[CONF_SOLCAST_API_URL] = "invalid_solcast_api_url"
+        if user_input is not None and not errors:
             solar_forecast_provider = user_input.get(
                 CONF_SOLAR_FORECAST_PROVIDER,
                 DEFAULT_SOLAR_FORECAST_PROVIDER,
@@ -16116,6 +16129,10 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 CONF_SOLCAST_ESTIMATE_TYPE: user_input.get(
                     CONF_SOLCAST_ESTIMATE_TYPE, DEFAULT_SOLCAST_ESTIMATE_TYPE
                 ),
+                CONF_SOLCAST_API_URL: solcast_api_url,
+                CONF_SOLCAST_VERIFY_SSL: user_input.get(
+                    CONF_SOLCAST_VERIFY_SSL, DEFAULT_SOLCAST_VERIFY_SSL
+                ) is not False,
             }
             self._remove_legacy_data_keys(
                 (
@@ -16125,6 +16142,8 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     CONF_SOLCAST_API_KEY,
                     CONF_SOLCAST_RESOURCE_ID,
                     CONF_SOLCAST_ESTIMATE_TYPE,
+                    CONF_SOLCAST_API_URL,
+                    CONF_SOLCAST_VERIFY_SSL,
                     CONF_SOLAR_FORECAST_PROVIDER,
                 )
             )
@@ -16223,11 +16242,28 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                         mode=SelectSelectorMode.DROPDOWN,
                     )
                 ),
+                vol.Optional(
+                    CONF_SOLCAST_API_URL,
+                    description={
+                        "suggested_value": (
+                            user_input.get(CONF_SOLCAST_API_URL)
+                            if user_input is not None
+                            else self._get_option(CONF_SOLCAST_API_URL, "")
+                        )
+                    },
+                ): TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),
+                vol.Optional(
+                    CONF_SOLCAST_VERIFY_SSL,
+                    default=self._get_option(
+                        CONF_SOLCAST_VERIFY_SSL, DEFAULT_SOLCAST_VERIFY_SSL
+                    ),
+                ): BooleanSelector(),
             }
         )
 
         return self.async_show_form(
             step_id="weather_options",
+            errors=errors,
             data_schema=vol.Schema(schema_dict),
         )
 
