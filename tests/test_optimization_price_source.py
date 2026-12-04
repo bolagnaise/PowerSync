@@ -4347,3 +4347,37 @@ def test_price_tail_daily_fill_keeps_carry_for_short_forecasts(opt_module):
     assert filled[:294] == pytest.approx(day[:294])
     assert filled[294:] == pytest.approx(filled[6:288])
     assert fill([None] * 10, 288) == []
+
+
+def test_amber_spike_labels_align_to_schedule_for_the_explainer(opt_module):
+    """Amber's own spike/potential labels reach the plan explanation per slot."""
+    coordinator = object.__new__(opt_module.OptimizationCoordinator)
+    coordinator._config = SimpleNamespace(interval_minutes=30)
+    coordinator._electricity_provider = lambda: "amber"
+    coordinator._entry = SimpleNamespace(options={"amber_forecast_type": "high"}, data={})
+    coordinator.price_coordinator = SimpleNamespace(data={
+        "current": [],
+        "forecast": [
+            {"channelType": "general", "spikeStatus": "potential",
+             "startTime": "2026-12-04T08:00:00Z", "endTime": "2026-12-04T08:30:00Z"},
+            {"channelType": "general", "spikeStatus": "none", "descriptor": "spike",
+             "startTime": "2026-12-04T08:30:00Z", "endTime": "2026-12-04T09:00:00Z"},
+            {"channelType": "feedIn", "spikeStatus": "spike",
+             "startTime": "2026-12-04T08:30:00Z", "endTime": "2026-12-04T09:00:00Z"},
+            {"channelType": "general", "spikeStatus": "none",
+             "startTime": "2026-12-04T09:00:00Z", "endTime": "2026-12-04T09:30:00Z"},
+        ],
+    })
+    timestamps = [
+        "2026-12-04T18:00:00+10:00",
+        "2026-12-04T18:30:00+10:00",
+        "2026-12-04T19:00:00+10:00",
+    ]
+    labels = coordinator._amber_spike_labels(timestamps)
+    assert labels == {
+        "import": ["potential", "spike", None],
+        "export": [None, "spike", None],
+        "band": "high",
+    }
+    coordinator._electricity_provider = lambda: "octopus"
+    assert coordinator._amber_spike_labels(timestamps) is None

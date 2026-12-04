@@ -17769,6 +17769,58 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         remaining = int((end_dt - effective_start).total_seconds() // 60)
         return max(0, remaining)
 
+    def _amber_spike_labels(self, timestamps: list[str]) -> dict[str, Any] | None:
+        """Return Amber's per-slot spike labels ("spike"/"potential"/None).
+
+        Descriptive only: read from the Amber price data already fetched, never
+        used by the optimizer.  None when the provider is not Amber or there is
+        no aligned price data.
+        """
+        if self._electricity_provider() != "amber" or not timestamps:
+            return None
+        coordinator = getattr(self, "price_coordinator", None)
+        data = getattr(coordinator, "data", None) or {}
+        entries = list(data.get("current", []) or []) + list(data.get("forecast", []) or [])
+        if not entries:
+            return None
+        try:
+            start = datetime.fromisoformat(str(timestamps[0]))
+        except (TypeError, ValueError):
+            return None
+        count = len(timestamps)
+        labels: dict[str, list[str | None]] = {"import": [None] * count, "export": [None] * count}
+        rank = {None: 0, "potential": 1, "spike": 2}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            channel = {"general": "import", "feedIn": "export"}.get(entry.get("channelType"))
+            if channel is None:
+                continue
+            status = entry.get("spikeStatus")
+            if status not in ("spike", "potential"):
+                status = "spike" if entry.get("descriptor") == "spike" else None
+            if status is None:
+                continue
+            bounds = self._entry_slot_bounds(entry, start, self._config.interval_minutes, count)
+            if bounds is None:
+                continue
+            first, last = bounds
+            for pos in range(first, min(last, count)):
+                if rank[status] > rank[labels[channel][pos]]:
+                    labels[channel][pos] = status
+        band = "predicted"
+        if self._entry is not None:
+            from ..const import CONF_AMBER_FORECAST_TYPE
+
+            band = str(
+                self._entry.options.get(
+                    CONF_AMBER_FORECAST_TYPE,
+                    self._entry.data.get(CONF_AMBER_FORECAST_TYPE, "predicted"),
+                )
+                or "predicted"
+            )
+        return {**labels, "band": band}
+
     @classmethod
     def _entry_slot_bounds(
         cls,
@@ -23783,6 +23835,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         self._config.interval_minutes,
                         getattr(self, "_last_export_bonus_caps_by_group", None),
                     )
+            # Amber's own spike labels and the chosen forecast band, aligned to
+            # the schedule, so the plan explanation can say how firm a spike is.
+            spike_labels = self._amber_spike_labels(api_response["timestamps"])
+            if spike_labels is not None:
+                api_response["import_spike_status"] = spike_labels["import"]
+                api_response["export_spike_status"] = spike_labels["export"]
+                api_response["price_forecast_band"] = spike_labels["band"]
             if self._last_planned_ev_load_forecast_w:
                 planned_ev = self._aligned_schedule_series(
                     self._last_planned_ev_load_forecast_w, n_sched

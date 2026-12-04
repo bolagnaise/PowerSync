@@ -1938,24 +1938,28 @@ def test_day_story_computes_spike_charge_and_export_facts_deterministically():
 
     assert story["status"] == "available"
     spike = _fact(story, kind="export_price_spike")
-    assert spike["start_label"] == "6:00 pm"
-    assert spike["end_label"] == "8:00 pm"
-    assert spike["peak_time_label"] == "6:00 pm"
+    assert spike["start_label"] == "6 pm"
+    assert spike["end_label"] == "8 pm"
+    assert spike["range_label"] == "6 to 8 pm"
+    assert spike["peak_time_label"] == "6 pm"
     assert spike["peak_price_text"] == "$3.50/kWh"
     assert spike["typical_price_text"] == "5c/kWh"
+    assert "amber_label" not in spike  # no Amber labels supplied
     charge = _fact(story, action="charge")
-    assert charge["start_label"] == "8:30 am"
-    assert charge["end_label"] == "3:00 pm"
+    assert charge["range_label"] == "8:30 am to 3 pm"
+    assert charge["end_label"] == "3 pm"
     assert "start_battery_percent" not in charge  # live SOC never enters the guard
     assert charge["end_battery_percent"] == 92
     assert charge["grid_import_kwh"] == 6.5
+    assert "import_cost_text" not in charge
     export = _fact(story, action="export")
     assert export["grid_export_kwh"] == 10.0
-    assert export["export_value_text"] == "$23.50"
+    assert "export_value_text" not in export  # the story's one money figure is d1
     assert export["average_export_price_text"] == "$2.35/kWh"
+    assert story["day_summary"]["today_vs_baseline_text"] == "$2.30 better than the baseline"
     assert story["day_summary"]["to_label"] == "8:30 am Sat"
-    # Labels replace raw dates everywhere the provider is asked to write times.
-    assert context["next_material_action"]["time_label"] == "3:00 pm"
+    # Speech-friendly labels replace raw dates everywhere the provider writes times.
+    assert context["next_material_action"]["time_label"] == "3 pm"
     assert context["next_material_action"]["action_label"] == "power the home from the battery"
     assert context["action_windows"][3]["end_label"] == "8:30 am Sat"
     # Deterministic and part of the cache fingerprint.
@@ -1970,6 +1974,54 @@ def test_day_story_computes_spike_charge_and_export_facts_deterministically():
     assert module.context_fingerprint(
         module.build_compact_context(other), "gemini", "m"
     ) != module.context_fingerprint(context, "gemini", "m")
+
+
+@pytest.mark.parametrize("savings,text", [(-1.04, "$1.04 worse than the baseline"), (0, "the same as the baseline")])
+def test_day_summary_baseline_comparison_is_honest(savings, text):
+    module = _load_module()
+    snapshot = _spike_day_snapshot()
+    snapshot["predicted_savings"] = savings
+    story = module.build_compact_context(snapshot)["day_story"]
+    assert story["day_summary"]["today_vs_baseline_text"] == text
+
+
+def _amber_labelled_snapshot(label: str, band: str = "predicted") -> dict:
+    snapshot = _spike_day_snapshot()
+    # 6:00-7:00 pm carries Amber's label; the rest is unlabelled.
+    snapshot["schedule"]["import_spike_status"] = [
+        label if 18 <= 8.5 + i / 2 < 19 else None for i in range(48)
+    ]
+    snapshot["schedule"]["export_spike_status"] = [None] * 48
+    snapshot["schedule"]["price_forecast_band"] = band
+    return snapshot
+
+
+@pytest.mark.parametrize(
+    "label,sentence",
+    [
+        ("potential", "Amber flags a potential export price spike to $3.50/kWh around 6 pm."),
+        ("spike", "Amber flags a export price spike to $3.50/kWh around 6 pm."),
+    ],
+)
+def test_amber_spike_labels_set_how_firm_the_story_sounds(label, sentence):
+    module = _load_module()
+    context = module.build_compact_context(_amber_labelled_snapshot(label))
+    spike = _fact(context["day_story"], kind="export_price_spike")
+    assert spike["amber_label"] == label
+    assert spike["forecast_band"] == "predicted"
+    text = module.prepare_model_output(_model_output(), context)["day_ahead"]["text"]
+    assert text.startswith(sentence)
+
+
+def test_amber_flag_marks_a_spike_below_the_absolute_threshold():
+    module = _load_module()
+    snapshot = _amber_labelled_snapshot("potential")
+    snapshot["schedule"]["export_price"] = [
+        0.30 if 18 <= 8.5 + i / 2 < 19 else 0.05 for i in range(48)
+    ]
+    spike = _fact(module.build_compact_context(snapshot)["day_story"], kind="export_price_spike")
+    assert spike["amber_label"] == "potential"
+    assert spike["range_label"] == "6 to 7 pm"
 
 
 def test_day_story_does_not_call_an_ordinary_evening_price_a_spike():
@@ -1991,11 +2043,11 @@ def _grounded_story(context):
     export = _fact(story, action="export")
     return {
         "text": (
-            "There's a big export price spike on the horizon, up to $3.50/kWh around 6 pm. "
+            "Export prices are forecast to jump to $3.50/kWh around 6 pm. "
             "So the plan charges the battery to 92% by 3 pm, then sells about 10 kWh "
-            "between 6 and 8 pm, worth roughly $23.50."
+            "from 6 to 8 pm. Overall, today should come out about $2.30 better than the baseline."
         ),
-        "fact_ids": [spike["id"], charge["id"], export["id"]],
+        "fact_ids": [spike["id"], charge["id"], export["id"], story["day_summary"]["id"]],
     }
 
 
@@ -2015,7 +2067,8 @@ def test_grounded_provider_story_is_kept_and_rendered():
     [
         ("92%", "100%"),  # battery target not in the plan
         ("about 10 kWh", "about 14 kWh"),  # export amount inflated
-        ("$23.50", "$40"),  # invented revenue
+        ("$2.30", "$9"),  # invented baseline comparison
+        ("baseline.", "baseline, worth roughly $23.50."),  # a phase "worth" is not a story fact
         ("around 6 pm", "around 5 pm"),  # spike time not in cited facts
         ("by 3 pm", "by 2026-12-04 3 pm"),  # raw date
     ],
@@ -2052,11 +2105,11 @@ def test_template_story_uses_only_computed_facts():
     text = result["day_ahead"]["text"]
     assert result["day_ahead"]["source"] == "plan"
     assert text == (
-        "Export prices are forecast to spike to $3.50/kWh around 6:00 pm. "
-        "The plan charges the battery to 92% by 3:00 pm, then exports about 10 kWh "
-        "between 6:00 pm and 8:00 pm, worth about $23.50. "
-        "The battery is planned to be at 60% by 8:30 am Sat."
+        "Export prices are forecast to jump to $3.50/kWh around 6 pm. "
+        "The plan charges the battery to 92% by 3 pm, then exports about 10 kWh from 6 to 8 pm. "
+        "Overall, today is expected to come out $2.30 better than the baseline."
     )
+    assert "worth" not in text
     assert module.day_ahead_grounded(text, result["day_ahead"]["fact_ids"], context["day_story"])
 
 
@@ -2064,7 +2117,7 @@ def test_raw_iso_date_in_next_uses_deterministic_label():
     module = _load_module()
     context = module.build_compact_context(_spike_day_snapshot())
     output = _model_output()
-    output["next"] = "The next material plan change is self consumption at 3:00 pm on local date 2026-12-04."
+    output["next"] = "The next material plan change is self consumption at 3 pm on local date 2026-12-04."
     result = module.prepare_model_output(output, context)
     assert "2026-12-04" not in result["next"]
     assert "3:00 pm" in result["next"]
@@ -2106,11 +2159,11 @@ def test_grounding_accepts_natural_ranges_and_rounding():
     module = _load_module()
     context = module.build_compact_context(_spike_day_snapshot())
     story = context["day_story"]
-    ids = [_fact(story, kind="export_price_spike")["id"], _fact(story, action="export")["id"]]
+    ids = [_fact(story, kind="export_price_spike")["id"], _fact(story, action="export")["id"], story["day_summary"]["id"]]
     for text in (
-        "Prices spike to $3.50 from 6-8 pm, so the plan sells about 10 kWh for around $23.",
+        "Prices jump to $3.50 from 6-8 pm, so the plan sells about 10 kWh, about $2.30 better than the baseline.",
         "Between 6:00 pm and 8:00 pm the battery exports roughly 10 kWh at about $2.35/kWh.",
-        "Expect a spike at 6 o'clock worth about 350c/kWh.",
+        "Expect a jump at 6 o'clock to about 350c/kWh.",
     ):
         assert module.day_ahead_grounded(text, ids, story), text
     assert not module.day_ahead_grounded("The plan sells 9-14 kWh from 6 pm.", ids, story)
