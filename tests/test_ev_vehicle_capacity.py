@@ -209,6 +209,39 @@ def test_vehicle_capacity_api_regenerates_without_charger_command_and_refreshes_
     assert "_stop_charging(" not in view_source
 
 
+def test_policy_only_vehicle_config_save_skips_plan_rebuild():
+    """Ticket 410: the hands-off toggle timed out in the app on a plan rebuild."""
+    source = INIT_PATH.read_text()
+    tree = ast.parse(source)
+    wanted = {"_PLAN_NEUTRAL_VEHICLE_CONFIG_KEYS", "_vehicle_config_update_affects_plan"}
+    nodes = [
+        node for node in tree.body
+        if (isinstance(node, ast.FunctionDef) and node.name in wanted)
+        or (isinstance(node, ast.Assign) and any(
+            getattr(target, "id", None) in wanted for target in node.targets
+        ))
+    ]
+    assert len(nodes) == 2
+    namespace = {"Mapping": dict, "Any": object}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "<extract>", "exec"), namespace)
+    affects_plan = namespace["_vehicle_config_update_affects_plan"]
+
+    assert not affects_plan({"vehicle_id": "VIN", "external_control_policy": "yield"})
+    assert not affects_plan({
+        "vehicle_id": "VIN", "external_control_policy": "override",
+        "external_session_policy": {"price_level": "adopt"},
+    })
+    assert affects_plan({"vehicle_id": "VIN", "battery_capacity_kwh": 75})
+    assert affects_plan({"vehicle_id": "VIN", "external_control_policy": "yield", "max_amps": 16})
+
+    start = source.index("class VehicleChargingConfigView")
+    end = source.index("class SolarSurplusConfigView", start)
+    view_source = source[start:end]
+    gate = view_source.index("if _vehicle_config_update_affects_plan(data)")
+    assert view_source.index("await store.async_save()") < gate
+    assert gate < view_source.index("await executor._regenerate_plan(")
+
+
 def test_byd_capacity_write_persists_a_provider_only_profile_without_command():
     """A dashboard capacity write must not make a discovered BYD a Tesla target."""
     source = INIT_PATH.read_text()

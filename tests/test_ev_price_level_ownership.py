@@ -4007,6 +4007,52 @@ def test_auto_schedule_tesla_helpers_use_powersync_proxy_base(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("owner_mode,applies", [
+    ("price_level_opportunity", True),
+    ("price_level_recovery", True),
+    ("solar_surplus", False),
+])
+def test_price_level_applies_limit_grid_import_to_running_session(
+    monkeypatch, fake_actions, owner_mode, applies,
+):
+    """Ticket 410: turning on Limit grid import mid-session kept importing."""
+    params = {"owner_mode": owner_mode, "dynamic_mode": "battery_target"}
+    fake_actions._dynamic_ev_state = {
+        "entry-1": {VIN: {"active": True, "params": params}},
+    }
+
+    async def cheap_decision(self, vehicle_vin, current_price_cents):
+        return True, "Opportunity: EV 73%, price 2.6c <= 5c", "price_level_opportunity"
+
+    async def fail_if_called(*args, **kwargs):
+        raise AssertionError("a running session must not be restarted")
+
+    monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", _one_vehicle)
+    monkeypatch.setattr(
+        ev_planner.PriceLevelChargingExecutor,
+        "get_charging_decision_for_vehicle",
+        cheap_decision,
+    )
+    hass = _FakeHass(price_settings={
+        "preserve_home_battery": False, "no_grid_import": True,
+    })
+    executor = ev_planner.PriceLevelChargingExecutor(hass, _FakeConfigEntry())
+    executor._start_charging = fail_if_called
+    executor._stop_charging = fail_if_called
+    executor.apply_preserve_home_battery = AsyncMock()
+    executor._get_or_create_vehicle_state(VIN).is_charging = True
+
+    asyncio.run(executor.evaluate_all_vehicles(2.6))
+    assert params.get("no_grid_import", False) is applies
+
+    hass.data["power_sync"]["entry-1"]["automation_store"]._data[
+        "price_level_charging"
+    ]["no_grid_import"] = False
+    params["no_grid_import"] = True
+    asyncio.run(executor.evaluate_all_vehicles(2.6))
+    assert params.get("no_grid_import", False) is (not applies)
+
+
 def test_price_level_leaves_solar_surplus_owned_session_alone(monkeypatch, fake_actions):
     fake_actions._dynamic_ev_state = {
         "entry-1": {

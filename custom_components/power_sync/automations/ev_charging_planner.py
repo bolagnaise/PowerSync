@@ -12154,6 +12154,41 @@ class PriceLevelChargingExecutor:
         )
         self._preserve_home_battery_active = False
 
+    def _sync_session_grid_rule(self, vehicle_vin: str) -> None:
+        """Apply the current Limit grid import setting to a running session.
+
+        The setting is copied into the session when it starts; without this a
+        change made while Price-Level is already charging never takes effect.
+        """
+        from .actions import _dynamic_ev_state
+        from .ev_ownership import get_ev_ownership, owner_family
+
+        loadpoint_id, _lease = get_ev_ownership(
+            self.hass, self.config_entry, vehicle_vin,
+        )
+        sessions = _dynamic_ev_state.get(self.config_entry.entry_id, {})
+        session = sessions.get(loadpoint_id) or sessions.get(vehicle_vin) or {}
+        params = session.get("params")
+        if not (
+            session.get("active")
+            and params
+            and owner_family(params.get("owner_mode")) == "price_level"
+        ):
+            return
+        wanted = bool(self._get_settings().get("no_grid_import", False))
+        if bool(params.get("no_grid_import", False)) == wanted:
+            return
+        if wanted:
+            params["no_grid_import"] = True
+        else:
+            params.pop("no_grid_import", None)
+        _LOGGER.info(
+            "Price-level charging: applied Limit grid import=%s to the running "
+            "session for %s",
+            wanted,
+            vehicle_vin,
+        )
+
     async def apply_preserve_home_battery(
         self,
         wants_charge: bool,
@@ -13364,6 +13399,8 @@ class PriceLevelChargingExecutor:
                             vehicle_state.last_decision = "waiting"
                             vehicle_state.last_decision_reason = reason
             else:
+                if vehicle_state.is_charging:
+                    self._sync_session_grid_rule(vin)
                 vehicle_state.last_decision = "charging" if vehicle_state.is_charging else "waiting"
                 vehicle_state.last_decision_reason = reason
 

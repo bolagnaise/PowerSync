@@ -19622,6 +19622,19 @@ class SharedGenericChargerView(HomeAssistantView):
             return web.json_response({"success": False, "error": "Vehicle settings could not be saved."}, status=503)
 
 
+# Vehicle-config fields that never change a Smart Schedule plan. A request that
+# only changes these must not wait for a plan rebuild (forecast/price fetches),
+# which can outlast the app's request timeout on slower hosts.
+_PLAN_NEUTRAL_VEHICLE_CONFIG_KEYS = frozenset({
+    "vehicle_id", "external_control_policy", "external_session_policy",
+})
+
+
+def _vehicle_config_update_affects_plan(data: Mapping[str, Any]) -> bool:
+    """Return whether a vehicle-config update can change a charging plan."""
+    return any(key not in _PLAN_NEUTRAL_VEHICLE_CONFIG_KEYS for key in data)
+
+
 class VehicleChargingConfigView(HomeAssistantView):
     """HTTP view to manage vehicle charging configurations."""
 
@@ -20083,7 +20096,11 @@ class VehicleChargingConfigView(HomeAssistantView):
                     _vehicle_config_matches,
                     get_auto_schedule_executor,
                 )
-                executor = get_auto_schedule_executor()
+                executor = (
+                    get_auto_schedule_executor()
+                    if _vehicle_config_update_affects_plan(data)
+                    else None
+                )
                 if executor:
                     saved_config = next(
                         (c for c in vehicle_configs if vehicle_ids_match(c.get("vehicle_id"), vehicle_id)),
