@@ -607,7 +607,15 @@ async def test_unknown_start_journal_blocks_repeated_commands_and_paid_reads(
         record.getMessage() for record in caplog.records
         if record.getMessage().startswith("Tesla Start withheld:")
     ]
-    assert refusals == ["Tesla Start withheld: route_blocked (transport_recovery) (source_charge_timestamp=None)"] * 3
+    expected_read = (
+        "{'reason': 'independent_read_empty', 'domain': 'teslemetry', 'independent': {}}"
+        if cloud_recovery else
+        "{'reason': 'independent_read_not_allowed', 'domain': 'teslemetry'}"
+    )
+    assert refusals == [
+        "Tesla Start withheld: route_blocked (transport_recovery) "
+        f"(source_charge_timestamp=None, read={expected_read})"
+    ] * 3
 
 
 @pytest.mark.asyncio

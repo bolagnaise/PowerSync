@@ -963,7 +963,7 @@ def command_recovery_read(independent_source, monkeypatch):
     constants = load_power_sync_submodule("const", "command_recovery_observation_probe")
     source = ROOT / "automations/actions.py"
     names = {"_fresh_tesla_command_observation", "_tesla_observed_command_state",
-             "_tesla_transport_authority",
+             "_tesla_observation_summary", "_tesla_transport_authority",
              "_tesla_native_deadline_token", "_tesla_native_binding",
              "_tesla_legacy_entity_identity"}
     nodes = [node for node in ast.parse(source.read_text()).body if getattr(node, "name", None) in names]
@@ -2091,6 +2091,51 @@ async def test_command_recovery_tessie_reads_telemetry_published_during_refresh(
     assert result is not None and result.domain == "tessie"
     assert result.charger_actual_current == 32
     assert result.source_charge_timestamp == recovery_started_at + sample_offset
+
+
+@pytest.mark.asyncio
+async def test_command_recovery_tessie_records_why_stopped_sample_was_refused(command_recovery_read):
+    """Ticket 410: a Tessie Start was withheld as read_unavailable with no reason.
+
+    The car had been stopped by PowerSync a minute earlier, so its Tessie
+    charge document predates the Start attempt. The refusal must say which
+    freshness check failed, without identifiers, so the next log is decisive.
+    """
+    probe = command_recovery_read
+    probe.registration.platform = "tessie"
+    probe.vehicle.device.identifiers = {("tessie", VIN_A)}
+    probe.vehicle.data_coordinator = probe.coordinator
+    del probe.vehicle.coordinator
+    probe.hass.config_entries.async_entries = lambda domain: {
+        "power_sync": [probe.control], "tessie": [probe.native_entry],
+        "tesla_fleet": [probe.fleet_entry],
+    }.get(domain, [])
+    started = probe.clock["now"]
+    probe.coordinator.api.response = {"vin": VIN_A, **_charge(
+        started - 60, state="Stopped", current=0, power=0, requested=22, limit=100)}
+    probe.coordinator.data = deepcopy(probe.coordinator.api.response)
+
+    result = await probe.read(
+        probe.hass, probe.control, VIN_A, probe.params, start_recovery_after=started)
+
+    assert result is None
+    failure = probe.params["_tesla_observation_failure"]
+    assert failure["reason"] == "not_newer_than_coordinator"
+    assert failure["domain"] == "tessie"
+    assert failure["independent"]["stage"] == "read"
+    assert failure["cached"]["observed"] == "stopped"
+    assert failure["cached"]["seconds_after_cutoff"] == -60
+    assert VIN_A not in repr(failure)
+    assert probe.coordinator.api.wake_calls == []
+
+
+@pytest.mark.asyncio
+async def test_command_recovery_records_policy_refusal_reason(command_recovery_read):
+    probe = command_recovery_read
+    probe.control.options["ev_provider"] = "tesla_ble"
+    assert await probe.read(probe.hass, probe.control, VIN_A, probe.params) is None
+    failure = probe.params["_tesla_observation_failure"]
+    assert failure == {"reason": "independent_read_not_allowed", "domain": "teslemetry"}
 
 
 @pytest.mark.asyncio

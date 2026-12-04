@@ -8416,14 +8416,25 @@ async def _fresh_tesla_command_observation(
     )
     from ..tesla_ev_recovery import get_vehicle_route
 
+    # Non-identifying reason for a missing observation, so a withheld command
+    # can log which freshness check refused it (ticket 410).
+    failure: dict[str, Any] = {}
+    if isinstance(params, dict):
+        params["_tesla_observation_failure"] = failure
+
+    def fail(reason, **details):
+        if "reason" not in failure:
+            failure.update(reason=reason, **details)
+        return None
+
     config = {**entry.data, **entry.options}
     try:
         canonical = canonical_tesla_vehicle_id(config, str(vehicle or ""))
     except (TypeError, ValueError):
-        return None
+        return fail("invalid_vehicle")
     authority = _tesla_transport_authority(hass, entry, params)
     if not authority():
-        return None
+        return fail("not_authorized")
     original_deadline = params.get("_boost_start_deadline")
     deadline_token = _tesla_native_deadline_token(original_deadline)
 
@@ -8473,7 +8484,7 @@ async def _fresh_tesla_command_observation(
                 ))
 
     if not scope_current():
-        return None
+        return fail("scope_changed", stage="before_read")
     tessie_start_after = (
         start_recovery_after
         if independent_read_allowed() and source_binding.get("domain") == "tessie"
@@ -8505,7 +8516,9 @@ async def _fresh_tesla_command_observation(
     observation = await async_read_tesla_vehicle(hass, canonical,
         preferred_entity_id=preferred_entity, timeout=remaining_timeout())
     if not scope_current():
-        return None
+        return fail("scope_changed", stage="ha_read")
+    if observation is not None:
+        failure["ha_read"] = _tesla_observation_summary(observation, tessie_start_after)
     if tessie_start_after is not None and (
         observation is None or not (
             tessie_start_after < observation.source_charge_timestamp
@@ -8513,18 +8526,55 @@ async def _fresh_tesla_command_observation(
         )
     ):
         observation = tessie_recovery_snapshot()
-    if observation is not None or not independent_read_allowed():
+        if observation is None:
+            latest = get_tesla_vehicle_observation(
+                hass, canonical, preferred_entity_id=preferred_entity)
+            if latest is not None:
+                failure["cached"] = _tesla_observation_summary(latest, tessie_start_after)
+    if observation is not None:
         return observation
+    if not independent_read_allowed():
+        return fail(
+            "independent_read_not_allowed",
+            domain=(source_binding or {}).get("domain"),
+        )
     # A native coordinator refresh can retain its old vehicle document. This
     # explicit command-recovery read stays on the exact cloud source. Only
     # Teslemetry needs paid refresh; routine observations never poll here.
+    independent_failure: dict[str, Any] = {}
     observation = await async_read_independent_tesla_vehicle(
         hass, canonical, preferred_entity_id=preferred_entity,
         timeout=remaining_timeout(), allow_paid_refresh=source_binding.get("domain") == "teslemetry",
         authorize=independent_read_allowed,
         tessie_start_recovery_after=tessie_start_after,
+        failure=independent_failure,
     )
-    return observation if independent_read_allowed() else None
+    if not independent_read_allowed():
+        return fail("scope_changed", stage="independent_read")
+    if observation is None:
+        return fail(
+            str(independent_failure.get("reason") or "independent_read_empty"),
+            domain=source_binding.get("domain"),
+            independent={k: v for k, v in independent_failure.items() if k != "reason"},
+        )
+    return observation
+
+
+def _tesla_observation_summary(observation, cutoff=None):
+    """Describe a rejected observation without identifiers or raw values."""
+    summary = {
+        "charge_state": str(getattr(observation, "charge_state", "") or "").strip().lower() or None,
+        "has_actual_current": getattr(observation, "charger_actual_current", None) is not None,
+        "has_power": getattr(observation, "charger_power", None) is not None,
+        "observed": _tesla_observed_command_state(observation),
+    }
+    stamp = getattr(observation, "source_charge_timestamp", None)
+    if type(stamp) in (int, float) and math.isfinite(stamp):
+        summary["sample_age_seconds"] = round(
+            datetime.now(dt_timezone.utc).timestamp() - stamp, 1)
+        if type(cutoff) in (int, float) and math.isfinite(cutoff):
+            summary["seconds_after_cutoff"] = round(stamp - cutoff, 1)
+    return summary
 
 
 def _tesla_observed_command_state(observation):
@@ -11599,9 +11649,11 @@ async def _action_start_ev_charging(
             else:
                 reason = "read_unavailable" if observation is None else "read_unconfirmed"
             _LOGGER.debug(
-                "Tesla Start withheld: %s (source_charge_timestamp=%s)",
+                "Tesla Start withheld: %s (source_charge_timestamp=%s, read=%s)",
                 reason,
                 getattr(observation, "source_charge_timestamp", None),
+                params.get("_tesla_observation_failure")
+                or (_tesla_observation_summary(observation) if observation is not None else None),
             )
             params["_tesla_transport_recovery_pending"] = True
             return None
