@@ -137,8 +137,11 @@ def test_monitoring_handoff_restores_through_real_tesla_service_gate(opt_module,
                 assert c._pre_idle_backup_reserve is None
                 assert c._idle_hold_reserve is None
             else:
-                with pytest.raises(RuntimeError, match="pre-IDLE backup reserve restore failed"):
-                    await monitoring.async_prepare_monitoring_handoff(c.hass, entry)
+                # Monitoring is never refused; the reserve restore stays pending.
+                await monitoring.async_prepare_monitoring_handoff(c.hass, entry)
+                assert "pre-IDLE backup reserve restore failed" in (
+                    runtime["monitoring_restore_pending"]
+                )
                 assert c._pre_idle_backup_reserve == 30
                 assert c._idle_hold_reserve == 78
             provider.assert_awaited_once_with(
@@ -442,6 +445,7 @@ def test_monitoring_handoff_drains_write_then_restores_control_and_reserve(opt_m
         assert service_calls[0][0][2] == {
             "source": "manual",
             "_force_restore": True,
+            "_allow_monitoring_restore": True,
         }
         assert hold_calls == ["monitoring_handoff"]
         assert reserve_calls == [(battery, "monitoring enabled", True)]
@@ -634,7 +638,9 @@ def test_s11_provider_config_post_restores_pre_idle_reserve_after_monitoring_ena
     assert "bypass_monitoring=True" in source
     assert "_pre_idle_backup_reserve" in source
     assert "if not restored:" in source
-    assert 'raise RuntimeError("pre-IDLE backup reserve restore failed")' in source
+    # A failed reserve restore never refuses monitoring; it stays pending and
+    # is retried in the background until confirmed.
+    assert 'pending.append("pre-IDLE backup reserve restore failed")' in source
 
 
 def test_bypass_monitoring_true_has_exactly_one_caller():

@@ -1331,6 +1331,13 @@ class MonitoringModeSwitch(SwitchEntity):
         """Tell dashboards when turning monitoring off would be refused."""
         if self._telemetry_only():
             return {"locked_on": True, "locked_reason": "telemetry_only_connection"}
+        pending = (
+            self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
+            .get("monitoring_restore_pending")
+            if self.hass is not None else None
+        )
+        if pending:
+            return {"restore_pending": True, "restore_pending_reasons": list(pending)}
         return {}
 
     async def async_added_to_hass(self) -> None:
