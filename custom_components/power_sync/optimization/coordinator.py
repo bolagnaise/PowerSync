@@ -4025,6 +4025,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _powerwall_remaining_block(self, direction) -> timedelta | None:
         """Time left in the current contiguous planned force block."""
         actions = getattr(getattr(self, "_current_schedule", None), "actions", None) or []
+        if not actions:
+            return None
         current = self._get_current_action()
         matching = CHARGE_ACTIONS if direction == "charge" else EXPORT_ACTIONS
         if current is None or getattr(current, "action", None) not in matching:
