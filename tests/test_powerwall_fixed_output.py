@@ -66,13 +66,19 @@ def test_infeasible_fixed_output_is_rejected_instead_of_retargeted(mode, power, 
                              target_basis="battery_output")
 
 
+def test_charge_with_unknown_grid_permission_is_refused():
+    with pytest.raises(ValueError, match="Grid charging permission is unavailable"):
+        module.battery_watts("charge", 2000, fixed_snapshot(load=1000, solar=5000, grid_charging_enabled=None),
+                             fixed_config(), target_basis="battery_output")
+
+
 # Ticket-172: with grid charging off, a charge target uses spare solar only.
 @pytest.mark.parametrize("load,solar,expected", [
     (1000, 5000, -2000),  # surplus above the request: charge at the request
     (1000, 2500, -1500),  # surplus below the request: charge from the surplus only
     (3000, 1000, 0),      # no surplus: hold idle, never import to charge
 ])
-@pytest.mark.parametrize("permission", [False, None])
+@pytest.mark.parametrize("permission", [False])
 def test_charge_without_grid_permission_uses_spare_solar_only(load, solar, expected, permission):
     sample = fixed_snapshot(load=load, solar=solar, grid_charging_enabled=permission)
     watts = module.battery_watts("charge", 2000, sample, fixed_config(), target_basis="battery_output")
@@ -80,6 +86,21 @@ def test_charge_without_grid_permission_uses_spare_solar_only(load, solar, expec
     # With permission the exact request is unchanged.
     assert module.battery_watts("charge", 2000, fixed_snapshot(load=load, solar=solar),
                                 fixed_config(), target_basis="battery_output") == -2000
+
+
+@pytest.mark.parametrize("permission", [True, False])
+@pytest.mark.parametrize("rule", ["pv_only", "never", None])
+def test_charging_is_not_refused_for_solar_export_beyond_the_charge(permission, rule):
+    # 5 kW solar, 1 kW load, 1.8 kW charge: 2.2 kW of solar still exports.
+    sample = snapshot(load_w=1000, solar_w=5000, grid_w=-2200, grid_charging_enabled=permission,
+                      raw={"config": {"site_info": {"max_site_meter_power_ac": 14.9, "min_site_meter_power_ac": -1e9,
+                                                     "customer_preferred_export_rule": rule}}})
+    options = fixed_config(optimization_max_grid_export_w=0, optimization_allow_battery_export=False)
+    assert module.battery_watts("charge", 1800, sample, options, target_basis="battery_output") == -1800
+    # An explicit gateway export limit is still enforced.
+    with pytest.raises(ValueError, match="export"):
+        module.battery_watts("charge", 1800, fixed_snapshot(load=1000, solar=5000, exported=1),
+                             fixed_config(), target_basis="battery_output")
 
 
 @pytest.mark.asyncio

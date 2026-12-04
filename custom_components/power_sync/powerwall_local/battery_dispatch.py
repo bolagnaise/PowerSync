@@ -225,18 +225,20 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict,
         imported = value if imported is None else min(imported, value)
     if imported is None or imported < 0:
         raise ValueError("Fixed battery output requires a known site import limit")
+    # Up-to discharge never exceeds home demand after solar, and charging takes
+    # energy in, so neither adds battery export: any export is solar's own.
+    no_battery_export = output_mode == "up_to" or (mode == "charge" and target_w != 0)
     software_export = config.get("optimization_max_grid_export_w")
     if software_export is not None:
         value = _number(software_export, "site export limit")
         if value < 0:
             raise ValueError("Invalid site export limit")
-        if output_mode != "up_to":
+        if not no_battery_export:
             exported = value if exported is None else min(exported, value)
-    if output_mode == "up_to":
-        # Up-to output never exceeds home demand after solar, so it adds no
-        # export. Battery-export permission and PowerSync's export setting do
-        # not apply; any export is solar's own. Only an explicit gateway site
-        # limit is still enforced, exactly as it is for an idle hold.
+    if no_battery_export:
+        # Battery-export permission and PowerSync's export setting do not
+        # apply. Only an explicit gateway site limit is still enforced,
+        # exactly as it is for an idle hold.
         exported = math.inf if exported is None else exported
     else:
         # An unrecognised/unset native bound never grants permission to export.
@@ -257,8 +259,13 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict,
     else:
         if soc >= _percent(config.get("optimization_grid_charge_soc_cap", 1), "charge ceiling"):
             raise _ChargeCeilingReached("Battery is at its charge ceiling")
-        if getattr(snapshot, "grid_charging_enabled", None) is True:
+        permission = getattr(snapshot, "grid_charging_enabled", None)
+        if permission is True:
             watts = -target_w
+        elif permission is not False:
+            # Only a confirmed "off" lets the gateway hold the prohibition
+            # between renewals; an unknown state is refused as before.
+            raise ValueError("Grid charging permission is unavailable")
         else:
             # Without grid-charging permission, charge only from spare solar,
             # up to the requested watts, so the battery never imports. The
