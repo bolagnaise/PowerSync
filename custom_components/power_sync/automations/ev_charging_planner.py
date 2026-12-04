@@ -11009,21 +11009,40 @@ async def _stop_coordinated_charging(
             _LOGGER.debug("Zaptec stop in cooldown (%.0fs remaining)", remaining)
             return False
 
-    if not _can_stop_loadpoint_for_mode(
-        hass,
-        config_entry,
-        loadpoint_id,
-        expected_owner_mode=expected_owner_mode,
-        command=command,
-        allow_unowned=stop_untracked,
-        allow_no_owner=not stop_untracked,
-    ):
+    refused_after_wait: list[bool] = []
+
+    def _ownership_allows_stop() -> bool:
+        return _can_stop_loadpoint_for_mode(
+            hass,
+            config_entry,
+            loadpoint_id,
+            expected_owner_mode=expected_owner_mode,
+            command=command,
+            allow_unowned=stop_untracked,
+            allow_no_owner=not stop_untracked,
+        )
+
+    def _ownership_still_allows_stop() -> bool:
+        allowed = _ownership_allows_stop()
+        if not allowed:
+            refused_after_wait.append(True)
+        return allowed
+
+    if not _ownership_allows_stop():
         return False
+    # The stop waits for the EV control lock, which a Boost start holds while
+    # it claims the car. Check again once the lock is held: live 2026-12-05 a
+    # Smart Schedule stop passed this check before a Boost claimed W3RT1E,
+    # then ran after it and ended the Boost three seconds after it started.
+    params["_ownership_recheck"] = _ownership_still_allows_stop
 
     from .actions import _action_stop_ev_charging_dynamic
 
     try:
         success = await _action_stop_ev_charging_dynamic(hass, config_entry, params)
+        if refused_after_wait:
+            # Nothing was sent: another mode owns the loadpoint now.
+            return False
         if charger_type == "zaptec" and cooldown_state is not None:
             if success:
                 cooldown_state.consecutive_stop_failures = 0

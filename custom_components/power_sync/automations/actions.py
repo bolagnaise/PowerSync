@@ -23547,6 +23547,13 @@ async def _action_stop_ev_charging_dynamic(
     """
     from ..const import DOMAIN
 
+    # A coordinated mode checked its ownership before waiting for the EV
+    # control lock. Check again now that this stop holds it, so a Boost that
+    # claimed the car in the meantime keeps it (live 2026-12-05).
+    ownership_recheck = params.pop("_ownership_recheck", None)
+    if callable(ownership_recheck) and not ownership_recheck():
+        return False
+
     entry_id = config_entry.entry_id
     stop_charging = params.get("stop_charging", True)
     vehicle_id = params.get("vehicle_id") or params.get("vehicle_vin")

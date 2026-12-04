@@ -9636,6 +9636,61 @@ def test_boost_keeps_the_stop_then_start_takeover_without_proof_of_charging(monk
     start.assert_awaited_once()
 
 
+def test_stop_waiting_behind_a_boost_start_leaves_the_boost_running(monkeypatch):
+    """Live 2026-12-05 07:42: a Boost on W3RT1E was stopped 3 s after it started.
+
+    Smart Schedule checked ownership and queued its "Waiting for 12:00" stop
+    while the Boost start held the EV control lock. The Boost then claimed the
+    car; the queued stop ran next, tore down the Boost session and stopped the
+    car. Once the stop holds the lock it must check ownership again.
+    """
+    from power_sync import teslemetry_solar
+    from power_sync.automations import ev_ownership
+
+    hass, entry, vin, _old_state, stop, start, _set_amps = (
+        _charging_smart_schedule_session_for_boost(
+            monkeypatch, physically_charging=False, charging_started=False))
+
+    def smart_schedule_may_stop():
+        _, lease = ev_ownership.get_ev_ownership(hass, entry, vin)
+        return lease is None or ev_ownership.owner_family(lease["owner_mode"]) == "smart_schedule"
+
+    async def scenario():
+        gate = await teslemetry_solar.ownership(hass, entry.entry_id)
+        await gate.lock.acquire()
+        await gate.load()
+        gate.owner = asyncio.current_task()
+        try:
+            # Smart Schedule's own check passes, then its stop queues on the lock.
+            assert smart_schedule_may_stop()
+            queued_stop = asyncio.create_task(actions._action_stop_ev_charging_dynamic(
+                hass, entry, {
+                    "vehicle_vin": vin, "vehicle_id": vin, "charger_type": "tesla",
+                    "owner_mode": "smart_schedule", "stop_reason": "Waiting for 12:00",
+                    "_ownership_recheck": smart_schedule_may_stop,
+                }))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert not queued_stop.done()
+            # The Boost start runs under the lock: takeover Stop, Start, claim.
+            assert await actions._action_start_ev_charging_dynamic(
+                hass, entry, _boost_params(vin)) is True
+        finally:
+            gate.owner = None
+            gate.lock.release()
+        return await queued_stop
+
+    assert asyncio.run(scenario()) is False
+
+    stop.assert_awaited_once()  # only the Boost's own takeover Stop
+    start.assert_awaited_once()
+    state = actions._dynamic_ev_state[entry.entry_id][vin]
+    assert state["active"] is True
+    assert state["params"]["owner_mode"] == "boost"
+    _, lease = ev_ownership.get_ev_ownership(hass, entry, vin)
+    assert lease["owner_mode"] == "boost"
+
+
 def test_solar_surplus_completion_handoff_notifies_only_for_eligible_accepted_vehicle(monkeypatch):
     vin_done = "5YJTEST0000000001"
     vin_capped = "5YJTEST0000000002"
