@@ -8,7 +8,7 @@ import logging
 import math
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 import asyncio
 
 import aiohttp
@@ -1902,7 +1902,7 @@ def _parse_retry_after(response: aiohttp.ClientResponse) -> float | None:
 async def _fetch_with_retry(
     session: aiohttp.ClientSession,
     url: str,
-    headers: dict,
+    headers: dict | Callable[[], dict],
     max_retries: int = 3,
     timeout_seconds: int = 60,
     raise_auth_failed: bool = True,
@@ -1916,7 +1916,10 @@ async def _fetch_with_retry(
     Args:
         session: aiohttp client session
         url: URL to fetch
-        headers: Request headers
+        headers: Request headers, or a zero-argument factory called for
+            every attempt. PowerSync Cloud rejects a request whose control
+            observation claim predates a newer write, so Tesla callers pass
+            a factory instead of retrying with one stale header snapshot.
         max_retries: Maximum number of retry attempts (default: 3)
         timeout_seconds: Request timeout in seconds (default: 60)
         raise_auth_failed: Whether 401 responses should raise
@@ -1944,9 +1947,10 @@ async def _fetch_with_retry(
                 )
                 await asyncio.sleep(wait_time)
 
+            request_headers = headers() if callable(headers) else headers
             async with session.get(
                 url,
-                headers=headers,
+                headers=request_headers,
                 timeout=aiohttp.ClientTimeout(total=timeout_seconds),
                 **kwargs
             ) as response:
@@ -1982,7 +1986,7 @@ async def _fetch_with_retry(
                 # them as transient stale-token failures instead.
                 if response.status == 401:
                     if raise_auth_failed:
-                        authorization = headers.get("Authorization", "")
+                        authorization = request_headers.get("Authorization", "")
                         is_powersync_proxy = (
                             url.startswith(f"{POWERSYNC_API_BASE_URL}/")
                             and authorization.startswith("Bearer psync_")
@@ -2015,7 +2019,7 @@ async def _fetch_with_retry(
                                     POWERSYNC_AUTH_ME_URL,
                                     headers={
                                         "Authorization": authorization,
-                                        "User-Agent": headers.get(
+                                        "User-Agent": request_headers.get(
                                             "User-Agent", POWER_SYNC_USER_AGENT
                                         ),
                                     },
@@ -3740,7 +3744,6 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
                     return self._energy_acc.invalidate_site_solar(self.data)
                 return self.data
             current_token = None
-            headers = None
         else:
             stream_live_status = None
             current_token = self._get_current_token()
@@ -3751,7 +3754,6 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
                 raise UpdateFailed(
                     "Tesla token temporarily unavailable — will retry next poll"
                 )
-            headers = self._tesla_headers(current_token)
 
         try:
             if stream_live_status is not None:
@@ -3767,7 +3769,7 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
                     data = await _fetch_with_retry(
                         self.session,
                         f"{self.api_base_url}/api/1/energy_sites/{self.site_id}/live_status",
-                        headers,
+                        lambda: self._tesla_headers(current_token),
                         max_retries=3,
                         timeout_seconds=60,
                         raise_auth_failed=self.api_provider
@@ -4358,7 +4360,6 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
         """Read site_info from Tesla and adopt it unless a write invalidated it meanwhile."""
         generation = getattr(self, "_site_info_generation", 0)
         current_token = self._get_current_token()
-        headers = self._tesla_headers(current_token)
 
         try:
             _LOGGER.info(f"Fetching site_info for site {self.site_id}")
@@ -4366,7 +4367,7 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
             data = await _fetch_with_retry(
                 self.session,
                 f"{self.api_base_url}/api/1/energy_sites/{self.site_id}/site_info",
-                headers,
+                lambda: self._tesla_headers(current_token),
                 max_retries=3,
                 timeout_seconds=60,
                 raise_auth_failed=self.api_provider != TESLA_PROVIDER_FLEET_API,
