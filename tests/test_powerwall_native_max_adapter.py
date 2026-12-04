@@ -3706,3 +3706,60 @@ async def test_cloud_outage_cannot_strand_discharge_that_never_changed_export(se
         assert not [e for e in s.state.events if e[0] == 'cloud_export']
     finally:
         await s.session._cancel_watch()
+
+
+@pytest.mark.asyncio
+async def test_no_limit_site_lets_native_max_run_with_managed_ev(setup):
+    """Ticket #223: gateway reports no import limit and PowerSync has none.
+
+    The owner manages imports, so a Smart Schedule EV session must not block
+    native Max charging (previously ``managed_ev_ownership_present``).
+    """
+    s = setup
+    s.state.config['site_info']['max_site_meter_power_ac'] = 1e9  # Tesla "unset"
+    s.settings['optimization_max_grid_import_w'] = 0  # HA zero = no software cap
+    await s.budget.admit_managed(
+        'VIN', {'site': 'site', 'identity': 'provider:car', 'reserved_w': 11000},
+        {}, lambda: True,
+    )
+    assert await s.adapter.guard()
+    assert s.adapter.guard_denial_reason is None
+    assert s.adapter.ev_coexistence is True
+    status = await s.session.start(120)
+    try:
+        assert status['active']
+        assert s.budget.native_max_claim('site')['ev_coexistence'] is True
+    finally:
+        await s.session.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('variant', ['software_cap', 'missing_key', 'stale_config', 'discharge'])
+async def test_no_limit_coexistence_still_needs_fresh_explicit_no_cap_evidence(setup, variant):
+    s = setup
+    s.state.config['site_info']['max_site_meter_power_ac'] = 1e9
+    s.settings['optimization_max_grid_import_w'] = 0
+    if variant == 'software_cap':
+        # A PowerSync cap that Tesla's full-rate charge cannot enforce.
+        s.settings['optimization_max_grid_import_w'] = 30000
+    elif variant == 'missing_key':
+        del s.state.config['site_info']['max_site_meter_power_ac']
+    elif variant == 'stale_config':
+        original = s.adapter.client.get_snapshot
+
+        async def stale_snapshot():
+            snapshot = await original()
+            snapshot.config_observed_monotonic = s.state.at - 6
+            return snapshot
+
+        s.adapter.client.get_snapshot = stale_snapshot
+    else:
+        s.adapter.direction = 'discharge'
+        s.state.config['site_info']['min_site_meter_power_ac'] = -1e9
+    await s.budget.admit_managed(
+        'VIN', {'site': 'site', 'identity': 'provider:car', 'reserved_w': 11000},
+        {}, lambda: True,
+    )
+    await s.adapter.guard()
+    assert s.adapter.ev_coexistence is False
+    assert not s.state.events

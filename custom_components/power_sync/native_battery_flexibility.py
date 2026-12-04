@@ -120,14 +120,19 @@ def native_max_coexistence_proof(hass, entry, runtime, site, budget):
             return None
         native_limits = site_grid_limits_w(snapshot)
         hardware_limit = native_limits[0] if direction == 'charge' else native_limits[1]
-        if not _finite(hardware_limit) or hardware_limit < 0:
-            return None
         config = {**getattr(entry, 'data', {}), **getattr(entry, 'options', {})}
         software_key = ('optimization_max_grid_import_w' if direction == 'charge'
                         else 'optimization_max_grid_export_w')
         software_limit = config.get(software_key)
         if software_limit in (None, 0):
             software_limit = math.inf
+        info = ((getattr(snapshot, 'raw', {}) or {}).get('config', {}) or {}).get('site_info')
+        if (direction == 'charge' and hardware_limit is None and software_limit == math.inf
+                and isinstance(info, dict) and info.get('max_site_meter_power_ac') is not None):
+            # Explicit no-limit site with no PowerSync cap: nothing to enforce.
+            hardware_limit = math.inf
+        elif not _finite(hardware_limit) or hardware_limit < 0:
+            return None
         if (not _finite(software_limit) and software_limit != math.inf
                 or software_limit != math.inf and hardware_limit > software_limit):
             return None

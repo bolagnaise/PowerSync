@@ -287,10 +287,20 @@ class NativeMaxChargeAdapter:
             return self._deny("native_max_dispatch_config_invalid")
 
     def _site_ev_coexistence(self, config, info, native_limit):
-        """Grant coexistence only from fresh finite native/software site caps."""
-        if not isinstance(info, dict) or type(native_limit) not in (int, float):
+        """Grant coexistence from fresh site caps, or a fresh explicit no-cap site.
+
+        A charging site whose gateway explicitly reports no import limit and
+        which has no PowerSync import limit is the owner's to manage: neither
+        PowerSync nor Tesla has a limit to protect, so native Max and managed
+        EV charging may run together. Missing or stale evidence stays closed.
+        """
+        if not isinstance(info, dict):
             return False
-        if not math.isfinite(native_limit) or native_limit <= 0:
+        unconstrained = (native_limit is None and self.direction == "charge"
+                         and info.get("max_site_meter_power_ac") is not None)
+        if not unconstrained and type(native_limit) not in (int, float):
+            return False
+        if not unconstrained and (not math.isfinite(native_limit) or native_limit <= 0):
             return False
         # A current DCQ sample can carry an old signed config. Only the
         # config coordinator's provenance can authorize site-controller
@@ -304,7 +314,7 @@ class NativeMaxChargeAdapter:
         software = config.get(key)
         if software in (None, 0):
             return True
-        return (type(software) in (int, float) and math.isfinite(software)
+        return (not unconstrained and type(software) in (int, float) and math.isfinite(software)
                 and software > 0 and native_limit <= software)
 
     def _forcing_permitted(self, native_config=None, *, require_export_limit=False,

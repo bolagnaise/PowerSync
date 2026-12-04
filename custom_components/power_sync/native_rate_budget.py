@@ -417,8 +417,12 @@ class SharedRateBudget:
                 record["reserved_w"] = max(record["reserved_w"], old["reserved_w"])
             if site_enforced and not evidence.get("rate_reduction"):
                 now = self.clock()
-                numbers = [evidence.get(k) for k in ("grid_w", "cap_w", "actual_ev_w", "battery_pending_w", "vehicle_at", "meter_at")]
+                numbers = [evidence.get(k) for k in ("grid_w", "actual_ev_w", "battery_pending_w", "vehicle_at", "meter_at")]
+                cap = evidence.get("cap_w")
+                # +inf is an explicit no-limit site (gateway and PowerSync unset).
                 if (not all(isinstance(n, (int, float)) and not isinstance(n, bool) and math.isfinite(n) for n in numbers)
+                        or not isinstance(cap, (int, float)) or isinstance(cap, bool)
+                        or not (math.isfinite(cap) or cap == math.inf)
                         or not 0 <= now-evidence["vehicle_at"] <= 15
                         or not 0 <= now-evidence["meter_at"] <= 15
                         or abs(evidence["vehicle_at"]-evidence["meter_at"]) > 5

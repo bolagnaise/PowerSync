@@ -1,5 +1,6 @@
 """Durable shared claims and prospective demand survive races and restart."""
 import asyncio
+import math
 from copy import deepcopy
 import importlib.util
 from pathlib import Path
@@ -680,3 +681,22 @@ async def test_retained_reservation_logs_why_it_is_kept_and_when_it_releases(cap
     released = [r for r in caplog.records if 'reservation released' in r.getMessage()]
     assert len(released) == 1 and released[0].levelno == logging.INFO
     assert '...0183' in released[0].getMessage() and vin not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_no_limit_site_admits_managed_ev_without_headroom_cap():
+    """Ticket #223: +inf cap means gateway and PowerSync report no import limit."""
+    budget = m.SharedRateBudget(Store(), clock=lambda: NOW)
+    budget.armed_sites.add('site')
+    record = {'site': 'site', 'identity': 'provider:car', 'reserved_w': 11000}
+    evidence = {**managed_evidence(), 'cap_w': math.inf, 'grid_w': 25000}
+    assert await budget.admit_managed('VIN', record, evidence, lambda: True) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cap', [None, math.nan, -math.inf])
+async def test_unknown_or_invalid_cap_still_refuses_enforced_managed_admission(cap):
+    budget = m.SharedRateBudget(Store(), clock=lambda: NOW)
+    budget.armed_sites.add('site')
+    record = {'site': 'site', 'identity': 'provider:car', 'reserved_w': 4600}
+    assert await budget.admit_managed('VIN', record, {**managed_evidence(), 'cap_w': cap}, lambda: True) is None

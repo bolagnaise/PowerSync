@@ -4,6 +4,8 @@ from dataclasses import replace
 import time
 from types import SimpleNamespace as NS
 
+import math
+
 import pytest
 
 from test_native_rate_admission import admission, NOW, VIN
@@ -274,7 +276,7 @@ async def test_closed_native_controller_does_not_block_normal_site_flexibility(a
 @pytest.mark.asyncio
 @pytest.mark.parametrize('invalid', ['stricter_cap', 'missing_config_time', 'stale_config',
     'stale_meter', 'offgrid', 'mode', 'unpaired', 'wrong_client', 'unknown_limit',
-    'sentinel', 'force', 'transition', 'pending', 'max_backup', 'dispatch', 'foreign_force'])
+    'force', 'transition', 'pending', 'max_backup', 'dispatch', 'foreign_force'])
 async def test_unproven_flexibility_cannot_authorize_at_full_site(admission, invalid):
     a = qualify(admission)
     if invalid == 'stricter_cap': a.entry.options['optimization_max_grid_import_w'] = 10000
@@ -286,7 +288,6 @@ async def test_unproven_flexibility_cannot_authorize_at_full_site(admission, inv
     if invalid == 'unpaired': a.entry.data['powerwall_local_paired'] = False
     if invalid == 'wrong_client': a.runtime['powerwall_local']['coordinator'].client = NS()
     if invalid == 'unknown_limit': a.snapshot.raw['config']['site_info'].pop('max_site_meter_power_ac')
-    if invalid == 'sentinel': a.snapshot.raw['config']['site_info']['max_site_meter_power_ac'] = 1e9
     if invalid == 'force': a.runtime['hold_soc_state'] = {'active': True}
     if invalid == 'transition': a.runtime['native_rate_battery_transitions'] = 1
     if invalid == 'pending': a.runtime['powerwall_settings_pending'] = {'site_id': 'site'}
@@ -516,3 +517,23 @@ def test_snapshot_config_provenance_is_appended_and_defaults_unknown():
         'SystemGridConnected', 'autonomous', 0, {})
     assert snapshot.config_observed_monotonic is None
     assert snapshot.grid_charging_enabled is None
+
+
+@pytest.mark.asyncio
+async def test_no_limit_site_admits_ev_rate_increase_at_full_site(admission):
+    """Ticket #223: gateway and PowerSync both unset; the owner manages imports."""
+    a = qualify(admission)
+    a.snapshot.raw['config']['site_info']['max_site_meter_power_ac'] = 1e9
+    a.entry.options.pop('optimization_max_grid_import_w', None)
+    a.entry.data.pop('optimization_max_grid_import_w', None)
+    assert a.m._site_evidence(a.hass, a.entry, a.runtime, VIN, {})['cap_w'] == math.inf
+    assert await a.m.prepare_ev_submission(a.hass, a.state.entity_id, operation='rate', amps=20)
+
+
+@pytest.mark.asyncio
+async def test_no_gateway_limit_with_powersync_cap_still_enforces_headroom(admission):
+    a = qualify(admission)
+    a.snapshot.raw['config']['site_info']['max_site_meter_power_ac'] = 1e9
+    a.entry.options['optimization_max_grid_import_w'] = 10000
+    with pytest.raises((a.m.SiteImportAdmissionDenied, ValueError)):
+        await a.m.prepare_ev_submission(a.hass, a.state.entity_id, operation='rate', amps=20)

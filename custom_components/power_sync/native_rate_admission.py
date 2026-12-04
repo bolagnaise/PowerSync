@@ -335,6 +335,11 @@ def _site_evidence(hass, entry, runtime, vin, profile, *, native_entity_id=None,
             configured = {**entry.data, **entry.options}.get("optimization_max_grid_import_w")
             if configured not in (None, 0):
                 cap = min(cap if cap is not None else math.inf, _number(configured))
+            elif cap is None:
+                # The gateway explicitly reports no import limit and PowerSync
+                # has none: the owner manages imports, so there is no headroom
+                # to enforce. A recorded PowerSync site cap below still applies.
+                cap = math.inf
     if recorded := runtime.get("native_site_limits_state"):
         from .powerwall_local.native_site_limits import recorded_limits_w, identity_for_entry
         imported, _ = recorded_limits_w(recorded, identity_for_entry(entry))
@@ -1113,9 +1118,12 @@ async def _prepare_ev_submission(hass, entity_id, *, operation, amps, committed)
         now = time.time()
         budget.observe(vin, watts=latest["actual_ev_w"], at=latest["vehicle_at"],
                        meter_at=latest["meter_at"])
-        values = [latest.get(k) for k in ("grid_w", "cap_w", "actual_ev_w", "battery_pending_w", "vehicle_at", "meter_at")]
+        values = [latest.get(k) for k in ("grid_w", "actual_ev_w", "battery_pending_w", "vehicle_at", "meter_at")]
+        cap = latest.get("cap_w")
         return (valid() and budget.revision == revision
                 and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in values)
+                and isinstance(cap, (int, float)) and not isinstance(cap, bool)
+                and (math.isfinite(cap) or cap == math.inf)
                 and 0 <= now-latest["vehicle_at"] <= 15 and 0 <= now-latest["meter_at"] <= 15
                 and abs(latest["vehicle_at"]-latest["meter_at"]) <= 5
                 and latest["grid_w"]+budget.unobserved_w(site, exclude_vin=vin)
