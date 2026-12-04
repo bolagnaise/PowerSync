@@ -568,10 +568,15 @@ def test_unpaired_tariff_plans_keep_the_existing_tariff_service_contract():
     host=import_module(PREFIX+'.powerwall_host')
     namespace={'local_battery_dispatch_configured':host.local_battery_dispatch_configured}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[StripImports().visit(method)],type_ignores=[])),str(source),'exec'),namespace)
-    obj=SimpleNamespace(battery_system='tesla',_entry=SimpleNamespace(data={},options={}),_powerwall_plan_uses_tariff=lambda direction:True)
+    obj=SimpleNamespace(battery_system='tesla',_entry=SimpleNamespace(data={},options={}),_powerwall_plan_uses_tariff=lambda direction:True,
+        _powerwall_auto_fast_window=lambda direction,watts:False)
     assert namespace['_powerwall_service_power'](obj,'discharge',15000)==15000
     obj._entry.data.update(powerwall_local_paired=True,powerwall_local_ip='gateway.local')
     assert namespace['_powerwall_service_power'](obj,'discharge',15000)==0
+    # Automatic short window: local watts instead of a targetless tariff episode.
+    obj._powerwall_auto_fast_window=lambda direction,watts:True
+    assert namespace['_powerwall_service_power'](obj,'discharge',15000)==15000
+    assert namespace['_powerwall_service_power'](obj,'charge',1,fast_window=False)==0
 
 
 @pytest.mark.asyncio

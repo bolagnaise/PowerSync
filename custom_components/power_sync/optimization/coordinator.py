@@ -245,6 +245,13 @@ CHARGE_ACTIONS = {"charge"}
 FORCED_ACTIONS = CHARGE_ACTIONS | EXPORT_ACTIONS
 BOUNDARY_FRESH_SOLVE_GRACE = timedelta(seconds=30)
 OPTIMIZER_FORCE_CHARGE_MIN_COMMITMENT = timedelta(minutes=20)
+# Automatic Powerwall control: a planned force block this short runs on the
+# local V1R actuator. Its start and stop take seconds, while a native tariff
+# episode needs a cloud upload and a settled restore at each end.
+POWERWALL_AUTO_FAST_WINDOW = timedelta(minutes=15)
+# Live price move (c/kWh) against an active optimiser force that warrants an
+# immediate re-solve on a fast (local/Automatic) Powerwall actuator.
+POWERWALL_PRICE_FLIP_CENTS = 10.0
 OPTIMIZER_FORCE_DISCHARGE_MIN_COMMITMENT = timedelta(minutes=20)
 TESLA_STALE_GRID_CHARGE_RESTORE_COOLDOWN = timedelta(minutes=5)
 TESLA_GRID_CHARGE_SAMPLE_MAX_AGE = timedelta(minutes=2)
@@ -3978,11 +3985,126 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         runtime = getattr(getattr(self, "hass", None), "data", {}).get(DOMAIN, {}).get(getattr(self, "entry_id", None), {})
         return runtime_route(runtime, config, direction, optimizer=True)
 
-    def _powerwall_service_power(self, direction, requested_w):
+    def _powerwall_service_power(self, direction, requested_w, *, fast_window=True):
         from ..powerwall_host import local_battery_dispatch_configured
         entry = getattr(self, "_entry", None)
         paired = local_battery_dispatch_configured({**getattr(entry, "data", {}), **getattr(entry, "options", {})})
-        return 0 if self.battery_system == "tesla" and paired and self._powerwall_plan_uses_tariff(direction) else requested_w
+        if not (self.battery_system == "tesla" and paired and self._powerwall_plan_uses_tariff(direction)):
+            return requested_w
+        # Automatic: a short block runs as local watts (instant start/stop);
+        # a sustained block keeps the targetless full-rate tariff episode.
+        if fast_window and self._powerwall_auto_fast_window(direction, requested_w):
+            return requested_w
+        return 0
+
+    def _powerwall_runtime(self) -> dict:
+        return getattr(getattr(self, "hass", None), "data", {}).get(DOMAIN, {}).get(
+            getattr(self, "entry_id", None), {})
+
+    def _powerwall_control_method(self) -> str | None:
+        if getattr(self, "battery_system", None) != "tesla":
+            return None
+        from ..powerwall_local.control_method import control_method
+        entry = getattr(self, "_entry", None)
+        return control_method({**getattr(entry, "data", {}), **getattr(entry, "options", {})})
+
+    def _powerwall_local_telemetry_fresh(self) -> bool:
+        coordinator = (self._powerwall_runtime().get("powerwall_local") or {}).get("coordinator")
+        at = getattr(coordinator, "last_success_monotonic", None)
+        return (getattr(coordinator, "data", None) is not None
+                and type(at) in (int, float) and 0 <= time.monotonic() - at <= 90)
+
+    def _powerwall_force_on_local_dispatch(self, force_type) -> bool:
+        """True when the live hardware episode for this force uses local V1R watts."""
+        if getattr(self, "battery_system", None) != "tesla" or force_type not in ("charge", "discharge"):
+            return False
+        state = self._powerwall_runtime().get(f"force_{force_type}_state") or {}
+        return bool(state.get("active") and state.get("powerwall_local_dispatch")
+                    and not state.get("native_tariff_force"))
+
+    def _powerwall_remaining_block(self, direction) -> timedelta | None:
+        """Time left in the current contiguous planned force block."""
+        actions = getattr(getattr(self, "_current_schedule", None), "actions", None) or []
+        current = self._get_current_action()
+        matching = CHARGE_ACTIONS if direction == "charge" else EXPORT_ACTIONS
+        if current is None or getattr(current, "action", None) not in matching:
+            return None
+        start = next((i for i, a in enumerate(actions) if a is current), None)
+        if start is None:
+            return None
+        end = start
+        while end + 1 < len(actions) and getattr(actions[end + 1], "action", None) in matching:
+            end += 1
+        final_ts = getattr(actions[end], "timestamp", None)
+        if not isinstance(final_ts, datetime):
+            return None
+        interval = max(1, int(getattr(self._config, "interval_minutes", 5) or 5))
+        return max(timedelta(0), final_ts + timedelta(minutes=interval) - dt_util.now())
+
+    def _powerwall_auto_fast_window(self, direction, requested_w) -> bool:
+        """Automatic: run a short planned block on local V1R watts.
+
+        Only replaces a pre-planned targetless tariff request. An active tariff
+        episode for this direction keeps its stable route, and low-SOC export,
+        stale gateway telemetry or a pending tariff fallback keep tariff.
+        """
+        if (self._powerwall_control_method() != "auto"
+                or type(requested_w) not in (int, float) or not math.isfinite(requested_w)
+                or requested_w <= 0):
+            return False
+        runtime = self._powerwall_runtime()
+        state = runtime.get(f"force_{direction}_state") or {}
+        if state.get("active") and state.get("native_tariff_force"):
+            return False
+        if runtime.get("powerwall_dispatch_fallback_pending") or not self._powerwall_local_telemetry_fresh():
+            return False
+        if direction == "discharge":
+            from ..powerwall_local.control_method import optimizer_low_soc_export
+            if optimizer_low_soc_export(runtime) or runtime.get("network_export_guard") is not None:
+                return False
+        remaining = self._powerwall_remaining_block(direction)
+        return remaining is not None and remaining <= POWERWALL_AUTO_FAST_WINDOW
+
+    def _live_current_prices_c(self) -> tuple[float | None, float | None]:
+        """Live current-interval (import, export value) in c/kWh from Amber-format rows."""
+        data = getattr(getattr(self, "price_coordinator", None), "data", None)
+        rows = data.get("current") if isinstance(data, dict) else None
+        imported = exported = None
+        for row in rows if isinstance(rows, list) else ():
+            if not isinstance(row, dict) or row.get("type", "CurrentInterval") != "CurrentInterval":
+                continue
+            try:
+                value = float(row.get("perKwh"))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(value):
+                continue
+            if row.get("channelType") == "general":
+                imported = value
+            elif row.get("channelType") == "feedIn":
+                exported = -value  # Amber feedIn: negative perKwh = paid to export
+        return imported, exported
+
+    def _powerwall_price_flip(self, force_state) -> str | None:
+        """Describe a live price move against an active force on a fast Powerwall actuator."""
+        if self._powerwall_control_method() not in ("local", "auto"):
+            return None
+        from ..powerwall_host import local_battery_dispatch_configured
+        entry = getattr(self, "_entry", None)
+        if not local_battery_dispatch_configured({**getattr(entry, "data", {}), **getattr(entry, "options", {})}):
+            return None
+        baseline = getattr(self, "_solve_live_prices_c", None)
+        if not isinstance(baseline, tuple) or len(baseline) != 2:
+            return None
+        live = self._live_current_prices_c()
+        force_type = force_state.get("type")
+        if force_type == "charge" and live[0] is not None and baseline[0] is not None:
+            if live[0] - baseline[0] >= POWERWALL_PRICE_FLIP_CENTS:
+                return f"import {baseline[0]:.1f}c -> {live[0]:.1f}c"
+        elif force_type == "discharge" and live[1] is not None and baseline[1] is not None:
+            if baseline[1] - live[1] >= POWERWALL_PRICE_FLIP_CENTS:
+                return f"export {baseline[1]:.1f}c -> {live[1]:.1f}c"
+        return None
 
     def _powerwall_plan_uses_tariff(self, direction):
         routes = getattr(self, "_powerwall_plan_routes", None)
@@ -6413,9 +6535,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         force_state = self._get_active_force_state()
         if force_state.get("active") and force_state.get("source") == "optimizer":
+            flip = self._powerwall_price_flip(force_state)
+            if flip is None:
+                _LOGGER.info(
+                    "Price update: skipping LP re-optimization while optimizer force %s is active",
+                    force_state.get("type", "mode"),
+                )
+                return
+            task = getattr(self, "_price_reoptimize_task", None)
+            if task is not None and not task.done():
+                return
             _LOGGER.info(
-                "Price update: skipping LP re-optimization while optimizer force %s is active",
-                force_state.get("type", "mode"),
+                "Price update: live price moved against the active optimizer %s (%s); re-solving now",
+                force_state.get("type", "mode"), flip,
+            )
+            # The solve records the new live prices as its baseline, so one
+            # flip triggers one re-solve rather than one per coordinator poll.
+            self._solve_live_prices_c = self._live_current_prices_c()
+            self._last_price_triggered_optimization = dt_util.utcnow()
+            self._last_price_triggered_generation = self._price_update_generation_key()
+            self._price_reoptimize_task = self.hass.async_create_background_task(
+                self._run_optimization(execution_trigger="price_flip"), "powersync_price_flip_reoptimize"
             )
             return
 
@@ -8257,6 +8397,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._settings_reoptimize_requested = False
             self._economic_replan_pending = False
             self._planning_started_at = dt_util.now()
+            self._solve_live_prices_c = self._live_current_prices_c()
             self._optimizer.terminal_weight = self._profit_max_terminal_weight()
             octopus_revision = (
                 (self.price_coordinator.data or {}).get("revision")
@@ -11281,6 +11422,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             or force_state.get("type") != "charge"
         ):
             return None
+        if self._powerwall_force_on_local_dispatch("charge"):
+            # Anti-thrash protects slow tariff episodes; local V1R watts
+            # start and stop in seconds, so follow each fresh plan at once.
+            return None
 
         started_at = self._as_utc_datetime(force_state.get("started_at"))
         if started_at is None:
@@ -11313,6 +11458,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             force_state.get("scope") != "optimizer"
             or force_state.get("type") != "discharge"
         ):
+            return None
+        if self._powerwall_force_on_local_dispatch("discharge"):
             return None
 
         started_at = self._as_utc_datetime(force_state.get("started_at"))
@@ -12390,7 +12537,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             1.0,
         )
         if (self._supports_local_powerwall_target_power()
-                or self._powerwall_service_power("charge", 1) == 0):
+                or self._powerwall_service_power("charge", 1, fast_window=False) == 0):
             runtime = getattr(getattr(self, "hass", None), "data", {}).get(
                 DOMAIN, {}
             ).get(getattr(self, "entry_id", None), {})

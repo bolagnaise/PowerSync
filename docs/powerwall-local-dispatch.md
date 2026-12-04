@@ -12,6 +12,17 @@ The Tesla-only **Preferred battery control** selector is saved per Home Assistan
 - **Local V1R**: use timed gateway commands capped at 10 kW or a lower learned charge/discharge ceiling. This requires pairing and fails explicitly if local control is unavailable; it does not silently upload a tariff.
 - **Automatic**: choose charge and discharge independently using fresh home load, solar, connection limits and available battery power. A multi-Powerwall site can therefore use Local V1R for a modest export and Tariff for charging. Missing or unsafe telemetry selects Tariff, whose own safety checks must still pass. A running native tariff action retains its route until restored.
 
+### Automatic: fast windows and price flips
+
+Amber prices can change every five minutes, so Automatic now decides by window length as well as power:
+
+- **Short windows run on Local V1R.** When the plan's current charge or export block has 15 minutes or less left, the optimiser sends local watts instead of starting a native tariff action, even on a site that would otherwise need Tariff for full power. Local V1R starts and stops in seconds, but output is capped at the gateway's timed-command limit (normally 10 kW).
+- **Sustained windows use Tariff for full power.** A longer block keeps the native tariff route, including the one-off startup command. If a block that started on Local V1R grows past 15 minutes, the next plan hands it to Tariff. A running tariff action keeps its route until it is restored.
+- **Local actions follow each new plan.** The 20-minute minimum hold that stops slow tariff actions starting and stopping repeatedly does not apply to Local V1R, so a charge or export stops as soon as a fresh plan says so.
+- **Price flips re-plan straight away.** While an optimiser charge or export is running on Local V1R or Automatic, a live Amber price move of 10c/kWh or more against it (import price up during a charge, export value down during an export) starts a new plan immediately instead of waiting for the next five-minute boundary. Explicit Tariff keeps the previous behaviour.
+
+Tariff stays in use when gateway telemetry is stale, a tariff fallback is pending, export is at low SOC, or an export guard is active.
+
 During Tariff discharge, Tesla may accept the request to turn grid charging off but omit the setting from its response. PowerSync can verify that grid charging is off directly on the reachable paired gateway before continuing.
 
 Explicit positive kW requests retain local wattage control regardless of this preference. They cannot become unrestricted tariff actions. Local inverter output includes home consumption as well as export, so the same grid-export target may fit the local ceiling at one load and exceed it at another.
