@@ -39,6 +39,7 @@ from .battery_efficiency import (
 )
 from .battery_optimizer import (
     ACTION_THRESHOLD_W,
+    EV_GRID_BATTERY_HOLD_REASON,
     FUTURE_HOME_USE_HOLD_REASON,
     RTE_ECONOMIC_HOLD_REASON,
     BatteryOptimizer,
@@ -1307,6 +1308,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             reason,
         )
         return True
+
+    def _idle_hold_kind_changed(self, action: Any, action_name: str | None) -> bool:
+        """Return True when an IDLE slot needs a different hold than applied.
+
+        An EV-charging hold must block discharge; a plain IDLE may be
+        self-consumption on some brands (GoodWe). Both record "idle", so the
+        boundary dedup must compare the hold kind as well.
+        """
+        if action_name != "idle":
+            return False
+        wanted = getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
+        return wanted != bool(getattr(self, "_idle_ev_grid_hold_applied", False))
 
     @restoration_work
     async def _release_scheduled_ev_no_discharge_mode(self, reason: str = "") -> bool:
@@ -10067,6 +10080,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         if (
             action_name == getattr(self, "_last_executed_action", None)
+            and not self._idle_hold_kind_changed(current_action, action_name)
             and (
                 action_name not in FORCED_ACTIONS
                 or self._boundary_execution_matches_action(current_action, action_name)
@@ -10094,6 +10108,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
             if (
                 action_name == getattr(self, "_last_executed_action", None)
+                and not self._idle_hold_kind_changed(current_action, action_name)
                 and (
                     action_name not in FORCED_ACTIONS
                     or self._boundary_execution_matches_action(current_action, action_name)
@@ -13777,7 +13792,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # the energy the planner deliberately preserved for later.
             economic_hold = (
                 getattr(action, "reason", None)
-                in (RTE_ECONOMIC_HOLD_REASON, FUTURE_HOME_USE_HOLD_REASON)
+                in (
+                    RTE_ECONOMIC_HOLD_REASON,
+                    FUTURE_HOME_USE_HOLD_REASON,
+                    EV_GRID_BATTERY_HOLD_REASON,
+                )
             )
             if effective_action == "idle" and not economic_hold:
                 try:
@@ -13866,6 +13885,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         publish_optimizer_action(self, action, "runtime_target", "idle")
                         return
             if prev == "idle" and effective_action != "idle":
+                self._idle_ev_grid_hold_applied = False
                 if getattr(self, "_idle_no_discharge_active", False):
                     if not await self._restore_idle_no_discharge_mode(
                         "optimizer action transition"
@@ -14415,15 +14435,41 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                     return
             elif effective_action == "idle":
+                # An EV-charging hold must stop discharge on every brand.
+                # Some plain IDLE holds (GoodWe) are self-consumption, which
+                # would let the battery feed the car.
+                ev_grid_hold = (
+                    getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
+                )
+                if (
+                    prev == "idle"
+                    and not ev_grid_hold
+                    and getattr(self, "_idle_ev_grid_hold_applied", False)
+                    and getattr(self, "_idle_no_discharge_active", False)
+                ):
+                    # Leaving an EV no-discharge hold for a plain IDLE: release
+                    # the no-discharge primitive so the plain hold applies.
+                    if not await self._restore_idle_no_discharge_mode(
+                        "EV hold ended"
+                    ):
+                        return
                 if await self._set_idle_hold_mode(
                     battery,
-                    preserve_charge=self._should_disable_idle_schedule(),
+                    preserve_charge=(
+                        ev_grid_hold or self._should_disable_idle_schedule()
+                    ),
                 ) is False:
                     _LOGGER.warning(
                         "Optimizer: IDLE command failed — keeping previous action "
                         "marker so the next cycle retries"
                     )
                     return
+                self._idle_ev_grid_hold_applied = ev_grid_hold
+                if ev_grid_hold:
+                    _LOGGER.info(
+                        "Optimizer: holding the home battery while the car "
+                        "charges from the grid (worth more later)"
+                    )
             elif effective_action == "off_grid":
                 # Off-grid curtailment: physically disconnect from grid.
                 # Delegates to CurtailmentFallback which enforces SOC floor,

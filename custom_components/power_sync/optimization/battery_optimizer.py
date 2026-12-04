@@ -63,6 +63,14 @@ RTE_ECONOMIC_HOLD_REASON = "rte_economic_hold"
 # Preserve usable energy for a later, higher-priced household import slot.
 # This hold also remains valuable within five SOC points of the reserve.
 FUTURE_HOME_USE_HOLD_REASON = "future_home_use_hold"
+# The optimiser holds the home battery while a car charges from the grid,
+# because the battery's energy is worth more later. Execution uses the
+# no-discharge hold (charging still allowed), never plain self-consumption.
+EV_GRID_BATTERY_HOLD_REASON = "ev_grid_battery_hold"
+# Objective cost per held hour. A hold must save at least this much, which is
+# above the primary solve's MIP gap (so ties really resolve to "let the battery
+# help") and keeps marginal holds from churning battery modes.
+EV_BATTERY_HOLD_COST_PER_HOUR = 0.01
 PRE_WINDOW_REACHABLE_TARGET_MARGIN_SOC = 0.005
 PRE_WINDOW_REACHABILITY_MARGIN_SOC = 1e-6
 # Most horizons stabilize in two passes. A realistic two-day provider window
@@ -5063,6 +5071,42 @@ class BatteryOptimizer:
         ev_solar_exception_binary_offset = next_offset
         if ev_charge_active:
             next_offset += n_ev_vehicles * p_n
+        # The optimiser decides, per period, whether the home battery feeds a
+        # car charging from the grid. A hold stops all battery discharge (the
+        # house too, as the hardware hold does); without one the battery
+        # serves the car first, as self-consumption does. Brands without a
+        # reliable hold (disable_idle) keep the free source choice.
+        ev_battery_hold_vehicles: dict[int, list[int]] = {}
+        if ev_charge_active and not disable_idle:
+            for t in range(p_n):
+                # A command-mode projection fixes the decision instead:
+                # IDLE is a hold, natural self-use is not.
+                if p_mode[t] not in (None, "self_use", "idle"):
+                    continue
+                eligible = [
+                    vehicle
+                    for vehicle in range(n_ev_vehicles)
+                    if p_ev_max_by_vehicle[vehicle][t] > 1e-9
+                    and p_ev_allow_grid[vehicle][t]
+                    and p_ev_allow_battery[vehicle][t]
+                    and not p_ev_preserve_battery[vehicle][t]
+                    and not p_ev_limit_grid_import[vehicle][t]
+                    # A configured home-battery floor has its own fallback.
+                    and p_ev_battery_floor_soc[vehicle][t] <= 0.0
+                ]
+                if eligible:
+                    ev_battery_hold_vehicles[t] = eligible
+        ev_battery_hold_offset = next_offset
+        if ev_charge_active:
+            next_offset += p_n
+        # Un-held regimes: the battery at its rated output, or short of
+        # energy above the reserve. Otherwise it covers the whole load.
+        ev_battery_rated_offset = next_offset
+        if ev_charge_active:
+            next_offset += p_n
+        ev_battery_short_offset = next_offset
+        if ev_charge_active:
+            next_offset += p_n
 
         # Cost Neutral needs a physical mode witness because the public action
         # builder naturally absorbs solar surplus whenever no explicit charge
@@ -5188,6 +5232,15 @@ class BatteryOptimizer:
 
         def ev_battery_available_var(vehicle: int, t: int) -> int:
             return ev_battery_available_binary_offset + vehicle * p_n + t
+
+        def ev_battery_hold_var(t: int) -> int:
+            return ev_battery_hold_offset + t
+
+        def ev_battery_rated_var(t: int) -> int:
+            return ev_battery_rated_offset + t
+
+        def ev_battery_short_var(t: int) -> int:
+            return ev_battery_short_offset + t
 
         def ev_solar_exception_var(vehicle: int, t: int) -> int:
             return ev_solar_exception_binary_offset + vehicle * p_n + t
@@ -5776,6 +5829,7 @@ class BatteryOptimizer:
                 )
             }
             A_ub_rows += len(ev_solar_periods)
+            A_ub_rows += 4 * len(ev_battery_hold_vehicles)
         if cost_neutral_active:
             # Six rows witness a retained executable export mode. Two more
             # rows make the initial grid-charge mode mutually exclusive with
@@ -6124,6 +6178,56 @@ class BatteryOptimizer:
                 A_ub[len(b_ub), battery_to_grid_var(t)] = 1.0
                 A_ub[len(b_ub), grid_export_var(t)] = -1.0
                 b_ub.append(0.0)
+
+            for t, hold_vehicles in sorted(ev_battery_hold_vehicles.items()):
+                max_discharge = self.max_discharge_kw
+                # A hold blocks every battery discharge in the period: the
+                # hardware hold cannot spare the house while sparing the car.
+                A_ub[len(b_ub), discharge_var(t)] = 1.0
+                A_ub[len(b_ub), ev_battery_hold_var(t)] = max_discharge
+                b_ub.append(max_discharge)
+                # Without a hold the battery runs in self-consumption: grid
+                # supplies only max(0, demand - rated output, demand - energy
+                # left above the reserve), whatever the car or house draws.
+                # Each regime row allows at most one of those terms, so a
+                # chosen regime never permits more import than the hardware
+                # would draw, and the solver can always pick the true one.
+                net_load = p_load[t] - p_solar[t]
+                usable_per_kwh = eff / p_dt[t]
+                reserve_energy = reserve_floor[t + 1] * cap
+                big = (
+                    sum(p_ev_max_by_vehicle[v][t] for v in range(n_ev_vehicles))
+                    + max_discharge
+                    + abs(net_load)
+                    + cap * usable_per_kwh
+                    + max_grid_kw
+                )
+
+                def _grid_for_loads(row: int, demand_sign: float) -> None:
+                    A_ub[row, grid_import_var(t)] = 1.0
+                    A_ub[row, grid_charge_var(t)] = -1.0
+                    for vehicle in range(n_ev_vehicles):
+                        A_ub[row, ev_charge_var(vehicle, t)] = demand_sign
+                    A_ub[row, ev_battery_hold_var(t)] = -big
+
+                # Battery covers the whole load.
+                row = len(b_ub)
+                _grid_for_loads(row, 0.0)
+                A_ub[row, ev_battery_rated_var(t)] = -big
+                A_ub[row, ev_battery_short_var(t)] = -big
+                b_ub.append(0.0)
+                # Battery at rated output.
+                row = len(b_ub)
+                _grid_for_loads(row, -1.0)
+                A_ub[row, ev_battery_rated_var(t)] = big
+                b_ub.append(net_load - max_discharge + big)
+                # Battery short of energy above the reserve.
+                row = len(b_ub)
+                _grid_for_loads(row, -1.0)
+                A_ub[row, energy_var(t)] = usable_per_kwh
+                A_ub[row, ev_battery_short_var(t)] = big
+                b_ub.append(net_load + reserve_energy * usable_per_kwh + big)
+                c[ev_battery_hold_var(t)] += EV_BATTERY_HOLD_COST_PER_HOUR * p_dt[t]
 
             for vehicle, plan in enumerate(ev_plans_lp):
                 initial_on = 1.0 if plan.initially_charging else 0.0
@@ -7149,6 +7253,19 @@ class BatteryOptimizer:
                         and p_ev_allow_min_start_solar_exception[vehicle][t]
                         else (0.0, 0.0)
                     )
+            # Home-battery hold while a car charges from the grid.
+            for t in range(p_n):
+                if t not in ev_battery_hold_vehicles or p_mode[t] == "self_use":
+                    bounds.append((0.0, 0.0))
+                elif p_mode[t] == "idle":
+                    bounds.append((1.0, 1.0))
+                else:
+                    bounds.append((0.0, 1.0))
+            for _regime in range(2):
+                for t in range(p_n):
+                    bounds.append(
+                        (0.0, 1.0) if t in ev_battery_hold_vehicles else (0.0, 0.0)
+                    )
 
         if cost_neutral_active:
             for t in range(p_n):
@@ -7350,6 +7467,15 @@ class BatteryOptimizer:
                     + n_ev_vehicles * p_n,
                 )
             )
+            integer_indices.extend(
+                ev_battery_hold_var(t)
+                for t in sorted(ev_battery_hold_vehicles)
+                if p_mode[t] is None
+            )
+            for t in sorted(ev_battery_hold_vehicles):
+                integer_indices.extend(
+                    (ev_battery_rated_var(t), ev_battery_short_var(t))
+                )
         integer_indices.extend(range(
             cost_neutral_day_export_offset,
             cost_neutral_day_export_offset + len(cost_neutral_final_solar_days),
@@ -7685,6 +7811,14 @@ class BatteryOptimizer:
             if ev_charge_kw_by_vehicle
             else [0.0] * n
         )
+        ev_battery_hold_slots = [False] * n
+        if ev_charge_active:
+            for t in ev_battery_hold_vehicles:
+                if x[ev_battery_hold_var(t)] >= 0.5:
+                    period = periods[t]
+                    ev_battery_hold_slots[period.start:period.end] = (
+                        [True] * period.slot_count
+                    )
         if ev_charge_active:
             for stage, (vehicle, stage_slot, stage_kwh) in enumerate(ev_stages):
                 stage_unmet = max(0.0, x[ev_shortfall_var(stage)])
@@ -7724,6 +7858,7 @@ class BatteryOptimizer:
             profit_max_solar_export_slots,
             manual_control_slots,
             ev_charge_kw=ev_charge_kw,
+            ev_battery_hold_slots=ev_battery_hold_slots,
         )
 
         provisional_grid_import, _ = self._grid_flows_from_schedule(
@@ -10280,6 +10415,7 @@ class BatteryOptimizer:
         ev_charge_kw: list[float] | None = None,
         future_export_source_floor_slots: list[float] | None = None,
         required_charge_kw: list[float] | None = None,
+        ev_battery_hold_slots: list[bool] | None = None,
     ) -> OptimizationSchedule:
         """
         Map LP solution to battery actions.
@@ -10363,6 +10499,17 @@ class BatteryOptimizer:
                     and grid_export[idx] <= 0.1
                 ):
                     best_home_use_price = max(best_home_use_price, import_prices[idx])
+        # The best later value of stored energy, for the EV-charging hold:
+        # dearer home use or a battery export.
+        future_battery_value = list(future_home_use_price)
+        if export_prices is not None:
+            best_export_value = float("-inf")
+            for idx in range(n - 1, -1, -1):
+                future_battery_value[idx] = max(
+                    future_battery_value[idx], best_export_value
+                )
+                if battery_discharge[idx] > 0.1 and grid_export[idx] > 0.1:
+                    best_export_value = max(best_export_value, export_prices[idx])
 
         # When native PV makes an earlier deadline hold unnecessary, carry
         # that extra recharge into the emitted schedule as well as the check.
@@ -10702,6 +10849,24 @@ class BatteryOptimizer:
                 # holding battery charge at zero. This is not battery export.
                 action = "solar_export"
                 power_w = export_kw * 1000
+            elif (
+                ev_battery_hold_slots is not None
+                and t < len(ev_battery_hold_slots)
+                and ev_battery_hold_slots[t]
+                and not disable_idle
+                and discharge_kw < threshold_kw
+                and import_kw > threshold_kw
+                and import_prices is not None
+                # The plan's terminal valuation can favour keeping energy at
+                # flat prices; hold only when the plan really spends it later
+                # at a higher price than the grid now costs.
+                and future_battery_value[t] > import_prices[t] + 0.001
+            ):
+                # The optimiser keeps the battery for later while a car
+                # charges from the grid. Solar may still charge it.
+                action = "idle"
+                action_reason = EV_GRID_BATTERY_HOLD_REASON
+                power_w = 0.0
             elif (
                 charge_kw < threshold_kw
                 and discharge_kw < threshold_kw
