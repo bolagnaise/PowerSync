@@ -7,6 +7,7 @@ import math
 import asyncio
 from datetime import datetime
 import json
+import sys
 import textwrap
 from pathlib import Path
 from types import SimpleNamespace
@@ -553,6 +554,21 @@ def test_weather_entity_label_is_translated():
         assert "falls back" in step["data_description"]["solar_forecast_provider"]
 
 
+def _solcast_proxy_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_solcast_proxy_for_options_test",
+        ROOT / "custom_components" / "power_sync" / "solcast_proxy.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    # dataclasses resolve string annotations through sys.modules.
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_weather_options_round_trip_display_location_separately_from_forecast():
     step = _options_flow_method("async_step_weather_options")
     namespace = vars(load_real_power_sync_const()).copy()
@@ -561,12 +577,14 @@ def test_weather_options_round_trip_display_location_separately_from_forecast():
         BooleanSelector=lambda: bool,
         TextSelector=lambda config: str,
         TextSelectorConfig=dict,
-        TextSelectorType=SimpleNamespace(TEXT="text", PASSWORD="password"),
+        TextSelectorType=SimpleNamespace(TEXT="text", PASSWORD="password", URL="url"),
         SelectSelector=lambda config: str,
         SelectSelectorConfig=dict,
         SelectSelectorMode=SimpleNamespace(DROPDOWN="dropdown"),
         SelectOptionDict=dict,
         _normalize_optional_entity=_run_top_level_function("_normalize_optional_entity"),
+        normalize_solcast_api_url=_solcast_proxy_module().normalize_solcast_api_url,
+        SolcastUrlError=_solcast_proxy_module().SolcastUrlError,
     )
     exec(compile(ast.Module(body=[step], type_ignores=[]), str(CONFIG_FLOW_PATH), "exec"), namespace)
     weather_options = namespace[step.name]
@@ -599,6 +617,60 @@ def test_weather_options_round_trip_display_location_separately_from_forecast():
         step = json.loads(path.read_text())["options"]["step"]["weather_options"]
         assert step["data"][key] == "Weather display location"
         assert step["data_description"][key]
+
+
+def test_weather_options_validate_and_normalize_solcast_proxy_url():
+    step = _options_flow_method("async_step_weather_options")
+    namespace = vars(load_real_power_sync_const()).copy()
+    proxy = _solcast_proxy_module()
+    namespace.update(
+        vol=vol,
+        BooleanSelector=lambda: bool,
+        TextSelector=lambda config: str,
+        TextSelectorConfig=dict,
+        TextSelectorType=SimpleNamespace(TEXT="text", PASSWORD="password", URL="url"),
+        SelectSelector=lambda config: str,
+        SelectSelectorConfig=dict,
+        SelectSelectorMode=SimpleNamespace(DROPDOWN="dropdown"),
+        SelectOptionDict=dict,
+        _normalize_optional_entity=_run_top_level_function("_normalize_optional_entity"),
+        normalize_solcast_api_url=proxy.normalize_solcast_api_url,
+        SolcastUrlError=proxy.SolcastUrlError,
+    )
+    exec(compile(ast.Module(body=[step], type_ignores=[]), str(CONFIG_FLOW_PATH), "exec"), namespace)
+    weather_options = namespace[step.name]
+    saved: dict = {}
+    shown: list[dict] = []
+    flow = SimpleNamespace(
+        _from_menu=True,
+        _get_option=lambda key, default=None: saved.get(key, default),
+        _add_weather_entity_selector=lambda schema: None,
+        _remove_legacy_data_keys=lambda keys: None,
+        _save_and_finish=saved.update,
+        async_show_form=lambda **kwargs: shown.append(kwargs) or kwargs,
+    )
+
+    result = asyncio.run(weather_options(flow, {"solcast_api_url": "ftp://proxy"}))
+    assert result["errors"] == {"solcast_api_url": "invalid_solcast_api_url"}
+    assert saved == {}
+    url_field = next(field for field in result["data_schema"].schema if field.schema == "solcast_api_url")
+    assert url_field.description["suggested_value"] == "ftp://proxy"
+
+    asyncio.run(weather_options(flow, {"solcast_api_url": "proxy.example.workers.dev/", "solcast_verify_ssl": False}))
+    assert saved["solcast_api_url"] == "https://proxy.example.workers.dev"
+    assert saved["solcast_verify_ssl"] is False
+
+    asyncio.run(weather_options(flow, {"solcast_api_url": "https://api.solcast.com.au/"}))
+    assert saved["solcast_api_url"] == ""
+    assert saved["solcast_verify_ssl"] is True
+
+    for path in (STRINGS_PATH, TRANSLATIONS_PATH):
+        data = json.loads(path.read_text())
+        step_text = data["options"]["step"]["weather_options"]
+        assert step_text["data"]["solcast_api_url"]
+        assert "proxy" in step_text["data_description"]["solcast_api_url"]
+        assert step_text["data"]["solcast_verify_ssl"]
+        assert data["options"]["error"]["invalid_solcast_api_url"]
 
 
 def test_ev_charging_options_include_fallback_generic_soc_sensor():

@@ -55,10 +55,16 @@ def _cloud_settings_allowed(hass, site_id):
     return True
 
 
-def async_get_clientsession(hass):
-    """Return HA's shared session with the Tesla mutation boundary attached."""
+def async_get_clientsession(hass, verify_ssl: bool = True):
+    """Return HA's shared session with the Tesla mutation boundary attached.
+
+    ``verify_ssl=False`` selects HA's shared unverified session, for example
+    a self-hosted Solcast proxy with a self-signed certificate.
+    """
     from homeassistant.helpers.aiohttp_client import async_get_clientsession as raw_session
-    return controlled_session(hass, raw_session(hass))
+    if verify_ssl:
+        return controlled_session(hass, raw_session(hass))
+    return controlled_session(hass, raw_session(hass, verify_ssl=False))
 
 
 def controlled_session(hass, raw_session, *, is_current=None, identity=None, before_send=None, entry_id=None):

@@ -9,13 +9,13 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "2c59a54960cd7e0726c924b55d8e272a37b8886615c18f1b57bdd5f324bdfef3",
-      "const.py": "0d7390f6f8cf3747bed0a6d1a0bb601a1fa7730da2c2da869d57b4383c952829",
+      "config_flow.py": "e5141b1af77cbe96aa0520d2851938e3108a1796d6b4acdbc4bfe461275f3a48",
+      "const.py": "c4ba959111658c7cf72a0372c7f259173fd0bdd2e635fd0d6db3e3f229236aa0",
       "battery_backend/profiles.py": "d308ecc78740d8dfc9cd895e4b9750a02859d46e5f0863dd5c098b8aaab2bcc2",
       "battery_backend/discovery.py": "3a8c88c00d6c57f6101d55056968524d7971d1ac3b8e16365923bca978f9489b",
       "settings_metadata.py": "913295806df38f52982803891aae03a9c5493545011d98c2d6ad0631eb24d0a8",
-      "strings.json": "a15f0b6b6d180ac1b21316351ae0d214447279d4006fcb342da698a5bbb0dc35",
-      "translations/en.json": "a15f0b6b6d180ac1b21316351ae0d214447279d4006fcb342da698a5bbb0dc35",
+      "strings.json": "312d15d33d17a4719377738aca49536bedb3d83d55057faafa8a327fffb3ec97",
+      "translations/en.json": "312d15d33d17a4719377738aca49536bedb3d83d55057faafa8a327fffb3ec97",
       "services.yaml": "591f4772cd92a0e3893837e432b5ce274a6b8d467262b0ae75a1253479e5ace0",
       "switch.py": "dd6651ab5bb1b3558b468b6bd9422142deb5ff833bb79ed5b4e9d4191499fbe5",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
@@ -1000,9 +1000,11 @@
       "options.weather_options.solar_forecast_provider": "Solar forecast provider",
       "options.weather_options.solar_nowcast_enabled": "Live solar forecast correction",
       "options.weather_options.solcast_api_key": "Solcast API key",
+      "options.weather_options.solcast_api_url": "Solcast API URL (optional proxy)",
       "options.weather_options.solcast_enabled": "Enable Solcast solar forecast",
       "options.weather_options.solcast_estimate_type": "Solcast estimate",
       "options.weather_options.solcast_resource_id": "Solcast resource ID(s)",
+      "options.weather_options.solcast_verify_ssl": "Verify the proxy's SSL certificate",
       "options.weather_options.weather_display_location": "Weather display location",
       "options.weather_options.weather_entity": "Home Assistant weather entity",
       "options.weather_options.weather_location": "Weather location",
@@ -6576,6 +6578,26 @@
       "source_line": 15372,
       "group": null,
       "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "weather_options",
+      "field": "solcast_api_url",
+      "label": "Solcast API URL (optional proxy)",
+      "page": "Weather-and-Solar-Forecasts.md",
+      "source_line": 16145,
+      "group": null,
+      "rendering": "optional URL field; validated, blank calls Solcast directly"
+    },
+    {
+      "scope": "options",
+      "form": "weather_options",
+      "field": "solcast_verify_ssl",
+      "label": "Verify the proxy's SSL certificate",
+      "page": "Weather-and-Solar-Forecasts.md",
+      "source_line": 16146,
+      "group": null,
+      "rendering": "boolean; applies only to a custom endpoint"
     },
     {
       "scope": "options",
@@ -12889,6 +12911,10 @@
       "page": "Weather-and-Solar-Forecasts",
       "status": "documented"
     },
+    "options.weather_options.solcast_api_url": {
+      "page": "Weather-and-Solar-Forecasts",
+      "status": "documented"
+    },
     "options.weather_options.solcast_enabled": {
       "page": "Weather-and-Solar-Forecasts",
       "status": "documented"
@@ -12898,6 +12924,10 @@
       "status": "documented"
     },
     "options.weather_options.solcast_resource_id": {
+      "page": "Weather-and-Solar-Forecasts",
+      "status": "documented"
+    },
+    "options.weather_options.solcast_verify_ssl": {
       "page": "Weather-and-Solar-Forecasts",
       "status": "documented"
     },

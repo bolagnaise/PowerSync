@@ -1641,6 +1641,13 @@ SENSOR_TYPE_SOLCAST_CURRENT = "solcast_current_estimate"
 CONF_SOLCAST_API_KEY = "solcast_api_key"
 CONF_SOLCAST_RESOURCE_ID = "solcast_resource_id"
 CONF_SOLCAST_ENABLED = "solcast_enabled"
+# Optional Solcast-compatible endpoint, e.g. a caching proxy shared with the
+# Solcast Solar integration (v4.7.0+). Empty means api.solcast.com.au.
+CONF_SOLCAST_API_URL = "solcast_api_url"
+# TLS verification for a custom endpoint (self-hosted proxies often use a
+# self-signed certificate). Always on for api.solcast.com.au.
+CONF_SOLCAST_VERIFY_SSL = "solcast_verify_ssl"
+DEFAULT_SOLCAST_VERIFY_SSL = True
 
 # Tariff schedule sensor
 SENSOR_TYPE_TARIFF_SCHEDULE = "tariff_schedule"
