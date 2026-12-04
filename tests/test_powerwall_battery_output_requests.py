@@ -202,3 +202,34 @@ async def test_up_to_request_is_journaled_and_capability_is_advertised():
     assert calls[0][1]["output_mode"] == "up_to" and calls[0][1]["power_w"] == 1800
     # Absent mode keeps legacy fixed requests byte-identical.
     assert "output_mode" not in m.validate_output_request(request)
+
+
+# Ticket-172: Home Assistant scripts start and stop a target without reading the status API first.
+@pytest.mark.asyncio
+async def test_service_dispatch_fills_request_id_and_current_revision():
+    controller, request, current, policy, calls, load, now = fixture()
+    c = controller()
+    result = await c.dispatch_from_service({"power_w": 2500, "duration_seconds": 30, "output_mode": "up_to"})
+    assert result["success"] and calls[0][1]["output_mode"] == "up_to"
+    assert calls[0][1]["request_id"].startswith("svc:")
+    # A second script call is a new request: it needs takeover like any other.
+    with pytest.raises(m.BatteryOutputError, match="takeover"):
+        await c.dispatch_from_service({"power_w": 1800, "duration_seconds": 30})
+    assert len(calls) == 1
+    # An explicit stale revision is still refused.
+    with pytest.raises(m.BatteryOutputError, match="control revision conflict"):
+        await c.dispatch_from_service({"power_w": 1800, "duration_seconds": 30, "takeover": True,
+                                       "expected_control_revision": "f" * 64})
+
+
+@pytest.mark.asyncio
+async def test_service_stop_without_operation_id_stops_the_active_target():
+    controller, request, current, policy, calls, load, now = fixture()
+    c = controller()
+    with pytest.raises(m.BatteryOutputError, match="no active battery target"):
+        await c.end_from_service({})
+    started = await c.dispatch_from_service({"power_w": 1800, "duration_seconds": 30})
+    result = await c.end_from_service({})
+    assert result["success"] and calls[-1] == ("stop", started["operation"]["operation_id"])
+    with pytest.raises(m.BatteryOutputError, match="no active battery target"):
+        await c.end_from_service({})

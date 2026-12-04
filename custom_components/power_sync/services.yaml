@@ -304,7 +304,7 @@ set_native_site_limits:
 
 dispatch_battery_power:
   name: Set fixed battery output
-  description: "Request exact battery watts on a paired Tesla gateway. Positive discharges and negative charges. This is separate from grid export. An infeasible target is refused or stopped; zero holds the battery idle. An optional target percentage ends charging or discharging early."
+  description: "Request battery watts on a paired Tesla gateway. Positive discharges and negative charges; zero holds the battery idle. This is separate from grid export. An infeasible target is refused or stopped. An optional target percentage ends charging or discharging early. With output_mode up_to, positive watts are a ceiling: the battery covers only home demand after solar and does not export. With grid charging off, charging uses spare solar only. From a script, power_w and duration_seconds are enough."
   fields:
     entry_id:
       description: PowerSync entry ID. Required when more than one entry is configured.
@@ -328,10 +328,16 @@ dispatch_battery_power:
           step: 1
           unit_of_measurement: s
     request_id:
-      required: true
-      description: Unique request ID. Reusing the same ID never starts a new power command.
+      description: Optional unique request ID. Reusing the same ID never starts a new power command. Omit it to start a new request.
       selector:
         text:
+    output_mode:
+      description: "fixed (default) holds the exact watts. up_to treats positive watts as a maximum: the battery covers only what the home needs after solar, so it does not export."
+      selector:
+        select:
+          options:
+            - fixed
+            - up_to
     target_soc:
       description: Optional target battery level. Charging stops at or above this percentage; discharging stops at or below it. Requires nonzero watts. The duration remains the maximum runtime.
       selector:
@@ -341,8 +347,7 @@ dispatch_battery_power:
           step: 1
           unit_of_measurement: "%"
     expected_control_revision:
-      required: true
-      description: Control revision from the battery dispatch status API.
+      description: Optional control revision from the battery dispatch status API. Omit it to use the current one.
       selector:
         text:
     takeover:
@@ -353,17 +358,17 @@ dispatch_battery_power:
 
 stop_battery_dispatch:
   name: Stop fixed battery output
-  description: Stop only the identified fixed-output operation and resume normal battery operation.
+  description: Stop the fixed-output operation and resume normal battery operation. Omit operation_id to stop the active battery target.
   fields:
     entry_id:
       selector:
         text:
     operation_id:
-      required: true
+      description: Optional operation to stop. Omit it to stop the active battery target.
       selector:
         text:
     request_id:
-      required: true
+      description: Optional unique request ID for this stop.
       selector:
         text:
     expected_control_revision:

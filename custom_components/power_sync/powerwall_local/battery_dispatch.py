@@ -37,6 +37,10 @@ class _StaleRenewalTelemetry(ValueError):
     """Telemetry expired before any watts request was submitted."""
 
 
+class _TelemetryUnreachable(DispatchCommandFailed):
+    """The gateway read failed before any new command was prepared."""
+
+
 class _MissingTelemetryReading(ValueError):
     """A live gateway SOC or power reading was absent from this sample."""
 
@@ -253,9 +257,13 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict,
     else:
         if soc >= _percent(config.get("optimization_grid_charge_soc_cap", 1), "charge ceiling"):
             raise _ChargeCeilingReached("Battery is at its charge ceiling")
-        if getattr(snapshot, "grid_charging_enabled", None) is not True:
-            raise ValueError("Grid charging permission is unavailable or disabled")
-        watts = -target_w
+        if getattr(snapshot, "grid_charging_enabled", None) is True:
+            watts = -target_w
+        else:
+            # Without grid-charging permission, charge only from spare solar,
+            # up to the requested watts, so the battery never imports. The
+            # user's grid-charging setting is left as they set it.
+            watts = -min(target_w, max(0.0, solar - load)) or 0.0  # never a signed zero
     reservation = _number(config.get("native_ev_unobserved_w", 0), "native EV reservation")
     if reservation < 0:
         raise ValueError("Invalid native EV reservation")
@@ -774,7 +782,7 @@ class LocalBatteryDispatch:
         except Exception as err:
             if timeout is not None:
                 raise ValueError("Fresh Powerwall telemetry unavailable for renewal") from err
-            raise DispatchCommandFailed("Local Powerwall telemetry is unavailable") from err
+            raise _TelemetryUnreachable("Local Powerwall telemetry is unavailable") from err
         actual = getattr(snapshot, "observed_monotonic", None)
         if type(actual) in (int, float) and observed_at <= actual <= time.monotonic():
             observed_at = actual
@@ -816,7 +824,9 @@ class LocalBatteryDispatch:
                 raise
             self._renewal_sample = (snapshot, observed_at)
             self._check_site_limits(snapshot)
-            if (self._mode != "charge" or self._target_basis == "battery_output" and self._target == 0
+            # Fixed output never changes grid-charging permission: without it,
+            # a charge target uses spare solar only (see fixed_battery_watts).
+            if (self._mode != "charge" or self._target_basis == "battery_output"
                     or not await self._prepare_grid_charging(snapshot)):
                 break
             # A settings mutation needs its own readback. Preserve that path
@@ -943,6 +953,13 @@ class LocalBatteryDispatch:
                             _LOGGER.warning(
                                 "Powerwall local renewal telemetry incomplete (%s); the accepted "
                                 "discharge command continues and the next renewal reads again", err)
+                        except _TelemetryUnreachable as err:
+                            if not self._wait_for_reachable_gateway():
+                                raise
+                            _LOGGER.warning(
+                                "Powerwall gateway did not answer the renewal read (%s); the accepted "
+                                "command continues until its lease ends and the next renewal reads again",
+                                err.__cause__ or err)
         except asyncio.CancelledError:
             raise
         except Exception as err:
@@ -1009,6 +1026,24 @@ class LocalBatteryDispatch:
             return False
         if (not self.allowed(self._mode) or self._lease_until - TELEMETRY_MAX_AGE_SECONDS
                 - time.monotonic() < TELEMETRY_WAIT_MIN_PAUSE_SECONDS):
+            return False
+        self._telemetry_wait_used = True
+        return True
+
+    def _wait_for_reachable_gateway(self) -> bool:
+        """Allow one renewal to wait out a gateway read that did not connect.
+
+        No new command was prepared from the failed read, and the previously
+        accepted command still covers the site until its lease ends. The next
+        renewal reads fresh telemetry and applies every normal check before it
+        can command anything; a second consecutive gap releases. This holds for
+        fixed output and charging too, because the wait commands nothing.
+        """
+        if (self._telemetry_wait_used or self._pending_watts is not None
+                or self._grid_charge_restore is not None or not self.allowed(self._mode)
+                or time.monotonic() >= self._deadline
+                or self._lease_until - TELEMETRY_MAX_AGE_SECONDS - time.monotonic()
+                < TELEMETRY_WAIT_MIN_PAUSE_SECONDS):
             return False
         self._telemetry_wait_used = True
         return True

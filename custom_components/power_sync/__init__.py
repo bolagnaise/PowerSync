@@ -38596,10 +38596,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _local_powerwall_runtime["async_zero_power_optimizer_idle"] = _zero_power_optimizer_idle
 
     async def handle_dispatch_battery_power(call):
-        return await _output_control.dispatch(dict(call.data), call.context)
+        return await _output_control.dispatch_from_service(dict(call.data), call.context)
 
     async def handle_stop_battery_dispatch(call):
-        return await _output_control.end(dict(call.data), call.context)
+        return await _output_control.end_from_service(dict(call.data), call.context)
 
     from .powerwall_local.native_site_limits import NativeSiteLimits, SiteLimitError
 

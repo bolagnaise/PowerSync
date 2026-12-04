@@ -1,5 +1,6 @@
 """Fixed battery watts are distinct from legacy grid-export targets."""
 import asyncio
+import math
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -57,13 +58,45 @@ def test_fixed_home_supply_does_not_enable_battery_export_permission(rule):
     ("charge", 3000, {}, {"native_ev_unobserved_w": 8000}, "import"),
     ("discharge", 1800, {"soc": 20}, {}, "reserve"),
     ("charge", 1800, {"soc": 100}, {}, "ceiling"),
-    ("charge", 1800, {"grid_charging_enabled": False}, {}, "charging"),
     ("discharge", 1800, {"grid_status": "SystemIslandedActive"}, {}, "grid"),
 ])
 def test_infeasible_fixed_output_is_rejected_instead_of_retargeted(mode, power, sample, options, reason):
     with pytest.raises(ValueError, match=reason):
         module.battery_watts(mode, power, fixed_snapshot(**sample), fixed_config(**options),
                              target_basis="battery_output")
+
+
+# Ticket-172: with grid charging off, a charge target uses spare solar only.
+@pytest.mark.parametrize("load,solar,expected", [
+    (1000, 5000, -2000),  # surplus above the request: charge at the request
+    (1000, 2500, -1500),  # surplus below the request: charge from the surplus only
+    (3000, 1000, 0),      # no surplus: hold idle, never import to charge
+])
+@pytest.mark.parametrize("permission", [False, None])
+def test_charge_without_grid_permission_uses_spare_solar_only(load, solar, expected, permission):
+    sample = fixed_snapshot(load=load, solar=solar, grid_charging_enabled=permission)
+    watts = module.battery_watts("charge", 2000, sample, fixed_config(), target_basis="battery_output")
+    assert watts == expected and math.copysign(1, watts) == (1 if expected == 0 else -1)
+    # With permission the exact request is unchanged.
+    assert module.battery_watts("charge", 2000, fixed_snapshot(load=load, solar=solar),
+                                fixed_config(), target_basis="battery_output") == -2000
+
+
+@pytest.mark.asyncio
+async def test_solar_only_charge_starts_and_follows_solar_without_changing_grid_permission():
+    client = SimpleNamespace(
+        get_snapshot=AsyncMock(return_value=fixed_snapshot(load=1000, solar=4000, grid_charging_enabled=False)),
+        dispatch_battery_power=AsyncMock(return_value=True), resume_battery_operation=AsyncMock(return_value=True))
+    controller = module.LocalBatteryDispatch(client, fixed_config, lambda mode: True, AsyncMock(), AsyncMock())
+    try:
+        result = await controller.start("charge", 2000, 600, target_basis="battery_output")
+        assert result["battery_power_w"] == -2000
+        client.get_snapshot.return_value = fixed_snapshot(load=1000, solar=1800, grid_charging_enabled=False)
+        assert await controller._write() == -800
+        assert controller.grid_charge_restore is None
+        assert [call.args[0] for call in client.dispatch_battery_power.await_args_list] == [-2000, -800]
+    finally:
+        await controller.stop()
 
 
 def test_fixed_charge_uses_battery_input_and_respects_solar():

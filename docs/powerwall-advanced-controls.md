@@ -12,6 +12,8 @@ Choose **Fixed power**, **Idle**, **Charge to %** or **Discharge to %**. Fixed p
 
 **Discharge up to** is available in Home Assistant, Cloud and mobile, and as an automation action. It discharges only what the home needs after solar, never more than the watts you enter, so the battery does not export when solar rises. If solar covers the home, the battery idles; it does not charge from the extra solar while this control runs. It recalculates at each lease renewal (about every 10 seconds in Home Assistant, about every 15 seconds in Cloud), so brief import or export can still happen when load or solar changes quickly. Because the battery adds no export, battery-export permission and PowerSync's export setting do not stop it; an explicit gateway site export limit still applies, as it does for Idle. An optional target battery level stops it at that percentage. Fixed power is unchanged and still holds the exact watts you set.
 
+When grid charging is off, Fixed power charging and **Charge to %** use spare solar only: each renewal charges at the requested watts or the current solar surplus, whichever is lower, and holds the battery idle when there is no surplus. PowerSync does not turn grid charging on for a manual target. With grid charging on, the requested watts are unchanged.
+
 Charge/discharge targets run at the chosen battery power until the requested percentage or maximum duration is reached. PowerSync supervises the percentage using fresh telemetry; the gateway command itself specifies power and a short lease. Percentages are whole values from 1 to 100. The existing maximum is 10,000 W in either direction, and duration is 1–1440 whole minutes. Requests outside the configured reserve or charge ceiling are refused rather than silently changed.
 
 Stop ends the selected operation and returns control to Tesla. Loss of permission to start a new operation does not hide the owned Stop control. Leases renew only while telemetry, site limits, ownership and policy remain valid. On restart, PowerSync cleans up an interrupted dispatch rather than replaying its power request.
@@ -39,6 +41,21 @@ In Home Assistant, a negative solar meter reading can represent standby consumpt
 For example, with 3000 W household load and 1000 W solar, a +5000 W battery target would export 3000 W. A 2000 W export ceiling makes that exact target infeasible. Conversely, with 6000 W load, no solar and a 4000 W import ceiling, 1000 W discharge is too little: import would still be 5000 W. Even idle can be infeasible when house load or solar alone crosses a site ceiling. Setting a higher site ceiling does not increase inverter output capability, and lowering a ceiling cannot guarantee enforcement against loads or generation the battery cannot balance.
 
 These values follow PowerSync's own API validation. Other integrations can expose different input ranges; those are not evidence that the same values work on this installation. See [Teslemetry's signed-dispatch reference](https://github.com/Teslemetry/tesla-fleet-api/blob/main/docs/fleet_api_energy_sites.md#energy-site-device-commands) and [aiopowerwall's dispatch and site-limit documentation](https://github.com/Teslemetry/aiopowerwall#api-surface). Acknowledgement, configuration readback and measured power remain distinct.
+
+## Starting a battery target from a Home Assistant script
+
+Use the `power_sync.dispatch_battery_power` action. `power_w` and `duration_seconds` are enough; `request_id` and `expected_control_revision` are optional, and the action fills them in. Add `output_mode: up_to` for **Discharge up to**, `target_soc` to stop at a battery level, and `takeover: true` to replace a target that is already running. `power_sync.stop_battery_dispatch` with no fields stops the active target.
+
+```yaml
+action: power_sync.dispatch_battery_power
+data:
+  power_w: 2500
+  duration_seconds: 7200
+  output_mode: up_to
+  target_soc: 30
+```
+
+The same reserve, permission, monitoring and safety checks apply as for the dashboard controls. A script run without a signed-in user counts as automatic, so Monitoring Mode blocks it.
 
 ## Site limits
 
