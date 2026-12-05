@@ -23804,6 +23804,15 @@ class AutoScheduleSettingsView(HomeAssistantView):
             for vehicle_id, vehicle_settings in executor._settings.items():
                 executor.resolve_vehicle_capacity(vehicle_id, vehicle_settings)
                 settings[vehicle_id] = {**vehicle_settings.to_dict(), "settings_precondition_supported": True}
+            # Discovered cars with no saved schedule yet (for example a newly
+            # added Tesla) get a disabled, unsaved default row to edit.
+            candidates = getattr(executor, "unsaved_tesla_schedule_candidates", None)
+            if candidates is not None:
+                for vehicle_id, vehicle_settings in (await candidates()).items():
+                    settings.setdefault(
+                        vehicle_id,
+                        {**vehicle_settings.to_dict(), "settings_precondition_supported": True},
+                    )
 
             return web.json_response({
                 "success": True,
