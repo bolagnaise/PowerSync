@@ -49,6 +49,7 @@ from .planning_run import (
     OptimizationRun,
     OptimizerPlanSuperseded,
 )
+from .negative_import import NEGATIVE_IMPORT_GRID_ONLY_REASON
 from .schedule_reader import ScheduleAction, OptimizationSchedule
 
 _LOGGER = logging.getLogger(__name__)
@@ -63,7 +64,6 @@ RTE_ECONOMIC_HOLD_REASON = "rte_economic_hold"
 # Preserve usable energy for a later, higher-priced household import slot.
 # This hold also remains valuable within five SOC points of the reserve.
 FUTURE_HOME_USE_HOLD_REASON = "future_home_use_hold"
-NEGATIVE_IMPORT_GRID_ONLY_REASON = "negative_import_grid_only"
 PRE_WINDOW_REACHABLE_TARGET_MARGIN_SOC = 0.005
 PRE_WINDOW_REACHABILITY_MARGIN_SOC = 1e-6
 # Most horizons stabilize in two passes. A realistic two-day provider window
@@ -11087,7 +11087,7 @@ class BatteryOptimizer:
             if self._grid_only_at(t):
                 reported_discharge_w = 0.0
                 if action != "charge":
-                    action = "self_consumption"
+                    action = "idle"
                     power_w = 0.0
                     reported_charge_w = 0.0
             source_charge_room_kw = max(0.0, (1.0 - soc) * cap / (eff * dt))

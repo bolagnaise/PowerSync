@@ -44,8 +44,7 @@ from .history_migration import (
 from .curtailment_config import normalize_curtailment_export_threshold_cents
 from .solar_production import (
     ENABLED as SOLAR_STOP_ENABLED, ENTITIES as SOLAR_STOP_ENTITIES,
-    ALL_PV as SOLAR_STOP_ALL_PV, DISCHARGE_LIMIT as SOLAR_STOP_DISCHARGE_LIMIT,
-    valid_discharge_limit, validate_production_entities,
+    ALL_PV as SOLAR_STOP_ALL_PV, validate_production_entities,
 )
 from .demand_charge_config import (
     normalize_demand_charge_billing_day,
@@ -15833,19 +15832,8 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         is_tesla = battery_system == BATTERY_SYSTEM_TESLA
 
         errors = {}
-        if user_input is not None and (
-            user_input.get(SOLAR_STOP_ENABLED, False)
-            or user_input.get(SOLAR_STOP_DISCHARGE_LIMIT)
-        ):
-            discharge_limit = user_input.get(SOLAR_STOP_DISCHARGE_LIMIT)
-            if discharge_limit and not user_input.get(SOLAR_STOP_ALL_PV, False):
-                errors["base"] = "grid_only_requires_all_pv"
-            elif discharge_limit and (
-                not valid_discharge_limit(discharge_limit, user_input.get(SOLAR_STOP_ENTITIES) or [])
-                or validate_production_entities(self.hass, [discharge_limit])
-            ):
-                errors["base"] = "invalid_grid_only_discharge_limit"
-            else:
+        if user_input is not None:
+            if user_input.get(SOLAR_STOP_ENABLED, False):
                 error = validate_production_entities(
                     self.hass, user_input.get(SOLAR_STOP_ENTITIES, [])
                 )
@@ -15864,7 +15852,6 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             ).get("solar_production_runtime")
             production_keys = (
                 SOLAR_STOP_ENABLED, SOLAR_STOP_ENTITIES, SOLAR_STOP_ALL_PV,
-                SOLAR_STOP_DISCHARGE_LIMIT,
                 "solar_production_power_entity", "solar_production_import_price_entity",
                 "solar_production_grid_connected_entity",
                 CONF_CURTAILMENT_CONTROL_IN_MONITORING_MODE,
@@ -15911,7 +15898,6 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 SOLAR_STOP_ENABLED: bool(user_input.get(SOLAR_STOP_ENABLED, False)),
                 SOLAR_STOP_ENTITIES: list(user_input.get(SOLAR_STOP_ENTITIES, [])),
                 SOLAR_STOP_ALL_PV: bool(user_input.get(SOLAR_STOP_ALL_PV, False)),
-                SOLAR_STOP_DISCHARGE_LIMIT: user_input.get(SOLAR_STOP_DISCHARGE_LIMIT) or "",
                 "solar_production_power_entity": user_input.get("solar_production_power_entity", ""),
                 "solar_production_import_price_entity": user_input.get("solar_production_import_price_entity", ""),
                 "solar_production_grid_connected_entity": user_input.get("solar_production_grid_connected_entity", ""),
@@ -16059,11 +16045,6 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             vol.Optional(SOLAR_STOP_ENTITIES, default=self._get_option(SOLAR_STOP_ENTITIES, [])): EntitySelector(EntitySelectorConfig(domain=["switch", "number"], multiple=True)),
             vol.Optional(SOLAR_STOP_ALL_PV, default=self._get_option(SOLAR_STOP_ALL_PV, False)): BooleanSelector(),
         })
-        discharge_limit = self._get_option(SOLAR_STOP_DISCHARGE_LIMIT)
-        schema_dict[vol.Optional(
-            SOLAR_STOP_DISCHARGE_LIMIT,
-            description={"suggested_value": discharge_limit} if discharge_limit else None,
-        )] = EntitySelector(EntitySelectorConfig(domain="number"))
         for key in ("solar_production_power_entity", "solar_production_import_price_entity"):
             current = self._get_option(key)
             schema_dict[vol.Optional(key, description={"suggested_value": current} if current else None)] = EntitySelector(EntitySelectorConfig(domain="sensor"))
