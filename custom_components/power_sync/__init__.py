@@ -46303,6 +46303,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # POWERWALL SETTINGS SERVICES (for mobile app Controls)
     # ======================================================================
 
+    def _backup_reserve_result(success: Any) -> dict[str, Any]:
+        """Return a service response for a non-Tesla reserve write."""
+        if success is True:
+            return {"success": True, "error": None}
+        return {"success": False, "error": "backup reserve write did not verify"}
+
+    def _backup_reserve_failure(error: str) -> dict[str, Any]:
+        return {"success": False, "error": error}
+
     async def handle_set_backup_reserve(
         call: ServiceCall,
     ) -> dict[str, Any] | None:
@@ -46394,16 +46403,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 goodwe_coord = entry_data.get("goodwe_coordinator")
                 if not goodwe_coord:
                     _LOGGER.error("GoodWe coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("GoodWe control path not available")
 
                 success = await goodwe_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
-                    _LOGGER.info(f"GoodWe backup reserve set to {percent}%%")
+                    _LOGGER.info(f"GoodWe backup reserve set to {percent}%")
                 else:
                     _LOGGER.error("Failed to set GoodWe backup reserve")
 
             except Exception as e:
                 _LOGGER.error(f"Error setting GoodWe backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif is_foxess:
             # FoxESS via Modbus
             try:
@@ -46411,9 +46422,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 foxess_coord = entry_data.get("foxess_coordinator")
                 if not foxess_coord:
                     _LOGGER.error("FoxESS coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("FoxESS control path not available")
 
                 success = await foxess_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"✅ FoxESS backup reserve set to {percent}%")
                 else:
@@ -46421,6 +46433,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting FoxESS backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif is_sungrow:
             # Sungrow via Modbus
             try:
@@ -46428,9 +46441,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 sungrow_coord = entry_data.get("sungrow_coordinator")
                 if not sungrow_coord:
                     _LOGGER.error("Sungrow coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("Sungrow control path not available")
 
                 success = await sungrow_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"✅ Sungrow backup reserve set to {percent}%")
                 else:
@@ -46438,6 +46452,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting Sungrow backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif is_sigenergy:
             # SigEnergy via Modbus
             try:
@@ -46449,7 +46464,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
                 if not modbus_host:
                     _LOGGER.error("SigEnergy Modbus host not configured for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("SigEnergy control path not available")
 
                 modbus_port = entry.options.get(
                     CONF_SIGENERGY_MODBUS_PORT,
@@ -46469,6 +46484,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
 
                 success = await controller.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 await controller.disconnect()
 
                 if success:
@@ -46487,12 +46503,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting SigEnergy backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif bool(entry.data.get(CONF_ESY_CONFIG_ENTRY_ID)):
             # ESY Sunhome: no backup reserve register — no-op
             _LOGGER.debug("ESY Sunhome does not support backup reserve (no-op)")
+            response = {"success": True, "error": None, "hardware_write": "unsupported"}
         elif bool(entry.data.get(CONF_SAJ_CONFIG_ENTRY_ID)):
             # SAJ H2: no backup reserve register — no-op
             _LOGGER.debug("SAJ H2 does not support backup reserve (no-op)")
+            response = {"success": True, "error": None, "hardware_write": "unsupported"}
         elif bool(entry.data.get(CONF_FRONIUS_RESERVA_CONFIG_ENTRY_ID)):
             # Fronius GEN24 storage via fronius_modbus entities
             try:
@@ -46500,9 +46519,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 fronius_coord = entry_data.get("fronius_reserva_coordinator")
                 if not fronius_coord:
                     _LOGGER.error("Fronius GEN24 storage coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("Fronius GEN24 storage control path not available")
 
                 success = await fronius_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"Fronius GEN24 storage backup reserve set to {percent}%")
                 else:
@@ -46510,6 +46530,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting Fronius GEN24 storage backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif bool(_get_neovolt_entry_ids(entry.data, hass)):
             # Neovolt via HACS integration entities
             try:
@@ -46517,9 +46538,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 neovolt_coord = entry_data.get("neovolt_coordinator")
                 if not neovolt_coord:
                     _LOGGER.error("Neovolt coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("Neovolt control path not available")
 
                 success = await neovolt_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"Neovolt backup reserve set to {percent}%")
                 else:
@@ -46527,6 +46549,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting Neovolt backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif bool(
             entry.data.get(CONF_BATTERY_SYSTEM) == BATTERY_SYSTEM_SOLAREDGE
             or entry.data.get(CONF_SOLAREDGE_HOST)
@@ -46541,6 +46564,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     raise HomeAssistantError("SolarEdge coordinator unavailable")
 
                 success = await solaredge_coord.set_backup_reserve(percent, automatic=_control_call_source(call) == "optimizer")
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"SolarEdge backup reserve set to {percent}%")
                 else:
@@ -46561,9 +46585,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 solax_coord = entry_data.get("solax_coordinator")
                 if not solax_coord:
                     _LOGGER.error("Solax coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("Solax control path not available")
 
                 success = await solax_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"Solax backup reserve set to {percent}%")
                 else:
@@ -46571,15 +46596,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting Solax backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif entry.data.get(CONF_BATTERY_SYSTEM) == BATTERY_SYSTEM_ANKER_SOLIX:
             try:
                 entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
                 anker_coord = entry_data.get("anker_solix_coordinator")
                 if not anker_coord:
                     _LOGGER.error("Anker Solix coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("Anker Solix control path not available")
 
                 success = await anker_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"Anker Solix backup reserve set to {percent}%")
                 else:
@@ -46589,6 +46616,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting Anker Solix backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         else:
             # Tesla reserve uses the verified user-scale cloud API.
             tesla_success = False
