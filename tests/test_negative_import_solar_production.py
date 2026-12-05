@@ -715,7 +715,7 @@ def optimizer_stop_rig(runtime_rig):
     return runtime_rig
 
 
-@pytest.mark.parametrize("end", ["zero", "outage", "disabled", "manual", "monitoring", "curtailment_disabled"])
+@pytest.mark.parametrize("end", ["zero", "outage", "disabled", "manual", "monitoring", "curtailment_disabled", "hold_unavailable"])
 def test_smart_optimisation_stops_configured_pv_without_a_separate_opt_in(optimizer_stop_rig, end):
     runtime, store, states, calls, _, data = optimizer_stop_rig
 
@@ -741,6 +741,8 @@ def test_smart_optimisation_stops_configured_pv_without_a_separate_opt_in(optimi
             )
         elif end == "monitoring":
             runtime._optimizer_permission = lambda: False
+        elif end == "hold_unavailable":
+            data["optimization_coordinator"].supports_negative_import_hold = lambda: False
         else:
             runtime._curtailment_configured = lambda: False
 
@@ -753,6 +755,16 @@ def test_smart_optimisation_stops_configured_pv_without_a_separate_opt_in(optimi
         ]
 
     run(scenario())
+
+
+def test_smart_optimisation_keeps_solar_running_without_a_battery_hold(optimizer_stop_rig):
+    runtime, _, states, calls, _, data = optimizer_stop_rig
+    data["optimization_coordinator"].supports_negative_import_hold = lambda: False
+
+    run(runtime.tick())
+
+    assert states["switch.pv_enable"].state == "on"
+    assert not [call for call in calls if call[0] == "switch"]
 
 
 def test_optimizer_preserves_existing_pv_setting_if_permission_changes_before_a_write(optimizer_stop_rig):

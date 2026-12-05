@@ -114,7 +114,8 @@ class SolarProductionRuntime:
             self._curtailment_configured() or self.option(ENABLED, False)
         ):
             return []
-        return self.identities(automatic=True)
+        can_hold = getattr(optimizer, "supports_negative_import_hold", None)
+        return self.identities(automatic=True) if callable(can_hold) and can_hold() else []
 
     def optimizer_may_control(self):
         if not self._optimizer_permission():
@@ -157,9 +158,7 @@ class SolarProductionRuntime:
         )
 
     def can_project_grid_only(self):
-        optimizer = self.data.get("optimization_coordinator")
-        can_hold = getattr(optimizer, "supports_negative_import_hold", None)
-        return self.optimizer_stop_active() and callable(can_hold) and can_hold()
+        return self.optimizer_stop_active()
 
     def identities(self, *, automatic=False):
         entities = self.option(ENTITIES, [])

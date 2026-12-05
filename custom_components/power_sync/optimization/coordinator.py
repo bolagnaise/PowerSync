@@ -10806,7 +10806,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return bool(getattr(energy, "_ems_prefix", None))
         # These modes leave independent PV production controls in place.
         # Sigenergy's Idle mode replaces the EMS mode required by its DC cap.
-        return battery in {"foxess", "sungrow", "fronius_reserva"}
+        return battery in {"foxess", "sungrow", "fronius_reserva", "saj_h2"}
 
     def _adopt_solved_ev_series(self, result: Any) -> None:
         """Publish the solved EV draw everywhere the overlay used to go.
