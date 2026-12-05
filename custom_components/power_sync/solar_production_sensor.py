@@ -28,6 +28,7 @@ class SolarProductionControlSensor(SensorEntity):
             "external_control": "External Control", "control_error": "Control Error",
             "unsupported": "Production Control Required",
             "grid_unavailable": "Grid Unavailable",
+            "grid_only_unavailable": "Grid-Only Control Unavailable",
         }.get(data.get("state"), "Unknown")
 
     @property

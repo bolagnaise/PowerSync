@@ -2,7 +2,7 @@
 
 Only a current retail import interval authorizes a new stop. Every mutation has
 an exact, durable restore record first; acknowledgements never prove generation.
-No battery dispatch, grid contactor or export-limit commands belong here.
+Grid-only control may also own an explicitly configured battery discharge limit.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ _LOGGER = logging.getLogger(__name__)
 ENABLED = "negative_import_solar_enabled"
 ENTITIES = "solar_production_control_entities"
 ALL_PV = "negative_import_solar_controls_all_pv"
+DISCHARGE_LIMIT = "negative_import_battery_discharge_limit_entity"
 
 
 def finite_number(value: Any) -> float | None:
@@ -82,7 +83,7 @@ def planned_solar(solar: list[float], imports: list[float], *, enabled: bool) ->
 
 
 class EntityProductionTarget:
-    """Explicit PV-only HA control: on/off production or an output limit.
+    """Explicit HA switch or zero-capable number control.
 
     The installer selects the entity; discovery must never guess that an
     export-limit, grid switch, battery dispatch or general relay means PV-only.
@@ -137,13 +138,18 @@ class EntityProductionTarget:
 
 
 class ProductionStopManager:
-    """Serialize one entry's PV controls and retain all unfinished restores."""
+    """Serialize one entry's controls and retain all unfinished restores."""
 
-    def __init__(self, store, target_factory, permitted, lock=None, *, stop_permitted=None):
+    def __init__(
+        self, store, target_factory, permitted, lock=None, *,
+        stop_permitted=None, grid_only_stop_permitted=None, grid_only_restore_permitted=None,
+    ):
         self.store = store
         self.target_factory = target_factory
         self.permitted = permitted
         self.stop_permitted = stop_permitted or permitted
+        self.grid_only_stop_permitted = grid_only_stop_permitted or self.stop_permitted
+        self.grid_only_restore_permitted = grid_only_restore_permitted or permitted
         self.lock = lock or asyncio.Lock()
         self.records: list[dict] = []
         self.loaded = False
@@ -165,6 +171,10 @@ class ProductionStopManager:
     @property
     def owns_control(self):
         return bool(self.records)
+
+    @property
+    def owns_grid_only(self):
+        return any(record.get("grid_only") for record in self.records)
 
     async def _load(self):
         if not self.loaded:
@@ -192,9 +202,16 @@ class ProductionStopManager:
     def _matches(target, observed, expected):
         return getattr(target, "matches", lambda actual, wanted: actual == wanted)(observed, expected)
 
-    async def _write(self, target, state, *, stop=False):
+    async def _write(self, target, state, *, stop=False, grid_only=False):
         # Re-evaluate after every await and immediately before every mutation.
-        if not self.permitted() or (stop and (self.stopping or not self.stop_permitted())):
+        if stop:
+            stop_permitted = self.grid_only_stop_permitted if grid_only else self.stop_permitted
+
+            def allowed():
+                return self.permitted() and not self.stopping and stop_permitted()
+        else:
+            allowed = self.grid_only_restore_permitted if grid_only else self.permitted
+        if not allowed():
             return False
         key = repr(getattr(target, "identity", id(target)))
         if time.monotonic() < self._retry_at.get(key, 0):
@@ -211,7 +228,7 @@ class ProductionStopManager:
                 else None
             )
         self._last_goal = stop
-        target.allowed = lambda: self.permitted() and (not stop or (not self.stopping and self.stop_permitted()))
+        target.allowed = allowed
         try:
             self.acknowledged = bool(await target.write(state))
         except Exception:
@@ -241,7 +258,7 @@ class ProductionStopManager:
             if self._matches(target, observed, record["original"]):
                 pass  # Includes a crash before the stop write reached hardware.
             elif self._matches(target, observed, record["stopped"]) or getattr(target, "owns_partial", lambda *args: False)(observed, record["original"], record["stopped"]):
-                if not await self._write(target, record["original"]):
+                if not await self._write(target, record["original"], grid_only=record.get("grid_only", False)):
                     continue
                 if not self._matches(target, await self._read(target), record["original"]):
                     continue
@@ -261,7 +278,7 @@ class ProductionStopManager:
             if self.status != "external_control":
                 self.status = "normal"
 
-    async def update(self, price, identities, *, enabled=True):
+    async def update(self, price, identities, *, enabled=True, grid_only=False):
         async with self.lock:
             await self._load()
             if self.stopping:
@@ -274,6 +291,8 @@ class ProductionStopManager:
                 if self.suspended and price is not None and price >= 0:
                     self.suspended = False
                     await self._save()
+                if grid_only and not self.records:
+                    self.status = "normal"
                 return
             if not self.permitted():
                 self.status = "blocked"
@@ -281,58 +300,76 @@ class ProductionStopManager:
                 self.physical_converged = None
                 return
             if self.suspended:
-                self.status = "external_control"
+                if self.owns_grid_only:
+                    await self._restore()
+                if not self.owns_grid_only:
+                    self.status = "grid_only_unavailable" if grid_only else "external_control"
                 return
             # Configuration changes settle old devices before acquiring new ones.
-            if any(record["identity"] not in identities for record in self.records):
+            if any(
+                record["identity"] not in identities or bool(record.get("grid_only")) != grid_only
+                for record in self.records
+            ):
                 await self._restore()
                 if self.records or self.suspended:
                     return
             self.status = "stop_pending" if identities else "unsupported"
             confirmed = bool(identities)
             for identity in identities:
-                target = self.target_factory(identity)
-                if target is None:
+                if not await self._stop_target(identity, grid_only=grid_only):
                     confirmed = False
-                    continue
-                record = next((r for r in self.records if r["identity"] == identity), None)
-                observed = await self._read(target)
-                if observed is None:
-                    confirmed = False
-                    continue
-                if record is None:
-                    stopped = target.stopped(observed)
-                    if stopped is None:
-                        confirmed = False
-                        continue
-                    if self._matches(target, observed, stopped):
-                        # Already stopped by somebody else: never acquire/restore it.
-                        self.status = "external_control"
-                        confirmed = False
-                        continue
-                    record = {"identity": identity, "original": observed, "stopped": stopped}
-                    self.records.append(record)
-                    try:
-                        await self._save()  # Must succeed before the first write.
-                    except BaseException:
-                        self.records.remove(record)
-                        raise
-                elif not any(self._matches(target, observed, state) for state in (record["original"], record["stopped"])) and not getattr(target, "owns_partial", lambda *args: False)(observed, record["original"], record["stopped"]):
-                    self.suspended = True
-                    self.status = "external_control"
-                    await self._save()
-                    self.device_confirmed = False
-                    return
-                if not self._matches(target, observed, record["stopped"]) or target.refresh:
-                    if not await self._write(target, record["stopped"], stop=True):
-                        confirmed = False
-                        continue
-                    observed = await self._read(target)
-                if not self._matches(target, observed, record["stopped"]) or not getattr(target, "effective", True):
-                    confirmed = False
+                    if grid_only:
+                        # A partial grid-only session has no value. Settle the
+                        # owned controls and wait for the next price window.
+                        self.suspended = True
+                        await self._save()
+                        await self._restore()
+                        if not self.records:
+                            self.status = "grid_only_unavailable"
+                        return
+                    if self.suspended:
+                        break
             self.device_confirmed = confirmed
             if confirmed:
                 self.status = "limit_confirmed"
+
+    async def _stop_target(self, identity, *, grid_only):
+        target = self.target_factory(identity)
+        if target is None:
+            return False
+        record = next((r for r in self.records if r["identity"] == identity), None)
+        observed = await self._read(target)
+        if observed is None:
+            return False
+        if record is None:
+            stopped = target.stopped(observed)
+            if stopped is None:
+                return False
+            if self._matches(target, observed, stopped):
+                # Already stopped by somebody else: never acquire or restore it.
+                self.status = "external_control"
+                return False
+            record = {"identity": identity, "original": observed, "stopped": stopped}
+            if grid_only:
+                record["grid_only"] = True
+            self.records.append(record)
+            try:
+                await self._save()  # Must succeed before the first write.
+            except BaseException:
+                self.records.remove(record)
+                raise
+        elif not any(
+            self._matches(target, observed, state) for state in (record["original"], record["stopped"])
+        ) and not getattr(target, "owns_partial", lambda *args: False)(observed, record["original"], record["stopped"]):
+            self.suspended = True
+            self.status = "external_control"
+            await self._save()
+            return False
+        if not self._matches(target, observed, record["stopped"]) or target.refresh:
+            if not await self._write(target, record["stopped"], stop=True, grid_only=grid_only):
+                return False
+            observed = await self._read(target)
+        return self._matches(target, observed, record["stopped"]) and getattr(target, "effective", True)
 
     async def release(self, *, suspend=False):
         async with self.lock:
@@ -400,3 +437,13 @@ def validate_production_entities(hass, entities):
         else:
             return "invalid_solar_production_entity"
     return None
+
+
+def valid_discharge_limit(entity, production_entities):
+    """Never alias a PV control or infer a discharge limit from another domain."""
+    return (
+        isinstance(entity, str)
+        and entity.startswith("number.")
+        and isinstance(production_entities, list)
+        and entity not in production_entities
+    )

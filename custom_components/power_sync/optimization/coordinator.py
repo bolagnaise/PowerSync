@@ -41,6 +41,7 @@ from .battery_efficiency import (
 from .battery_optimizer import (
     ACTION_THRESHOLD_W,
     FUTURE_HOME_USE_HOLD_REASON,
+    NEGATIVE_IMPORT_GRID_ONLY_REASON,
     RTE_ECONOMIC_HOLD_REASON,
     BatteryOptimizer,
     OptimizerResult,
@@ -8800,9 +8801,25 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             production_covers_site = bool(
                 production and production.can_project()
             )
-            solar_forecast = planned_solar(
-                solar_forecast, import_prices, enabled=production_covers_site
-            )
+            grid_only_slots = None
+            can_project_grid_only = getattr(production, "can_project_grid_only", None)
+            if callable(can_project_grid_only) and can_project_grid_only():
+                valid_prices = self._last_optimizer_price_valid_slots
+                grid_only_slots = [
+                    math.isfinite(price) and price < 0 and (
+                        valid_prices is None
+                        or (slot < len(valid_prices) and valid_prices[slot])
+                    )
+                    for slot, price in enumerate(import_prices)
+                ]
+                solar_forecast = [
+                    0.0 if slot < len(grid_only_slots) and grid_only_slots[slot] else power
+                    for slot, power in enumerate(solar_forecast)
+                ]
+            else:
+                solar_forecast = planned_solar(
+                    solar_forecast, import_prices, enabled=production_covers_site
+                )
 
             solver_solar_forecast = list(solar_forecast)
 
@@ -9041,6 +9058,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 len(import_prices),
                 cost_neutral_export_prices,
             )
+            if grid_only_slots:
+                for slot, grid_only in enumerate(grid_only_slots):
+                    if grid_only:
+                        battery_export_allowed[slot] = False
+                        priority_export_slots[slot] = False
             # Keep the exact fresh-solve masks used by execution commitment
             # checks. Recomputing these later can observe a different quota or
             # provider state from the schedule currently being executed.
@@ -9278,6 +9300,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         ),
                         calibration_soc_ceilings,
                         calibration_soc_floors,
+                        *([grid_only_slots] if grid_only_slots is not None else []),
                     ))
                     try:
                         solved = await asyncio.shield(job)
@@ -10102,6 +10125,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return "plan_not_solved"
         if manual_control_active:
             return "manual_control"
+        if any(
+            getattr(action, "reason", None) == NEGATIVE_IMPORT_GRID_ONLY_REASON
+            for action in getattr(getattr(result, "schedule", None), "actions", None) or ()
+        ):
+            return "negative_import_grid_only"
         if calibration_active or getattr(self, "_calibration_reserve_override", None) is not None:
             return "controlled_calibration"
         if getattr(self, "battery_system", None) == "amber_smartshift":
@@ -11486,7 +11514,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             gap_end = idx
             gap_slots = gap_end - gap_start
 
-            if any(pos in fixed_manual_positions for pos in range(gap_start, gap_end)):
+            if any(
+                pos in fixed_manual_positions
+                or getattr(actions[pos], "reason", None) == NEGATIVE_IMPORT_GRID_ONLY_REASON
+                for pos in range(gap_start, gap_end)
+            ):
                 continue
             if preserve_ev_sources and any(
                 actions[pos].ev_charge_w > 1e-9 for pos in range(gap_start, gap_end)
@@ -13159,6 +13191,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         runtime_action = self._effective_runtime_action(
             getattr(action, "action", None),
         )
+        if runtime_action in EXPORT_ACTIONS | {"off_grid", "solar_export", "idle"}:
+            production = self.hass.data.get(DOMAIN, {}).get(
+                self.entry_id, {}
+            ).get("solar_production_runtime")
+            grid_only_active = getattr(production, "grid_only_active", None)
+            if callable(grid_only_active) and grid_only_active():
+                runtime_action = "self_consumption"
         battery_export_price_blocked = False
         min_export_price = normalize_min_export_price(
             getattr(self._config, "min_export_price", 0.0)

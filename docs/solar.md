@@ -85,8 +85,10 @@ battery charging to use paid grid imports. Zero export is a different operation:
 it can leave solar supplying the house and battery.
 
 Enable **Stop solar when the import price is negative** in PowerSync's
-**Curtailment settings**. Existing battery dispatch, grid charging permissions,
-SOC limits, electrical limits and EV settings continue to determine consumption.
+**Curtailment settings** for solar-only operation. Smart Optimisation uses
+grid-only operation automatically when the site has the compatible controls
+described below. Existing grid charging permissions, SOC limits, electrical
+limits and EV settings continue to determine consumption.
 The feature does not create extra loads or override those limits. Choosing to
 stop solar can forgo export income; this is an explicit import-price policy,
 not a calculation that selling solar is always less valuable.
@@ -98,11 +100,34 @@ not a calculation that selling solar is always less valuable.
 | Stop solar when the import price is negative | Opt in to stopping generation below zero retail import price. Off by default. |
 | PV production controls (optional with supported native inverter) | Select verified PV-only switches or production-limit numbers, or leave empty for a supported native control. |
 | These controls cover all solar generation | Enable only when every PV source is controlled, allowing the optimiser to plan without solar in negative-price intervals. |
+| Battery discharge limit for grid-only operation (optional) | Select a Home Assistant number that blocks all battery discharge at zero while allowing charging. Requires controls for all PV sources. |
 | Controlled solar production power sensor (optional) | Select power from the PV sources being controlled so fresh readings can confirm a production stop. |
 | Retail import price sensor (optional) | Supply a timestamped retail import interval when the provider cannot supply one directly. |
 | Grid connected sensor (optional for Tesla) | Required for non-Tesla systems. The selected sensor must provide fresh proof of utility-grid connection. |
 
 ### Controls and inverter coverage
+
+**Smart Optimisation** automatically activates grid-only operation during
+negative import intervals when **These controls cover all solar generation**
+is selected and **Battery discharge limit for grid-only operation (optional)**
+identifies a compatible hardware limit. Use an independent discharge ceiling
+that applies to every battery while grid-connected, including through scheduled
+or forced discharge. The ceiling must allow charging and leave backup discharge
+available during an outage, even if Home Assistant cannot reach the inverter.
+Confirm this behavior for your equipment before selecting the entity. Leave the
+field blank for solar-only control.
+
+PowerSync verifies the zero discharge setting before stopping PV. The optimiser
+uses zero solar and zero battery discharge in its plan after confirming control.
+Grid charging permissions and limits still apply. If any control cannot be confirmed, it
+restores the settings it acquired and waits for the next negative price window.
+Monitoring Mode blocks grid-only operation, including when PV curtailment is
+allowed in Monitoring Mode. PowerSync restores the exact prior settings it still
+owns when the rate reaches zero, becomes unavailable, or the grid connection is lost.
+Disabling Smart Optimisation or starting a manual battery override also ends grid-only operation.
+The **Solar Production Control** sensor exposes `grid_only_settings_confirmed`
+for control readback. Use site PV, battery and utility-meter readings to verify
+the site is physically running from the grid.
 
 Explicitly selected Home Assistant **PV production controls** work for any brand
 whose integration exposes a suitable control. Multiple controls can cover

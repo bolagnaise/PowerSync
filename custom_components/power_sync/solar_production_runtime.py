@@ -7,8 +7,9 @@ import asyncio
 
 from homeassistant.helpers.storage import Store
 from .solar_production import (
-    ENABLED, ENTITIES, ALL_PV, EntityProductionTarget, ProductionStopManager,
-    current_import_price, finite_number, _datetime,
+    ENABLED, ENTITIES, ALL_PV, DISCHARGE_LIMIT, EntityProductionTarget,
+    ProductionStopManager, current_import_price, finite_number, valid_discharge_limit,
+    _datetime,
 )
 from .solar_production_native import NATIVE_BRANDS, NativeProductionTarget
 
@@ -18,17 +19,23 @@ PRICE_ENTITY = "solar_production_import_price_entity"
 
 
 class SolarProductionRuntime:
-    def __init__(self, hass, entry, data, permitted, coordinators, same_hybrid):
+    def __init__(
+        self, hass, entry, data, permitted, coordinators, same_hybrid, *,
+        battery_permitted=None, grid_only_restore_permitted=None,
+    ):
         self.hass, self.entry, self.data = hass, entry, data
         self.coordinators = coordinators
         self.same_hybrid = same_hybrid
         self.controllers = {}
         self._permission = permitted
+        self._battery_permission = battery_permitted or permitted
         self.manager = ProductionStopManager(
             Store(hass, 1, f"power_sync.solar_production.{entry.entry_id}"),
             self.target, permitted,
             data.setdefault("inverter_control_lock", asyncio.Lock()),
             stop_permitted=self.can_stop,
+            grid_only_stop_permitted=self.can_stop_grid_only,
+            grid_only_restore_permitted=grid_only_restore_permitted,
         )
         self.paused = False
         self.after_restore = None
@@ -86,18 +93,61 @@ class SolarProductionRuntime:
 
     def wants_import(self):
         price = self.price()
-        return not self.paused and self.option(ENABLED, False) and price is not None and price < 0 and self._permission()
+        return (
+            not self.paused and self.production_policy_enabled()
+            and price is not None and price < 0 and self._permission()
+        )
+
+    def grid_only_enabled(self):
+        coordinator = self.data.get("optimization_coordinator")
+        return bool(self.option(DISCHARGE_LIMIT) and getattr(coordinator, "enabled", False))
+
+    def production_policy_enabled(self):
+        if self.grid_only_enabled():
+            force_state = getattr(
+                self.data.get("optimization_coordinator"), "_get_active_force_state", None
+            )
+            force = force_state() if callable(force_state) else {}
+            manual_force = force.get("active") and force.get("source") != "optimizer"
+            return self.option(ALL_PV, False) and self._battery_permission() and not manual_force
+        return self.option(ENABLED, False)
 
     def can_project(self):
         return bool(
-            self.option(ENABLED, False) and self.option(ALL_PV, False)
+            self.production_policy_enabled() and self.option(ALL_PV, False)
             and self.manager.device_confirmed and not self.manager.suspended
             and self.manager.physical_converged is not False
             and self._permission() and not self.paused and self.grid_connected()
         )
 
+    def can_project_grid_only(self):
+        return self.grid_only_enabled() and self.manager.owns_grid_only and self.can_project()
+
+    def grid_only_active(self):
+        return (
+            self.manager.owns_grid_only and self.manager.device_confirmed
+            and not self.manager.suspended and self.can_stop_grid_only()
+        )
+
     def can_stop(self):
         return self.wants_import() and self.grid_connected()
+
+    def can_stop_grid_only(self):
+        return self.grid_only_enabled() and self.can_stop()
+
+    def grid_only_targets(self, discharge_limit, pv_targets):
+        if (
+            self.option(ALL_PV, False)
+            and pv_targets
+            and valid_discharge_limit(
+                discharge_limit, [target.get("entity_id") for target in pv_targets]
+            )
+        ):
+            return [
+                {"entity_id": discharge_limit, "role": "battery_discharge_limit"},
+                *pv_targets,
+            ]
+        return []
 
     def identities(self):
         entities = self.option(ENTITIES, [])
@@ -129,7 +179,7 @@ class SolarProductionRuntime:
                     followers = format_follower_unit_ids(followers)
                 except ValueError:
                     # Never stop only part of a configured leader/follower site.
-                    return identities
+                    return [] if self.grid_only_enabled() else identities
                 if followers:
                     # Only leader/follower sites carry this key, so existing
                     # single-inverter journals keep their identity.
@@ -165,10 +215,15 @@ class SolarProductionRuntime:
         )
 
     async def tick(self):
-        if self.paused or self._tick_running:
+        if self._tick_running or (self.paused and not self.manager.owns_grid_only):
             return
         self._tick_running = True
         try:
+            if self.paused:
+                # A failed options change can leave this runtime loaded. Keep
+                # retrying its exact restore without acquiring new controls.
+                await self.manager.shutdown()
+                return
             if self.wants_import() and self.option("battery_system") == "tesla":
                 from .powerwall_local.curtailment_fallback import get_fallback
                 fallback = get_fallback(self.hass, self.entry)
@@ -182,9 +237,26 @@ class SolarProductionRuntime:
                 power = power * 1000 if unit == "kW" else power if unit == "W" else None
             self.manager.observe_power(power, state.last_updated if state else None)
             was_owned = self.manager.owns_control
-            await self.manager.update(self.price() if self.grid_connected() else None, self.identities(), enabled=self.option(ENABLED, False))
+            grid_connected = self.grid_connected()
+            price = self.price() if grid_connected else None
+            identities = self.identities()
+            discharge_limit = self.option(DISCHARGE_LIMIT)
+            grid_only = self.grid_only_enabled()
+            enabled = self.production_policy_enabled()
+            if grid_only:
+                identities = self.grid_only_targets(discharge_limit, identities)
+            await self.manager.update(
+                price, identities,
+                enabled=enabled,
+                grid_only=grid_only,
+            )
             if self.wants_import() and not self.grid_connected() and not self.manager.owns_control:
                 self.manager.status = "grid_unavailable"
+            elif grid_only and price is not None and price < 0 and not self.manager.owns_control:
+                if not identities:
+                    self.manager.status = "grid_only_unavailable"
+                elif not enabled:
+                    self.manager.status = "blocked"
             if was_owned and not self.manager.owns_control and not self.manager.suspended and self.after_restore and self._permission() and self.grid_connected() and self.price() is not None and self.price() >= 0:
                 await self.after_restore()
             sensor = self.option(POWER_ENTITY)
@@ -201,15 +273,17 @@ class SolarProductionRuntime:
             _LOGGER.exception("Negative import solar control failed; restore journal retained")
         finally:
             self._tick_running = False
-        self.publish()
+            self.publish()
 
     def publish(self):
         before = self.data.get("solar_production_stop", {})
         self.data["solar_production_stop"] = self.manager.as_dict()
-        self.data["solar_production_stop"]["enabled"] = bool(self.option(ENABLED, False))
+        self.data["solar_production_stop"]["enabled"] = bool(self.production_policy_enabled())
         self.data["solar_production_stop"]["import_price_cents"] = self.price()
         self.data["solar_production_stop"]["grid_connected"] = self.grid_connected()
         self.data["solar_production_stop"]["controls_all_pv"] = bool(self.option(ALL_PV, False))
+        self.data["solar_production_stop"]["grid_only_configured"] = bool(self.option(DISCHARGE_LIMIT))
+        self.data["solar_production_stop"]["grid_only_settings_confirmed"] = self.grid_only_active()
         self.data["solar_production_stop"]["native_ac_owned"] = any(
             record["identity"].get("brand") == self.option("inverter_brand")
             and record["identity"].get("brand") in NATIVE_BRANDS - {"sigenergy"}
@@ -217,7 +291,10 @@ class SolarProductionRuntime:
             for record in self.manager.records
         )
         current = self.data["solar_production_stop"]
-        keys = ("device_limit_confirmed", "physical_converged", "restore_required", "state", "grid_connected")
+        keys = (
+            "device_limit_confirmed", "physical_converged", "restore_required",
+            "state", "grid_connected", "grid_only_settings_confirmed",
+        )
         if not self.paused and any(before.get(key) != current.get(key) for key in keys):
             coordinator = self.data.get("optimization_coordinator")
             replan = getattr(coordinator, "_schedule_settings_reoptimization", None)
@@ -225,7 +302,7 @@ class SolarProductionRuntime:
                 replan()
 
     async def manual_handoff(self):
-        if self.manager.loaded and not self.option(ENABLED, False) and not self.manager.owns_control:
+        if self.manager.loaded and not self.production_policy_enabled() and not self.manager.owns_control:
             return True
         ok = await self.manager.release(suspend=True)
         self.publish()

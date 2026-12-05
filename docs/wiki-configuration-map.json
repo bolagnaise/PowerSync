@@ -9,13 +9,13 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "e5141b1af77cbe96aa0520d2851938e3108a1796d6b4acdbc4bfe461275f3a48",
+      "config_flow.py": "620447ead439ffb5749996db10b46c481e484ea75b702a4778f2bf05820ffbe2",
       "const.py": "c4ba959111658c7cf72a0372c7f259173fd0bdd2e635fd0d6db3e3f229236aa0",
       "battery_backend/profiles.py": "d308ecc78740d8dfc9cd895e4b9750a02859d46e5f0863dd5c098b8aaab2bcc2",
       "battery_backend/discovery.py": "3a8c88c00d6c57f6101d55056968524d7971d1ac3b8e16365923bca978f9489b",
       "settings_metadata.py": "913295806df38f52982803891aae03a9c5493545011d98c2d6ad0631eb24d0a8",
-      "strings.json": "312d15d33d17a4719377738aca49536bedb3d83d55057faafa8a327fffb3ec97",
-      "translations/en.json": "312d15d33d17a4719377738aca49536bedb3d83d55057faafa8a327fffb3ec97",
+      "strings.json": "240329a42cc4111206ba6636fc95e9cf3e94266e9ec54434fb5248378fbced39",
+      "translations/en.json": "240329a42cc4111206ba6636fc95e9cf3e94266e9ec54434fb5248378fbced39",
       "services.yaml": "591f4772cd92a0e3893837e432b5ce274a6b8d467262b0ae75a1253479e5ace0",
       "switch.py": "dd6651ab5bb1b3558b468b6bd9422142deb5ff833bb79ed5b4e9d4191499fbe5",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
@@ -627,6 +627,7 @@
       "options.curtailment_options.battery_curtailment_enabled": "Enable battery export curtailment",
       "options.curtailment_options.curtailment_control_in_monitoring_mode": "Allow curtailment control in Monitoring Mode",
       "options.curtailment_options.curtailment_export_threshold_cents": "Curtail below export earnings",
+      "options.curtailment_options.negative_import_battery_discharge_limit_entity": "Battery discharge limit for grid-only operation (optional)",
       "options.curtailment_options.negative_import_solar_controls_all_pv": "These controls cover all solar generation",
       "options.curtailment_options.negative_import_solar_enabled": "Stop solar when the import price is negative",
       "options.curtailment_options.openweathermap_api_key": "OpenWeatherMap API key",
@@ -8352,6 +8353,16 @@
     {
       "scope": "options",
       "form": "curtailment_options",
+      "field": "negative_import_battery_discharge_limit_entity",
+      "label": "Battery discharge limit for grid-only operation (optional)",
+      "page": "Negative-Import-Solar.md",
+      "source_line": 16061,
+      "group": null,
+      "rendering": "curtailment options; optional grid-only discharge limit"
+    },
+    {
+      "scope": "options",
+      "form": "curtailment_options",
       "field": "solar_production_power_entity",
       "label": "Controlled solar production power sensor (optional)",
       "page": "Negative-Import-Solar.md",
@@ -11417,6 +11428,10 @@
     },
     "options.curtailment_options.curtailment_export_threshold_cents": {
       "page": "Curtailment",
+      "status": "documented"
+    },
+    "options.curtailment_options.negative_import_battery_discharge_limit_entity": {
+      "page": "Negative-Import-Solar",
       "status": "documented"
     },
     "options.curtailment_options.negative_import_solar_controls_all_pv": {

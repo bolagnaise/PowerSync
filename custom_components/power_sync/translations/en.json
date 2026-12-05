@@ -1482,6 +1482,8 @@
       "storage_unavailable": "PowerSync storage is not available. Reload the integration and try again.",
       "solar_production_control_required": "Select PV production controls or enable and configure a supported separate AC inverter.",
       "invalid_solar_production_entity": "Select available PV production switches or production-limit numbers that support zero.",
+      "grid_only_requires_all_pv": "Confirm the controls cover all solar generation before setting a battery discharge limit for Smart Optimisation.",
+      "invalid_grid_only_discharge_limit": "Select a separate battery discharge limit number that accepts zero.",
       "invalid_ac_power_members": "Select the local AC power sensors for the inverters at this site, or clear the list for a single inverter.",
       "solar_production_grid_status_required": "Select a sensor that confirms the utility grid is connected before stopping solar.",
       "amber_smartshift_auth": "Amber sign-in failed. Check your email and password. Unsupported sign-in challenges require completing sign-in with Amber.",
@@ -2896,6 +2898,7 @@
           "negative_import_solar_enabled": "Stop solar when the import price is negative",
           "solar_production_control_entities": "PV production controls (optional with supported native inverter)",
           "negative_import_solar_controls_all_pv": "These controls cover all solar generation",
+          "negative_import_battery_discharge_limit_entity": "Battery discharge limit for grid-only operation (optional)",
           "solar_production_power_entity": "Controlled solar production power sensor (optional)",
           "solar_production_import_price_entity": "Retail import price sensor (optional)",
           "solar_production_grid_connected_entity": "Grid connected sensor (optional for Tesla)"
@@ -2911,6 +2914,7 @@
           "negative_import_solar_enabled": "Stop PV generation below 0 c/kWh retail import price, independently of export earnings or battery SOC. Restores the saved production setting at 0 or above, or when the current price expires. Disabled by default.",
           "solar_production_control_entities": "For any inverter brand, select PV-only production-enable switches (on produces, off stops) or production-limit numbers that accept zero. Never select export limits, grid/islanding switches, battery controls or general load relays. Multiple controls are supported. Leave empty to use a separate native Enphase DPEL, Fronius, Sungrow SG, SolarEdge or Zeversolar inverter. Sigenergy can use its native DC PV limit when Remote EMS is already in a supported mode.",
           "negative_import_solar_controls_all_pv": "Enable only if these controls cover every PV source at the site. The optimiser will then plan zero solar during negative import slots. Leave off for mixed sites with uncontrolled PV.",
+          "negative_import_battery_discharge_limit_entity": "Smart Optimisation uses this hardware limit automatically during negative import prices. At zero it must block all battery discharge while grid-connected, allow charging and leave outage backup available. Requires controls for all PV sources.",
           "solar_production_power_entity": "Power in W or kW from the PV sources being controlled. A fresh sample after the command is needed to confirm that production has stopped; command acceptance alone is shown as pending.",
           "solar_production_import_price_entity": "Optional retail import sensor with c/kWh, p/kWh or currency/kWh units and startTime/endTime (or valid_from/valid_to) attributes with timezone offsets. Required for providers without timestamped retail intervals. Raw wholesale prices must not be used.",
           "solar_production_grid_connected_entity": "Fresh grid connection proof is required before stopping solar. For a binary sensor, on must mean connected to the utility grid. A sensor can report Active, Connected, SystemGridConnected or On-Grid. Non-Tesla systems require this selection; Tesla can use its own fresh grid status. Lost or stale grid status restores owned PV controls."

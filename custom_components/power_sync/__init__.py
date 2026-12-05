@@ -28084,6 +28084,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         and _monitoring_mode_allows_curtailment(True),
         (amber_coordinator, localvolts_coordinator, octopus_coordinator, epex_coordinator),
         ac_inverter_is_same_hybrid,
+        battery_permitted=lambda: not _is_monitoring_mode(),
+        # A journal may only restore an owned value. Allow that cleanup even
+        # when Monitoring Mode blocks new battery control.
+        grid_only_restore_permitted=lambda: _aemo_dispatch_entry_data() is not None,
     )
     hass.data[DOMAIN][entry.entry_id]["solar_production_runtime"] = solar_production_runtime
 
