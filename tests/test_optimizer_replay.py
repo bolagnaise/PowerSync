@@ -86,6 +86,35 @@ def test_real_capture_roundtrip_and_independent_score(api):
     assert recorder.capture_seconds > 0
 
 
+def test_grid_only_slots_roundtrip_and_independent_discharge_guard(api):
+    from regression_runner.runtime import replay
+
+    values = {
+        **inputs(),
+        "import_prices": [-0.05] * 4 + [0.45] * 4,
+        "grid_only_slots": [True] * 4 + [False] * 4,
+    }
+    _, bundle, _ = capture_one(api, values=values)
+    assert bundle["inputs"]["grid_only_slots"] == values["grid_only_slots"]
+    assert "grid_only_slots" in bundle["provided_inputs"]
+    schedule = replay(bundle, COMPONENT)["schedule"]
+    assert schedule == bundle["result"]["schedule"]
+    assert not score(bundle, schedule)["violations"]
+    schedule[0]["battery_discharge_w"] = 500
+    assert {"slot": 0, "rule": "grid_only_discharge"} in score(bundle, schedule)["violations"]
+    bundle["inputs"]["grid_only_slots"][0] = 1
+    with pytest.raises(trusted.ContractError, match="invalid_grid_only_slots"):
+        trusted.validate_bundle(resign(bundle))
+
+
+def test_legacy_capture_uses_the_default_grid_only_policy(api):
+    from regression_runner.runtime import replay
+
+    _, bundle, _ = capture_one(api)
+    del bundle["inputs"]["grid_only_slots"]
+    assert replay(resign(bundle), COMPONENT)["schedule"] == bundle["result"]["schedule"]
+
+
 def test_temporary_override_and_retry_are_separate_attempts(api):
     module, capture, _ = api
     opt = module.BatteryOptimizer(interval_minutes=60, horizon_hours=8)
@@ -853,7 +882,8 @@ async def test_real_coordinator_closure_records_override_and_restores_on_error(a
         "cost_neutral_forecast_import_cost": 0.0, "cost_neutral_fixed_cost_allowance": None,
         "cost_neutral_plan": None, "profit_max_solar_export_slots": None,
         "manual_control_payload": None, "ev_charge_plan": None,
-        "calibration_soc_ceilings": None, "calibration_soc_floors": None}
+        "calibration_soc_ceilings": None, "calibration_soc_floors": None,
+        "grid_only_slots": None}
     exec(compile(ast.Module(body=[method], type_ignores=[]), "coordinator-closure", "exec"), namespace)
     rec = capture.CaptureRecorder(source_binding(COMPONENT, module), currency="AUD")
     with capture.record_cycle(optimizer, rec):

@@ -19,7 +19,7 @@ SOURCE_FIELDS = frozenset(("component_sha256", "requirements_sha256", "installed
 MAX_BYTES = 4 * 1024 * 1024
 MAX_ITEMS = 150_000
 MAX_SLOTS = 576
-INPUT_FIELDS = (
+LEGACY_INPUT_FIELDS = (
     "import_prices", "export_prices", "solar_forecast", "load_forecast",
     "current_soc", "cost_function", "acquisition_cost_kwh", "allow_battery_export",
     "block_battery_charge", "allow_grid_charge", "grid_charge_allowed",
@@ -33,6 +33,7 @@ INPUT_FIELDS = (
     "ev_plan", "price_valid_slots", "acquisition_cost_known_zero",
     "initial_solar_energy_kwh", "soc_ceiling_slots", "soc_floor_slots",
 )
+INPUT_FIELDS = (*LEGACY_INPUT_FIELDS, "grid_only_slots")
 STATE_FIELDS = (
     "_acquisition_cost_known_zero", "_active_grid_export_limits_w",
     "_below_reserve_recovery_target", "_initial_solar_energy_kwh",
@@ -257,13 +258,20 @@ def validate_bundle(bundle):
         and type(bundle["state"]["allow_greedy_fallback"]) is not bool
     ):
         raise ContractError("invalid_fallback_policy")
-    if set(bundle["inputs"]) != set(INPUT_FIELDS) or not set(STATE_FIELDS) - OPTIONAL_STATE <= set(bundle["state"]) or set(bundle["state"]) - set(STATE_FIELDS):
+    input_fields = set(bundle["inputs"])
+    if input_fields not in (set(INPUT_FIELDS), set(LEGACY_INPUT_FIELDS)) or not set(STATE_FIELDS) - OPTIONAL_STATE <= set(bundle["state"]) or set(bundle["state"]) - set(STATE_FIELDS):
         raise ContractError("incomplete_contract")
+    grid_only = bundle["inputs"].get("grid_only_slots")
+    if grid_only is not None and (
+        type(grid_only) is not list or len(grid_only) > MAX_SLOTS
+        or any(type(blocked) is not bool for blocked in grid_only)
+    ):
+        raise ContractError("invalid_grid_only_slots")
     if bundle["outcome"] not in ("feasible", "infeasible", "exception") or type(bundle["currency"]) is not str or not re.fullmatch(r"[A-Z]{3}", bundle["currency"]):
         raise ContractError("invalid_outcome")
     decision_clock(bundle)
     provided = bundle["provided_inputs"]
-    if type(provided) is not list or any(type(name) is not str or name not in INPUT_FIELDS for name in provided) or len(set(provided)) != len(provided):
+    if type(provided) is not list or any(type(name) is not str or name not in input_fields for name in provided) or len(set(provided)) != len(provided):
         raise ContractError("invalid_provided_inputs")
     source = bundle["source"]
     if type(source) is not dict or set(source) != SOURCE_FIELDS:

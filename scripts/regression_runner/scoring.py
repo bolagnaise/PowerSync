@@ -41,7 +41,7 @@ def score(bundle, schedule, *, terminal_price=0.0):
     if len(rows) != length:
         raise ContractError("schedule_length_mismatch")
     def series(key, default):
-        values = inputs[key]
+        values = inputs.get(key) if key == "grid_only_slots" else inputs[key]
         if type(values) is bool or values is None:
             return [default if values is None else values] * length
         return list(values[:length]) + [default] * max(0, length - len(values))
@@ -51,6 +51,7 @@ def score(bundle, schedule, *, terminal_price=0.0):
     valid = series("price_valid_slots", True)
     blocked = series("block_battery_charge", False)
     export_allowed = series("allow_battery_export", False)
+    grid_only = series("grid_only_slots", False)
     caps = series("grid_export_limits_w", state["max_grid_export_w"])
     timestamps = inputs["schedule_timestamps"]
     manual_modes = (inputs["manual_control"] or {}).get("mode_slots") or []
@@ -108,6 +109,8 @@ def score(bundle, schedule, *, terminal_price=0.0):
         if charge * 1000 > state["max_charge_w"] + 1 or discharge * 1000 > state["max_discharge_w"] + 1:
             violations.append({"slot": index, "rule": "battery_power_limit"})
         mode = manual_modes[index] if index < len(manual_modes) else None
+        if grid_only[index] and not mode and discharge * 1000 > 1:
+            violations.append({"slot": index, "rule": "grid_only_discharge"})
         grid_charge_allowed = (
             inputs["allow_grid_charge"] and can_charge[index]
             and not blocked[index] and valid[index]

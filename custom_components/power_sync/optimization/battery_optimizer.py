@@ -684,6 +684,7 @@ class _LpMatrix:
 # instance or in a previous result that a later pass may replace.
 _SOLVER_CYCLE = ContextVar("power_sync_solver_cycle", default=None)
 _SOLVER_BENCHMARK = ContextVar("power_sync_solver_benchmark", default=None)
+_GRID_ONLY_SLOTS: ContextVar[tuple[bool, ...]] = ContextVar("power_sync_grid_only_slots", default=())
 
 
 def _finite_stat(value):
@@ -1667,7 +1668,7 @@ class BatteryOptimizer:
             )
 
     def _grid_only_at(self, slot: int) -> bool:
-        slots = getattr(self, "_active_grid_only_slots", ())
+        slots = _GRID_ONLY_SLOTS.get()
         return slot < len(slots) and slots[slot]
 
     def _optimize_core(
@@ -2062,8 +2063,7 @@ class BatteryOptimizer:
         cycle = _SOLVER_CYCLE.get()
         if cycle is not None and self.terminal_weight == 0.3:
             cycle["profit_max_refill_valid_slots"] = tuple(price_valid_slots)
-        previous_grid_only = getattr(self, "_active_grid_only_slots", ())
-        self._active_grid_only_slots = grid_only
+        grid_only_token = _GRID_ONLY_SLOTS.set(grid_only)
         try:
             if HIGHS_AVAILABLE:
                 try:
@@ -2350,7 +2350,7 @@ class BatteryOptimizer:
                 self.export_reserve_floor_slots = previous_export_floor_slots
             self._active_grid_export_limits_w = previous_grid_export_limits
             self._prevent_simultaneous_grid_flow = previous_direction_guard
-            self._active_grid_only_slots = previous_grid_only
+            _GRID_ONLY_SLOTS.reset(grid_only_token)
 
     def _align_forecasts(
         self,
