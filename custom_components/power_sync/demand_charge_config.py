@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
+from itertools import chain
+from math import isfinite
 from typing import Any, NamedTuple
 
 
@@ -57,6 +59,28 @@ def configured_demand_window(entry: Any) -> DemandChargeWindow | None:
         return None
     days = options.get("demand_charge_days", data.get("demand_charge_days", DEMAND_CHARGE_DAYS_ALL))
     return DemandChargeWindow(start_hour * 60 + start_minute, end_hour * 60 + end_minute, normalize_demand_charge_days(days))
+
+
+def demand_import_objective_prices(
+    import_prices: list[float],
+    export_prices: list[float],
+    demand_slots: list[bool] | None,
+    round_trip_efficiency: float,
+) -> list[float]:
+    """Value avoiding demand imports above buying replacement battery energy."""
+    if demand_slots is None or not any(demand_slots):
+        return import_prices
+    outside_imports = (
+        price for price, protected in zip(import_prices, demand_slots, strict=True)
+        if not protected
+    )
+    forecast_prices = chain(outside_imports, export_prices)
+    highest_price = max((price for price in forecast_prices if isfinite(price)), default=0.0)
+    demand_floor = max(0.3, highest_price) / max(0.01, round_trip_efficiency) + 0.01
+    return [
+        max(price, demand_floor) if protected else price
+        for price, protected in zip(import_prices, demand_slots, strict=True)
+    ]
 
 
 def normalize_demand_charge_days(value: Any) -> str:

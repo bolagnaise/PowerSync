@@ -46,7 +46,7 @@ from .battery_optimizer import (
     OptimizerResult,
 )
 from .negative_import import NEGATIVE_IMPORT_GRID_ONLY_REASON
-from ..demand_charge_config import configured_demand_window
+from ..demand_charge_config import configured_demand_window, demand_import_objective_prices
 from .cost_neutral import (
     CostNeutralBudget,
     CostNeutralPlan,
@@ -9238,6 +9238,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                 ]
 
+            solver_import_prices = demand_import_objective_prices(
+                import_prices,
+                export_prices,
+                demand_slots,
+                getattr(self._optimizer, "economic_round_trip_efficiency", 0.8464),
+            )
+
             async def _run_optimizer_once(
                 reserve_floor: float | None = None,
                 export_reserve_floor: float | list[float] | None = None,
@@ -9260,7 +9267,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     job = asyncio.ensure_future(self.hass.async_add_executor_job(
                         run.solve,
                         self._optimizer.optimize,
-                        import_prices,
+                        solver_import_prices,
                         export_prices,
                         solar_forecast,
                         load_forecast if load_override is None else load_override,

@@ -264,6 +264,43 @@ def test_negative_import_grid_only_blocks_discharge_and_respects_charge_permissi
     assert any(action.battery_discharge_w > 0 for action in result.schedule.actions[6:])
 
 
+def test_demand_import_protection_charges_before_demand_when_battery_is_at_reserve(
+    battery_optimizer_module,
+):
+    config = importlib.import_module("power_sync.demand_charge_config")
+    optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=10_000,
+        max_charge_w=5000,
+        max_discharge_w=5000,
+        backup_reserve=0.15,
+        efficiency=0.92,
+        interval_minutes=30,
+        horizon_hours=1,
+    )
+    retail_prices = [0.40, -0.15]
+    export_prices = [0.0, 0.0]
+    result = optimizer.optimize(
+        import_prices=config.demand_import_objective_prices(
+            retail_prices, export_prices, [False, True],
+            optimizer.economic_round_trip_efficiency,
+        ),
+        export_prices=export_prices,
+        solar_forecast=[0.0, 0.0],
+        load_forecast=[0.0, 2.0],
+        current_soc=0.15,
+        allow_battery_export=False,
+        allow_grid_charge=True,
+        grid_charge_allowed=[True, False],
+    )
+
+    assert result.feasible and result.solver_used == "highs"
+    before, demand = result.schedule.actions
+    assert before.action == "charge"
+    assert demand.battery_discharge_w == pytest.approx(2000.0, abs=1)
+    assert result.grid_import_w[1] == pytest.approx(0.0, abs=1)
+    assert retail_prices == [0.40, -0.15]
+
+
 def test_highs_result_retains_solved_solar_curtailment_in_watts(
     battery_optimizer_module,
 ):
