@@ -12385,6 +12385,10 @@ def test_smart_schedule_grid_after_floor_lifts_no_grid_only_at_the_floor(
         ))
         assert session["no_grid_import"] is no_grid
         assert session["home_battery_floor"] == pytest.approx(max(consume, (reserve or 0) * 100))
+        assert session["home_battery_window"] is False  # A grid window.
+
+    executor._apply_session_grid_rules(VIN, True, 30, home_battery_window=True)
+    assert session["home_battery_window"] is True
     executor._stop_charging.assert_not_awaited()
 
 

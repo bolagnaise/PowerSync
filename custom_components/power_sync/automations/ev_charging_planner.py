@@ -8147,6 +8147,7 @@ class AutoScheduleExecutor:
                 None if effective_preserve_home_battery else max(
                     effective_consume_level, self._home_battery_reserve_percent(),
                 ),
+                home_battery_window=should_charge and source == "home_battery",
             )
         self._sync_active_charging_preserve_intent(
             vehicle_id,
@@ -8170,11 +8171,13 @@ class AutoScheduleExecutor:
         vehicle_id: str,
         no_grid_import: bool,
         home_battery_floor: float | None,
+        home_battery_window: bool = False,
     ) -> None:
         """Keep the running Smart Schedule controller on this interval's rules.
 
         ``home_battery_floor`` is the level the car may use the home battery
         down to, or None when it may not use the battery (preserve).
+        ``home_battery_window`` is True while the plan charges the car from it.
         """
         from .actions import _dynamic_ev_state
         from .ev_ownership import get_ev_ownership
@@ -8193,6 +8196,7 @@ class AutoScheduleExecutor:
         ):
             params["no_grid_import"] = no_grid_import
             params["home_battery_floor"] = home_battery_floor
+            params["home_battery_window"] = home_battery_window
 
     def _other_planned_ev_power_schedule(
         self,
@@ -9404,6 +9408,7 @@ class AutoScheduleExecutor:
             "pre_charge_wake_on_service_data": settings.pre_charge_wake_on_service_data,
             "pre_charge_wake_off_service_data": settings.pre_charge_wake_off_service_data,
             "no_grid_import": settings.limit_grid_import,
+            "home_battery_window": source == "home_battery",
             **battery_params,
             "target_battery_charge_kw": target_battery_charge_kw,
             "max_export_price_cents": get_solar_surplus_max_export_price_cents(

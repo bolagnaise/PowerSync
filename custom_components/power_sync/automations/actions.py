@@ -12939,6 +12939,7 @@ _ACTIVE_EV_POWER_EPSILON_KW = 0.05
 _BATTERY_FLOOR_STOP_RETRY_SECONDS = 30
 _NO_GRID_BATTERY_RETRY_SECONDS = 300
 _NO_GRID_BATTERY_RETRY_MARGIN_PCT = 2.0
+_NO_GRID_BATTERY_RAMP_STEP_KW = 2.0
 # A Tesla integration accepts a charge-current write without confirming that
 # the car applied it. Readback is compared only after the car and cloud have
 # had time to report, and only when the mismatch persists while it charges.
@@ -20580,11 +20581,16 @@ async def _dynamic_ev_update(
 
     no_grid_import = params.get("no_grid_import", False)
     prioritise_ev = _prioritise_switch_only_price_level(hass, config_entry, params)
+    # Smart Schedule planned this interval from the home battery, so charging
+    # the battery is not reserved against the car.
+    home_battery_window = bool(no_grid_import and params.get("home_battery_window"))
     # The current optimizer interval outranks the battery target at session start.
     target_battery_charge_kw = _resolve_battery_reservation_kw(
         session_target_kw=params.get("target_battery_charge_kw", 5.0),
         reserve_battery_charge=(
-            not prioritise_ev and params.get("reserve_battery_charge", True)
+            not prioritise_ev
+            and not home_battery_window
+            and params.get("reserve_battery_charge", True)
         ),
         planned_charge_kw=_optimizer_planned_battery_charge_kw(hass, config_entry),
         max_battery_charge_rate_kw=params.get("max_battery_charge_rate_kw"),
@@ -20834,6 +20840,30 @@ async def _dynamic_ev_update(
             if abs(ev_relevant_grid_kw) <= grid_import_tolerance_kw
             else -(ev_relevant_grid_kw + grid_import_tolerance_kw)
         )
+        battery_floor = params.get("home_battery_floor")
+        if home_battery_window and battery_floor is not None:
+            # A home battery balances the meter at any car rate it can cover,
+            # so a balanced meter shows no spare power and a reduced car would
+            # never speed up again (ticket 231: 5 A through an 11 kW window).
+            # While the battery is discharging for the car, step the rate up.
+            # After any import, wait before trying again.
+            ramp_now = datetime.now().astimezone()
+            blocked_at = state.get("no_grid_battery_ramp_blocked_at")
+            if ev_relevant_grid_kw > grid_import_tolerance_kw:
+                state["no_grid_battery_ramp_blocked_at"] = ramp_now
+            elif (
+                current_amps > 0
+                and battery_power_kw > 0.1
+                and battery_soc > battery_floor + _NO_GRID_BATTERY_RETRY_MARGIN_PCT
+                and (
+                    blocked_at is None
+                    or (ramp_now - blocked_at).total_seconds()
+                    >= _NO_GRID_BATTERY_RETRY_SECONDS
+                )
+            ):
+                grid_reactive_kw = max(
+                    grid_reactive_kw, _NO_GRID_BATTERY_RAMP_STEP_KW
+                )
         available_power_kw = min(
             available_power_kw,
             inverter_headroom_kw - current_ev_power_kw,
@@ -22506,7 +22536,10 @@ async def _action_start_ev_charging_dynamic_locked(
             max_grid_import_kw=max_grid_import_kw,
             target_battery_charge_kw=_resolve_battery_reservation_kw(
                 session_target_kw=target_battery_charge_kw,
-                reserve_battery_charge=params.get("reserve_battery_charge", True),
+                reserve_battery_charge=(
+                    params.get("reserve_battery_charge", True)
+                    and not params.get("home_battery_window")
+                ),
                 planned_charge_kw=_optimizer_planned_battery_charge_kw(
                     hass,
                     config_entry,

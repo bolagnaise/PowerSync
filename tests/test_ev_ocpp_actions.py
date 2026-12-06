@@ -5985,6 +5985,67 @@ def test_no_grid_import_paused_car_retries_home_battery_at_min_amps(monkeypatch)
     assert ticks(60, None) == ([], [])  # Preserve: no battery for the car.
 
 
+def test_home_battery_window_steps_a_reduced_car_back_up(monkeypatch):
+    # Ticket 231: the battery kept the meter at 0 W, so a no-grid car reduced
+    # to 5 A stayed there for a whole window planned at 11 kW.
+    soc, held_kw = 60, 99.0
+
+    def make_state(**overrides):
+        return {"active": True, "current_amps": 5, "target_amps": 5,
+                "params": {"dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
+                           "charger_type": "tesla", "target_battery_charge_kw": 0,
+                           "max_grid_import_kw": 14.9, "max_inverter_kw": 11.5,
+                           "no_grid_import": True, "home_battery_floor": 30,
+                           "home_battery_window": True, "min_charge_amps": 5,
+                           "max_charge_amps": 16, "voltage": 230, "phases": 3, **overrides}}
+
+    state = {}
+
+    async def live_status(*args, **kwargs):
+        ev_w = state["current_amps"] * 690
+        battery_w = min(ev_w - 500, held_kw * 1000)
+        return {"battery_power": battery_w, "grid_power": ev_w - 500 - battery_w,
+                "solar_power": 1000, "load_power": 500 + ev_w,
+                "ev_power": ev_w, "battery_soc": soc}
+
+    async def set_amps(hass, entry, vehicle_id, amps, params):
+        return True
+
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_get_tesla_live_status", live_status)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+    monkeypatch.setattr(actions, "_site_sample_predates_ev_rate_change", lambda *_: False)
+    # The optimizer, unaware of the car, plans to charge the battery.
+    monkeypatch.setattr(actions, "_optimizer_planned_battery_charge_kw", lambda *_: 2.5)
+
+    def ticks(count=8, **overrides):
+        state.clear()
+        state.update(make_state(**overrides))
+        actions._dynamic_ev_state.clear()
+        actions._dynamic_ev_state["entry-1"] = {"VIN123": state}
+        rates = []
+        for _ in range(count):
+            asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "VIN123"))
+            rates.append(state["current_amps"])
+        return rates
+
+    assert ticks() == [8, 11, 14, 16, 16, 16, 16, 16]
+    assert ticks(max_inverter_kw=6.0)[-1] == 8  # 5.5 kW beside the home.
+    assert ticks(home_battery_window=False)[-1] == 5
+    assert ticks(home_battery_floor=None)[-1] == 5  # Preserve.
+    assert ticks(home_battery_floor=59)[-1] == 5
+
+    # The battery covers only 6 kW: the step that imports is cut back, then held.
+    held_kw = 6.0
+    rates = ticks()
+    assert max(rates) <= 11 and len(set(rates[-4:])) == 1 and rates[-1] >= 8
+    held = rates[-1]
+    state["no_grid_battery_ramp_blocked_at"] -= timedelta(
+        seconds=actions._NO_GRID_BATTERY_RETRY_SECONDS)
+    asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "VIN123"))
+    assert state["current_amps"] > held
+
+
 def test_no_grid_import_paused_switch_only_charger_retries_at_full_rate_within_inverter(monkeypatch):
     # A switch cannot run at the minimum rate, so the battery retry restarts
     # it at its full 32 A (7.68 kW), and only when the inverter can carry it
