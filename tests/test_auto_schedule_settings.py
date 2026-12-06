@@ -302,6 +302,46 @@ async def test_smart_schedule_api_saves_per_vehicle_and_returns_durable_caps(sma
 
 
 @pytest.mark.asyncio
+async def test_newly_added_tesla_gets_an_unsaved_smart_schedule_row(smart_schedule_routes, monkeypatch):
+    """Ticket 227: a third Tesla had no Smart Schedule row to set up."""
+    executor, runtime, saved, storage, get_post, status, toggle, request = smart_schedule_routes
+    old_vin, new_vin = "5YJ3E7EB0LF000001", "LRWYGCEK0PC000003"
+    executor._settings[old_vin] = ev_planner.AutoScheduleSettings(vehicle_id=old_vin, display_name="Bluey", enabled=True)
+    discovered = [
+        {"vin": old_vin.lower(), "name": "Bluey", "source": "fleet_api"},
+        {"vin": new_vin, "name": "New car", "source": "fleet_api"},
+    ]
+    monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", AsyncMock(return_value=discovered))
+
+    code, response = await get_post.get(None)
+    assert code == 200
+    rows = response["settings"]
+    assert set(rows) == {old_vin, new_vin}
+    assert rows[old_vin]["enabled"] is True and rows[old_vin]["display_name"] == "Bluey"
+    assert rows[new_vin]["enabled"] is False and rows[new_vin]["display_name"] == "New car"
+    assert rows[new_vin]["settings_precondition_supported"] is True
+    # Display only: nothing persisted and nothing for the executor to evaluate.
+    assert new_vin not in executor._settings and new_vin not in executor._state
+    assert storage.await_count == 0
+
+    # Other charger setups do not list Tesla rows they cannot schedule.
+    executor.config_entry.options["generic_charger_enabled"] = True
+    code, response = await get_post.get(None)
+    assert set(response["settings"]) == {old_vin}
+    executor.config_entry.options.pop("generic_charger_enabled")
+
+    # The dashboard's first guarded save creates the real entry under that ID.
+    code, response = await toggle.post(types.SimpleNamespace(json=AsyncMock(return_value={
+        "vehicle_id": new_vin, "enabled": True, "expected_settings": {"enabled": False},
+    })))
+    assert code == 200 and response["enabled"] is True
+    assert saved["auto_schedule_settings"][new_vin]["enabled"] is True
+    code, response = await get_post.get(None)
+    assert response["settings"][new_vin]["enabled"] is True
+
+
+
+@pytest.mark.asyncio
 async def test_weekday_map_precondition_serializes_overlapping_edits_and_retries(smart_schedule_routes):
     executor, _, saved, storage, editor, _, _, req = smart_schedule_routes
     key = "departure_times"

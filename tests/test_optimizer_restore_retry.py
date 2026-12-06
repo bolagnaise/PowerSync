@@ -699,6 +699,44 @@ def test_successful_self_consumption_restore_advances_marker(opt_module):
     asyncio.run(_run())
 
 
+def test_negative_import_uses_native_hold_and_releases_it_when_pv_stop_ends(opt_module):
+    from unittest.mock import AsyncMock
+
+    async def run():
+        battery = SimpleNamespace(set_self_consumption_mode=AsyncMock(return_value=True))
+        coordinator = _execute_coordinator(opt_module, battery)
+        coordinator.battery_system = "foxess"
+        coordinator._config.disable_idle_enabled = True
+        coordinator._get_battery_state = AsyncMock(return_value=(0.80, 10000))
+        apply_hold = AsyncMock(side_effect=[False, True])
+        restore_hold = AsyncMock(return_value=True)
+        coordinator.energy_coordinator = SimpleNamespace(
+            set_backup_mode=apply_hold, restore_work_mode_from_idle=restore_hold,
+        )
+        confirmed = True
+        production = SimpleNamespace(
+            optimizer_stop_active=lambda: confirmed,
+            can_stop_for_optimizer=lambda: confirmed,
+        )
+        coordinator.hass.data = {"power_sync": {"test-entry": {"solar_production_runtime": production}}}
+        action = _self_consumption_action()
+        action.action = "idle"
+        action.reason = "negative_import_grid_only"
+
+        await coordinator._execute_optimizer_action(action)
+        assert coordinator._last_executed_action == "charge"
+        await coordinator._execute_optimizer_action(action)
+        assert coordinator._last_executed_action == "idle"
+        assert apply_hold.await_count == 2
+
+        confirmed = False
+        await coordinator._execute_optimizer_action(action)
+        restore_hold.assert_awaited_once()
+        assert coordinator._last_executed_action == "self_consumption"
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("source", ["optimizer", "user"])
 @pytest.mark.parametrize("planned_action", ["charge", "export"])
 def test_degraded_plan_restores_optimizer_force_and_respects_manual_force(

@@ -23804,6 +23804,15 @@ class AutoScheduleSettingsView(HomeAssistantView):
             for vehicle_id, vehicle_settings in executor._settings.items():
                 executor.resolve_vehicle_capacity(vehicle_id, vehicle_settings)
                 settings[vehicle_id] = {**vehicle_settings.to_dict(), "settings_precondition_supported": True}
+            # Discovered cars with no saved schedule yet (for example a newly
+            # added Tesla) get a disabled, unsaved default row to edit.
+            candidates = getattr(executor, "unsaved_tesla_schedule_candidates", None)
+            if candidates is not None:
+                for vehicle_id, vehicle_settings in (await candidates()).items():
+                    settings.setdefault(
+                        vehicle_id,
+                        {**vehicle_settings.to_dict(), "settings_precondition_supported": True},
+                    )
 
             return web.json_response({
                 "success": True,
@@ -28078,12 +28087,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # routes. It must also reconcile a durable restore journal after restart.
     from .solar_production_runtime import SolarProductionRuntime
 
+    def _solar_optimizer_permitted():
+        license_manager = hass.data.get("power_sync_license_manager")
+        return not _is_monitoring_mode() and (
+            license_manager is None or license_manager.permits(entry.entry_id)
+        )
+
     solar_production_runtime = SolarProductionRuntime(
         hass, entry, hass.data[DOMAIN][entry.entry_id],
         lambda: _aemo_dispatch_entry_data() is not None
         and _monitoring_mode_allows_curtailment(True),
         (amber_coordinator, localvolts_coordinator, octopus_coordinator, epex_coordinator),
         ac_inverter_is_same_hybrid,
+        curtailment_configured=_effective_solar_curtailment_enabled,
+        optimizer_permitted=_solar_optimizer_permitted,
+        owned_restore_permitted=lambda: _aemo_dispatch_entry_data() is not None,
     )
     hass.data[DOMAIN][entry.entry_id]["solar_production_runtime"] = solar_production_runtime
 

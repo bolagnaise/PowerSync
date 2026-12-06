@@ -341,11 +341,12 @@ def test_context_treats_configured_ev_without_active_plan_as_valid_empty_state()
 def test_v4_prompt_is_provider_neutral_decision_first_and_descriptive_only():
     module = _load_module()
 
-    assert module.PROMPT_VERSION == "4"
+    assert module.PROMPT_VERSION == "5"
     assert module.SCHEMA_VERSION == "4"
     assert "day_ahead" in module.SYSTEM_PROMPT
     assert "fact_ids" in module.SYSTEM_PROMPT
     assert "Never write ISO dates" in module.SYSTEM_PROMPT
+    assert "Name Amber only when a fact you cite has amber_label" in module.SYSTEM_PROMPT
     assert "day_ahead" in module.MODEL_OUTPUT_SCHEMA["required"]
     assert "PowerSync Optimizer Explainer contract" in module.SYSTEM_PROMPT
     assert "What is happening now" in module.SYSTEM_PROMPT
@@ -2167,3 +2168,34 @@ def test_grounding_accepts_natural_ranges_and_rounding():
     ):
         assert module.day_ahead_grounded(text, ids, story), text
     assert not module.day_ahead_grounded("The plan sells 9-14 kWh from 6 pm.", ids, story)
+
+
+def test_grounding_rejects_amber_attribution_without_an_amber_labelled_fact():
+    """Ticket 150: a non-Amber site's story said "Amber flags a peak export price"."""
+    module = _load_module()
+    context = module.build_compact_context(_spike_day_snapshot())
+    story = context["day_story"]
+    spike = _fact(story, kind="export_price_spike")
+    assert "amber_label" not in spike
+    ids = [spike["id"], story["day_summary"]["id"]]
+    plain = "Export prices are forecast to jump to $3.50/kWh around 6 pm."
+    assert module.day_ahead_grounded(plain, ids, story)
+    for text in (
+        "Amber flags an export price spike to $3.50/kWh around 6 pm.",
+        "Per AMBER, export prices jump to $3.50/kWh around 6 pm.",
+    ):
+        assert not module.day_ahead_grounded(text, ids, story), text
+    final = module.finalize_day_ahead({"text": "Amber flags an export price spike to $3.50/kWh around 6 pm.", "fact_ids": ids}, context)
+    assert final["source"] != "ai"
+    assert "amber" not in final["text"].lower()
+
+
+def test_grounding_allows_amber_only_when_a_cited_fact_carries_its_label():
+    module = _load_module()
+    context = module.build_compact_context(_amber_labelled_snapshot("potential"))
+    story = context["day_story"]
+    spike = _fact(story, kind="export_price_spike")
+    text = "Amber flags a potential export price spike to $3.50/kWh around 6 pm."
+    assert module.day_ahead_grounded(text, [spike["id"]], story)
+    # Citing only an unlabelled fact does not license naming Amber.
+    assert not module.day_ahead_grounded(text, [story["day_summary"]["id"]], story)

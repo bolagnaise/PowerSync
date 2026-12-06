@@ -6099,6 +6099,59 @@ class AutoScheduleExecutor:
             and 0 <= time.monotonic() - decided_at <= SMART_SCHEDULE_CLAIM_MAX_AGE_SECONDS
         )
 
+    async def unsaved_tesla_schedule_candidates(self) -> dict[str, AutoScheduleSettings]:
+        """Return disabled defaults for discovered Teslas without saved settings.
+
+        A car added after the existing ones has no Smart Schedule entry until
+        one is saved, so the dashboard had no row to create it from. Like the
+        Generic Charger candidate, these are display-only: they are not added
+        to ``_settings``, persisted or evaluated, and the first save creates
+        the real entry under the same ID.
+        """
+        opts = {
+            **getattr(self.config_entry, "data", {}),
+            **getattr(self.config_entry, "options", {}),
+        }
+        if _configured_charger_type(opts) != "tesla":
+            return {}
+        try:
+            discovered = await discover_all_tesla_vehicles(self.hass, self.config_entry)
+        except Exception as err:
+            _LOGGER.debug("Smart Schedule vehicle discovery unavailable: %s", err)
+            return {}
+        fleet_vins = [
+            str(vehicle.get("vin") or "").strip()
+            for vehicle in discovered or []
+            if str(vehicle.get("vin") or "").strip()
+            and not str(vehicle.get("vin") or "").strip().startswith("ble_")
+        ]
+        prefixes = getattr(self, "_resolved_ble_prefixes", ()) or ()
+
+        def physical(vehicle_id: str) -> str:
+            return canonical_tesla_vehicle_id(
+                opts, vehicle_id, fleet_vins, prefixes,
+            ).strip().lower()
+
+        known = {physical(str(key)) for key in self._settings}
+        candidates: dict[str, AutoScheduleSettings] = {}
+        for vehicle in discovered or []:
+            vehicle_id = str(vehicle.get("vin") or "").strip()
+            if not vehicle_id:
+                continue
+            settings_id = self._settings_vehicle_id(vehicle_id)
+            key = physical(settings_id)
+            if key in known or physical(vehicle_id) in known:
+                continue
+            known.add(key)
+            candidate = AutoScheduleSettings(
+                vehicle_id=settings_id,
+                display_name=str(vehicle.get("name") or settings_id),
+                enabled=False,
+            )
+            self.resolve_vehicle_capacity(settings_id, candidate)
+            candidates[settings_id] = candidate
+        return candidates
+
     def enabled_target_soc(self, vehicle_id: str) -> int | None:
         """Return the existing target for this vehicle without creating settings."""
         settings = self._settings.get(self._settings_vehicle_id(vehicle_id))

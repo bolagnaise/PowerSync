@@ -45,6 +45,7 @@ from .battery_optimizer import (
     BatteryOptimizer,
     OptimizerResult,
 )
+from .negative_import import NEGATIVE_IMPORT_GRID_ONLY_REASON
 from .cost_neutral import (
     CostNeutralBudget,
     CostNeutralPlan,
@@ -8800,6 +8801,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             production_covers_site = bool(
                 production and production.can_project()
             )
+            grid_only_slots = None
+            can_project_grid_only = getattr(production, "can_project_grid_only", None)
+            if callable(can_project_grid_only) and can_project_grid_only():
+                valid_prices = self._last_optimizer_price_valid_slots
+                grid_only_slots = [
+                    math.isfinite(price) and price < 0 and (
+                        valid_prices is None
+                        or (slot < len(valid_prices) and valid_prices[slot])
+                    )
+                    for slot, price in enumerate(import_prices)
+                ]
             solar_forecast = planned_solar(
                 solar_forecast, import_prices, enabled=production_covers_site
             )
@@ -9041,6 +9053,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 len(import_prices),
                 cost_neutral_export_prices,
             )
+            if grid_only_slots:
+                for slot, grid_only in enumerate(grid_only_slots):
+                    if grid_only:
+                        battery_export_allowed[slot] = False
+                        priority_export_slots[slot] = False
             # Keep the exact fresh-solve masks used by execution commitment
             # checks. Recomputing these later can observe a different quota or
             # provider state from the schedule currently being executed.
@@ -9278,6 +9295,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         ),
                         calibration_soc_ceilings,
                         calibration_soc_floors,
+                        *([grid_only_slots] if grid_only_slots is not None else []),
                     ))
                     try:
                         solved = await asyncio.shield(job)
@@ -10102,6 +10120,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return "plan_not_solved"
         if manual_control_active:
             return "manual_control"
+        if any(
+            getattr(action, "reason", None) == NEGATIVE_IMPORT_GRID_ONLY_REASON
+            for action in getattr(getattr(result, "schedule", None), "actions", None) or ()
+        ):
+            return "negative_import_grid_only"
         if calibration_active or getattr(self, "_calibration_reserve_override", None) is not None:
             return "controlled_calibration"
         if getattr(self, "battery_system", None) == "amber_smartshift":
@@ -10764,6 +10787,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._config.disable_idle_enabled
             or getattr(getattr(self, "energy_coordinator", None), "supports_idle_hold", True) is False
         )
+
+    def supports_negative_import_hold(self) -> bool:
+        """Use dispatch paths that hold battery output while grid-connected."""
+        battery = getattr(self, "battery_system", None)
+        if battery == "tesla":
+            runtime = self.hass.data.get(DOMAIN, {}).get(self.entry_id, {})
+            return (
+                callable(runtime.get("async_zero_power_optimizer_idle"))
+                and self._supports_local_powerwall_target_power("charge")
+            )
+        energy = getattr(self, "energy_coordinator", None)
+        if not callable(getattr(energy, "set_backup_mode", None)):
+            return False
+        if getattr(energy, "supports_idle_hold", True) is False:
+            return False
+        if battery == "goodwe":
+            return bool(getattr(energy, "_ems_prefix", None))
+        # These modes leave independent PV production controls in place.
+        # Sigenergy's Idle mode replaces the EMS mode required by its DC cap.
+        return battery in {"foxess", "sungrow", "fronius_reserva", "saj_h2"}
 
     def _adopt_solved_ev_series(self, result: Any) -> None:
         """Publish the solved EV draw everywhere the overlay used to go.
@@ -11486,7 +11529,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             gap_end = idx
             gap_slots = gap_end - gap_start
 
-            if any(pos in fixed_manual_positions for pos in range(gap_start, gap_end)):
+            if any(
+                pos in fixed_manual_positions
+                or getattr(actions[pos], "reason", None) == NEGATIVE_IMPORT_GRID_ONLY_REASON
+                for pos in range(gap_start, gap_end)
+            ):
                 continue
             if preserve_ev_sources and any(
                 actions[pos].ev_charge_w > 1e-9 for pos in range(gap_start, gap_end)
@@ -13159,6 +13206,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         runtime_action = self._effective_runtime_action(
             getattr(action, "action", None),
         )
+        production = getattr(getattr(self, "hass", None), "data", {}).get(DOMAIN, {}).get(
+            getattr(self, "entry_id", None), {}
+        ).get("solar_production_runtime")
+        optimizer_stop_active = getattr(production, "optimizer_stop_active", None)
+        negative_import_stop = bool(callable(optimizer_stop_active) and optimizer_stop_active())
+        may_stop_pv = getattr(production, "can_stop_for_optimizer", None)
+        negative_import_requested = bool(callable(may_stop_pv) and may_stop_pv())
+        negative_import_hold = bool(
+            negative_import_stop and runtime_action != "charge"
+            and not degraded and self.supports_negative_import_hold()
+        )
+        if negative_import_hold:
+            runtime_action = "idle"
+        elif (
+            (negative_import_requested and runtime_action in EXPORT_ACTIONS | {"off_grid", "solar_export"})
+            or (
+                getattr(action, "reason", None) == NEGATIVE_IMPORT_GRID_ONLY_REASON
+                and getattr(action, "action", None) == "idle"
+            )
+        ):
+            runtime_action = "self_consumption"
         battery_export_price_blocked = False
         min_export_price = normalize_min_export_price(
             getattr(self._config, "min_export_price", 0.0)
@@ -14194,7 +14262,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 effective_action = "self_consumption"
 
-            if effective_action == "idle" and self._is_in_demand_window():
+            if effective_action == "idle" and not negative_import_hold and self._is_in_demand_window():
                 _LOGGER.info(
                     "Optimizer: Overriding IDLE → self_consumption during demand charge window"
                 )
@@ -14213,7 +14281,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 getattr(action, "reason", None)
                 in (RTE_ECONOMIC_HOLD_REASON, FUTURE_HOME_USE_HOLD_REASON)
             )
-            if effective_action == "idle" and not economic_hold:
+            if effective_action == "idle" and not economic_hold and not negative_import_hold:
                 try:
                     soc_now, _ = await self._get_battery_state()
                     opt_reserve = self.active_optimizer_reserve
@@ -14265,7 +14333,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         effective_action = "self_consumption"
 
             preserve_active = self._scheduled_ev_preserve_active()
-            if preserve_active and effective_action in (
+            if preserve_active and not negative_import_hold and effective_action in (
                 "discharge",
                 "export",
                 "consume",
@@ -14871,10 +14939,22 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                     return
             elif effective_action == "idle":
-                if await self._set_idle_hold_mode(
-                    battery,
-                    preserve_charge=self._should_disable_idle_schedule(),
-                ) is False:
+                if negative_import_hold:
+                    # Admission may have changed while clearing a previous dispatch.
+                    if not optimizer_stop_active():
+                        self._schedule_settings_reoptimization()
+                        return
+                    if self.battery_system == "tesla":
+                        zero_hold = self.hass.data[DOMAIN][self.entry_id]["async_zero_power_optimizer_idle"]
+                        held = await fenced_call(self, zero_hold, "negative_import_idle")
+                    else:
+                        held = await self._set_idle_hold_mode(battery, preserve_charge=True)
+                    failed = held is not True
+                else:
+                    failed = await self._set_idle_hold_mode(
+                        battery, preserve_charge=self._should_disable_idle_schedule(),
+                    ) is False
+                if failed:
                     _LOGGER.warning(
                         "Optimizer: IDLE command failed — keeping previous action "
                         "marker so the next cycle retries"
