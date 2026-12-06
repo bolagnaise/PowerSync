@@ -57,7 +57,7 @@ recover_ev_transport:
 
 recover_ev_headroom:
   name: Recover EV charging headroom
-  description: Request fresh Tesla vehicle and local Powerwall meter readings to recover a retained EV reservation blocking battery grid charging. Makes up to two vehicle reads; Teslemetry refreshes can use credits. Does not wake the car, change charging settings, or start battery charging. Unproven reservations remain held.
+  description: Request fresh Tesla vehicle and local Powerwall meter readings to recover a retained EV reservation blocking battery grid charging. When an unconfirmed native charging command holds the reservation, first confirms the car is stopped with live reads. Makes up to four vehicle reads; Teslemetry refreshes can use credits. Does not wake the car, change charging settings, or start battery charging. Unproven reservations remain held.
   fields:
     vin:
       name: Vehicle VIN

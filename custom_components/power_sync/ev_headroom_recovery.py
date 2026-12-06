@@ -40,6 +40,52 @@ def saved_entry_removed(hass, record):
     return get_entry(entry_id) is None and entry_id not in hass.data.get("power_sync", {})
 
 
+def _native_reconciliation_result(runtime, vin):
+    """Last stored read-only native reconciliation verdict for support."""
+    from . import tesla_ev_recovery as manager
+    from .tesla_native_recovery import RESULT_KEY
+
+    state = runtime.get(manager._SIDECAR_STATE_KEY)
+    stored = state.get(RESULT_KEY, {}).get(vin) if isinstance(state, dict) else None
+    return deepcopy(stored) if isinstance(stored, dict) else None
+
+
+async def _async_settle_native_recovery(hass, entry, runtime, vin, config):
+    """Run the live, read-only native reconciliation this explicit request allows.
+
+    Returns None when no unresolved native command holds the route, otherwise
+    whether that exact command history was reconciled. Passive recovery only
+    reuses telemetry the car already sent; Tesla Fleet polls a vehicle every
+    ten minutes, so two advancing stopped reports may never exist without a
+    live read. Reconciliation never commands or wakes the car and keeps the
+    historical outcome unknown.
+    """
+    from . import tesla_ev_recovery as manager
+    from . import tesla_native_recovery as native
+
+    route = manager.get_headroom_recovery_route(hass, entry, vin)
+    if (route is None or route.get("kind") != "blocked"
+            or route.get("reason") != "native_recovery"
+            or runtime.get(manager._SIDECAR_HOLD_KEY) is not None):
+        return None
+
+    def current():
+        return (hass.data.get("power_sync", {}).get(entry.entry_id) is runtime
+                and runtime.get("entry") is entry
+                and {**entry.data, **entry.options} == config
+                and not runtime.get("powerwall_local_dispatch_stopping")
+                and not runtime.get("tesla_control_method_changing")
+                and not runtime.get(manager._RECOVERY_STOPPING_KEY)
+                and manager._sidecar_ready(runtime)
+                and runtime.get(manager._SIDECAR_HOLD_KEY) is None)
+
+    if not current():
+        return False
+    reconciled = await native.async_reconcile_native_history(
+        hass, entry, vin, authorize=current)
+    return reconciled is True
+
+
 async def async_recover_ev_headroom(hass, entry, vin, *, allow_provider_refresh=False):
     """Obtain stop proof on demand; never command the car or discard a journal."""
     from homeassistant.helpers import entity_registry as er
@@ -78,6 +124,29 @@ async def async_recover_ev_headroom(hass, entry, vin, *, allow_provider_refresh=
     registration = registry.async_get(record.get("entity_id"))
     if _identity(registration) != record.get("identity"):
         return result("reservation_identity_changed")
+    reconciled_now = False
+    if not orphaned:
+        stored_before = _native_reconciliation_result(runtime, vin)
+        reconciled = await _async_settle_native_recovery(hass, entry, runtime, vin, config)
+        if reconciled is not None:
+            reconciled_now = reconciled is True
+            if budget.managed.get(vin) is None:
+                return result(vin=vin, reservation_cleared=True,
+                              **({"native_recovery": "reconciled"} if reconciled else {}))
+            if reconciled is False:
+                from .tesla_ev_recovery import ev_headroom_recovery_status
+                stored = _native_reconciliation_result(runtime, vin)
+                # An unchanged verdict means backoff or a busy reader skipped
+                # the read; support must not mistake it for a new result.
+                return result("native_recovery_unconfirmed", native_reconciliation=stored,
+                              native_reconciliation_from_this_request=stored != stored_before,
+                              preflight=ev_headroom_recovery_status(hass, entry, vin))
+            record = budget.managed.get(vin)
+            if record.get("entry_id") != entry.entry_id or record.get("site") != site:
+                return result("recovery_scope_blocked")
+            registration = registry.async_get(record.get("entity_id"))
+            if _identity(registration) != record.get("identity"):
+                return result("reservation_identity_changed")
     native_entity = _managed_native_entity(hass, entry, runtime, vin, record, registration)
     source = _native_charge_source(hass, vin, native_entity) if native_entity else None
     if source is None:
@@ -133,7 +202,8 @@ async def async_recover_ev_headroom(hass, entry, vin, *, allow_provider_refresh=
             return result("recovery_scope_blocked")
         attempts = runtime.setdefault("_ev_headroom_recovery_attempts", {})
         previous = attempts.get(vin)
-        if previous is not None and time.monotonic() - previous < COOLDOWN_SECONDS:
+        if (not reconciled_now and previous is not None
+                and time.monotonic() - previous < COOLDOWN_SECONDS):
             return result("recovery_cooldown", retry_after_seconds=COOLDOWN_SECONDS)
         attempts[vin] = time.monotonic()
         cutoff = None
