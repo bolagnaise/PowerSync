@@ -10476,6 +10476,11 @@ class GoodWeEnergyCoordinator(
                 port=port,
                 comm_addr=comm_addr,
                 curtailment_method=curtailment_method or "export_limit",
+                battery_hold_store=(
+                    Store(hass, 1, f"{DOMAIN}.goodwe_battery_hold.{entry_id}")
+                    if entry_id and not self._ems_prefix
+                    else None
+                ),
             )
             self._telemetry_controller = self._controller
         self._connected = False
@@ -10574,6 +10579,8 @@ class GoodWeEnergyCoordinator(
                     self._connected = True
 
                 data = await self._controller.get_runtime_data()
+                if not self._ems_prefix:
+                    await self._recover_direct_battery_hold()
 
             solar_kw = data["solar_power"]
             grid_kw = data["grid_power"]
@@ -10984,16 +10991,44 @@ class GoodWeEnergyCoordinator(
         return await self._controller.force_discharge(power_pct=pct, soc_floor=self._discharge_floor_pct)
 
     async def set_backup_mode(self) -> bool:
-        """Hold on-grid discharge through the verified GoodWe EMS path."""
+        """Hold on-grid discharge with GoodWe EMS Conserve."""
         if not self._native_control_allowed("GoodWe set_backup_mode"):
             return False
         if self._ems_prefix:
             return await self._ems_set_mode("conserve", 0)
-        _LOGGER.warning(
-            "GoodWe Hold SoC requires EMS entity control; direct UDP hold semantics "
-            "are not verified"
+        if self._controller is None:
+            return False
+        if not self._connected:
+            await self._controller.connect()
+            self._connected = True
+        return await self._controller.set_backup_mode()
+
+    @property
+    def direct_battery_hold_pending(self) -> bool:
+        """Return whether Direct IP may still have a Conserve hold to release."""
+        return not self._ems_prefix and bool(
+            getattr(self._controller, "battery_hold_pending", False)
         )
-        return False
+
+    async def _recover_direct_battery_hold(self) -> None:
+        """Retry interrupted hold cleanup once setup has established ownership."""
+        runtime = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
+        if "hold_soc_state" not in runtime or runtime.get("_monitoring_handoff_active"):
+            return
+        entry = self.hass.config_entries.async_get_entry(self._entry_id)
+        if entry is None or entry.options.get(
+            CONF_MONITORING_MODE, entry.data.get(CONF_MONITORING_MODE, False)
+        ):
+            return
+        optimizer = runtime.get("optimization_coordinator")
+        if optimizer is not None and optimizer._monitoring_mode_active():
+            return
+        if any(
+            runtime.get(key, {}).get("active")
+            for key in ("hold_soc_state", "force_charge_state", "force_discharge_state")
+        ):
+            return
+        await self._controller.recover_interrupted_battery_hold()
 
     async def restore_normal(self) -> bool:
         """Restore GoodWe to normal operation."""

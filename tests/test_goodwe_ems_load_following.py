@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import ast
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +20,8 @@ class _Frame:
 
 class _EmsInverter:
     """Models 47505/47509-47512 with GoodWe's 0x10 multi-register write."""
+
+    serial_number = "GOODWE-TEST"
 
     def __init__(
         self,
@@ -35,6 +39,7 @@ class _EmsInverter:
         }
         if fallback is not None:
             self.registers[47505] = fallback
+        self.work_mode = 0
         self.accept_writes = accept_writes
         self.frames: list[tuple[int, list[int]]] = []
         self.setting_writes: list[tuple[str, int]] = []
@@ -47,6 +52,8 @@ class _EmsInverter:
     }
 
     async def read_setting(self, setting_id: str) -> int:
+        if setting_id == "work_mode":
+            return self.work_mode
         if setting_id.startswith("modbus_"):
             register = int(setting_id[7:])
         else:
@@ -277,3 +284,175 @@ def test_unknown_method_falls_back_to_export_limit(goodwe_module):
         "192.0.2.10", curtailment_method="off_grid"
     )
     assert controller.curtailment_method == "export_limit"
+
+
+class _HoldStore:
+    data = None
+
+    async def async_load(self):
+        return self.data
+
+    async def async_save(self, data):
+        self.data = data
+
+
+@pytest.fixture
+def battery_hold_module(goodwe_module, monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "goodwe",
+        types.SimpleNamespace(
+            OperationMode=types.SimpleNamespace(GENERAL=0, ECO=3, ECO_CHARGE=98, ECO_DISCHARGE=99)
+        ),
+    )
+    return goodwe_module
+
+
+@pytest.fixture
+def direct_hold_controller(battery_hold_module):
+    path = Path(__file__).parents[1] / "custom_components/power_sync/coordinator.py"
+    cls = next(
+        node for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "GoodWeEnergyCoordinator"
+    )
+    members = [
+        node for node in cls.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name in {"set_backup_mode", "restore_normal", "direct_battery_hold_pending"}
+    ]
+    stub = ast.ClassDef(
+        name="Coordinator", bases=[], keywords=[], body=members, decorator_list=[],
+    )
+    namespace = {}
+    tree = ast.fix_missing_locations(ast.Module(body=[stub], type_ignores=[]))
+    exec(compile(tree, str(path), "exec"), namespace)
+    inverter = _EmsInverter()
+    coordinator = namespace["Coordinator"]()
+    coordinator._controller = _controller(battery_hold_module, inverter)
+    coordinator._connected = True
+    coordinator._ems_prefix = None
+    coordinator._native_control_allowed = lambda operation: True
+    return coordinator, inverter
+
+
+@pytest.mark.parametrize("port", [8899, 502])
+def test_battery_hold_restores_normal_with_readback(battery_hold_module, port):
+    inverter = _EmsInverter()
+    controller = battery_hold_module.GoodWeBatteryController("192.0.2.10", port=port)
+    controller._inverter = inverter
+
+    async def run():
+        assert await controller.set_backup_mode() is True
+        assert inverter.registers[47511] == 6
+        assert inverter.registers[47512] == 16384
+        assert await controller.restore_normal() is True
+
+    asyncio.run(run())
+    assert inverter.frames == [(47511, [6, 16384]), (47511, [1, 16384])]
+    assert inverter.registers[47511] == 1
+    assert inverter.work_mode == 0
+    assert inverter.setting_writes == []
+
+
+@pytest.mark.parametrize("fallback", [2, 3, None])
+def test_battery_hold_refuses_unsupported_fallback(battery_hold_module, fallback):
+    inverter = _EmsInverter(fallback=fallback)
+    controller = _controller(battery_hold_module, inverter)
+
+    assert asyncio.run(controller.set_backup_mode()) is False
+    assert inverter.frames == []
+
+
+def test_battery_hold_preserves_restore_after_rejected_write_and_restart(battery_hold_module):
+    inverter = _EmsInverter()
+    store = _HoldStore()
+
+    def new_controller():
+        controller = battery_hold_module.GoodWeBatteryController(
+            "192.0.2.10", battery_hold_store=store,
+        )
+        controller._inverter = inverter
+        return controller
+
+    async def run():
+        controller = new_controller()
+        assert await controller.set_backup_mode()
+        inverter.accept_writes = False
+        assert await controller.restore_normal() is False
+        assert inverter.registers[47511] == 6
+        assert store.data
+        # A new coordinator can still prove the Auto write and retire the hold.
+        inverter.accept_writes = True
+        assert await new_controller().recover_interrupted_battery_hold()
+        assert inverter.registers[47511] == 1
+        assert not store.data
+
+    asyncio.run(run())
+
+
+def test_battery_hold_does_not_claim_external_conserve(battery_hold_module):
+    inverter = _EmsInverter(ems_mode=6)
+    controller = _controller(battery_hold_module, inverter)
+
+    async def run():
+        assert not await controller.set_backup_mode()
+        assert await controller.recover_interrupted_battery_hold()
+        assert inverter.frames == []
+
+    asyncio.run(run())
+
+
+def test_interrupted_hold_on_another_inverter_is_left_alone(battery_hold_module):
+    inverter = _EmsInverter(ems_mode=6)
+    store = _HoldStore()
+    store.data = {"serial": "PREVIOUS-INVERTER"}
+    controller = battery_hold_module.GoodWeBatteryController(
+        "192.0.2.10", battery_hold_store=store,
+    )
+    controller._inverter = inverter
+
+    assert asyncio.run(controller.recover_interrupted_battery_hold())
+    assert inverter.frames == []
+
+
+def test_battery_hold_and_load_following_do_not_replace_each_other(battery_hold_module):
+    inverter = _EmsInverter()
+    controller = _controller(battery_hold_module, inverter)
+
+    async def run():
+        assert await controller.set_backup_mode()
+        assert not await controller.curtail()
+        assert inverter.registers[47511] == 6
+        assert await controller.restore_normal()
+        assert await controller.curtail()
+        assert not await controller.set_backup_mode()
+        assert inverter.registers[47511] == 9
+        assert await controller.restore()
+        assert inverter.registers[47511] == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("method", ["force_charge", "force_discharge"])
+def test_force_dispatch_releases_battery_hold_first(battery_hold_module, method):
+    inverter = _EmsInverter()
+    controller = _controller(battery_hold_module, inverter)
+    work_mode_writes = []
+
+    async def apply_operation_mode(mode, **kwargs):
+        work_mode_writes.append(mode)
+        assert inverter.registers[47511] == 1
+        return True
+
+    controller._apply_operation_mode = apply_operation_mode
+
+    async def run():
+        assert await controller.set_backup_mode()
+        inverter.accept_writes = False
+        assert not await getattr(controller, method)()
+        assert work_mode_writes == []
+        inverter.accept_writes = True
+        assert await getattr(controller, method)()
+        assert work_mode_writes == [98 if method == "force_charge" else 99]
+
+    asyncio.run(run())

@@ -272,6 +272,10 @@ def _run_update(
 
         if controller is None:
             controller = _FakeController(runtime_data)
+
+        async def recover_direct_battery_hold():
+            pass
+
         fake_self = SimpleNamespace(
             hass=_Hass(states),
             _entry_id="entry1",
@@ -281,6 +285,8 @@ def _run_update(
             _telemetry_controller=controller if entity_telemetry else None,
             _controller=None if entity_telemetry else controller,
             _connected=True,
+            _ems_prefix=None,
+            _recover_direct_battery_hold=recover_direct_battery_hold,
             _solar_override_entity=override_entity,
             _native_integration_enabled=lambda: True,
             _native_stale_data=lambda: None,

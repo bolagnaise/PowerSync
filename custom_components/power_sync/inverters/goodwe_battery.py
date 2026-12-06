@@ -43,6 +43,8 @@ _EMS_MODE_REGISTER = 47511
 _EMS_POWER_REGISTER = 47512
 _EMS_FALLBACK_REGISTER = 47505
 _EMS_MODE_AUTO = 0x0001
+_EMS_MODE_CONSERVE = 0x0006
+_EMS_MODE_OFF_GRID = 0x0007
 _EMS_MODE_BUY_POWER = 0x0009
 _EMS_MODE_STOPPED = 0x00FF
 _EMS_DOCUMENTED_MODES = frozenset(range(0x0001, 0x000D)) | {_EMS_MODE_STOPPED}
@@ -99,6 +101,7 @@ class GoodWeBatteryController:
         port: int = 8899,
         comm_addr: int = 0,
         curtailment_method: str = CURTAILMENT_METHOD_EXPORT_LIMIT,
+        battery_hold_store: Any = None,
     ):
         self.host = host
         self.port = port
@@ -119,6 +122,11 @@ class GoodWeBatteryController:
         self._saved_grid_export_enabled: int | None = None
         self._saved_grid_export_limit: int | None = None
         self._grid_export_state_saved = False
+        self._battery_mode_lock = asyncio.Lock()
+        self._battery_hold_store = battery_hold_store
+        self._battery_hold_loaded = False
+        self._battery_hold_serial: str | None = None
+        self._battery_hold_requested = False
 
     async def connect(self) -> bool:
         """Connect to inverter and auto-detect model family."""
@@ -308,14 +316,14 @@ class GoodWeBatteryController:
 
         # A load-following BuyPower hold (EMS mode 9) would override the
         # work-mode command; hand the EMS mode back first.
-        if not await self.release_ems_hold():
-            return False
-
-        ok = await self._apply_operation_mode(
-            goodwe.OperationMode.ECO_CHARGE,
-            eco_mode_power=power_pct,
-            eco_mode_soc=soc_target,
-        )
+        async with self._battery_mode_lock:
+            if not await self._release_battery_hold() or not await self.release_ems_hold():
+                return False
+            ok = await self._apply_operation_mode(
+                goodwe.OperationMode.ECO_CHARGE,
+                eco_mode_power=power_pct,
+                eco_mode_soc=soc_target,
+            )
         if ok:
             _LOGGER.info("GoodWe force charge: power=%d%%, target_soc=%d%%", power_pct, soc_target)
         return ok
@@ -326,14 +334,14 @@ class GoodWeBatteryController:
 
         # A load-following BuyPower hold (EMS mode 9) would override the
         # work-mode command; hand the EMS mode back first.
-        if not await self.release_ems_hold():
-            return False
-
-        ok = await self._apply_operation_mode(
-            goodwe.OperationMode.ECO_DISCHARGE,
-            eco_mode_power=power_pct,
-            eco_mode_soc=soc_floor,
-        )
+        async with self._battery_mode_lock:
+            if not await self._release_battery_hold() or not await self.release_ems_hold():
+                return False
+            ok = await self._apply_operation_mode(
+                goodwe.OperationMode.ECO_DISCHARGE,
+                eco_mode_power=power_pct,
+                eco_mode_soc=soc_floor,
+            )
         if ok:
             _LOGGER.info("GoodWe force discharge: power=%d%%, floor_soc=%d%%", power_pct, soc_floor)
         return ok
@@ -342,10 +350,137 @@ class GoodWeBatteryController:
         """Restore to normal (GENERAL) operation mode."""
         import goodwe
 
-        ok = await self._apply_operation_mode(goodwe.OperationMode.GENERAL)
+        async with self._battery_mode_lock:
+            if not await self._load_battery_hold():
+                return False
+            if self.battery_hold_pending:
+                # A hold starts from General. TCP-only systems can verify
+                # normal operation without writing the separate work mode.
+                if await self._read_work_mode() != goodwe.OperationMode.GENERAL and not (
+                    await self._apply_operation_mode(goodwe.OperationMode.GENERAL)
+                    and await self._read_work_mode() == goodwe.OperationMode.GENERAL
+                ):
+                    return False
+                return await self._release_battery_hold()
+            ok = await self._apply_operation_mode(goodwe.OperationMode.GENERAL)
         if ok:
             _LOGGER.info("GoodWe restored to GENERAL mode")
         return ok
+
+    async def _read_work_mode(self) -> int | None:
+        """Read the inverter's operation mode independently of the EMS mode."""
+        try:
+            return await _read_setting_keeping_definition(self._inverter, "work_mode")
+        except Exception as exc:
+            _LOGGER.debug("GoodWe work mode read-back unavailable: %s", exc)
+            return None
+
+    @property
+    def battery_hold_pending(self) -> bool:
+        """Whether this inverter may still have a Conserve hold we issued."""
+        return (
+            self._battery_hold_serial is not None
+            and self._battery_hold_serial == getattr(self._inverter, "serial_number", None)
+        )
+
+    async def _load_battery_hold(self) -> bool:
+        if not self._battery_hold_loaded:
+            try:
+                if self._battery_hold_store is not None:
+                    data = await self._battery_hold_store.async_load()
+                    serial = data.get("serial") if isinstance(data, dict) else None
+                    if isinstance(serial, str) and serial:
+                        self._battery_hold_serial = serial
+                self._battery_hold_loaded = True
+            except Exception:
+                _LOGGER.exception("Could not load GoodWe battery hold recovery state")
+                return False
+        return True
+
+    async def _save_battery_hold(self, serial: str | None) -> None:
+        if self._battery_hold_store is not None:
+            await self._battery_hold_store.async_save({"serial": serial} if serial else {})
+        self._battery_hold_serial = serial
+
+    async def set_backup_mode(self) -> bool:
+        """Hold on-grid discharge in EMS Conserve while allowing PV charging."""
+        import goodwe
+
+        async with self._battery_mode_lock:
+            try:
+                if not await self._load_battery_hold():
+                    return False
+                fallback = await self._read_register(_EMS_FALLBACK_REGISTER)
+                if fallback != _EMS_FALLBACK_KEEP_LAST_MODE:
+                    _LOGGER.debug("GoodWe direct battery hold unavailable: EMS fallback is %s", fallback)
+                    return False
+                mode = await self._read_ems_setting("ems_mode")
+                power = await self._read_ems_setting("ems_power_limit")
+                serial = getattr(self._inverter, "serial_number", None)
+                if (
+                    not serial
+                    or power is None
+                    # An unset EMS mode can be reported as 0.
+                    or (mode != 0 and mode not in _EMS_DOCUMENTED_MODES)
+                    or mode in {_EMS_MODE_STOPPED, _EMS_MODE_OFF_GRID, _EMS_MODE_BUY_POWER}
+                    or self._saved_method == CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING
+                ):
+                    return False
+                if mode == _EMS_MODE_CONSERVE:
+                    # A pre-existing Conserve mode may have been set externally.
+                    # Only release a hold PowerSync recorded before applying.
+                    self._battery_hold_requested = self.battery_hold_pending
+                    return self._battery_hold_requested
+
+                work_mode = await self._read_work_mode()
+                if work_mode == goodwe.OperationMode.ECO:
+                    if not await self._apply_operation_mode(goodwe.OperationMode.GENERAL):
+                        return False
+                    work_mode = await self._read_work_mode()
+                if work_mode != goodwe.OperationMode.GENERAL:
+                    return False
+
+                # Persist recovery before changing a mode that can outlive HA.
+                await self._save_battery_hold(serial)
+                self._battery_hold_requested = False
+                await self._write_ems(_EMS_MODE_CONSERVE, power)
+                self._battery_hold_requested = await self._verify_ems(_EMS_MODE_CONSERVE, power)
+                return self._battery_hold_requested
+            except Exception:
+                _LOGGER.exception("GoodWe direct battery hold failed")
+                return False
+
+    async def _release_battery_hold(self) -> bool:
+        """Release only PowerSync's Conserve mode and retain failed restores."""
+        if not await self._load_battery_hold():
+            return False
+        if not self.battery_hold_pending:
+            return True
+
+        self._battery_hold_requested = False
+        try:
+            mode = await self._read_ems_setting("ems_mode")
+            if mode is None:
+                return False
+            if mode == _EMS_MODE_CONSERVE:
+                power = await self._read_ems_setting("ems_power_limit")
+                if power is None:
+                    return False
+                await self._write_ems(_EMS_MODE_AUTO, power)
+                if not await self._verify_ems(_EMS_MODE_AUTO, power):
+                    return False
+                _LOGGER.info("GoodWe direct battery hold released: EMS Auto confirmed")
+            # A newer EMS mode may already have replaced the Conserve hold.
+            await self._save_battery_hold(None)
+            return True
+        except Exception:
+            _LOGGER.exception("GoodWe direct battery hold release failed")
+            return False
+
+    async def recover_interrupted_battery_hold(self) -> bool:
+        """Retry cleanup after a restart or an unconfirmed hold transition."""
+        async with self._battery_mode_lock:
+            return self._battery_hold_requested or await self._release_battery_hold()
 
     async def set_backup_reserve(self, percent: int) -> bool:
         """Set backup reserve (minimum SOC).
@@ -542,6 +677,10 @@ class GoodWeBatteryController:
 
     async def _curtail_ems_load_following(self) -> bool:
         """Hold grid exchange at 0 W with native EMS BuyPower mode."""
+        if not await self._load_battery_hold() or self.battery_hold_pending:
+            # Conserve and BuyPower share the same register. Neither should
+            # capture the other as its restore target.
+            return False
         if not (
             self._grid_export_state_saved
             and self._saved_method == CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING
@@ -645,7 +784,8 @@ class GoodWeBatteryController:
             if not await self.connect():
                 return False
             if self.uses_ems_load_following:
-                return await self._curtail_ems_load_following()
+                async with self._battery_mode_lock:
+                    return await self._curtail_ems_load_following()
             await self._save_grid_export_state()
             if not await self._write_grid_export_enabled(1):
                 return False
@@ -678,7 +818,8 @@ class GoodWeBatteryController:
                 return False
             if self.uses_ems_load_following:
                 # BuyPower never touched the export limiter; leave it as set.
-                return await self._restore_ems_load_following()
+                async with self._battery_mode_lock:
+                    return await self._restore_ems_load_following()
             if preserve_unowned_limit and not self._grid_export_state_saved:
                 current_enabled = await self._read_grid_export_setting("grid_export")
                 current_limit = await self._read_grid_export_setting(

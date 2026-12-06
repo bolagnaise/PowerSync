@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+from test_goodwe_ems_load_following import battery_hold_module, direct_hold_controller, goodwe_module
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -9354,9 +9355,10 @@ def test_goodwe_idle_does_not_write_dod_reserve_hold(opt_module):
     assert coordinator._last_executed_action == "idle"
 
 
+@pytest.mark.parametrize("ems_prefix", ["goodwe", None])
 @pytest.mark.parametrize("confirmed", [True, False])
 def test_goodwe_ems_idle_holds_battery_instead_of_powering_house_ticket_477(
-    opt_module, confirmed
+    opt_module, confirmed, ems_prefix
 ):
     """A planned hold must hold on EMS control. An unconfirmed hold still
     returns to self-consumption so an earlier forced charge cannot persist."""
@@ -9371,7 +9373,7 @@ def test_goodwe_ems_idle_holds_battery_instead_of_powering_house_ticket_477(
         return confirmed
 
     coordinator.energy_coordinator = SimpleNamespace(
-        _ems_prefix="goodwe", set_backup_mode=set_backup_mode
+        _ems_prefix=ems_prefix, set_backup_mode=set_backup_mode
     )
 
     async def run():
@@ -9427,6 +9429,51 @@ def test_goodwe_no_idle_overrides_residual_hold_without_entering_conserve(
     assert coordinator._pre_idle_backup_reserve is None
     assert coordinator._idle_hold_reserve is None
     assert coordinator._last_executed_action == "self_consumption"
+
+
+@pytest.mark.parametrize("plan_expired", [False, True])
+def test_goodwe_direct_idle_slot_retries_restore_until_inverter_reports_auto(
+    opt_module, direct_hold_controller, plan_expired,
+):
+    energy, inverter = direct_hold_controller
+    battery = _FakeBattery()
+    # The GoodWe self-consumption service dispatches to this coordinator
+    # method and propagates an unconfirmed restore as an error.
+    battery.set_self_consumption_mode = energy.restore_normal
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.80)
+    coordinator.battery_system = "goodwe"
+    coordinator.energy_coordinator = energy
+    coordinator._config.backup_reserve = 0.20
+    coordinator._enabled = True
+    coordinator._current_schedule = None
+    coordinator._execute_lock = asyncio.Lock()
+
+    async def end_hold():
+        if plan_expired:
+            await coordinator._execute_cached_current_action_if_changed()
+        else:
+            await coordinator._execute_optimizer_action(
+                SimpleNamespace(action="self_consumption", power_w=0)
+            )
+
+    async def run():
+        await coordinator._execute_optimizer_action(SimpleNamespace(action="idle", power_w=0))
+        assert inverter.registers[47511] == 6
+        assert coordinator._last_executed_action == "idle"
+
+        inverter.accept_writes = False
+        await end_hold()
+        assert inverter.registers[47511] == 6
+        assert coordinator._last_executed_action == "idle"
+
+        inverter.accept_writes = True
+        await end_hold()
+        assert inverter.registers[47511] == 1
+        assert inverter.work_mode == 0
+        assert coordinator._last_executed_action == "self_consumption"
+        assert battery.backup_reserve_calls == []
+
+    asyncio.run(run())
 
 
 def test_tesla_idle_holds_current_soc_when_below_optimizer_floor(opt_module):

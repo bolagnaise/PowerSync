@@ -3,7 +3,7 @@
 PowerSync supports GoodWe ET/EH/BT/BH and ES/EM/BP hybrid inverter-battery systems through two control paths:
 
 - **Direct GoodWe control** uses the GoodWe local protocol, typically UDP port 8899. This path controls force charge/discharge by writing GoodWe operation modes directly.
-- **Entity mode** uses the GoodWe Experimental Home Assistant integration's selected device and existing connection. PowerSync shares that client for EMS commands and fresh register readback, without opening another TCP connection or relying on the displayed entity value. This is the required path for LAN / WiFiLAN Kit-20 setups that expose Modbus TCP on port 502 but do not support UDP control.
+- **Entity mode** uses the GoodWe Experimental Home Assistant integration's selected device and existing connection. PowerSync shares that client for EMS commands and fresh register readback, without opening another TCP connection or relying on the displayed entity value. This path is required for force charge and discharge on LAN / WiFiLAN Kit-20 setups that expose Modbus TCP on port 502 and lack UDP control.
 
 ## Supported models
 
@@ -72,13 +72,20 @@ When the prefix is set, PowerSync routes force charge/discharge through those Ho
 - Force charge prefers EMS mode `charge_pv`, which keeps PV contributing first and uses grid power for the shortfall; if unavailable, PowerSync falls back to `charge_battery`
 - Force discharge on the shared connection prefers EMS mode `discharge_battery`, which targets battery discharge power directly; `sell_power` is used only if advertised as a supported alternative
 - Hold SoC uses EMS mode `conserve`, which blocks on-grid battery discharge but still allows excess solar to charge the battery
-- Planned optimizer holds (Idle) also use `conserve`, so the battery is kept for later instead of powering the house. Direct control has no hold: during a planned hold the battery keeps powering the house
+- Planned optimizer holds (Idle) also use `conserve`, so the battery is kept for later instead of powering the house
 - If the GoodWe HA integration does not expose the preferred EMS modes, PowerSync falls back to the older supported modes where available
 - Restore normal sets EMS mode to `auto`
 - Requested power is sent to the EMS power limit entity
 
 Telemetry, backup reserve, and export-limit operations still use PowerSync's GoodWe connection.
-Hold SoC requires the EMS entity path; PowerSync does not issue an unverified direct-UDP hold command.
+
+Direct IP also supports Hold SoC and planned optimizer holds on compatible
+inverters. PowerSync checks that the inverter exposes the EMS settings and that
+its EMS fallback keeps the last mode. It confirms Conserve when the hold starts
+and verifies the return to EMS Auto when it ends. If the inverter cannot
+confirm Conserve during an ordinary planned hold, PowerSync tries to restore
+self-consumption. EMS load-following solar curtailment and a battery hold use
+the same inverter control, so they cannot run together.
 
 ## Solar curtailment method (direct control)
 

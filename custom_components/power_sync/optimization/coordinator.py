@@ -1576,40 +1576,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return True
 
         if self.battery_system == "goodwe":
-            # Self-consumption lets the battery power the house during a
-            # planned hold. Use the EMS conserve hold when that control path
-            # is configured; direct control has no verified hold. If conserve
-            # is not confirmed, still leave any earlier forced mode below.
-            if (
-                not preserve_charge
-                and getattr(self.energy_coordinator, "_ems_prefix", None)
-                and await fenced_call(self, lambda: self.energy_coordinator.set_backup_mode(), 'set_backup_mode') is True
-            ):
+            # An ordinary hold falls back to self-consumption if Conserve
+            # is unavailable. EV preservation requires the hold to succeed.
+            hold = getattr(self.energy_coordinator, "set_backup_mode", None)
+            if hold is not None and await fenced_call(self, hold, 'set_backup_mode') is True:
                 _LOGGER.info(
                     "Optimizer: IDLE — GoodWe conserve hold at %d%% SOC "
                     "(DOD unchanged)",
                     soc_pct,
                 )
             elif preserve_charge:
-                if not self.energy_coordinator or not hasattr(
-                    self.energy_coordinator, "set_backup_mode"
-                ):
-                    _LOGGER.warning(
-                        "Optimizer: GoodWe IDLE conserve control is unavailable"
-                    )
-                    return False
-                if await fenced_call(self, lambda: self.energy_coordinator.set_backup_mode(), 'set_backup_mode') is False:
-                    return False
-                _LOGGER.info(
-                    "Optimizer: IDLE — GoodWe conserve hold at %d%% SOC "
-                    "(DOD unchanged)",
-                    soc_pct,
-                )
+                _LOGGER.warning("Optimizer: GoodWe IDLE conserve control was not confirmed")
+                return False
             else:
                 if hasattr(battery, "set_self_consumption_mode"):
-                    await fenced_call(self, lambda: battery.set_self_consumption_mode(), 'set_self_consumption_mode')
+                    restored = await fenced_call(self, battery.set_self_consumption_mode, 'set_self_consumption_mode')
                 elif hasattr(battery, "restore_normal"):
-                    await battery.restore_normal()
+                    restored = await battery.restore_normal()
+                else:
+                    restored = False
+                if restored is False:
+                    return False
                 _LOGGER.info(
                     "Optimizer: IDLE — GoodWe self-consumption without DOD hold "
                     "(current_soc=%d%%, optimizer_floor=%d%%)",
@@ -10555,6 +10542,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         current_action = self._get_current_action()
         planned_action = getattr(current_action, "action", None)
         if not current_action or not planned_action:
+            if (
+                getattr(self, "battery_system", None) == "goodwe"
+                and getattr(self, "_last_executed_action", None) == "idle"
+                and getattr(
+                    getattr(self, "energy_coordinator", None),
+                    "direct_battery_hold_pending", False,
+                )
+            ):
+                async with self._execute_lock:
+                    if (
+                        not self._enabled
+                        or self._get_current_action() is not None
+                        or not self.energy_coordinator.direct_battery_hold_pending
+                        or self._battery_restore_blocked()
+                    ):
+                        return
+                    restored = await fenced_call(
+                        self, self.energy_coordinator.restore_normal, "restore_normal"
+                    )
+                    if restored is True:
+                        self._last_executed_action = "self_consumption"
             return
         action_name = self._effective_runtime_action(
             planned_action,
@@ -15101,9 +15109,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                     return
             elif effective_action == "idle":
-                # An EV-charging hold must stop discharge on every brand.
-                # Some plain IDLE holds (GoodWe) are self-consumption, which
-                # would let the battery feed the car.
+                # An EV-charging hold must stop discharge on every brand,
+                # including GoodWe when Conserve is unavailable.
                 ev_grid_hold = (
                     getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
                 )
