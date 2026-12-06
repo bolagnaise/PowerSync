@@ -277,6 +277,7 @@ def _install_power_sync_stubs() -> None:
     battery_module.RTE_ECONOMIC_HOLD_REASON = "rte_economic_hold"
     battery_module.ACTION_THRESHOLD_W = 100.0
     battery_module.FUTURE_HOME_USE_HOLD_REASON = "future_home_use_hold"
+    battery_module.EV_GRID_BATTERY_HOLD_REASON = "ev_grid_battery_hold"
     battery_module.BatteryOptimizer = type("BatteryOptimizer", (), {})
     battery_module.OptimizerResult = type("OptimizerResult", (), {})
     sys.modules["power_sync.optimization.battery_optimizer"] = battery_module
@@ -15224,6 +15225,52 @@ def test_tesla_idle_refresh_never_pulses_the_restore_baseline(opt_module):
     assert battery.backup_reserve_calls == [27, 28, 27, 20]
     assert coordinator._idle_hold_reserve is None
     assert coordinator._pre_idle_backup_reserve is None
+
+
+def test_goodwe_ev_grid_hold_blocks_discharge_not_self_consumption(opt_module):
+    """Ticket 477: a plain GoodWe IDLE is self-consumption, which lets the
+    battery feed a car charging from the grid. The optimiser's EV hold must
+    use the conserve (no-discharge) hold instead."""
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.80)
+    coordinator.battery_system = "goodwe"
+    coordinator._config.backup_reserve = 0.20
+    conserve_calls = []
+
+    async def set_backup_mode():
+        conserve_calls.append(True)
+        return True
+
+    coordinator.energy_coordinator = SimpleNamespace(set_backup_mode=set_backup_mode)
+
+    action = SimpleNamespace(
+        action="idle", power_w=0, reason=opt_module.EV_GRID_BATTERY_HOLD_REASON
+    )
+    asyncio.run(coordinator._execute_optimizer_action(action))
+
+    assert conserve_calls == [True]
+    assert battery.self_consumption_calls == 0
+    assert coordinator._last_executed_action == "idle"
+    assert coordinator._idle_ev_grid_hold_applied is True
+
+
+def test_idle_hold_kind_change_is_not_deduplicated(opt_module):
+    """Both holds record "idle"; the cached-action dedup must still notice
+    a switch between a plain IDLE and an EV-charging hold."""
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.80)
+    ev_hold = SimpleNamespace(
+        action="idle", reason=opt_module.EV_GRID_BATTERY_HOLD_REASON
+    )
+    plain = SimpleNamespace(action="idle", reason=None)
+
+    coordinator._idle_ev_grid_hold_applied = False
+    assert coordinator._idle_hold_kind_changed(ev_hold, "idle") is True
+    assert coordinator._idle_hold_kind_changed(plain, "idle") is False
+    coordinator._idle_ev_grid_hold_applied = True
+    assert coordinator._idle_hold_kind_changed(plain, "idle") is True
+    assert coordinator._idle_hold_kind_changed(ev_hold, "idle") is False
+    assert coordinator._idle_hold_kind_changed(plain, "self_consumption") is False
 
 
 # Ticket 483: owner-approved "Block battery export" control.

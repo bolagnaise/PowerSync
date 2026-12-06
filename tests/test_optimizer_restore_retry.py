@@ -1304,3 +1304,57 @@ def test_managed_ev_refusal_message_is_classified():
     assert module.classify_command_failure(
         "Native Powerwall control did not start: managed_ev_ownership_present"
     ) == "managed_ev_charging"
+
+
+def test_tesla_refusal_hold_then_planned_ev_grid_hold_keeps_one_no_discharge_hold(opt_module):
+    """A managed-EV refusal hold and a planned EV grid hold share one hold.
+
+    Ticket 223's refusal hold and ticket 477's planned ``ev_grid_battery_hold``
+    IDLE both use the no-discharge hold. When a planned EV hold follows a
+    refusal, the hold must stay in place (no reserve restore in between) and
+    the refusal guard must keep blocking a charge retry while the refusal is
+    recent. Leaving IDLE releases the hold once and clears both owners.
+    """
+    from unittest.mock import AsyncMock
+
+    async def run():
+        coordinator, battery, failure, action = _managed_ev_refusal_coordinator(opt_module)
+        hold_reason = opt_module.EV_GRID_BATTERY_HOLD_REASON
+
+        await coordinator._execute_optimizer_action(action)
+        assert coordinator._last_executed_action == "idle"
+        assert coordinator._managed_ev_refusal_hold is True
+        assert getattr(coordinator, "_idle_ev_grid_hold_applied", False) is False
+
+        ev_hold = _self_consumption_action()
+        ev_hold.action = "idle"
+        ev_hold.power_w = 0
+        ev_hold.reason = hold_reason
+        # The boundary dedup must not skip the planned EV hold as "same idle".
+        assert coordinator._idle_hold_kind_changed(ev_hold, "idle") is True
+
+        await coordinator._execute_optimizer_action(ev_hold)
+        assert coordinator._last_executed_action == "idle"
+        assert coordinator._idle_ev_grid_hold_applied is True
+        battery.set_backup_reserve.assert_not_awaited()
+        assert battery.set_tesla_idle_hold.await_count == 2
+        assert all(c.args == (63,) for c in battery.set_tesla_idle_hold.await_args_list)
+
+        # Charge planned again while the refusal is still recent: stay held.
+        await coordinator._execute_optimizer_action(action)
+        battery.force_charge.assert_awaited_once()
+        battery.set_backup_reserve.assert_not_awaited()
+        assert coordinator._last_executed_action == "idle"
+
+        # Refusal no longer recent: leave the hold once, clear both owners.
+        failure["value"] = None
+        battery.force_charge.side_effect = None
+        battery.force_charge.return_value = True
+        coordinator._restore_pre_idle_backup_reserve = AsyncMock(return_value=True)
+        await coordinator._execute_optimizer_action(action)
+        coordinator._restore_pre_idle_backup_reserve.assert_awaited_once()
+        assert coordinator._last_executed_action == "charge"
+        assert coordinator._managed_ev_refusal_hold is False
+        assert coordinator._idle_ev_grid_hold_applied is False
+
+    asyncio.run(run())
