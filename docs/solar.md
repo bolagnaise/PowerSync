@@ -85,6 +85,11 @@ and resumes production when the price is no longer negative, the current quote
 expires, grid connection is lost, or another controller takes over. The same
 policy can stop both the DC and separate AC sources when both are configured.
 
+Configured demand periods take priority. PowerSync releases a solar stop
+during the minute before the demand period starts and keeps the optimiser
+from forcing grid charging throughout the period. Available solar and battery
+power can supply the house while the normal battery reserve remains in effect.
+
 Smart Optimisation avoids discharging the battery into the home or grid when the
 battery has a compatible hold mode. Your grid charging permissions and limits
 still apply. Any solar source outside PowerSync's configured controls can still

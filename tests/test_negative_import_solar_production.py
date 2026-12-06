@@ -767,6 +767,43 @@ def test_smart_optimisation_keeps_solar_running_without_a_battery_hold(optimizer
     assert not [call for call in calls if call[0] == "switch"]
 
 
+def test_demand_window_restores_solar_before_start_and_releases_the_veto_at_end(optimizer_stop_rig, monkeypatch):
+    runtime, store, states, calls, _, data = optimizer_stop_rig
+    clock = SimpleNamespace(now=lambda: datetime(2026, 12, 7, 13, 58, tzinfo=timezone.utc))
+    util = ModuleType("homeassistant.util")
+    util.dt = clock
+    monkeypatch.setitem(sys.modules, "homeassistant.util", util)
+    runtime.entry.options.update({
+        "demand_charge_enabled": True,
+        "demand_charge_start_time": "14:00",
+        "demand_charge_end_time": "20:00",
+        "demand_charge_days": "Weekdays Only",
+    })
+
+    async def scenario():
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "off"
+        clock.now = lambda: datetime(2026, 12, 7, 13, 59, 15, tzinfo=timezone.utc)
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "on"
+        assert data["solar_production_stop"]["state"] == "demand_window"
+        assert not runtime.can_project_grid_only()
+        assert not store.data["records"]
+        clock.now = lambda: datetime(2026, 12, 7, 14, 0, tzinfo=timezone.utc)
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "on"
+        clock.now = lambda: datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc)
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "off"
+    run(scenario())
+    assert len([call for call in calls if call[0] == "switch"]) == 3
+
+
+def test_demand_slots_keep_their_solar_forecast_at_negative_import_prices():
+    assert pv.planned_solar([2.0, 2.0, 2.0], [-0.50] * 3, enabled=True,
+                            demand_slots=[False, True, False]) == [0.0, 2.0, 0.0]
+
+
 def test_optimizer_preserves_existing_pv_setting_if_permission_changes_before_a_write(optimizer_stop_rig):
     runtime, store, states, calls, _, data = optimizer_stop_rig
     original_save = store.async_save

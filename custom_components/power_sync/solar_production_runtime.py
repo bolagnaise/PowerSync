@@ -6,6 +6,7 @@ import logging
 import asyncio
 
 from homeassistant.helpers.storage import Store
+from .demand_charge_config import configured_demand_window
 from .solar_production import (
     ENABLED, ENTITIES, ALL_PV, EntityProductionTarget, ProductionStopManager,
     current_import_price, finite_number, _datetime,
@@ -134,8 +135,18 @@ class SolarProductionRuntime:
         price = self.price()
         return (
             not self.paused and self.policy_enabled() and price is not None
-            and price < 0 and self._permission()
+            and price < 0 and self._permission() and not self.demand_protected()
         )
+
+    def demand_protected(self):
+        demand = configured_demand_window(self.entry)
+        if demand is None:
+            return False
+        from homeassistant.util import dt as dt_util
+
+        # The normal control tick runs every 15 seconds. Start restoring
+        # during the preceding minute so slow inverter writes have time.
+        return demand.overlaps(dt_util.now(), 2)
 
     def can_project(self):
         return bool(
@@ -143,6 +154,7 @@ class SolarProductionRuntime:
             and self.manager.device_confirmed and not self.manager.suspended
             and self.manager.physical_converged is not False
             and self._permission() and not self.paused and self.grid_connected()
+            and not self.demand_protected()
         )
 
     def can_stop(self):
@@ -251,12 +263,19 @@ class SolarProductionRuntime:
             self.manager.observe_power(power, state.last_updated if state else None)
             was_owned = self.manager.owns_control
             auto_targets = self.optimizer_targets()
+            demand_protected = self.demand_protected()
             await self.manager.update(
                 self.price() if self.grid_connected() else None,
                 auto_targets or self.identities(),
-                enabled=self.optimizer_may_control() if auto_targets else self.option(ENABLED, False),
+                enabled=not demand_protected and (
+                    self.optimizer_may_control() if auto_targets else self.option(ENABLED, False)
+                ),
                 optimizer_owned=bool(auto_targets),
             )
+            if demand_protected and not self.manager.owns_control and self.policy_enabled():
+                self.manager.status = "demand_window"
+            elif not demand_protected and self.manager.status == "demand_window":
+                self.manager.status = "normal"
             if self.wants_import() and not self.grid_connected() and not self.manager.owns_control:
                 self.manager.status = "grid_unavailable"
             if was_owned and not self.manager.owns_control and not self.manager.suspended and self.after_restore and self._permission() and self.grid_connected() and self.price() is not None and self.price() >= 0:

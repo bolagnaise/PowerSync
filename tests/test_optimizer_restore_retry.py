@@ -699,7 +699,8 @@ def test_successful_self_consumption_restore_advances_marker(opt_module):
     asyncio.run(_run())
 
 
-def test_negative_import_uses_native_hold_and_releases_it_when_pv_stop_ends(opt_module):
+@pytest.mark.parametrize("demand_starts", [False, True])
+def test_negative_import_uses_native_hold_and_releases_it_when_protection_starts(opt_module, demand_starts):
     from unittest.mock import AsyncMock
 
     async def run():
@@ -729,12 +730,45 @@ def test_negative_import_uses_native_hold_and_releases_it_when_pv_stop_ends(opt_
         assert coordinator._last_executed_action == "idle"
         assert apply_hold.await_count == 2
 
-        confirmed = False
+        if demand_starts:
+            # A stale solar readback must not keep battery discharge held.
+            coordinator._is_in_demand_window = lambda: True
+        else:
+            confirmed = False
         await coordinator._execute_optimizer_action(action)
         restore_hold.assert_awaited_once()
         assert coordinator._last_executed_action == "self_consumption"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("owner", ["optimizer", "user"])
+def test_demand_window_cancels_only_optimizer_owned_grid_charge(opt_module, owner):
+    from unittest.mock import AsyncMock
+
+    battery = SimpleNamespace(
+        restore_normal=AsyncMock(return_value=True),
+        set_self_consumption_mode=AsyncMock(return_value=True),
+        force_charge=AsyncMock(return_value=True),
+    )
+    coordinator = _execute_coordinator(opt_module, battery)
+    coordinator._is_in_demand_window = lambda: True
+    force = {"active": True, "type": "charge", "source": owner, "scope": owner, "power_w": 5000}
+    coordinator._optimizer_force_state = force if owner == "optimizer" else None
+    coordinator._get_active_force_state = lambda: force
+    action = _self_consumption_action()
+    action.action = "charge"
+    action.power_w = 5000
+
+    asyncio.run(coordinator._execute_optimizer_action(action))
+
+    battery.force_charge.assert_not_awaited()
+    if owner == "optimizer":
+        battery.restore_normal.assert_awaited_once()
+        assert coordinator._optimizer_force_state["active"] is False
+        assert coordinator._last_executed_action == "self_consumption"
+    else:
+        battery.restore_normal.assert_not_awaited()
 
 
 @pytest.mark.parametrize("source", ["optimizer", "user"])

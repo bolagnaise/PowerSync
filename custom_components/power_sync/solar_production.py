@@ -73,10 +73,15 @@ def current_import_price(coordinators: tuple, now: datetime) -> float | None:
     return None
 
 
-def planned_solar(solar: list[float], imports: list[float], *, enabled: bool) -> list[float]:
+def planned_solar(
+    solar: list[float], imports: list[float], *,
+    enabled: bool, demand_slots: list[bool] | None = None,
+) -> list[float]:
     """Adjust only explicitly covered whole-site PV; prices here are $/kWh."""
     return [
-        0.0 if enabled and index < len(imports) and (price := finite_number(imports[index])) is not None and price < 0 else value
+        0.0 if enabled and index < len(imports)
+        and (demand_slots is None or index >= len(demand_slots) or not demand_slots[index])
+        and (price := finite_number(imports[index])) is not None and price < 0 else value
         for index, value in enumerate(solar)
     ]
 
