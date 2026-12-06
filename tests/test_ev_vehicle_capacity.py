@@ -1061,3 +1061,37 @@ def test_clearing_manual_override_falls_back_to_provider():
     assert updated.battery_capacity_kwh is None
     assert updated.effective_battery_capacity_kwh == 29.6
     assert updated.battery_capacity_source == CAPACITY_SOURCE_PROVIDER
+
+
+def test_vehicle_sync_refreshes_renamed_vehicle_profile_name():
+    """Ticket 231: Sync kept old car names on Per-Vehicle Settings cards."""
+    assert capacity.synced_vehicle_display_name(
+        {"vehicle_id": "5YJ3E1EA0KF000001", "display_name": "Betty"}
+    ) == "Betty"
+    assert capacity.synced_vehicle_display_name(
+        {"vehicle_id": "5YJ3E1EA0KF000001", "display_name": " Tesla Red "}
+    ) == "Tesla Red"
+    for generated in (
+        "",
+        None,
+        "EV",
+        "Vehicle 2",
+        "Tesla BLE (abc123)",
+        "BYD Vehicle 1",
+        "5YJ3E1EA0KF000001",
+        "Tesla 5YJ3E1EA0KF000001",
+    ):
+        assert capacity.synced_vehicle_display_name(
+            {"vehicle_id": "5YJ3E1EA0KF000001", "display_name": generated}
+        ) is None
+
+    source = INIT_PATH.read_text()
+    start = source.index("class EVVehiclesSyncView")
+    end = source.index("class EVVehicleCommandView", start)
+    view_source = source[start:end]
+    existing_branch = view_source[view_source.index("elif existing is not None:"):]
+    assert "synced_vehicle_display_name(vehicle)" in existing_branch
+    assert 'existing["display_name"] = synced_name' in existing_branch
+    assert existing_branch.index('existing["display_name"]') < existing_branch.index(
+        "if existing != before:"
+    )

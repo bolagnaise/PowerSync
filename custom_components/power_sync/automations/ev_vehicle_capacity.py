@@ -109,6 +109,26 @@ def vehicle_ids_match(first: Any, second: Any) -> bool:
     return False
 
 
+_GENERATED_VEHICLE_NAME = re.compile(
+    r"^(?:EV|Vehicle \d+|Tesla BLE \(.*\)|BYD Vehicle \d+)$"
+)
+
+
+def synced_vehicle_display_name(vehicle: Mapping[str, Any]) -> str | None:
+    """Return a provider vehicle name suitable for refreshing a stored profile.
+
+    Generated fallbacks (``Tesla BLE (prefix)``, ``Tesla <id>``, ``EV``) are
+    ignored so a temporarily anonymous discovery cannot overwrite a real name.
+    """
+    name = str(vehicle.get("display_name") or "").strip()
+    if not name or _GENERATED_VEHICLE_NAME.match(name):
+        return None
+    vehicle_id = str(vehicle.get("vehicle_id") or vehicle.get("vin") or "").strip()
+    if vehicle_id and name in (vehicle_id, f"Tesla {vehicle_id}"):
+        return None
+    return name
+
+
 def _normalize_model_name(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
 

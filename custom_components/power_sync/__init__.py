@@ -17814,7 +17814,10 @@ class EVVehiclesSyncView(HomeAssistantView):
                 if store:
                     stored_data = getattr(store, '_data', {}) or {}
                     vehicle_configs = stored_data.get("vehicle_charging_configs", [])
-                    from .automations.ev_vehicle_capacity import vehicle_ids_match
+                    from .automations.ev_vehicle_capacity import (
+                        synced_vehicle_display_name,
+                        vehicle_ids_match,
+                    )
 
                     configs_added = 0
                     configs_updated = 0
@@ -17846,6 +17849,11 @@ class EVVehiclesSyncView(HomeAssistantView):
                             _LOGGER.info(f"Auto-created vehicle config for {vehicle_id}")
                         elif existing is not None:
                             before = dict(existing)
+                            # A car renamed in its provider app must not keep
+                            # its old name on the per-vehicle settings card.
+                            synced_name = synced_vehicle_display_name(vehicle)
+                            if synced_name:
+                                existing["display_name"] = synced_name
                             if vehicle.get("model"):
                                 existing["vehicle_model"] = vehicle["model"]
                             if vehicle.get("trim"):
