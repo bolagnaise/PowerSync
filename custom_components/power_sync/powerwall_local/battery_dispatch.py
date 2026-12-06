@@ -37,6 +37,10 @@ class _StaleRenewalTelemetry(ValueError):
     """Telemetry expired before any watts request was submitted."""
 
 
+class _TelemetryUnreachable(DispatchCommandFailed):
+    """The gateway read failed before any new command was prepared."""
+
+
 class _MissingTelemetryReading(ValueError):
     """A live gateway SOC or power reading was absent from this sample."""
 
@@ -147,6 +151,23 @@ def site_grid_limits_w(snapshot: Any, limits_config: dict | None = None) -> tupl
 
 
 
+def export_discharge_ceiling_w(config: dict, learned_w: Any = None) -> float:
+    """Battery-watt ceiling for a local discharge toward a grid-export target.
+
+    The configured maximum is the planning rate. Automatic runs sustained
+    exports at Tesla's full rate, which never holds the battery to that rate,
+    so its local leg may also cover home load up to the timed-command and
+    learned gateway ceilings. Local V1R keeps the configured rate as its hard
+    battery limit, and zero still blocks discharge in every mode.
+    """
+    ceiling = min(TIMED_DISPATCH_MAX_W, _number(config.get("optimization_max_discharge_w", 5000), "discharge limit"))
+    if ceiling > 0 and config.get("tesla_control_method") == "auto":
+        ceiling = TIMED_DISPATCH_MAX_W
+    if learned_w is not None:
+        ceiling = min(ceiling, _number(learned_w, "gateway discharge limit"))
+    return ceiling
+
+
 def manual_power_limits_kw(snapshot: Any, config: dict, learned_discharge_w: float | None = None, learned_charge_w: float | None = None) -> dict[str, float]:
     """UI bounds include both the site limit and available battery output."""
     site_import, site_export = site_grid_limits_w(snapshot, config)
@@ -154,7 +175,7 @@ def manual_power_limits_kw(snapshot: Any, config: dict, learned_discharge_w: flo
     charge = min(TIMED_DISPATCH_MAX_W, _number(config.get("optimization_max_charge_w", 5000), "charge limit"))
     if learned_charge_w is not None:
         charge = min(charge, _number(learned_charge_w, "gateway charge limit"))
-    discharge = min(TIMED_DISPATCH_MAX_W, _number(config.get("optimization_max_discharge_w", 5000), "discharge limit"))
+    discharge = export_discharge_ceiling_w(config, learned_discharge_w)
     user_import = config.get("optimization_max_grid_import_w")
     if user_import not in (None, 0):
         site_import = min(site_import if site_import is not None else math.inf, _number(user_import, "import limit"))
@@ -163,8 +184,6 @@ def manual_power_limits_kw(snapshot: Any, config: dict, learned_discharge_w: flo
     user_export = config.get("optimization_max_grid_export_w")
     if user_export is not None:
         site_export = min(site_export if site_export is not None else math.inf, _number(user_export, "export limit"))
-    if learned_discharge_w is not None:
-        discharge = min(discharge, _number(learned_discharge_w, "gateway discharge limit"))
     export = min(TIMED_DISPATCH_MAX_W, site_export if site_export is not None else math.inf,
                  discharge + solar - load) if discharge > 0 else 0
     return {"charge_input_max_kw": math.floor(max(0, charge) + 1e-6) / 1000,
@@ -221,18 +240,20 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict,
         imported = value if imported is None else min(imported, value)
     if imported is None or imported < 0:
         raise ValueError("Fixed battery output requires a known site import limit")
+    # Up-to discharge never exceeds home demand after solar, and charging takes
+    # energy in, so neither adds battery export: any export is solar's own.
+    no_battery_export = output_mode == "up_to" or (mode == "charge" and target_w != 0)
     software_export = config.get("optimization_max_grid_export_w")
     if software_export is not None:
         value = _number(software_export, "site export limit")
         if value < 0:
             raise ValueError("Invalid site export limit")
-        if output_mode != "up_to":
+        if not no_battery_export:
             exported = value if exported is None else min(exported, value)
-    if output_mode == "up_to":
-        # Up-to output never exceeds home demand after solar, so it adds no
-        # export. Battery-export permission and PowerSync's export setting do
-        # not apply; any export is solar's own. Only an explicit gateway site
-        # limit is still enforced, exactly as it is for an idle hold.
+    if no_battery_export:
+        # Battery-export permission and PowerSync's export setting do not
+        # apply. Only an explicit gateway site limit is still enforced,
+        # exactly as it is for an idle hold.
         exported = math.inf if exported is None else exported
     else:
         # An unrecognised/unset native bound never grants permission to export.
@@ -253,9 +274,18 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict,
     else:
         if soc >= _percent(config.get("optimization_grid_charge_soc_cap", 1), "charge ceiling"):
             raise _ChargeCeilingReached("Battery is at its charge ceiling")
-        if getattr(snapshot, "grid_charging_enabled", None) is not True:
-            raise ValueError("Grid charging permission is unavailable or disabled")
-        watts = -target_w
+        permission = getattr(snapshot, "grid_charging_enabled", None)
+        if permission is True:
+            watts = -target_w
+        elif permission is not False:
+            # Only a confirmed "off" lets the gateway hold the prohibition
+            # between renewals; an unknown state is refused as before.
+            raise ValueError("Grid charging permission is unavailable")
+        else:
+            # Without grid-charging permission, charge only from spare solar,
+            # up to the requested watts, so the battery never imports. The
+            # user's grid-charging setting is left as they set it.
+            watts = -min(target_w, max(0.0, solar - load)) or 0.0  # never a signed zero
     reservation = _number(config.get("native_ev_unobserved_w", 0), "native EV reservation")
     if reservation < 0:
         raise ValueError("Invalid native EV reservation")
@@ -328,7 +358,7 @@ def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, ta
             target = min(target, site_export)
         if target <= 0:
             raise ValueError("Grid export limit blocks force discharge")
-        maximum = min(TIMED_DISPATCH_MAX_W, _number(config.get("optimization_max_discharge_w", 5000), "discharge limit"))
+        maximum = export_discharge_ceiling_w(config, config.get("gateway_discharge_limit_w"))
         if maximum <= 0:
             raise ValueError("Discharge limit must be positive")
         return max(0.0, min(maximum, target + load - solar))
@@ -774,7 +804,7 @@ class LocalBatteryDispatch:
         except Exception as err:
             if timeout is not None:
                 raise ValueError("Fresh Powerwall telemetry unavailable for renewal") from err
-            raise DispatchCommandFailed("Local Powerwall telemetry is unavailable") from err
+            raise _TelemetryUnreachable("Local Powerwall telemetry is unavailable") from err
         actual = getattr(snapshot, "observed_monotonic", None)
         if type(actual) in (int, float) and observed_at <= actual <= time.monotonic():
             observed_at = actual
@@ -816,7 +846,9 @@ class LocalBatteryDispatch:
                 raise
             self._renewal_sample = (snapshot, observed_at)
             self._check_site_limits(snapshot)
-            if (self._mode != "charge" or self._target_basis == "battery_output" and self._target == 0
+            # Fixed output never changes grid-charging permission: without it,
+            # a charge target uses spare solar only (see fixed_battery_watts).
+            if (self._mode != "charge" or self._target_basis == "battery_output"
                     or not await self._prepare_grid_charging(snapshot)):
                 break
             # A settings mutation needs its own readback. Preserve that path
@@ -851,6 +883,10 @@ class LocalBatteryDispatch:
                 _number(current_config.get(limit_key, 5000), f"{self._mode} limit"),
                 self._device_limit(self._mode),
             )
+            # An Automatic export ceiling replaces the planning rate, so it
+            # needs the learned gateway limit separately.
+            if math.isfinite(self._device_limit(self._mode)):
+                current_config[f"gateway_{self._mode}_limit_w"] = self._device_limit(self._mode)
             watts = battery_watts(self._mode, target, snapshot, current_config, target_basis=self._target_basis,
                                   output_mode=self._output_mode)
             self._command_may_have_reached = True
@@ -943,6 +979,13 @@ class LocalBatteryDispatch:
                             _LOGGER.warning(
                                 "Powerwall local renewal telemetry incomplete (%s); the accepted "
                                 "discharge command continues and the next renewal reads again", err)
+                        except _TelemetryUnreachable as err:
+                            if not self._wait_for_reachable_gateway():
+                                raise
+                            _LOGGER.warning(
+                                "Powerwall gateway did not answer the renewal read (%s); the accepted "
+                                "command continues until its lease ends and the next renewal reads again",
+                                err.__cause__ or err)
         except asyncio.CancelledError:
             raise
         except Exception as err:
@@ -1009,6 +1052,24 @@ class LocalBatteryDispatch:
             return False
         if (not self.allowed(self._mode) or self._lease_until - TELEMETRY_MAX_AGE_SECONDS
                 - time.monotonic() < TELEMETRY_WAIT_MIN_PAUSE_SECONDS):
+            return False
+        self._telemetry_wait_used = True
+        return True
+
+    def _wait_for_reachable_gateway(self) -> bool:
+        """Allow one renewal to wait out a gateway read that did not connect.
+
+        No new command was prepared from the failed read, and the previously
+        accepted command still covers the site until its lease ends. The next
+        renewal reads fresh telemetry and applies every normal check before it
+        can command anything; a second consecutive gap releases. This holds for
+        fixed output and charging too, because the wait commands nothing.
+        """
+        if (self._telemetry_wait_used or self._pending_watts is not None
+                or self._grid_charge_restore is not None or not self.allowed(self._mode)
+                or time.monotonic() >= self._deadline
+                or self._lease_until - TELEMETRY_MAX_AGE_SECONDS - time.monotonic()
+                < TELEMETRY_WAIT_MIN_PAUSE_SECONDS):
             return False
         self._telemetry_wait_used = True
         return True

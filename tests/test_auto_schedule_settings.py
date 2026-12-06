@@ -302,6 +302,46 @@ async def test_smart_schedule_api_saves_per_vehicle_and_returns_durable_caps(sma
 
 
 @pytest.mark.asyncio
+async def test_newly_added_tesla_gets_an_unsaved_smart_schedule_row(smart_schedule_routes, monkeypatch):
+    """Ticket 227: a third Tesla had no Smart Schedule row to set up."""
+    executor, runtime, saved, storage, get_post, status, toggle, request = smart_schedule_routes
+    old_vin, new_vin = "5YJ3E7EB0LF000001", "LRWYGCEK0PC000003"
+    executor._settings[old_vin] = ev_planner.AutoScheduleSettings(vehicle_id=old_vin, display_name="Bluey", enabled=True)
+    discovered = [
+        {"vin": old_vin.lower(), "name": "Bluey", "source": "fleet_api"},
+        {"vin": new_vin, "name": "New car", "source": "fleet_api"},
+    ]
+    monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", AsyncMock(return_value=discovered))
+
+    code, response = await get_post.get(None)
+    assert code == 200
+    rows = response["settings"]
+    assert set(rows) == {old_vin, new_vin}
+    assert rows[old_vin]["enabled"] is True and rows[old_vin]["display_name"] == "Bluey"
+    assert rows[new_vin]["enabled"] is False and rows[new_vin]["display_name"] == "New car"
+    assert rows[new_vin]["settings_precondition_supported"] is True
+    # Display only: nothing persisted and nothing for the executor to evaluate.
+    assert new_vin not in executor._settings and new_vin not in executor._state
+    assert storage.await_count == 0
+
+    # Other charger setups do not list Tesla rows they cannot schedule.
+    executor.config_entry.options["generic_charger_enabled"] = True
+    code, response = await get_post.get(None)
+    assert set(response["settings"]) == {old_vin}
+    executor.config_entry.options.pop("generic_charger_enabled")
+
+    # The dashboard's first guarded save creates the real entry under that ID.
+    code, response = await toggle.post(types.SimpleNamespace(json=AsyncMock(return_value={
+        "vehicle_id": new_vin, "enabled": True, "expected_settings": {"enabled": False},
+    })))
+    assert code == 200 and response["enabled"] is True
+    assert saved["auto_schedule_settings"][new_vin]["enabled"] is True
+    code, response = await get_post.get(None)
+    assert response["settings"][new_vin]["enabled"] is True
+
+
+
+@pytest.mark.asyncio
 async def test_weekday_map_precondition_serializes_overlapping_edits_and_retries(smart_schedule_routes):
     executor, _, saved, storage, editor, _, _, req = smart_schedule_routes
     key = "departure_times"
@@ -891,6 +931,42 @@ def test_auto_schedule_plan_presentation_distinguishes_no_plan_and_stale():
     assert ev_planner.AutoScheduleState(
         vehicle_id="tessy", current_plan=stale_plan
     ).plan_presentation_snapshot(now)["status"] == "stale"
+
+
+def test_auto_schedule_fresh_empty_plan_is_unmet_not_stale():
+    """Ticket 231: a plan regenerated every 5 min with no window that fits the
+    09:00 departure (0 windows, can_meet=False) showed "plan is stale"."""
+    now = datetime(2026, 12, 6, 10, 15, tzinfo=timezone.utc)
+    warning = "Planned 0.0kWh but need 15.3kWh within configured price and site limits"
+    plan = ev_planner.ChargingPlan(
+        vehicle_id="LRWY0000000006919",
+        current_soc=57,
+        target_soc=80,
+        target_time="2026-12-07T09:00:00",
+        energy_needed_kwh=15.3,
+        windows=[],
+        can_meet_target=False,
+        warning=warning,
+    )
+    snapshot = ev_planner.AutoScheduleState(
+        vehicle_id="LRWY0000000006919",
+        current_plan=plan,
+        last_plan_update=now,
+    ).plan_presentation_snapshot(now)
+    assert snapshot["status"] == "unmet"
+    assert snapshot["window"] is None
+    assert snapshot["reason"] == warning
+    assert snapshot["target_time"] == "2026-12-07T09:00:00"
+    assert snapshot["last_plan_update"] == now.isoformat()
+
+    # Already at target: an empty plan that meets its goal plans nothing.
+    met = ev_planner.ChargingPlan(
+        vehicle_id="tessy", current_soc=80, target_soc=80, target_time=None,
+        energy_needed_kwh=0, windows=[], can_meet_target=True,
+    )
+    assert ev_planner.AutoScheduleState(
+        vehicle_id="tessy", current_plan=met, last_plan_update=now,
+    ).plan_presentation_snapshot(now)["status"] == "no_plan"
 
 
 def test_auto_schedule_plan_presentation_says_charging_outside_planned_windows():

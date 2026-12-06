@@ -229,6 +229,22 @@ def _sync_powerwall_settings_issue(hass, entry_id, record):
     if not record:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
         return
+    incident_id = str(record.get("id", "unknown"))
+    existing = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    # A dismissal belongs to one incident. Carry it in the persisted issue data
+    # so a transient in-flight write notice cannot undo it for that incident.
+    dismissed_incident = None
+    if existing is not None:
+        shown = (existing.translation_placeholders or {}).get("incident_id")
+        dismissed_incident = (getattr(existing, "data", None) or {}).get("dismissed_incident_id")
+        if existing.dismissed_version is not None:
+            dismissed_incident = shown
+        elif dismissed_incident == shown:
+            dismissed_incident = None  # the user restored this incident's notice
+        if shown != incident_id:
+            # HA keeps an ignored issue ignored when the same ID is re-created.
+            # A different incident must not inherit dismissal of an older notice.
+            ir.async_delete_issue(hass, DOMAIN, issue_id)
     basis = (record.get("restore_basis") or {}).get("force_mode_state") or {}
     restore_summary = {label: basis[key] for key, label in (
         ("saved_operation_mode", "Mode"), ("saved_backup_reserve", "Backup reserve (%)"),
@@ -239,9 +255,10 @@ def _sync_powerwall_settings_issue(hass, entry_id, record):
     ir.async_create_issue(
         hass, DOMAIN, issue_id, is_fixable=False, is_persistent=True,
         severity=ir.IssueSeverity.WARNING, translation_key="powerwall_settings_uncertain",
+        data={"dismissed_incident_id": dismissed_incident} if dismissed_incident else None,
         translation_placeholders={
             "entry_id": entry_id, "site_id": str(record.get("site_id", "unknown")),
-            "incident_id": str(record.get("id", "unknown")),
+            "incident_id": incident_id,
             "updates": json.dumps(record.get("updates", {})),
             "status": ("Local settings resumed under supervision; the original request outcome remains recorded."
                        if record.get("supervised_local_recovery") else
@@ -254,6 +271,10 @@ def _sync_powerwall_settings_issue(hass, entry_id, record):
             "restore_basis": json.dumps(restore_summary) if restore_summary else "No saved forcing baseline",
         },
     )
+    if dismissed_incident == incident_id:
+        current = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+        if current is not None and current.dismissed_version is None:
+            ir.async_ignore_issue(hass, DOMAIN, issue_id, True)
 
 
 async def _run_optional_write_guard(
@@ -920,6 +941,7 @@ from .const import (
     CONF_SOLAR_FORECAST_PROVIDER,
     DEFAULT_SOLAR_FORECAST_PROVIDER,
     SOLAR_FORECAST_PROVIDER_VOLCAST,
+    SOLAR_FORECAST_PROVIDER_OPEN_METEO,
     SOLAR_FORECAST_PROVIDERS,
     CONF_SOLCAST_ENABLED,
     CONF_SOLCAST_API_KEY,
@@ -927,6 +949,9 @@ from .const import (
     CONF_SOLCAST_ESTIMATE_TYPE,
     DEFAULT_SOLCAST_ESTIMATE_TYPE,
     SOLCAST_ESTIMATE_TYPES,
+    CONF_SOLCAST_API_URL,
+    CONF_SOLCAST_VERIFY_SSL,
+    DEFAULT_SOLCAST_VERIFY_SSL,
     AMBER_API_BASE_URL,
     AMBER_WEBSOCKET_START_TIMEOUT_SECONDS,
     # Flow Power configuration
@@ -1278,6 +1303,7 @@ from .const import (
     CONF_HARDWARE_BACKUP_RESERVE,
     CONF_OPTIMIZATION_BATTERY_CAPACITY_WH,
     CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
+    CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT,
     CONF_OPTIMIZATION_MAX_CHARGE_W,
     CONF_OPTIMIZATION_MAX_DISCHARGE_W,
     CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
@@ -4588,6 +4614,22 @@ def _active_battery_system(
     return None
 
 
+def _entry_is_goodwe(
+    entry: ConfigEntry,
+    hass: HomeAssistant | None = None,
+) -> bool:
+    """Return whether an entry's controls belong to the GoodWe backend.
+
+    The Home Assistant GoodWe profile controls the upstream integration's EMS
+    entities and stores no CONF_GOODWE_HOST. Detecting GoodWe from that key sent
+    its restore, self-consumption, reserve and manual force commands to the
+    Tesla fallback, leaving the inverter in its last forced EMS mode. HTTP views
+    use this; service handlers compare the setup-scope active_battery_system,
+    which comes from the same resolver and built the GoodWe coordinator.
+    """
+    return _active_battery_system(entry, hass) == BATTERY_SYSTEM_GOODWE
+
+
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,
     Platform.SWITCH,
@@ -4994,6 +5036,11 @@ class AEMOSpikeManager:
                 "aemo_spike_enabled", self.entry.data.get("aemo_spike_enabled", False)
             ) is True
             and not self._monitoring()
+            # Ticket 483: spike export is automatic battery export.
+            and self.entry.options.get(
+                "optimization_block_battery_export",
+                self.entry.data.get("optimization_block_battery_export", False),
+            ) is not True
         )
 
     def _event_route_lock(self):
@@ -5607,6 +5654,11 @@ class GenericAEMOSpikeManager:
                 "aemo_spike_enabled", self.entry.data.get("aemo_spike_enabled", False)
             ) is True
             and not self._monitoring()
+            # Ticket 483: spike export is automatic battery export.
+            and self.entry.options.get(
+                "optimization_block_battery_export",
+                self.entry.data.get("optimization_block_battery_export", False),
+            ) is not True
         )
 
     async def stop(self) -> None:
@@ -9399,7 +9451,7 @@ class PowerwallSettingsView(HomeAssistantView):
                     "capabilities": {},
                 }
             )
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = _entry_is_goodwe(entry, self._hass)
         if is_goodwe:
             # Return current export rule derived from curtailment state
             entry_data = self._hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
@@ -12444,7 +12496,7 @@ class GoodWeSettingsView(HomeAssistantView):
                 status=503
             )
 
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = _entry_is_goodwe(entry, self._hass)
         if not is_goodwe:
             return web.json_response(
                 {"success": False, "error": "Not a GoodWe battery system", "reason": "not_goodwe"},
@@ -12497,7 +12549,7 @@ class GoodWeSettingsView(HomeAssistantView):
                 status=503
             )
 
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = _entry_is_goodwe(entry, self._hass)
         if not is_goodwe:
             return web.json_response(
                 {"success": False, "error": "Not a GoodWe battery system"},
@@ -12626,7 +12678,7 @@ class AEMOSpikeView(HomeAssistantView):
                     battery_system = "sungrow"
                 elif entry.data.get(CONF_FOXESS_HOST) or entry.data.get(CONF_FOXESS_SERIAL_PORT):
                     battery_system = "foxess"
-                elif entry.data.get(CONF_GOODWE_HOST):
+                elif _entry_is_goodwe(entry, self._hass):
                     battery_system = "goodwe"
 
                 status = {
@@ -16050,6 +16102,8 @@ _SOLCAST_SETTINGS_KEYS = (
     CONF_SOLCAST_API_KEY,
     CONF_SOLCAST_RESOURCE_ID,
     CONF_SOLCAST_ESTIMATE_TYPE,
+    CONF_SOLCAST_API_URL,
+    CONF_SOLCAST_VERIFY_SSL,
     CONF_SOLAR_FORECAST_PROVIDER,
 )
 
@@ -16107,6 +16161,36 @@ def _normalize_solar_forecast_provider(value: Any) -> str:
     return DEFAULT_SOLAR_FORECAST_PROVIDER
 
 
+def _has_open_meteo_solar_forecast(hass: HomeAssistant) -> bool:
+    """Return whether the Open-Meteo Solar Forecast integration is loaded."""
+    components = getattr(getattr(hass, "config", None), "components", set())
+    return "open_meteo_solar_forecast" in components
+
+
+def _weather_entity_choices(hass: HomeAssistant) -> list[dict[str, str]]:
+    """List Home Assistant weather entities for the app's picker."""
+    choices: list[dict[str, str]] = []
+    try:
+        states = hass.states.async_all("weather")
+    except Exception:  # pragma: no cover - defensive for test doubles
+        return choices
+    for state in states:
+        name = state.attributes.get("friendly_name") if state.attributes else None
+        choices.append({"entity_id": state.entity_id, "name": str(name or state.entity_id)})
+    return sorted(choices, key=lambda item: item["name"].lower())
+
+
+def _solar_forecast_runtime_status(hass: HomeAssistant, entry_id: str) -> dict[str, Any]:
+    """Return the optimiser's last provider selection, if it has run."""
+    entry_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
+    if not isinstance(entry_data, dict):
+        return {}
+    optimizer = entry_data.get("optimization_coordinator")
+    forecaster = getattr(optimizer, "_solar_forecaster", None)
+    status = getattr(forecaster, "forecast_status", None)
+    return dict(status) if isinstance(status, dict) else {}
+
+
 class WeatherTodayView(HomeAssistantView):
     """HTTP view for today's weather summary (dashboard Right now card)."""
 
@@ -16160,7 +16244,12 @@ class WeatherSolcastSettingsView(HomeAssistantView):
 
     async def get(self, request: web.Request) -> web.Response:
         """Get current weather/solcast settings."""
-        from .const import CONF_WEATHER_LOCATION, CONF_OPENWEATHERMAP_API_KEY
+        from .const import (
+            CONF_OPENWEATHERMAP_API_KEY,
+            CONF_WEATHER_DISPLAY_LOCATION,
+            CONF_WEATHER_ENTITY,
+            CONF_WEATHER_LOCATION,
+        )
         entry = None
         for config_entry in self._hass.config_entries.async_entries(DOMAIN):
             entry = config_entry
@@ -16179,16 +16268,25 @@ class WeatherSolcastSettingsView(HomeAssistantView):
         # Detect supported external Home Assistant forecast integrations.
         external_solcast = _has_external_solcast_integration(self._hass)
         external_volcast = _has_external_volcast_integration(self._hass)
+        open_meteo_installed = _has_open_meteo_solar_forecast(self._hass)
         solcast_source = "none"
         if (
             selected_provider == SOLAR_FORECAST_PROVIDER_VOLCAST
             and external_volcast
         ):
             solcast_source = "volcast"
+        elif (
+            selected_provider == SOLAR_FORECAST_PROVIDER_OPEN_METEO
+            and open_meteo_installed
+        ):
+            solcast_source = "open_meteo"
         elif external_solcast:
             solcast_source = "integration"
         elif builtin_configured:
             solcast_source = "builtin"
+        elif open_meteo_installed:
+            # No Solcast source: the optimiser falls back to Open-Meteo.
+            solcast_source = "open_meteo"
 
         # Pick up any init error the coordinator cached at setup so the app
         # can display the real failure reason (e.g. "API key does not match
@@ -16241,11 +16339,55 @@ class WeatherSolcastSettingsView(HomeAssistantView):
             ),
             "solcast_active": solar_forecast_active,
             "solcast_error": solcast_init_error,
+            # Solcast-compatible endpoint (caching proxy) support.
+            "solcast_proxy_supported": True,
+            "solcast_api_url": opts.get(CONF_SOLCAST_API_URL, "") or "",
+            "solcast_verify_ssl": opts.get(
+                CONF_SOLCAST_VERIFY_SSL, DEFAULT_SOLCAST_VERIFY_SSL
+            ) is not False,
+            "solcast_status": (
+                solcast_coord.endpoint_status
+                if solcast_coord is not None and hasattr(solcast_coord, "endpoint_status")
+                else None
+            ),
+            # Lets clients show "saved" without displaying the secret. The
+            # plain values above remain for older app builds that resend them.
+            "solcast_api_key_set": bool(str(opts.get(CONF_SOLCAST_API_KEY) or "").strip()),
+            "openweathermap_api_key_set": bool(
+                str(opts.get(CONF_OPENWEATHERMAP_API_KEY) or "").strip()
+            ),
+            "solcast_estimate_types": [
+                {"value": value, "label": label}
+                for value, label in SOLCAST_ESTIMATE_TYPES.items()
+            ],
+            "solar_forecast_providers": [
+                {"value": value, "label": label}
+                for value, label in SOLAR_FORECAST_PROVIDERS.items()
+            ],
+            "solar_forecast_integrations": {
+                "solcast": external_solcast,
+                "open_meteo": open_meteo_installed,
+                "volcast": external_volcast,
+            },
+            "solar_forecast_status": _solar_forecast_runtime_status(
+                self._hass, entry.entry_id
+            ),
+            # Weather options previously only in the HA options form.
+            "weather_entity_supported": True,
+            "weather_entity": opts.get(CONF_WEATHER_ENTITY) or "",
+            "weather_entities": _weather_entity_choices(self._hass),
+            "weather_display_location": opts.get(CONF_WEATHER_DISPLAY_LOCATION) or "",
         })
 
     async def post(self, request: web.Request) -> web.Response:
         """Update weather/solcast settings."""
-        from .const import CONF_WEATHER_LOCATION, CONF_OPENWEATHERMAP_API_KEY
+        from .const import (
+            CONF_OPENWEATHERMAP_API_KEY,
+            CONF_WEATHER_DISPLAY_LOCATION,
+            CONF_WEATHER_ENTITY,
+            CONF_WEATHER_LOCATION,
+        )
+        from .solcast_proxy import SolcastUrlError, normalize_solcast_api_url
         entry = None
         for config_entry in self._hass.config_entries.async_entries(DOMAIN):
             entry = config_entry
@@ -16297,6 +16439,55 @@ class WeatherSolcastSettingsView(HomeAssistantView):
                     estimate_type = DEFAULT_SOLCAST_ESTIMATE_TYPE
                 new_options[CONF_SOLCAST_ESTIMATE_TYPE] = estimate_type
                 new_data.pop(CONF_SOLCAST_ESTIMATE_TYPE, None)
+            if "solcast_api_url" in data:
+                raw_url = data["solcast_api_url"]
+                if raw_url is not None and not isinstance(raw_url, str):
+                    return web.json_response({
+                        "success": False,
+                        "error": "solcast_api_url must be a string",
+                    }, status=400)
+                try:
+                    new_options[CONF_SOLCAST_API_URL] = normalize_solcast_api_url(raw_url)
+                except SolcastUrlError as err:
+                    return web.json_response({
+                        "success": False,
+                        "error": f"Solcast API URL: {err}",
+                    }, status=400)
+                new_data.pop(CONF_SOLCAST_API_URL, None)
+            if "solcast_verify_ssl" in data:
+                if type(data["solcast_verify_ssl"]) is not bool:
+                    return web.json_response({
+                        "success": False,
+                        "error": "solcast_verify_ssl must be a boolean",
+                    }, status=400)
+                new_options[CONF_SOLCAST_VERIFY_SSL] = data["solcast_verify_ssl"]
+                new_data.pop(CONF_SOLCAST_VERIFY_SSL, None)
+            if "weather_entity" in data:
+                weather_entity = data["weather_entity"]
+                if weather_entity is not None and not isinstance(weather_entity, str):
+                    return web.json_response({
+                        "success": False,
+                        "error": "weather_entity must be a string",
+                    }, status=400)
+                weather_entity = (weather_entity or "").strip()
+                if weather_entity and not weather_entity.startswith("weather."):
+                    return web.json_response({
+                        "success": False,
+                        "error": "weather_entity must be a weather.* entity",
+                    }, status=400)
+                if weather_entity:
+                    new_options[CONF_WEATHER_ENTITY] = weather_entity
+                else:
+                    new_options.pop(CONF_WEATHER_ENTITY, None)
+                new_data.pop(CONF_WEATHER_ENTITY, None)
+            if "weather_display_location" in data:
+                display_location = data["weather_display_location"]
+                if display_location is not None and not isinstance(display_location, str):
+                    return web.json_response({
+                        "success": False,
+                        "error": "weather_display_location must be a string",
+                    }, status=400)
+                new_options[CONF_WEATHER_DISPLAY_LOCATION] = (display_location or "").strip()
 
             # Determine whether any solcast-related setting changed OR whether the
             # coordinator is missing despite valid config. Either case requires a
@@ -23639,6 +23830,15 @@ class AutoScheduleSettingsView(HomeAssistantView):
             for vehicle_id, vehicle_settings in executor._settings.items():
                 executor.resolve_vehicle_capacity(vehicle_id, vehicle_settings)
                 settings[vehicle_id] = {**vehicle_settings.to_dict(), "settings_precondition_supported": True}
+            # Discovered cars with no saved schedule yet (for example a newly
+            # added Tesla) get a disabled, unsaved default row to edit.
+            candidates = getattr(executor, "unsaved_tesla_schedule_candidates", None)
+            if candidates is not None:
+                for vehicle_id, vehicle_settings in (await candidates()).items():
+                    settings.setdefault(
+                        vehicle_id,
+                        {**vehicle_settings.to_dict(), "settings_precondition_supported": True},
+                    )
 
             return web.json_response({
                 "success": True,
@@ -27494,6 +27694,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         CONF_SOLCAST_ESTIMATE_TYPE,
         entry.data.get(CONF_SOLCAST_ESTIMATE_TYPE, DEFAULT_SOLCAST_ESTIMATE_TYPE)
     )
+    solcast_api_url = (entry.options.get(
+        CONF_SOLCAST_API_URL,
+        entry.data.get(CONF_SOLCAST_API_URL, "")
+    ) or "").strip()
+    solcast_verify_ssl = entry.options.get(
+        CONF_SOLCAST_VERIFY_SSL,
+        entry.data.get(CONF_SOLCAST_VERIFY_SSL, DEFAULT_SOLCAST_VERIFY_SSL)
+    ) is not False
 
     solcast_init_error: str | None = None
     if entry.options.get(CONF_NO_SOLAR_INSTALLED, entry.data.get(CONF_NO_SOLAR_INSTALLED, False)) is True:
@@ -27511,6 +27719,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             api_key=solcast_api_key,
             resource_id=solcast_resource_id,
             estimate_type=solcast_estimate_type,
+            api_url=solcast_api_url,
+            verify_ssl=solcast_verify_ssl,
         )
         try:
             await solcast_coordinator.async_config_entry_first_refresh()
@@ -27903,12 +28113,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # routes. It must also reconcile a durable restore journal after restart.
     from .solar_production_runtime import SolarProductionRuntime
 
+    def _solar_optimizer_permitted():
+        license_manager = hass.data.get("power_sync_license_manager")
+        return not _is_monitoring_mode() and (
+            license_manager is None or license_manager.permits(entry.entry_id)
+        )
+
     solar_production_runtime = SolarProductionRuntime(
         hass, entry, hass.data[DOMAIN][entry.entry_id],
         lambda: _aemo_dispatch_entry_data() is not None
         and _monitoring_mode_allows_curtailment(True),
         (amber_coordinator, localvolts_coordinator, octopus_coordinator, epex_coordinator),
         ac_inverter_is_same_hybrid,
+        curtailment_configured=_effective_solar_curtailment_enabled,
+        optimizer_permitted=_solar_optimizer_permitted,
+        owned_restore_permitted=lambda: _aemo_dispatch_entry_data() is not None,
     )
     hass.data[DOMAIN][entry.entry_id]["solar_production_runtime"] = solar_production_runtime
 
@@ -28826,6 +29045,39 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     "discharging below restore SOC while export is stopped"
                 )
                 return False
+            # Load-following caps solar at site load plus the battery's
+            # *current* charge, so an idle battery can never start charging
+            # under it. When solar is pinned at the cap and the battery has
+            # room, release it and let the battery absorb the surplus. A
+            # zero-export site limit is not a solar cap and keeps the hold
+            # above. If the battery still does not charge, the export check
+            # re-curtails and the release waits out a cooldown.
+            control_mode = entry_data.get("inverter_control_mode")
+            cap_w = entry_data.get("inverter_power_limit_w")
+            controller = entry_data.get("inverter_controller")
+            if (
+                control_mode is not None
+                and control_mode == INVERTER_CONTROL_MODE_LOAD_FOLLOWING
+                and getattr(controller, "last_curtail_mode", None) != "native_export"
+                and battery_has_room
+                and -50 <= battery_power <= 50
+                and import_price is not None and import_price >= 0
+                and grid_power is not None and grid_power >= -100
+                and isinstance(cap_w, (int, float))
+                and cap_w > 0
+                and solar_power >= cap_w - max(200.0, 0.1 * cap_w)
+            ):
+                now_s = time.monotonic()
+                last_probe_s = entry_data.get("ac_load_following_release_at")
+                if last_probe_s is None or now_s - last_probe_s >= 600:
+                    entry_data["ac_load_following_release_at"] = now_s
+                    _LOGGER.info(
+                        f"🔋 AC-COUPLED: Load-following cap {cap_w:.0f}W is "
+                        f"holding solar at {solar_power:.0f}W while the battery "
+                        f"is idle with room (SOC={battery_soc:.0f}%) - releasing "
+                        f"so the battery can charge"
+                    )
+                    return False
             _LOGGER.info(
                 f"🔌 AC-COUPLED: Existing curtailment is preventing export at "
                 f"uneconomic price ({export_earnings:.2f}c/kWh) - holding limit "
@@ -38596,10 +38848,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _local_powerwall_runtime["async_zero_power_optimizer_idle"] = _zero_power_optimizer_idle
 
     async def handle_dispatch_battery_power(call):
-        return await _output_control.dispatch(dict(call.data), call.context)
+        return await _output_control.dispatch_from_service(dict(call.data), call.context)
 
     async def handle_stop_battery_dispatch(call):
-        return await _output_control.end(dict(call.data), call.context)
+        return await _output_control.end_from_service(dict(call.data), call.context)
 
     from .powerwall_local.native_site_limits import NativeSiteLimits, SiteLimitError
 
@@ -39557,7 +39809,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 return
 
         # Check if this is a GoodWe system
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = active_battery_system == BATTERY_SYSTEM_GOODWE
         if is_goodwe:
             try:
                 entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
@@ -41538,7 +41790,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 return
 
         # Check if this is a GoodWe system
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = active_battery_system == BATTERY_SYSTEM_GOODWE
         if is_goodwe:
             try:
                 entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
@@ -43045,7 +43297,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # when a prior Tesla write was accepted without readback.
             force_discharge_state["scope"] = "external"
             force_discharge_state["commitment_eligible"] = False
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = active_battery_system == BATTERY_SYSTEM_GOODWE
         is_tesla = bool(
             hass.data.get(DOMAIN, {})
             .get(entry.entry_id, {})
@@ -45570,7 +45822,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 ) from e
 
         # Check if this is a GoodWe system
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = active_battery_system == BATTERY_SYSTEM_GOODWE
         if is_goodwe:
             try:
                 entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
@@ -46058,7 +46310,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         is_foxess = bool(entry.data.get(CONF_BATTERY_SYSTEM) == BATTERY_SYSTEM_FOXESS or entry.data.get(CONF_FOXESS_HOST) or entry.data.get(CONF_FOXESS_SERIAL_PORT))
         is_sungrow = bool(entry.data.get(CONF_SUNGROW_HOST))
         is_sigenergy = bool(entry.data.get(CONF_SIGENERGY_STATION_ID))
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = active_battery_system == BATTERY_SYSTEM_GOODWE
         is_alphaess = entry.options.get(
             CONF_BATTERY_SYSTEM,
             entry.data.get(CONF_BATTERY_SYSTEM),
@@ -46127,6 +46379,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # ======================================================================
     # POWERWALL SETTINGS SERVICES (for mobile app Controls)
     # ======================================================================
+
+    def _backup_reserve_result(success: Any) -> dict[str, Any]:
+        """Return a service response for a non-Tesla reserve write."""
+        if success is True:
+            return {"success": True, "error": None}
+        return {"success": False, "error": "backup reserve write did not verify"}
+
+    def _backup_reserve_failure(error: str) -> dict[str, Any]:
+        return {"success": False, "error": error}
 
     async def handle_set_backup_reserve(
         call: ServiceCall,
@@ -46210,7 +46471,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Check if this is a Sungrow system
         is_sungrow = bool(entry.data.get(CONF_SUNGROW_HOST))
         # Check if this is a GoodWe system
-        is_goodwe = bool(entry.data.get(CONF_GOODWE_HOST))
+        is_goodwe = active_battery_system == BATTERY_SYSTEM_GOODWE
 
         if is_goodwe:
             # GoodWe via goodwe library (DOD)
@@ -46219,16 +46480,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 goodwe_coord = entry_data.get("goodwe_coordinator")
                 if not goodwe_coord:
                     _LOGGER.error("GoodWe coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("GoodWe control path not available")
 
                 success = await goodwe_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
-                    _LOGGER.info(f"GoodWe backup reserve set to {percent}%%")
+                    _LOGGER.info(f"GoodWe backup reserve set to {percent}%")
                 else:
                     _LOGGER.error("Failed to set GoodWe backup reserve")
 
             except Exception as e:
                 _LOGGER.error(f"Error setting GoodWe backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif is_foxess:
             # FoxESS via Modbus
             try:
@@ -46236,9 +46499,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 foxess_coord = entry_data.get("foxess_coordinator")
                 if not foxess_coord:
                     _LOGGER.error("FoxESS coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("FoxESS control path not available")
 
                 success = await foxess_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"✅ FoxESS backup reserve set to {percent}%")
                 else:
@@ -46246,6 +46510,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting FoxESS backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif is_sungrow:
             # Sungrow via Modbus
             try:
@@ -46253,9 +46518,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 sungrow_coord = entry_data.get("sungrow_coordinator")
                 if not sungrow_coord:
                     _LOGGER.error("Sungrow coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("Sungrow control path not available")
 
                 success = await sungrow_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"✅ Sungrow backup reserve set to {percent}%")
                 else:
@@ -46263,6 +46529,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting Sungrow backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif is_sigenergy:
             # SigEnergy via Modbus
             try:
@@ -46274,7 +46541,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
                 if not modbus_host:
                     _LOGGER.error("SigEnergy Modbus host not configured for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("SigEnergy control path not available")
 
                 modbus_port = entry.options.get(
                     CONF_SIGENERGY_MODBUS_PORT,
@@ -46294,6 +46561,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
 
                 success = await controller.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 await controller.disconnect()
 
                 if success:
@@ -46312,12 +46580,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting SigEnergy backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif bool(entry.data.get(CONF_ESY_CONFIG_ENTRY_ID)):
             # ESY Sunhome: no backup reserve register — no-op
             _LOGGER.debug("ESY Sunhome does not support backup reserve (no-op)")
+            response = {"success": True, "error": None, "hardware_write": "unsupported"}
         elif bool(entry.data.get(CONF_SAJ_CONFIG_ENTRY_ID)):
             # SAJ H2: no backup reserve register — no-op
             _LOGGER.debug("SAJ H2 does not support backup reserve (no-op)")
+            response = {"success": True, "error": None, "hardware_write": "unsupported"}
         elif bool(entry.data.get(CONF_FRONIUS_RESERVA_CONFIG_ENTRY_ID)):
             # Fronius GEN24 storage via fronius_modbus entities
             try:
@@ -46325,9 +46596,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 fronius_coord = entry_data.get("fronius_reserva_coordinator")
                 if not fronius_coord:
                     _LOGGER.error("Fronius GEN24 storage coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("Fronius GEN24 storage control path not available")
 
                 success = await fronius_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"Fronius GEN24 storage backup reserve set to {percent}%")
                 else:
@@ -46335,6 +46607,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting Fronius GEN24 storage backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif bool(_get_neovolt_entry_ids(entry.data, hass)):
             # Neovolt via HACS integration entities
             try:
@@ -46342,9 +46615,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 neovolt_coord = entry_data.get("neovolt_coordinator")
                 if not neovolt_coord:
                     _LOGGER.error("Neovolt coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("Neovolt control path not available")
 
                 success = await neovolt_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"Neovolt backup reserve set to {percent}%")
                 else:
@@ -46352,6 +46626,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting Neovolt backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif bool(
             entry.data.get(CONF_BATTERY_SYSTEM) == BATTERY_SYSTEM_SOLAREDGE
             or entry.data.get(CONF_SOLAREDGE_HOST)
@@ -46366,6 +46641,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     raise HomeAssistantError("SolarEdge coordinator unavailable")
 
                 success = await solaredge_coord.set_backup_reserve(percent, automatic=_control_call_source(call) == "optimizer")
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"SolarEdge backup reserve set to {percent}%")
                 else:
@@ -46386,9 +46662,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 solax_coord = entry_data.get("solax_coordinator")
                 if not solax_coord:
                     _LOGGER.error("Solax coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("Solax control path not available")
 
                 success = await solax_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"Solax backup reserve set to {percent}%")
                 else:
@@ -46396,15 +46673,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting Solax backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         elif entry.data.get(CONF_BATTERY_SYSTEM) == BATTERY_SYSTEM_ANKER_SOLIX:
             try:
                 entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
                 anker_coord = entry_data.get("anker_solix_coordinator")
                 if not anker_coord:
                     _LOGGER.error("Anker Solix coordinator not available for set_backup_reserve")
-                    return
+                    return _backup_reserve_failure("Anker Solix control path not available")
 
                 success = await anker_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
                 if success:
                     _LOGGER.info(f"Anker Solix backup reserve set to {percent}%")
                 else:
@@ -46414,6 +46693,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting Anker Solix backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
         else:
             # Tesla reserve uses the verified user-scale cloud API.
             tesla_success = False
@@ -53395,6 +53675,17 @@ class OptimizationSettingsView(HomeAssistantView):
                         if config_entry
                         else True
                     ),
+                    "block_battery_export": (
+                        config_entry.options.get(
+                            CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT,
+                            config_entry.data.get(
+                                CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT, False
+                            ),
+                        )
+                        is True
+                        if config_entry
+                        else False
+                    ),
                     "planned_ev_load_entity": (
                         config_entry.options.get(
                             CONF_OPTIMIZATION_PLANNED_EV_LOAD_ENTITY,
@@ -53536,6 +53827,9 @@ class OptimizationSettingsView(HomeAssistantView):
                     ),
                 ),
                 "allow_grid_charge": opt_coordinator._config.allow_grid_charge,
+                "block_battery_export": (
+                    opt_coordinator._user_blocks_battery_export()
+                ),
                 "planned_ev_load_entity": opt_coordinator._planned_ev_load_entity_id,
                 "spread_export_enabled": opt_coordinator._config.spread_export_enabled,
                 "spread_import_enabled": opt_coordinator._config.spread_import_enabled,
@@ -53998,6 +54292,15 @@ class OptimizationSettingsView(HomeAssistantView):
             if "allow_grid_charge" in settings:
                 new_options[CONF_OPTIMIZATION_ALLOW_GRID_CHARGE] = bool(settings["allow_grid_charge"])
                 changes.append(f"Set grid charging to {settings['allow_grid_charge']}")
+
+            if "block_battery_export" in settings:
+                raw_block = settings["block_battery_export"]
+                block_export = raw_block is True or (
+                    isinstance(raw_block, str)
+                    and raw_block.strip().lower() in {"true", "1", "on", "yes"}
+                )
+                new_options[CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT] = block_export
+                changes.append(f"Set block battery export to {block_export}")
 
             if "grid_charge_blackout_windows" in settings:
                 try:

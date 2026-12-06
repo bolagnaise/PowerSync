@@ -13226,6 +13226,57 @@ def test_untracked_stop_leaves_a_boost_start_in_flight_alone(fake_actions, in_fl
     ) is allowed
 
 
+@pytest.mark.parametrize("stop_untracked", [False, True])
+@pytest.mark.parametrize("boost_claimed_while_waiting", [True, False])
+def test_coordinated_stop_rechecks_ownership_once_it_holds_the_control_lock(
+    fake_actions, stop_untracked, boost_claimed_while_waiting,
+):
+    """Live 2026-12-05 07:42: Smart Schedule ended a Boost 3 s after it started.
+
+    Boost's takeover had released the old lease, so Smart Schedule's "Waiting
+    for 12:00" stop passed the ownership check on an unowned car. It then
+    waited for the EV control lock while the Boost started W3RT1E and claimed
+    it, and ran afterwards: it tore down the Boost session and stopped the car.
+    """
+    ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    sent = []
+
+    async def stop_after_waiting_for_the_lock(_hass, _entry, params):
+        if boost_claimed_while_waiting:
+            ownership.claim_ev_ownership(
+                hass, entry, VIN, owner_mode="boost", command="start_boost")
+        recheck = params.pop("_ownership_recheck")
+        if not recheck():
+            return False
+        sent.append(params)
+        return True
+
+    fake_actions._action_stop_ev_charging_dynamic = stop_after_waiting_for_the_lock
+
+    stopped = asyncio.run(ev_planner._stop_coordinated_charging(
+        hass, "power_sync", entry,
+        expected_owner_mode="smart_schedule",
+        reason="Waiting for 12:00 (4.3h, 0c)",
+        vehicle_vin=VIN,
+        command="stop_smart_schedule_external" if stop_untracked else "stop_smart_schedule",
+        stop_untracked=stop_untracked,
+    ))
+
+    _, lease = ownership.get_ev_ownership(hass, entry, VIN)
+    if boost_claimed_while_waiting:
+        assert stopped is False
+        assert sent == []
+        assert lease["owner_mode"] == "boost"
+        refusal = ownership.latest_ev_refusal(hass, entry, VIN)
+        assert refusal["reason"] == "boost owns this loadpoint"
+    else:
+        assert stopped is True
+        assert len(sent) == 1
+        assert lease is None
+
+
 def test_paused_owned_solar_session_is_not_reported_as_charging(monkeypatch):
     """Live 2026-12-02 the car sat Stopped for 18 min while the decision read
     charging=True, because the owned solar controller held it at 0 A."""

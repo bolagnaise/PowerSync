@@ -370,6 +370,7 @@ def _reset_ev_action_module_state():
         actions._phase_load_management_targets,
         actions._ev_wake_lock,
         actions._ev_scheduled_stop,
+        actions._charge_complete_notified_at,
     )
     for state in mutable_state:
         state.clear()
@@ -9636,6 +9637,61 @@ def test_boost_keeps_the_stop_then_start_takeover_without_proof_of_charging(monk
     start.assert_awaited_once()
 
 
+def test_stop_waiting_behind_a_boost_start_leaves_the_boost_running(monkeypatch):
+    """Live 2026-12-05 07:42: a Boost on W3RT1E was stopped 3 s after it started.
+
+    Smart Schedule checked ownership and queued its "Waiting for 12:00" stop
+    while the Boost start held the EV control lock. The Boost then claimed the
+    car; the queued stop ran next, tore down the Boost session and stopped the
+    car. Once the stop holds the lock it must check ownership again.
+    """
+    from power_sync import teslemetry_solar
+    from power_sync.automations import ev_ownership
+
+    hass, entry, vin, _old_state, stop, start, _set_amps = (
+        _charging_smart_schedule_session_for_boost(
+            monkeypatch, physically_charging=False, charging_started=False))
+
+    def smart_schedule_may_stop():
+        _, lease = ev_ownership.get_ev_ownership(hass, entry, vin)
+        return lease is None or ev_ownership.owner_family(lease["owner_mode"]) == "smart_schedule"
+
+    async def scenario():
+        gate = await teslemetry_solar.ownership(hass, entry.entry_id)
+        await gate.lock.acquire()
+        await gate.load()
+        gate.owner = asyncio.current_task()
+        try:
+            # Smart Schedule's own check passes, then its stop queues on the lock.
+            assert smart_schedule_may_stop()
+            queued_stop = asyncio.create_task(actions._action_stop_ev_charging_dynamic(
+                hass, entry, {
+                    "vehicle_vin": vin, "vehicle_id": vin, "charger_type": "tesla",
+                    "owner_mode": "smart_schedule", "stop_reason": "Waiting for 12:00",
+                    "_ownership_recheck": smart_schedule_may_stop,
+                }))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert not queued_stop.done()
+            # The Boost start runs under the lock: takeover Stop, Start, claim.
+            assert await actions._action_start_ev_charging_dynamic(
+                hass, entry, _boost_params(vin)) is True
+        finally:
+            gate.owner = None
+            gate.lock.release()
+        return await queued_stop
+
+    assert asyncio.run(scenario()) is False
+
+    stop.assert_awaited_once()  # only the Boost's own takeover Stop
+    start.assert_awaited_once()
+    state = actions._dynamic_ev_state[entry.entry_id][vin]
+    assert state["active"] is True
+    assert state["params"]["owner_mode"] == "boost"
+    _, lease = ev_ownership.get_ev_ownership(hass, entry, vin)
+    assert lease["owner_mode"] == "boost"
+
+
 def test_solar_surplus_completion_handoff_notifies_only_for_eligible_accepted_vehicle(monkeypatch):
     vin_done = "5YJTEST0000000001"
     vin_capped = "5YJTEST0000000002"
@@ -9673,6 +9729,67 @@ def test_solar_surplus_completion_handoff_notifies_only_for_eligible_accepted_ve
     assert len(messages) == 2
     assert "charge complete" in messages[0]
     assert "Ready" in messages[1]
+
+
+def test_solar_surplus_completion_notice_is_sent_once_per_completion(monkeypatch):
+    vin_done = "5YJTEST0000000001"
+    hass = _Hass([])
+    planner = types.ModuleType("power_sync.automations.ev_charging_planner")
+    planner.discover_all_tesla_vehicles = AsyncMock(return_value=[{"vin": vin_done, "name": "TESSY"}])
+    planner.is_ev_plugged_in = AsyncMock(return_value=True)
+    monkeypatch.setitem(sys.modules, "power_sync.automations.ev_charging_planner", planner)
+    stop = AsyncMock(return_value=True)
+    notify = AsyncMock()
+    monkeypatch.setattr(actions, "_action_stop_ev_charging_dynamic", stop)
+    monkeypatch.setattr(actions, "_send_expo_push", notify)
+    params = {"owner_mode": "solar_surplus", "dynamic_mode": "solar_surplus",
+              "vehicle_vin": vin_done, "charger_type": "tesla"}
+
+    for _ in range(3):
+        asyncio.run(actions._solar_surplus_switch_to_next_vehicle(hass, _Entry(), "entry-1", vin_done, params))
+
+    assert stop.await_count == 3
+    assert notify.await_count == 1
+    assert "charge complete" in notify.await_args_list[0].args[2]
+
+    # A later accepted charge makes the next completion notify again.
+    actions._clear_charge_complete_notice("entry-1", vin_done)
+    asyncio.run(actions._solar_surplus_switch_to_next_vehicle(hass, _Entry(), "entry-1", vin_done, params))
+    assert notify.await_count == 2
+
+
+def test_solar_surplus_dynamic_start_blocks_tesla_reporting_charge_complete(monkeypatch):
+    vin = "5YJTEST0000000001"
+    ev_planner = types.ModuleType("power_sync.automations.ev_charging_planner")
+    ev_planner.is_ev_plugged_in = AsyncMock(return_value=True)
+    # One percent under the limit: the SOC check alone would let it start.
+    ev_planner.get_ev_battery_level = AsyncMock(return_value=79.0)
+    monkeypatch.setitem(sys.modules, "power_sync.automations.ev_charging_planner", ev_planner)
+    monkeypatch.setattr(actions, "_solar_surplus_tesla_charge_limit", AsyncMock(return_value=80))
+    complete = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_is_vehicle_charge_complete", complete)
+    hass = _Hass([])
+
+    result = asyncio.run(
+        actions._action_start_ev_charging_dynamic(
+            hass,
+            _Entry(),
+            {
+                "vehicle_vin": vin,
+                "dynamic_mode": "solar_surplus",
+                "owner_mode": "solar_surplus",
+                "charger_type": "tesla",
+            },
+            context=None,
+        )
+    )
+
+    assert result is False
+    assert actions._dynamic_ev_state == {}
+    complete.assert_awaited()
+    last_command = hass.data["power_sync"]["entry-1"]["ev_last_command"][vin]
+    assert last_command["command"] == "start_solar_surplus"
+    assert last_command["reason"] == "Tesla reports charge complete"
 
 
 def test_solar_surplus_dynamic_start_blocks_unplugged_ev(monkeypatch):

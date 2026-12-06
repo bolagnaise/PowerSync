@@ -23,6 +23,7 @@ def _load_platform_module(module_name: str):
             "homeassistant.config_entries",
             "homeassistant.const",
             "homeassistant.core",
+            "homeassistant.exceptions",
             "homeassistant.helpers",
             "homeassistant.helpers.entity",
             "homeassistant.helpers.entity_platform",
@@ -40,6 +41,7 @@ def _load_platform_module(module_name: str):
     ha_config_entries = types.ModuleType("homeassistant.config_entries")
     ha_const = types.ModuleType("homeassistant.const")
     ha_core = types.ModuleType("homeassistant.core")
+    ha_exceptions = types.ModuleType("homeassistant.exceptions")
     ha_helpers = types.ModuleType("homeassistant.helpers")
     ha_entity = types.ModuleType("homeassistant.helpers.entity")
     ha_entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
@@ -56,6 +58,7 @@ def _load_platform_module(module_name: str):
     ha_const.PERCENTAGE = "%"
     ha_const.UnitOfPower = SimpleNamespace(KILO_WATT="kW")
     ha_core.HomeAssistant = type("HomeAssistant", (), {})
+    ha_exceptions.HomeAssistantError = type("HomeAssistantError", (Exception,), {})
     ha_entity.EntityCategory = ha_const.EntityCategory
     ha_entity_platform.AddEntitiesCallback = object
     ha_entity_registry.async_get = lambda hass: SimpleNamespace(
@@ -79,6 +82,7 @@ def _load_platform_module(module_name: str):
     sys.modules["homeassistant.config_entries"] = ha_config_entries
     sys.modules["homeassistant.const"] = ha_const
     sys.modules["homeassistant.core"] = ha_core
+    sys.modules["homeassistant.exceptions"] = ha_exceptions
     sys.modules["homeassistant.helpers"] = ha_helpers
     sys.modules["homeassistant.helpers.entity"] = ha_entity
     sys.modules["homeassistant.helpers.entity_platform"] = ha_entity_platform

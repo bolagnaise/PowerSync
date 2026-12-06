@@ -138,8 +138,10 @@ def test_generate_hands_every_card_to_the_board():
     keys = out["keys"]
     assert len(keys) == len(set(keys)), "card keys must be unique"
     for key in ("now", "plan", "controls", "tariff", "today", "pwset", "optset",
-                "prices", "energy", "forecast", "bp48", "sl48", "status", "lifetime"):
+                "prices", "energy", "bp48", "sl48", "status", "lifetime"):
         assert key in keys, key
+    # The load totals moved into the Solar and load forecast card.
+    assert "forecast" not in keys
     assert out["wide"] == ["now", "plan"]
     assert out["missingRender"] == []
     # Native cards used must all be defined by the board module.
@@ -227,7 +229,7 @@ def _board_script(body: str) -> str:
         + r"""
   vm.createContext(context);
   const src = fs.readFileSync(process.argv[1], 'utf8').replace(/^export \{[^}]*\};?\s*$/m, '');
-  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, PsSettingsCard, PsTodayCard, PsNowCard, PsTariffCard, psExportOffer, PsPlanCard, PsControlsCard, PsInverterControlsCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsLoadForecastCard, PsSolarLoadCard, PsBatteryPlanCard, psApiCache, psPlannedRunEnd, psBatteryControl, PsOptimizerCard, psOptimizerStatus, psOptimizerAccess, psCommandFailureChip, psForecastSeries, psShownCars, PsDetailDialog, psRollingRange, psShiftDate, psCalibrationReserveNote };', context);
+  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, PsSettingsCard, PsTodayCard, PsNowCard, PsTariffCard, psExportOffer, PsPlanCard, PsControlsCard, PsInverterControlsCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsSolarLoadCard, PsBatteryPlanCard, psApiCache, psPlannedRunEnd, psBatteryControl, PsOptimizerCard, psOptimizerStatus, psOptimizerAccess, psCommandFailureChip, psForecastSeries, psShownCars, PsDetailDialog, psRollingRange, psShiftDate, psCalibrationReserveNote };', context);
   const T = context.__t;
 """
         + body
@@ -926,17 +928,36 @@ def test_forecast_cards_show_greedy_inputs_without_claiming_planned_generation()
     forecast_series: { timestamps: ts, interval_minutes: 5,
       solar_forecast_values_kw: [4], load_forecast_values_kw: [2] },
   }});
-  const rendered = {};
-  for (const name of ['PsSolarLoadCard', 'PsLoadForecastCard']) {
-    const card = new T[name]();
-    card._hass = { states: {} }; card._config = { entities: {} };
-    card._render(); rendered[name] = card.innerHTML;
-  }
-  console.log(JSON.stringify(rendered));
+  const card = new T.PsSolarLoadCard();
+  card._hass = { states: {
+    'sensor.rest': { state: '18.6', attributes: { unit_of_measurement: 'kWh' } },
+    'sensor.tomorrow': { state: '20.4', attributes: { unit_of_measurement: 'kWh' } },
+    'switch.away': { state: 'on', attributes: {} },
+  } };
+  card._config = { entities: { todayRemaining: 'sensor.rest', tomorrow: 'sensor.tomorrow', away: 'switch.away' } };
+  card._render();
+  const merged = card.innerHTML;
+  const bare = new T.PsSolarLoadCard();
+  bare._hass = { states: {} }; bare._config = { entities: {} }; bare._render();
+  T.psApiCache.delete('power_sync/optimization');
+  const waiting = new T.PsSolarLoadCard();
+  waiting._hass = card._hass; waiting._config = card._config; waiting._render();
+  console.log(JSON.stringify({ merged, bare: bare.innerHTML, waiting: waiting.innerHTML }));
 """)
-    assert 'aria-label="Solar and load forecast for 48 hours"' in out["PsSolarLoadCard"]
-    assert 'Solar, next 24 h' in out["PsLoadForecastCard"]
-    assert '0.3<small>kWh' in out["PsLoadForecastCard"]
+    # One card carries the 48-hour chart and the load forecast totals.
+    merged = out["merged"]
+    assert 'aria-label="Solar and load forecast for 48 hours"' in merged
+    assert "Home, rest of today" in merged and "18.6<small>kWh" in merged
+    assert "Home, tomorrow" in merged and "20.4<small>kWh" in merged
+    assert "Peak home load" in merged and "2.0<small>kW" in merged
+    assert "Solar, next 24 h" in merged and "0.3<small>kWh" in merged
+    assert "Away mode is on" in merged
+    assert "Home, rest of today" not in out["bare"]
+    assert "Solar, next 24 h" in out["bare"]
+    # Load totals still show while the optimiser forecast is pending.
+    assert "18.6<small>kWh" in out["waiting"]
+    assert "Waiting for the next forecast." in out["waiting"]
+    assert "<svg" not in out["waiting"]
 
 
 def test_battery_plan_labels_fit_without_overlapping_near_midnight():
@@ -1090,7 +1111,7 @@ def test_every_small_chart_has_working_pointer_and_keyboard_tooltips():
     forecast_series: { timestamps: ts, load_forecast_values_kw: ts.map(() => 2), planned_forecast_values_kw: ts.map(() => 0) },
   }});
   const results = {};
-  for (const name of ['PsPricesCard', 'PsEnergyCard', 'PsLoadForecastCard', 'PsSolarLoadCard', 'PsBatteryPlanCard']) {
+  for (const name of ['PsPricesCard', 'PsEnergyCard', 'PsSolarLoadCard', 'PsBatteryPlanCard']) {
     const card = new T[name]();
     card._hass = { states: { 'sensor.x': { state: '1', attributes: { unit_of_measurement: 'kW' } } } };
     card._config = { entities: { importPrice: 'sensor.x', exportPrice: 'sensor.x', home: 'sensor.x', battery: 'sensor.x' } };

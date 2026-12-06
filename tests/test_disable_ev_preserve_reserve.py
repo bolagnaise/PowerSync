@@ -106,8 +106,11 @@ def _tesla_handoff_runtime(opt_module, *, confirmed=True):
     namespace.update({key: value for key, value in constants.items()
                       if key.startswith(("CONF_", "BATTERY_SYSTEM_", "SUNGROW_CONNECTION_"))})
     for name in ("_is_monitoring_mode", "_control_call_source",
-                 "_monitoring_mode_should_block_control", "handle_set_backup_reserve"):
+                 "_monitoring_mode_should_block_control", "handle_set_backup_reserve",
+                 "_active_battery_system"):
         load_power_sync_function(name, namespace)
+    # Service handlers route on the brand resolved once during setup.
+    namespace["active_battery_system"] = namespace["_active_battery_system"](entry, hass)
     calls = []
 
     async def async_call(domain, service, data, **kwargs):

@@ -417,19 +417,33 @@ class SharedRateBudget:
                 record["reserved_w"] = max(record["reserved_w"], old["reserved_w"])
             if site_enforced and not evidence.get("rate_reduction"):
                 now = self.clock()
-                numbers = [evidence.get(k) for k in ("grid_w", "actual_ev_w", "battery_pending_w", "vehicle_at", "meter_at")]
+
+                def finite(value):
+                    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                            and math.isfinite(value))
+
+                numbers = [evidence.get(k) for k in ("grid_w", "battery_pending_w", "meter_at")]
                 cap = evidence.get("cap_w")
                 # +inf is an explicit no-limit site (gateway and PowerSync unset).
-                if (not all(isinstance(n, (int, float)) and not isinstance(n, bool) and math.isfinite(n) for n in numbers)
+                if (not all(finite(n) for n in numbers)
                         or not isinstance(cap, (int, float)) or isinstance(cap, bool)
                         or not (math.isfinite(cap) or cap == math.inf)
-                        or not 0 <= now-evidence["vehicle_at"] <= 15
                         or not 0 <= now-evidence["meter_at"] <= 15
-                        or abs(evidence["vehicle_at"]-evidence["meter_at"]) > 5
                         or evidence["cap_w"] < 0):
                     return None
+                # The car's own draw may only offset its reservation when it
+                # was read with the meter. A Tesla BLE bridge reports every
+                # 10-20 s, so its reading is rarely within 5 s of the 2 s
+                # meter: count the whole reservation on top of the metered
+                # grid instead of refusing. That overstates demand, never
+                # understates it (live 2026-12-05: a Boost was refused with
+                # about 11 kW of import headroom spare).
+                vehicle_at, actual_ev = evidence.get("vehicle_at"), evidence.get("actual_ev_w")
+                ev_offset = (actual_ev if finite(vehicle_at) and finite(actual_ev)
+                             and 0 <= now-vehicle_at <= 15
+                             and abs(vehicle_at-evidence["meter_at"]) <= 5 else 0.0)
                 prospective = (evidence["grid_w"] + self.unobserved_w(record["site"], exclude_vin=vin)
-                    + max(0.0, record["reserved_w"]-evidence["actual_ev_w"])
+                    + max(0.0, record["reserved_w"]-ev_offset)
                     + max(0.0, evidence["battery_pending_w"]))
                 native_flexible = evidence.get("native_flexible_battery_w", 0.0)
                 if (not isinstance(native_flexible, (int, float)) or isinstance(native_flexible, bool)

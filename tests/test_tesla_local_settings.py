@@ -1246,8 +1246,87 @@ async def test_setup_install_cannot_recreate_old_gate_while_terminal_receipt_sav
     assert ns["hass"].data["power_sync"]["entry"]["powerwall_settings_pending"] is None
 
 
+class _FakeIssueRegistry:
+    """HA semantics: re-creating an existing issue ID keeps dismissed_version."""
+
+    def __init__(self):
+        self.issues = {}
+        self.IssueSeverity = SimpleNamespace(WARNING="warning")
+
+    def async_get(self, hass):
+        return self
+
+    def async_get_issue(self, domain, issue_id):
+        return self.issues.get((domain, issue_id))
+
+    def async_create_issue(self, hass, domain, issue_id, **kwargs):
+        previous = self.issues.get((domain, issue_id))
+        self.issues[(domain, issue_id)] = SimpleNamespace(
+            dismissed_version=previous.dismissed_version if previous else None,
+            data=kwargs.get("data"),
+            translation_placeholders=kwargs["translation_placeholders"])
+
+    def async_delete_issue(self, hass, domain, issue_id):
+        self.issues.pop((domain, issue_id), None)
+
+    def async_ignore_issue(self, hass, domain, issue_id, ignore=True):
+        self.issues[(domain, issue_id)].dismissed_version = "2026.12.0" if ignore else None
+
+
+def test_new_incident_is_not_hidden_by_ignored_recovered_notice():
+    # Ticket 206: the informational "resumed under supervision" notice was
+    # ignored, then a new unresolved write reused the issue ID and stayed
+    # hidden, so its incident ID for resume_powerwall_settings was unavailable.
+    ir = _FakeIssueRegistry()
+    ns = dict(ir=ir, DOMAIN="power_sync", json=__import__("json"))
+    sync = load_function(ROOT / "__init__.py", "_sync_powerwall_settings_issue", ns, strip_imports=True)
+    hass = SimpleNamespace(data={})
+    recovered = {"id": "old", "site_id": "site", "updates": {},
+                 "supervised_local_recovery": {"policy": "supervised_local_settings_v1"}}
+    sync(hass, "entry", recovered)
+    ir.async_ignore_issue(hass, "power_sync", "powerwall_settings_entry")
+    sync(hass, "entry", recovered)  # same incident keeps the user's dismissal
+    assert ir.issues[("power_sync", "powerwall_settings_entry")].dismissed_version
+    sync(hass, "entry", {"id": "new", "site_id": "site", "updates": {"default_real_mode": "self_consumption"}})
+    issue = ir.issues[("power_sync", "powerwall_settings_entry")]
+    assert issue.dismissed_version is None
+    assert issue.translation_placeholders["incident_id"] == "new"
+    assert issue.translation_placeholders["status"] == "Settings are waiting for supervised recovery."
+
+
+def test_ignored_adopted_notice_stays_ignored_after_later_settings_write():
+    # Ticket 229: after supervised recovery the user ignored the adopted
+    # incident notice. Every later signed write staged a new incident ID, so
+    # the notice was deleted and re-created visible once the write finished.
+    ir = _FakeIssueRegistry()
+    ns = dict(ir=ir, DOMAIN="power_sync", json=__import__("json"))
+    sync = load_function(ROOT / "__init__.py", "_sync_powerwall_settings_issue", ns, strip_imports=True)
+    adopted = {"id": "old", "site_id": "site", "updates": {"default_real_mode": "self_consumption"},
+               "supervised_local_recovery": {"policy": "supervised_local_settings_v1"}}
+    hass = SimpleNamespace(data={"power_sync": {"entry": {"powerwall_settings_history": [adopted]}}})
+    key = ("power_sync", "powerwall_settings_entry")
+    sync(hass, "entry", adopted)
+    ir.async_ignore_issue(hass, "power_sync", "powerwall_settings_entry")
+    for write in ("write-1", "write-2"):
+        sync(hass, "entry", {"id": write, "site_id": "site", "updates": {"default_real_mode": "autonomous"}})
+        assert ir.issues[key].dismissed_version is None  # an in-flight incident is never hidden
+        sync(hass, "entry", None)  # terminal receipt falls back to the adopted history record
+        assert ir.issues[key].translation_placeholders["incident_id"] == "old"
+        assert ir.issues[key].dismissed_version
+    # Un-ignoring the same incident is the user's choice and must stick too.
+    ir.async_ignore_issue(hass, "power_sync", "powerwall_settings_entry", False)
+    sync(hass, "entry", {"id": "write-3", "site_id": "site", "updates": {}})
+    sync(hass, "entry", None)
+    assert ir.issues[key].dismissed_version is None
+    # A dismissal never transfers to a different historical incident.
+    ir.async_ignore_issue(hass, "power_sync", "powerwall_settings_entry")
+    sync(hass, "entry", {**adopted, "id": "other"})
+    assert ir.issues[key].dismissed_version is None
+
+
 def test_repair_notice_is_persistent_and_cannot_release_by_dismissal():
     ir = SimpleNamespace(async_create_issue=Mock(), async_delete_issue=Mock(),
+                         async_get=lambda hass: SimpleNamespace(async_get_issue=lambda *a: None),
                          IssueSeverity=SimpleNamespace(WARNING="warning"))
     ns = dict(ir=ir, DOMAIN="power_sync", json=__import__("json"))
     sync = load_function(ROOT / "__init__.py", "_sync_powerwall_settings_issue", ns, strip_imports=True)

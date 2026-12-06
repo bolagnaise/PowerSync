@@ -277,6 +277,44 @@ async def test_discharge_reports_grid_export_target_separately_from_battery_watt
         await c.stop()
 
 
+def test_automatic_export_covers_home_load_above_the_planning_rate():
+    # Ticket #439: 5 kW export limit, 5 kW planning rate, 450 W home load.
+    night = site_snapshot(export_kw=-5, load_w=450, solar_w=0)
+    for method in ('local', 'tariff', None):
+        cfg = config(**({} if method is None else {'tesla_control_method': method}))
+        assert module.battery_watts('discharge', 20000, night, cfg) == 5000
+    auto = config(tesla_control_method='auto')
+    assert module.battery_watts('discharge', 20000, night, auto) == 5450
+    assert module.battery_watts('discharge', 20000, night, {**auto, 'gateway_discharge_limit_w': 5200}) == 5200
+    # The timed command ceiling still bounds Automatic.
+    big = site_snapshot(export_kw=-12, load_w=3000, solar_w=0)
+    assert module.battery_watts('discharge', 20000, big, auto) == 10000
+    # Zero planning rate still blocks discharge in Automatic.
+    with pytest.raises(ValueError):
+        module.battery_watts('discharge', 20000, night, {**auto, 'optimization_max_discharge_w': 0})
+    # Explicit battery output keeps the configured rate as its limit.
+    with pytest.raises(ValueError, match='exceeds the discharge limit'):
+        module.battery_watts('discharge', 5450, night, auto, target_basis='battery_output')
+    assert module.manual_power_limits_kw(night, config(tesla_control_method='local'))['grid_export_max_kw'] == 4.55
+    assert module.manual_power_limits_kw(night, auto)['grid_export_max_kw'] == 5
+    assert module.manual_power_limits_kw(night, auto, 5200)['grid_export_max_kw'] == 4.75
+
+
+@pytest.mark.asyncio
+async def test_automatic_local_export_command_applies_the_learned_gateway_ceiling():
+    c, client, _ = controller()
+    c.config = lambda: config(tesla_control_method='auto')
+    client.get_snapshot.return_value = site_snapshot(export_kw=-5, load_w=450, solar_w=0)
+    try:
+        result = await c.start('discharge', 20000, 60)
+        assert result['battery_power_w'] == 5450
+        client.dispatch_discharge_limit_w = 5200
+        assert await c._write() == 5200
+        assert client.dispatch_battery_power.call_args.args[0] == 5200
+    finally:
+        await c.stop()
+
+
 @pytest.mark.asyncio
 async def test_grid_export_basis_cannot_be_used_for_charging():
     c, client, events = controller()
@@ -910,6 +948,68 @@ def test_incomplete_renewal_telemetry_still_releases_outside_the_single_discharg
         assert any(r.levelname == 'ERROR' and 'renewal stopped' in r.getMessage()
                    and ('battery power' in r.getMessage() or 'home power' in r.getMessage())
                    for r in caplog.records)
+    asyncio.run(run())
+
+
+def _gateway_reads_or_raise(client, *steps, then):
+    steps = iter(steps)
+    async def read():
+        step = next(steps, then)
+        if isinstance(step, BaseException):
+            raise step
+        return step
+    client.get_snapshot.side_effect = read
+
+
+@pytest.mark.parametrize('mode,basis', [('discharge', 'grid_export'), ('charge', 'battery'),
+                                        ('discharge', 'battery_output'), ('charge', 'battery_output')])
+def test_renewal_rides_out_one_unreachable_gateway_read(monkeypatch, caplog, mode, basis):
+    """Ticket 172: one renewal read timed out connecting to the gateway and the
+    whole charge was released, although the accepted command still covered the
+    site until its lease ended. The next read succeeds and renewal continues."""
+    monkeypatch.setattr(module, 'RENEW_SECONDS', .01)
+    async def run():
+        c, client, events = controller()
+        sample = snapshot(battery_w=3000 if mode == 'discharge' else -500, grid_w=-2000 if mode == 'discharge' else 1300)
+        _gateway_reads_or_raise(client, sample, TimeoutError('Connection timeout to host'), then=sample)
+        async def guard(write, controlled_export=0, *, requested_export_w=None):
+            return await write(2000 if requested_export_w is None else requested_export_w)
+        try:
+            await c.start(mode, 500 if mode == 'charge' or basis == 'battery_output' else 2000, 120, target_basis=basis,
+                          guarded_write=guard if mode == 'discharge' else None)
+            await _wait_until(lambda: client.dispatch_battery_power.await_count >= 3 or not c.pending)
+            assert c.pending and c.completion_reason is None
+            assert 'stopped' not in events
+            client.resume_battery_operation.assert_not_awaited()
+            # Only the failed read went without a watts request.
+            assert client.dispatch_battery_power.await_count == client.get_snapshot.await_count - 1
+            assert any(r.levelname == 'WARNING' and 'did not answer' in r.getMessage() for r in caplog.records)
+        finally:
+            await c.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['second_unreachable', 'lease_lapsed', 'authority_changed'])
+def test_unreachable_gateway_still_releases_outside_the_single_wait(monkeypatch, case):
+    monkeypatch.setattr(module, 'RENEW_SECONDS', .01)
+    async def run():
+        c, client, events = controller()
+        sample = snapshot(battery_w=-500, grid_w=1300)
+        down = TimeoutError('Connection timeout to host')
+        if case == 'second_unreachable':
+            _gateway_reads_or_raise(client, sample, down, down, then=sample)
+        else:
+            _gateway_reads_or_raise(client, sample, down, then=sample)
+        await c.start('charge', 500, 120)
+        if case == 'lease_lapsed':
+            c._lease_until = module.time.monotonic() - 1
+        if case == 'authority_changed':
+            allowed = c.allowed
+            c.allowed = lambda mode: allowed(mode) and client.get_snapshot.await_count < 2
+        assert await _wait_until(lambda: not c.pending)
+        assert c.completion_reason == 'safety_refused'
+        assert events[-1] == 'stopped'
+        assert client.dispatch_battery_power.await_count == 1
     asyncio.run(run())
 
 

@@ -46,7 +46,7 @@ AI_SUMMARY_MODELS = {
     "local_openai_compatible": "",
 }
 EXPLAINER_CONTRACT_VERSION = "powersync.optimizer-explainer.v4"
-PROMPT_VERSION = "4"
+PROMPT_VERSION = "5"
 SCHEMA_VERSION = "4"
 MAX_CONTEXT_WINDOWS = 24
 MAX_ACTION_EXPLANATIONS = 3
@@ -191,7 +191,9 @@ Write in this priority order:
    amount of energy in a supplied range_label). Match how firm a spike is: when
    amber_label is "potential", say Amber flags a potential spike; when it is
    "spike", say Amber flags a spike; without amber_label, say prices are
-   forecast to jump. Never say a spike will happen. The only money figure in
+   forecast to jump. Name Amber only when a fact you cite has amber_label;
+   never attribute a price peak or other fact to Amber or any retailer.
+   Never say a spike will happen. The only money figure in
    the story is day_summary.today_vs_baseline_text, for example "Overall, today
    is expected to come out $12.94 better than the baseline"; do not state what
    an export is worth. Write ranges as "from 6 to 8 pm" using range_label. Put
@@ -1262,6 +1264,7 @@ _TIME_TOKEN = re.compile(
 _CLOCK_24_TOKEN = re.compile(r"\b(\d{1,2}):(\d{2})\b")
 # A minus sign counts only when it is not a range dash ("10-12 kWh").
 _NUMBER_TOKEN = re.compile(r"(?:(?<![\w.])-)?\d+(?:,\d{3})*(?:\.\d+)?")
+_AMBER_NAME = re.compile(r"\bamber\b", re.IGNORECASE)
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _TIME_RANGE = re.compile(
     r"\b(\d{1,2})(:\d{2})?(\s*(?:-|–|—|to|and|until|till)\s*)(\d{1,2})(:\d{2})?\s*(a\.?m\.?|p\.?m\.?)(?![a-z])",
@@ -1345,6 +1348,10 @@ def day_ahead_grounded(text: str, fact_ids: list[str], story: Mapping[str, Any])
     if _ISO_DATE.search(text):
         return False
     cited = [facts_by_id[fact_id] for fact_id in fact_ids]
+    # Naming Amber is a claim about the tariff source; only Amber's own
+    # per-interval label licenses it, so non-Amber sites never see it.
+    if _AMBER_NAME.search(text) and not any(fact.get("amber_label") for fact in cited):
+        return False
     allowed_times = _fact_times(cited)
     allowed_numbers, allowed_money = _fact_numbers(cited)
     text = _expand_time_ranges(text)

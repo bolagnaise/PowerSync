@@ -4225,8 +4225,9 @@ class ChargingPlanner:
                 charging_power_step_kw=charging_power_step_kw,
                 allow_grid_import=False,
             )
+            solar_option = None
             if solar_power > 0 and solar_surplus_price_allows_charging(price.export_cents, solar_policy):
-                charging_options.append({
+                solar_option = {
                     "hour": display_start,
                     "hour_dt": hour_dt,
                     "bounded_start": bounded_start,
@@ -4239,7 +4240,8 @@ class ChargingPlanner:
                     "actual_price": price.import_cents,  # Store actual price for reference
                     "confidence": surplus.confidence if surplus is not None else 0.5,
                     "usable_fraction": usable_fraction,
-                })
+                }
+                charging_options.append(solar_option)
 
             # Grid option. Respect the home battery's optimizer allocation and
             # use only remaining site capacity. Free/negative grid can use all
@@ -4254,6 +4256,8 @@ class ChargingPlanner:
                 minimum_charging_power_kw=minimum_charging_power_kw,
                 charging_power_step_kw=charging_power_step_kw,
             )
+            if solar_option is not None:
+                solar_option["budget_kw"] = max(available_power, solar_power)
 
             # When grid is free (0c) or negative, use full charger power - don't reduce for solar
             # Solar forecast is uncertain, but free grid is guaranteed
@@ -4290,6 +4294,7 @@ class ChargingPlanner:
                     "identity": option_identity,
                     "source": grid_source,
                     "power_kw": grid_power,
+                    "budget_kw": available_power,
                     "cost_cents": price.import_cents,
                     "actual_price": price.import_cents,
                     "confidence": 0.95,
@@ -4371,19 +4376,41 @@ class ChargingPlanner:
         solar_energy = 0
         grid_energy = 0
         total_cost = 0
-        used_intervals = set()
+        used_intervals: Dict[Any, set] = {}
+        interval_power_kw: Dict[Any, float] = {}
 
         for option in charging_options:
             if energy_allocated >= energy_needed_kwh:
                 break
 
             # Skip duplicate source intervals, but allow distinct EPEX slots
-            # within the same clock hour to contribute independently.
+            # within the same clock hour to contribute independently. A paid
+            # grid option is sized as the top-up above forecast solar, so it
+            # shares its interval with the solar option ("spare solar first,
+            # then grid at or below your price limit"). Free grid already uses
+            # all headroom and claims the whole interval.
             interval_key = option["identity"]
-            if interval_key in used_intervals:
+            family = "solar" if "solar" in option["source"] else "grid"
+            claimed = used_intervals.setdefault(interval_key, set())
+            if family in claimed:
                 continue
 
             usable = option.get("usable_fraction", 1.0)
+            if claimed:
+                # The other family already uses part of this interval. Keep
+                # the pair within the charger and the interval's EV budget
+                # (site import headroom plus spare solar).
+                other_kw = interval_power_kw.get(interval_key, 0.0)
+                option = {
+                    **option,
+                    "power_kw": min(
+                        option["power_kw"],
+                        option["budget_kw"] - other_kw,
+                        charger_power_kw - other_kw,
+                    ),
+                }
+                if option["power_kw"] <= 0.5:
+                    continue
             energy_this_hour = min(option["power_kw"] * usable, energy_needed_kwh - energy_allocated)
             hour_dt = option["hour_dt"]
             start_time = option["hour"]
@@ -4412,7 +4439,13 @@ class ChargingPlanner:
                 grid_energy += energy_this_hour
                 total_cost += energy_this_hour * option["cost_cents"]
 
-            used_intervals.add(interval_key)
+            if family == "grid" and option["cost_cents"] <= FREE_GRID_PRICE_EPSILON_CENTS:
+                claimed.update(("solar", "grid"))
+            else:
+                claimed.add(family)
+            interval_power_kw[interval_key] = (
+                interval_power_kw.get(interval_key, 0.0) + option["power_kw"]
+            )
 
         # Sort windows by time for display
         windows.sort(key=lambda w: _forecast_instant(w.start_time))
@@ -4721,6 +4754,7 @@ class ChargingPlanner:
             )
 
         # Check if we're in a planned window
+        active_windows = []
         for window in plan.windows:
             try:
                 window_start, window_end, comparison_now = (
@@ -4730,20 +4764,40 @@ class ChargingPlanner:
                         now,
                     )
                 )
-
-                if window_start <= comparison_now < window_end:
-                    if window.source == "solar_surplus":
-                        solar_allowed, solar_reason = _solar_export_gate()
-                        if not solar_allowed:
-                            return False, solar_reason, "waiting"
-                    _LOGGER.debug(
-                        f"In planned window: {window_start.strftime('%H:%M')}-{window_end.strftime('%H:%M')} "
-                        f"({window.source}, {window.price_cents_kwh:.1f}c/kWh)"
-                    )
-                    return True, f"In planned {window.source} window ({window.price_cents_kwh:.0f}c)", window.source
             except Exception as e:
                 _LOGGER.debug(f"Error parsing window time: {e}")
                 continue
+            if window_start <= comparison_now < window_end:
+                active_windows.append((window, window_start, window_end))
+        # A Cheapest plan can top up a solar interval from grid at or below
+        # the price limit. Run that grid window (the car still takes spare
+        # solar first) while the live price remains within the limit;
+        # otherwise follow the solar window as before.
+        if len(active_windows) > 1 and active_windows[0][0].source == "solar_surplus":
+            plan_limit = getattr(plan, "max_grid_price_cents", None)
+            grid_price_ok = (
+                not no_grid
+                and current_price_cents is not None
+                and (
+                    plan_limit is None
+                    or price_within_limit_cents(current_price_cents, plan_limit)
+                )
+            )
+            if grid_price_ok:
+                active_windows.sort(
+                    key=lambda item: 0 if str(item[0].source).startswith("grid") else 1
+                )
+        if active_windows:
+            window, window_start, window_end = active_windows[0]
+            if window.source == "solar_surplus":
+                solar_allowed, solar_reason = _solar_export_gate()
+                if not solar_allowed:
+                    return False, solar_reason, "waiting"
+            _LOGGER.debug(
+                f"In planned window: {window_start.strftime('%H:%M')}-{window_end.strftime('%H:%M')} "
+                f"({window.source}, {window.price_cents_kwh:.1f}c/kWh)"
+            )
+            return True, f"In planned {window.source} window ({window.price_cents_kwh:.0f}c)", window.source
 
         # A partially usable free period may not appear in a time-critical
         # plan when it cannot supply all energy required before departure.
@@ -5391,9 +5445,23 @@ class AutoScheduleState:
         if not windows and self.is_charging:
             return _charging_now()
         if not windows:
-            status = "no_plan" if self.current_plan is None else "stale"
+            # A freshly computed plan can be empty because no window fits the
+            # deadline within the price/site limits. That is a current result,
+            # not a stale one; ticket 231 waited on "stale" for a plan that was
+            # regenerated every five minutes.
+            if (
+                self.current_plan is not None
+                and getattr(self.current_plan, "can_meet_target", True) is False
+            ):
+                return {
+                    "status": "unmet",
+                    "window": None,
+                    "reason": getattr(self.current_plan, "warning", None) or None,
+                    "target_time": getattr(self.current_plan, "target_time", None),
+                    "last_plan_update": last_update,
+                }
             return {
-                "status": status,
+                "status": "no_plan",
                 "window": None,
                 "last_plan_update": self.last_plan_update.isoformat()
                 if self.last_plan_update else None,
@@ -6098,6 +6166,59 @@ class AutoScheduleExecutor:
             isinstance(decided_at, (int, float))
             and 0 <= time.monotonic() - decided_at <= SMART_SCHEDULE_CLAIM_MAX_AGE_SECONDS
         )
+
+    async def unsaved_tesla_schedule_candidates(self) -> dict[str, AutoScheduleSettings]:
+        """Return disabled defaults for discovered Teslas without saved settings.
+
+        A car added after the existing ones has no Smart Schedule entry until
+        one is saved, so the dashboard had no row to create it from. Like the
+        Generic Charger candidate, these are display-only: they are not added
+        to ``_settings``, persisted or evaluated, and the first save creates
+        the real entry under the same ID.
+        """
+        opts = {
+            **getattr(self.config_entry, "data", {}),
+            **getattr(self.config_entry, "options", {}),
+        }
+        if _configured_charger_type(opts) != "tesla":
+            return {}
+        try:
+            discovered = await discover_all_tesla_vehicles(self.hass, self.config_entry)
+        except Exception as err:
+            _LOGGER.debug("Smart Schedule vehicle discovery unavailable: %s", err)
+            return {}
+        fleet_vins = [
+            str(vehicle.get("vin") or "").strip()
+            for vehicle in discovered or []
+            if str(vehicle.get("vin") or "").strip()
+            and not str(vehicle.get("vin") or "").strip().startswith("ble_")
+        ]
+        prefixes = getattr(self, "_resolved_ble_prefixes", ()) or ()
+
+        def physical(vehicle_id: str) -> str:
+            return canonical_tesla_vehicle_id(
+                opts, vehicle_id, fleet_vins, prefixes,
+            ).strip().lower()
+
+        known = {physical(str(key)) for key in self._settings}
+        candidates: dict[str, AutoScheduleSettings] = {}
+        for vehicle in discovered or []:
+            vehicle_id = str(vehicle.get("vin") or "").strip()
+            if not vehicle_id:
+                continue
+            settings_id = self._settings_vehicle_id(vehicle_id)
+            key = physical(settings_id)
+            if key in known or physical(vehicle_id) in known:
+                continue
+            known.add(key)
+            candidate = AutoScheduleSettings(
+                vehicle_id=settings_id,
+                display_name=str(vehicle.get("name") or settings_id),
+                enabled=False,
+            )
+            self.resolve_vehicle_capacity(settings_id, candidate)
+            candidates[settings_id] = candidate
+        return candidates
 
     def enabled_target_soc(self, vehicle_id: str) -> int | None:
         """Return the existing target for this vehicle without creating settings."""
@@ -7800,8 +7921,13 @@ class AutoScheduleExecutor:
                     )
                 )
                 if window_start <= comparison_now < window_end:
-                    current_window = window
-                    break
+                    # A solar interval can carry a concurrent grid top-up;
+                    # report the window whose source is actually running.
+                    if current_window is None:
+                        current_window = window
+                    if window.source == source:
+                        current_window = window
+                        break
             except (TypeError, ValueError):
                 continue
 
@@ -8106,10 +8232,14 @@ class AutoScheduleExecutor:
                     continue
                 if end <= start:
                     continue
-                events.setdefault(start, []).append((other_id, power_kw, 1))
-                events.setdefault(end, []).append((other_id, power_kw, -1))
+                # A Cheapest interval can pair a solar window with its grid
+                # top-up; those draws add. Same-family overlaps stay one draw.
+                family = "solar" if "solar" in str(window.source) else "grid"
+                key = (other_id, family)
+                events.setdefault(start, []).append((key, power_kw, 1))
+                events.setdefault(end, []).append((key, power_kw, -1))
 
-        active: dict[str, Counter[float]] = {}
+        active: dict[tuple[str, str], Counter[float]] = {}
         times = []
         powers = []
         for instant, changes in sorted(events.items()):
@@ -8120,7 +8250,8 @@ class AutoScheduleExecutor:
                     del counts[power_kw]
                 if not counts:
                     del active[other_id]
-            # Even overlapping legacy windows describe one physical car.
+            # Even overlapping legacy windows of one source family describe
+            # one physical draw; a solar window and its grid top-up add.
             total = sum(max(counts) for counts in active.values())
             if not powers or abs(total - powers[-1]) > 1e-9:
                 times.append(instant)
@@ -11009,21 +11140,40 @@ async def _stop_coordinated_charging(
             _LOGGER.debug("Zaptec stop in cooldown (%.0fs remaining)", remaining)
             return False
 
-    if not _can_stop_loadpoint_for_mode(
-        hass,
-        config_entry,
-        loadpoint_id,
-        expected_owner_mode=expected_owner_mode,
-        command=command,
-        allow_unowned=stop_untracked,
-        allow_no_owner=not stop_untracked,
-    ):
+    refused_after_wait: list[bool] = []
+
+    def _ownership_allows_stop() -> bool:
+        return _can_stop_loadpoint_for_mode(
+            hass,
+            config_entry,
+            loadpoint_id,
+            expected_owner_mode=expected_owner_mode,
+            command=command,
+            allow_unowned=stop_untracked,
+            allow_no_owner=not stop_untracked,
+        )
+
+    def _ownership_still_allows_stop() -> bool:
+        allowed = _ownership_allows_stop()
+        if not allowed:
+            refused_after_wait.append(True)
+        return allowed
+
+    if not _ownership_allows_stop():
         return False
+    # The stop waits for the EV control lock, which a Boost start holds while
+    # it claims the car. Check again once the lock is held: live 2026-12-05 a
+    # Smart Schedule stop passed this check before a Boost claimed W3RT1E,
+    # then ran after it and ended the Boost three seconds after it started.
+    params["_ownership_recheck"] = _ownership_still_allows_stop
 
     from .actions import _action_stop_ev_charging_dynamic
 
     try:
         success = await _action_stop_ev_charging_dynamic(hass, config_entry, params)
+        if refused_after_wait:
+            # Nothing was sent: another mode owns the loadpoint now.
+            return False
         if charger_type == "zaptec" and cooldown_state is not None:
             if success:
                 cooldown_state.consecutive_stop_failures = 0

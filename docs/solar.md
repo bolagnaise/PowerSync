@@ -78,15 +78,35 @@ solar accounting until explicitly configured.
 
 ## Stop solar during negative import prices
 
+**Smart Optimisation automatically stops compatible solar production during a
+negative retail import interval** when solar curtailment is enabled and the
+configured controls support a production stop. It uses the existing PV controls
+and resumes production when the price is no longer negative, the current quote
+expires, grid connection is lost, or another controller takes over. The same
+policy can stop both the DC and separate AC sources when both are configured.
+
+Configured demand periods take priority. PowerSync releases a solar stop
+during the minute before the demand period starts and keeps the optimiser
+from forcing grid charging throughout the period. Available solar and battery
+power can supply the house while the normal battery reserve remains in effect.
+
+Smart Optimisation avoids discharging the battery into the home or grid when the
+battery has a compatible hold mode. Your grid charging permissions and limits
+still apply. Any solar source outside PowerSync's configured controls can still
+supply the site. The **Solar Production Control** sensor shows
+`optimizer_stop_active` after PowerSync reads back the PV stop. Use live solar,
+battery and grid power to confirm the physical result.
+
 Available from PowerSync v2.12.1418 for Home Assistant. The policy is
 **off by default**. It stops PV generation when the customer's current retail
 import price is below zero, allowing existing household loads and permitted
 battery charging to use paid grid imports. Zero export is a different operation:
 it can leave solar supplying the house and battery.
 
-Enable **Stop solar when the import price is negative** in PowerSync's
-**Curtailment settings**. Existing battery dispatch, grid charging permissions,
-SOC limits, electrical limits and EV settings continue to determine consumption.
+To run solar stopping independently of Smart Optimisation, enable **Stop solar
+when the import price is negative** in PowerSync's **Curtailment settings**.
+Existing battery dispatch, grid charging permissions, SOC limits, electrical
+limits and EV settings continue to determine consumption.
 The feature does not create extra loads or override those limits. Choosing to
 stop solar can forgo export income; this is an explicit import-price policy,
 not a calculation that selling solar is always less valuable.
@@ -135,8 +155,9 @@ acknowledgement, device readback and physical convergence are separate attribute
 
 ### Price validity and recovery
 
-A fresh utility-grid connection is required before stopping PV. Tesla uses its
-own current grid status. Other systems select **Grid connected sensor**: a
+A fresh utility-grid connection is required before stopping PV. PowerSync uses
+the controller's grid status or a valid live utility-meter reading where available.
+Other systems select **Grid connected sensor**: a
 binary sensor whose `on` state means utility-connected, or a sensor reporting
 `Active`, `Connected`, `SystemGridConnected` or `On-Grid`. Observations older
 than 90 seconds are rejected. A lost/unknown grid connection withdraws the stop

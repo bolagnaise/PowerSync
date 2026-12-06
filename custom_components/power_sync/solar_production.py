@@ -73,10 +73,15 @@ def current_import_price(coordinators: tuple, now: datetime) -> float | None:
     return None
 
 
-def planned_solar(solar: list[float], imports: list[float], *, enabled: bool) -> list[float]:
+def planned_solar(
+    solar: list[float], imports: list[float], *,
+    enabled: bool, demand_slots: list[bool] | None = None,
+) -> list[float]:
     """Adjust only explicitly covered whole-site PV; prices here are $/kWh."""
     return [
-        0.0 if enabled and index < len(imports) and (price := finite_number(imports[index])) is not None and price < 0 else value
+        0.0 if enabled and index < len(imports)
+        and (demand_slots is None or index >= len(demand_slots) or not demand_slots[index])
+        and (price := finite_number(imports[index])) is not None and price < 0 else value
         for index, value in enumerate(solar)
     ]
 
@@ -139,11 +144,16 @@ class EntityProductionTarget:
 class ProductionStopManager:
     """Serialize one entry's PV controls and retain all unfinished restores."""
 
-    def __init__(self, store, target_factory, permitted, lock=None, *, stop_permitted=None):
+    def __init__(
+        self, store, target_factory, permitted, lock=None, *,
+        stop_permitted=None, optimizer_stop_permitted=None, owned_restore_permitted=None,
+    ):
         self.store = store
         self.target_factory = target_factory
         self.permitted = permitted
         self.stop_permitted = stop_permitted or permitted
+        self.optimizer_stop_permitted = optimizer_stop_permitted or self.stop_permitted
+        self.owned_restore_permitted = owned_restore_permitted or permitted
         self.lock = lock or asyncio.Lock()
         self.records: list[dict] = []
         self.loaded = False
@@ -165,6 +175,10 @@ class ProductionStopManager:
     @property
     def owns_control(self):
         return bool(self.records)
+
+    @property
+    def optimizer_owns_control(self):
+        return any(record.get("optimizer_owned") for record in self.records)
 
     async def _load(self):
         if not self.loaded:
@@ -192,9 +206,15 @@ class ProductionStopManager:
     def _matches(target, observed, expected):
         return getattr(target, "matches", lambda actual, wanted: actual == wanted)(observed, expected)
 
-    async def _write(self, target, state, *, stop=False):
+    async def _write(self, target, state, *, stop=False, optimizer_owned=False):
         # Re-evaluate after every await and immediately before every mutation.
-        if not self.permitted() or (stop and (self.stopping or not self.stop_permitted())):
+        def allowed():
+            if stop:
+                stop_permitted = self.optimizer_stop_permitted if optimizer_owned else self.stop_permitted
+                return self.permitted() and not self.stopping and stop_permitted()
+            return (self.owned_restore_permitted if optimizer_owned else self.permitted)()
+
+        if not allowed():
             return False
         key = repr(getattr(target, "identity", id(target)))
         if time.monotonic() < self._retry_at.get(key, 0):
@@ -211,7 +231,7 @@ class ProductionStopManager:
                 else None
             )
         self._last_goal = stop
-        target.allowed = lambda: self.permitted() and (not stop or (not self.stopping and self.stop_permitted()))
+        target.allowed = allowed
         try:
             self.acknowledged = bool(await target.write(state))
         except Exception:
@@ -241,7 +261,9 @@ class ProductionStopManager:
             if self._matches(target, observed, record["original"]):
                 pass  # Includes a crash before the stop write reached hardware.
             elif self._matches(target, observed, record["stopped"]) or getattr(target, "owns_partial", lambda *args: False)(observed, record["original"], record["stopped"]):
-                if not await self._write(target, record["original"]):
+                if not await self._write(
+                    target, record["original"], optimizer_owned=record.get("optimizer_owned", False)
+                ):
                     continue
                 if not self._matches(target, await self._read(target), record["original"]):
                     continue
@@ -261,7 +283,7 @@ class ProductionStopManager:
             if self.status != "external_control":
                 self.status = "normal"
 
-    async def update(self, price, identities, *, enabled=True):
+    async def update(self, price, identities, *, enabled=True, optimizer_owned=False):
         async with self.lock:
             await self._load()
             if self.stopping:
@@ -281,10 +303,18 @@ class ProductionStopManager:
                 self.physical_converged = None
                 return
             if self.suspended:
+                if self.optimizer_owns_control:
+                    await self._restore()
+                    if self.records:
+                        return
                 self.status = "external_control"
                 return
             # Configuration changes settle old devices before acquiring new ones.
-            if any(record["identity"] not in identities for record in self.records):
+            if any(
+                record["identity"] not in identities
+                or bool(record.get("optimizer_owned")) != optimizer_owned
+                for record in self.records
+            ):
                 await self._restore()
                 if self.records or self.suspended:
                     return
@@ -311,6 +341,8 @@ class ProductionStopManager:
                         confirmed = False
                         continue
                     record = {"identity": identity, "original": observed, "stopped": stopped}
+                    if optimizer_owned:
+                        record["optimizer_owned"] = True
                     self.records.append(record)
                     try:
                         await self._save()  # Must succeed before the first write.
@@ -322,9 +354,13 @@ class ProductionStopManager:
                     self.status = "external_control"
                     await self._save()
                     self.device_confirmed = False
+                    if optimizer_owned:
+                        await self._restore()
                     return
                 if not self._matches(target, observed, record["stopped"]) or target.refresh:
-                    if not await self._write(target, record["stopped"], stop=True):
+                    if not await self._write(
+                        target, record["stopped"], stop=True, optimizer_owned=optimizer_owned
+                    ):
                         confirmed = False
                         continue
                     observed = await self._read(target)

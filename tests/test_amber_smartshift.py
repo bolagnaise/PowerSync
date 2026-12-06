@@ -735,3 +735,14 @@ async def test_manual_amber_accepts_exact_custom_minutes(modules, mode):
     call = SimpleNamespace(data={"duration": "7"}, context=SimpleNamespace(user_id="user"))
     assert (await modules.controls.handlers(runtime)[f"force_{mode}"](call))["success"]
     assert runtime.command.await_args.args == (mode, 7)
+
+
+@pytest.mark.asyncio
+async def test_block_battery_export_refuses_automatic_discharge_ticket_483(native):
+    automatic(native)
+    native.entry.options["optimization_block_battery_export"] = True
+    prices = native.coordinator.entry_data()["amber_coordinator"].data["current"]
+    next(p for p in prices if p["channelType"] == "feedIn")["perKwh"] = -80
+    with pytest.raises(native.modules.error, match="Block battery export"):
+        await native.coordinator.command("discharge", source="automation")
+    assert not native.client.calls

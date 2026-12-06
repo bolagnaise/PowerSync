@@ -109,6 +109,13 @@ def test_fast_window_keeps_existing_route_when_local_is_not_safe(change):
     assert obj._powerwall_service_power("discharge", power) == 0
 
 
+def test_missing_schedule_keeps_tariff_route():
+    obj, _ = _harness()
+    obj._get_current_action = lambda: (_ for _ in ()).throw(AttributeError("_current_schedule"))
+    assert obj._powerwall_remaining_block("charge") is None
+    assert obj._powerwall_service_power("charge", 20000) == 0
+
+
 def test_local_dispatch_episode_detection():
     obj, runtime = _harness()
     assert obj._powerwall_force_on_local_dispatch("charge") is False

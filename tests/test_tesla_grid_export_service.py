@@ -43,7 +43,7 @@ def test_export_selector_finishes_before_next_automation_action(export_fails):
                 raise RuntimeError('export did not verify')
             completed.append('export')
 
-        async def service(domain, name, data, *, blocking):
+        async def service(domain, name, data, *, blocking, return_response=False):
             assert (domain, name, data['rule']) == ('power_sync', 'set_grid_export', 'never')
             if blocking:
                 await apply_export()
@@ -65,6 +65,43 @@ def test_export_selector_finishes_before_next_automation_action(export_fails):
                 operation.close()
 
     asyncio.run(scenario())
+
+
+
+@pytest.mark.parametrize('response, error', [
+    ({'success': False, 'error': 'Tesla did not accept grid export rule battery_ok'}, 'did not accept'),
+    ({'success': False, 'error': 'blocked by monitoring mode'}, 'monitoring mode'),
+    ({'success': True, 'settings_confirmed': True}, None),
+])
+def test_export_selector_raises_when_service_refuses(response, error):
+    """Ticket 207: a refused export write must not look successful to Node-RED/UI."""
+    class HomeAssistantError(Exception):
+        pass
+
+    tree = ast.parse(INIT_PATH.with_name('select.py').read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+               and n.name == 'TeslaGridExportRuleSelect')
+    method = next(n for n in cls.body if isinstance(n, ast.AsyncFunctionDef)
+                  and n.name == 'async_select_option')
+    namespace = {'DOMAIN': 'power_sync', 'HomeAssistantError': HomeAssistantError}
+    exec(compile(ast.Module(body=[method], type_ignores=[]), '<export selector>', 'exec'), namespace)
+    calls = []
+
+    async def service(domain, name, data, *, blocking, return_response=False):
+        calls.append((domain, name, data['rule'], blocking, return_response))
+        return response
+
+    selector = SimpleNamespace(hass=SimpleNamespace(services=SimpleNamespace(async_call=service)))
+
+    async def scenario():
+        if error:
+            with pytest.raises(HomeAssistantError, match=error):
+                await namespace['async_select_option'](selector, 'battery_ok')
+        else:
+            await namespace['async_select_option'](selector, 'battery_ok')
+
+    asyncio.run(scenario())
+    assert calls == [('power_sync', 'set_grid_export', 'battery_ok', True, True)]
 
 
 def _load_response_helper():

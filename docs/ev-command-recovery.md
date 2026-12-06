@@ -428,6 +428,18 @@ or allow the optimizer's next cycle. Other battery or EV safety checks still
 apply. Success does not establish historical command execution or actual battery
 grid charging.
 
+If an unconfirmed native Start, Stop, rate or limit command still holds the
+vehicle (status reason `native_recovery`), the action first runs the same
+read-only native reconciliation a later charging command would. It makes two
+live reads of the car's charge report and requires both to show it stopped. Automatic
+recovery reuses only the telemetry the car has already sent. Tesla Fleet polls a
+vehicle about every ten minutes, so that path may never see two fresh stopped
+reports. On success the uncertain command is retired with its historical outcome
+still unknown, and the reservation is settled in the same call. Otherwise the
+action returns `native_recovery_unconfirmed` with the stored reconciliation
+result and the preflight status. Nothing is commanded and the car is not woken,
+so an asleep car must be woken in the Tesla app before you retry.
+
 If a Scheduled Charging session has ended, its expired ownership lease no longer
 blocks read-only recovery for the same verified native vehicle source. Unresolved
 commands, changed identities and active owners still block recovery. This applies

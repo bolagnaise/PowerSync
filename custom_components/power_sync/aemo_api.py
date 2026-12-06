@@ -5,7 +5,6 @@ No authentication required - uses public API endpoints.
 """
 from __future__ import annotations
 
-import asyncio
 import csv
 import io
 import logging
@@ -34,7 +33,6 @@ class AEMOAPIClient:
     No authentication required - uses public API endpoints.
     """
 
-    BASE_URL = "https://visualisations.aemo.com.au/aemo/apps/api/report/ELEC_NEM_SUMMARY"
     DISPATCH_URL = "https://nemweb.com.au/Reports/Current/DispatchIS_Reports/"
     PREDISPATCH_URL = "https://nemweb.com.au/Reports/Current/Predispatch_Reports/"
 
@@ -112,7 +110,7 @@ class AEMOAPIClient:
             if cached:
                 filename, prices = cached
                 return prices, False, filename
-            return await self._get_current_prices_json_fallback(), False, ""
+            return None, False, ""
 
         try:
             session = await self._get_session()
@@ -127,8 +125,8 @@ class AEMOAPIClient:
             # Step 2: Find latest dispatch ZIP file
             files = re.findall(r"PUBLIC_DISPATCHIS_\d{12}_\d+\.zip", index_html)
             if not files:
-                _LOGGER.warning("No dispatch files found in NEMWEB directory, using JSON fallback")
-                return await self._get_current_prices_json_fallback(), False, ""
+                _LOGGER.warning("No dispatch files found in NEMWEB directory; no current AEMO price")
+                return None, False, ""
 
             latest_file = sorted(files)[-1]
 
@@ -149,8 +147,8 @@ class AEMOAPIClient:
             # Step 4: Parse dispatch prices from ZIP
             prices = self._parse_dispatch_zip(zip_content)
             if not prices:
-                _LOGGER.warning("No prices parsed from NEMWEB dispatch ZIP, using JSON fallback")
-                return await self._get_current_prices_json_fallback(), False, ""
+                _LOGGER.warning("No prices parsed from NEMWEB dispatch ZIP; no current AEMO price")
+                return None, False, ""
 
             # Cache the result and evict any previous entry (only keep latest)
             self._dispatch_cache = {latest_file: prices}
@@ -162,7 +160,7 @@ class AEMOAPIClient:
 
         except Exception as err:
             self._record_nemweb_failure(err)
-            return await self._get_current_prices_json_fallback(), False, ""
+            return None, False, ""
 
     def _is_nemweb_backing_off(self) -> bool:
         """Return True while NEMWEB fetches are paused after a transient failure."""
@@ -188,7 +186,7 @@ class AEMOAPIClient:
         if should_warn:
             self._last_nemweb_warning_at = now
             _LOGGER.warning(
-                "NEMWEB dispatch fetch failed (%s), backing off for %ds and using JSON fallback",
+                "NEMWEB dispatch fetch failed (%s); no current AEMO price, retrying in %ds",
                 err,
                 self._NEMWEB_BACKOFF_SECONDS,
             )
@@ -268,44 +266,6 @@ class AEMOAPIClient:
             return None
 
         return prices if prices else None
-
-    async def _get_current_prices_json_fallback(self) -> dict[str, dict[str, Any]] | None:
-        """Get current prices from AEMO JSON API (fallback).
-
-        Returns:
-            dict: Price data for all regions or None on error.
-        """
-        try:
-            _LOGGER.info("Fetching current AEMO NEM prices via JSON API fallback")
-            session = await self._get_session()
-
-            async with session.get(self.BASE_URL, timeout=aiohttp.ClientTimeout(total=15)) as response:
-                response.raise_for_status()
-                data = await response.json()
-
-            prices: dict[str, dict[str, Any]] = {}
-
-            if "ELEC_NEM_SUMMARY" in data:
-                for item in data["ELEC_NEM_SUMMARY"]:
-                    region = item.get("REGIONID")
-                    if region in self.REGIONS:
-                        prices[region] = {
-                            "price": float(item.get("PRICE", 0)),
-                            "timestamp": item.get("SETTLEMENTDATE"),
-                            "status": item.get("PRICE_STATUS", "UNKNOWN"),
-                            "demand": float(item.get("TOTALDEMAND", 0)),
-                            "region_name": self.REGIONS[region],
-                        }
-
-            _LOGGER.info("JSON fallback fetched AEMO prices for %d regions", len(prices))
-            return prices
-
-        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:
-            _LOGGER.error("Error fetching AEMO prices (JSON fallback): %s", err)
-            return None
-        except (KeyError, ValueError) as err:
-            _LOGGER.error("Error parsing AEMO data (JSON fallback): %s", err)
-            return None
 
     async def get_region_price(self, region: str) -> dict[str, Any] | None:
         """Get current price for a specific region.

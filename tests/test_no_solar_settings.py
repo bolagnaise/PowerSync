@@ -27,7 +27,26 @@ def _namespace():
                         if isinstance(node.value, ast.Name) and node.value.id in values:
                             values[target.id] = values[node.value.id]
     values["SOLAR_FORECAST_PROVIDERS"] = {"solcast": "Solcast", "open_meteo": "Open-Meteo", "volcast": "Volcast"}
+    values["SOLCAST_ESTIMATE_TYPES"] = {
+        "estimate": "Estimate", "estimate10": "Estimate10", "estimate90": "Estimate90",
+    }
+    proxy = _solcast_proxy_module()
+    values["normalize_solcast_api_url"] = proxy.normalize_solcast_api_url
+    values["SolcastUrlError"] = proxy.SolcastUrlError
     return values
+
+
+def _solcast_proxy_module():
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location(
+        "_solcast_proxy_for_no_solar_test", COMPONENT / "solcast_proxy.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def _load_methods(path, class_name, names, namespace):
@@ -53,8 +72,16 @@ def _view():
     })
     # Execute the actual config predicate alongside the request handlers.
     tree = ast.parse((COMPONENT / "__init__.py").read_text())
-    predicate = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_solcast_builtin_configured")
-    exec(compile(ast.Module(body=[predicate], type_ignores=[]), "predicate", "exec"), namespace)
+    helpers = [
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name in {
+            "_solcast_builtin_configured",
+            "_has_open_meteo_solar_forecast",
+            "_weather_entity_choices",
+            "_solar_forecast_runtime_status",
+        }
+    ]
+    exec(compile(ast.Module(body=helpers, type_ignores=[]), "predicate", "exec"), namespace)
     methods = _load_methods(COMPONENT / "__init__.py", "WeatherSolcastSettingsView", ("get", "post"), namespace)
     settings_keys = next(
         node for node in tree.body if isinstance(node, ast.Assign)
@@ -237,7 +264,7 @@ def test_ha_weather_form_solar_nowcast_default_and_saved_preference(saved, expec
         "BooleanSelector": lambda: bool,
         "TextSelector": lambda config: str,
         "TextSelectorConfig": lambda **kwargs: kwargs,
-        "TextSelectorType": SimpleNamespace(TEXT="text", PASSWORD="password"),
+        "TextSelectorType": SimpleNamespace(TEXT="text", PASSWORD="password", URL="url"),
         "SelectSelector": lambda config: str,
         "SelectSelectorConfig": lambda **kwargs: kwargs,
         "SelectOptionDict": lambda **kwargs: kwargs,

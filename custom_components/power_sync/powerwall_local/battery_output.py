@@ -186,6 +186,30 @@ class BatteryOutputControl:
             return {"success": True, "control_revision": self.revision(),
                     "operation": self._operation(operation, self.status())}
 
+    async def dispatch_from_service(self, data, context=None):
+        """Home Assistant service form: request_id and revision are optional.
+
+        Scripts cannot read the status API first, so a missing request_id gets a
+        fresh one and a missing revision uses the current one. Every admission,
+        takeover and recovery check still applies; a repeated call without an ID
+        is a new request and needs takeover to replace an active target.
+        """
+        data = dict(data)
+        data.setdefault("request_id", "svc:" + uuid4().hex)
+        data.setdefault("expected_control_revision", self.revision())
+        return await self.dispatch(data, context)
+
+    async def end_from_service(self, data, context=None):
+        """Home Assistant service form: stop the active target when no ID is given."""
+        data = dict(data)
+        data.setdefault("request_id", "svc:" + uuid4().hex)
+        if "operation_id" not in data:
+            operation = (await self.load() or {}).get("operation")
+            if not operation or not self._operation(operation, self.status()).get("active"):
+                raise BatteryOutputError("no_active_battery_target")
+            data["operation_id"] = operation["operation_id"]
+        return await self.end(data, context)
+
     async def end(self, data, context=None):
         if not isinstance(data, dict) or set(data) - {
             "operation_id", "request_id", "expected_control_revision", "entry_id",

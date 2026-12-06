@@ -52,6 +52,37 @@ def test_auto_checks_full_inverter_envelope(load,solar,expected):
     assert policy.select_route(config(),"discharge",snapshot(load,solar),local_available=True)==expected
 
 
+def test_auto_export_uses_full_rate_tariff_when_planning_rate_would_eat_into_export():
+    # Ticket #439: two Powerwalls, 5 kW planning rate, 5 kW gateway export
+    # limit and 450 W of home load at night. Local watts at 5 kW left only
+    # 4.55 kW for the grid; Tariff exported 5 kW plus the home load.
+    settings = config(optimization_max_discharge_w=5000, optimization_max_grid_export_w=None)
+    night = snapshot(load=450)
+    assert policy.select_route(settings, "discharge", night, local_available=True) == "tariff"
+    # Raising the planning rate to cover the load keeps local watts.
+    assert policy.select_route({**settings, "optimization_max_discharge_w": 7000},
+                               "discharge", night, local_available=True) == "local"
+    # Solar covering the home leaves the export within the planning rate.
+    assert policy.select_route(settings, "discharge", snapshot(load=450, solar=600),
+                               local_available=True) == "local"
+    # The choice applies to Automatic only.
+    for method in ("local", "tariff"):
+        assert policy.select_route({**settings, "tesla_control_method": method}, "discharge",
+                                   night, local_available=True) == method
+
+
+def test_auto_keeps_local_watts_when_tariff_cannot_hold_the_export_bound():
+    night = snapshot(load=450)
+    no_native = SimpleNamespace(**{**vars(night), "raw": {"config": {"site_info": {}}}})
+    # A software-only export cap can only be held by local watts.
+    assert policy.select_route(config(optimization_max_discharge_w=5000), "discharge",
+                               no_native, local_available=True) == "local"
+    # So can a software cap below the gateway limit.
+    assert policy.select_route(config(optimization_max_discharge_w=5000,
+                                      optimization_max_grid_export_w=4000),
+                               "discharge", night, local_available=True) == "local"
+
+
 def test_auto_honors_a_lower_directional_gateway_limit():
     assert policy.select_route(config(), "discharge", snapshot(), local_available=True, local_limit_w=6000)=="tariff"
 

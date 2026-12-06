@@ -14541,6 +14541,27 @@ async def _clear_ble_dynamic_session_if_unplugged(
     return True
 
 
+# One "charge complete" notice per vehicle per completion. Cleared when a
+# Solar Surplus start is accepted for that vehicle again.
+_CHARGE_COMPLETE_NOTICE_SUPPRESS_SECONDS = 6 * 3600
+_charge_complete_notified_at: Dict[tuple, float] = {}
+
+
+def _clear_charge_complete_notice(entry_id: str, vehicle_id: Any) -> None:
+    _charge_complete_notified_at.pop((entry_id, vehicle_id), None)
+
+
+def _claim_charge_complete_notice(entry_id: str, vehicle_id: Any) -> bool:
+    """Return True only for the first completion notice in the window."""
+    now = time.time()
+    key = (entry_id, vehicle_id)
+    last = _charge_complete_notified_at.get(key)
+    if last is not None and now - last < _CHARGE_COMPLETE_NOTICE_SUPPRESS_SECONDS:
+        return False
+    _charge_complete_notified_at[key] = now
+    return True
+
+
 async def _solar_surplus_switch_to_next_vehicle(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -14566,15 +14587,21 @@ async def _solar_surplus_switch_to_next_vehicle(
         }
     )
 
-    # Send notification about completion
-    try:
-        await _send_expo_push(
-            hass, "EV Charging",
-            f"{completed_name} charge complete — checking other vehicles",
-            notification_type="ev_charge_completed",
+    # Send notification about completion, once per completion.
+    if _claim_charge_complete_notice(entry_id, completed_vehicle_id):
+        try:
+            await _send_expo_push(
+                hass, "EV Charging",
+                f"{completed_name} charge complete — checking other vehicles",
+                notification_type="ev_charge_completed",
+            )
+        except Exception:
+            pass
+    else:
+        _LOGGER.debug(
+            "Solar surplus EV: charge-complete notice for %s already sent",
+            completed_vehicle_id[:8],
         )
-    except Exception:
-        pass
 
     # Discover all Tesla vehicles and find one that's plugged in and not complete
     try:
@@ -18445,6 +18472,7 @@ async def _dynamic_ev_update_surplus(
 
                 state["last_start_command_at"] = datetime.now()
                 state["charging_started"] = True
+                _clear_charge_complete_notice(entry_id, vehicle_id)
                 # The physical restart satisfied this sustained-surplus
                 # window. If Tesla telemetry remains stopped, require a new
                 # window after the post-command grace period instead of
@@ -21637,6 +21665,17 @@ async def _action_start_ev_charging_dynamic_locked(
             vehicle_id,
             params,
         )
+        if not full_soc_reason and params.get("charger_type", "tesla") == "tesla":
+            # Tesla can report "Complete" a percent below its limit, which the
+            # SOC check misses. Starting anyway only for the surplus loop to
+            # stop it again repeats the stop and its notification every cycle.
+            complete_vin = _dynamic_ev_soc_vehicle_vin(vehicle_id, params)
+            if _is_explicit_tesla_vin(complete_vin) and await _is_vehicle_charge_complete(
+                hass,
+                complete_vin,
+                params.get("tesla_charging_state_entity"),
+            ):
+                full_soc_reason = "Tesla reports charge complete"
         if full_soc_reason:
             _LOGGER.info(
                 "Solar surplus EV: start blocked for %s because %s",
@@ -23546,6 +23585,13 @@ async def _action_stop_ev_charging_dynamic(
         stop_charging: If True (default), also stop the EV charging. If False, just stop adjustments.
     """
     from ..const import DOMAIN
+
+    # A coordinated mode checked its ownership before waiting for the EV
+    # control lock. Check again now that this stop holds it, so a Boost that
+    # claimed the car in the meantime keeps it (live 2026-12-05).
+    ownership_recheck = params.pop("_ownership_recheck", None)
+    if callable(ownership_recheck) and not ownership_recheck():
+        return False
 
     entry_id = config_entry.entry_id
     stop_charging = params.get("stop_charging", True)

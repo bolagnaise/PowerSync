@@ -699,6 +699,78 @@ def test_successful_self_consumption_restore_advances_marker(opt_module):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("demand_starts", [False, True])
+def test_negative_import_uses_native_hold_and_releases_it_when_protection_starts(opt_module, demand_starts):
+    from unittest.mock import AsyncMock
+
+    async def run():
+        battery = SimpleNamespace(set_self_consumption_mode=AsyncMock(return_value=True))
+        coordinator = _execute_coordinator(opt_module, battery)
+        coordinator.battery_system = "foxess"
+        coordinator._config.disable_idle_enabled = True
+        coordinator._get_battery_state = AsyncMock(return_value=(0.80, 10000))
+        apply_hold = AsyncMock(side_effect=[False, True])
+        restore_hold = AsyncMock(return_value=True)
+        coordinator.energy_coordinator = SimpleNamespace(
+            set_backup_mode=apply_hold, restore_work_mode_from_idle=restore_hold,
+        )
+        confirmed = True
+        production = SimpleNamespace(
+            optimizer_stop_active=lambda: confirmed,
+            can_stop_for_optimizer=lambda: confirmed,
+        )
+        coordinator.hass.data = {"power_sync": {"test-entry": {"solar_production_runtime": production}}}
+        action = _self_consumption_action()
+        action.action = "idle"
+        action.reason = "negative_import_grid_only"
+
+        await coordinator._execute_optimizer_action(action)
+        assert coordinator._last_executed_action == "charge"
+        await coordinator._execute_optimizer_action(action)
+        assert coordinator._last_executed_action == "idle"
+        assert apply_hold.await_count == 2
+
+        if demand_starts:
+            # A stale solar readback must not keep battery discharge held.
+            coordinator._is_in_demand_window = lambda: True
+        else:
+            confirmed = False
+        await coordinator._execute_optimizer_action(action)
+        restore_hold.assert_awaited_once()
+        assert coordinator._last_executed_action == "self_consumption"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("owner", ["optimizer", "user"])
+def test_demand_window_cancels_only_optimizer_owned_grid_charge(opt_module, owner):
+    from unittest.mock import AsyncMock
+
+    battery = SimpleNamespace(
+        restore_normal=AsyncMock(return_value=True),
+        set_self_consumption_mode=AsyncMock(return_value=True),
+        force_charge=AsyncMock(return_value=True),
+    )
+    coordinator = _execute_coordinator(opt_module, battery)
+    coordinator._is_in_demand_window = lambda: True
+    force = {"active": True, "type": "charge", "source": owner, "scope": owner, "power_w": 5000}
+    coordinator._optimizer_force_state = force if owner == "optimizer" else None
+    coordinator._get_active_force_state = lambda: force
+    action = _self_consumption_action()
+    action.action = "charge"
+    action.power_w = 5000
+
+    asyncio.run(coordinator._execute_optimizer_action(action))
+
+    battery.force_charge.assert_not_awaited()
+    if owner == "optimizer":
+        battery.restore_normal.assert_awaited_once()
+        assert coordinator._optimizer_force_state["active"] is False
+        assert coordinator._last_executed_action == "self_consumption"
+    else:
+        battery.restore_normal.assert_not_awaited()
+
+
 @pytest.mark.parametrize("source", ["optimizer", "user"])
 @pytest.mark.parametrize("planned_action", ["charge", "export"])
 def test_degraded_plan_restores_optimizer_force_and_respects_manual_force(
@@ -1114,3 +1186,175 @@ def test_calibration_blocks_planned_battery_export(opt_module, flag):
     assert coordinator._battery_export_allowed_slots(6, [5.0] * 6) == [False] * 6
     assert coordinator._priority_export_slots_for_run(6, [5.0] * 6) == [False] * 6
 
+
+
+def _managed_ev_refusal_coordinator(opt_module, *, reason="managed_ev_charging"):
+    """Tesla charge refused because PowerSync charges a car on the same site."""
+    from unittest.mock import AsyncMock
+
+    failure = {"value": None}
+
+    async def force_charge(**_kwargs):
+        if reason is not None:
+            failure["value"] = {
+                "command": "force_charge",
+                "reason": reason,
+                "message": "Native Powerwall control did not start: managed_ev_ownership_present",
+            }
+            return False
+        failure["value"] = None
+        return True
+
+    battery = SimpleNamespace(
+        force_charge=AsyncMock(side_effect=force_charge),
+        set_tesla_idle_hold=AsyncMock(return_value=True),
+        set_backup_reserve=AsyncMock(return_value=True),
+        restore_normal=AsyncMock(return_value=True),
+        recent_command_failure=lambda: failure["value"],
+    )
+    coordinator = _execute_coordinator(opt_module, battery)
+    coordinator.battery_system = "tesla"
+    coordinator._last_executed_action = "self_consumption"
+    coordinator._last_executed_planned_action = "self_consumption"
+    coordinator._startup_backup_reserve = 20
+    coordinator._get_battery_state = AsyncMock(return_value=(0.63, None))
+    coordinator._powerwall_service_power = lambda *_: 0
+    coordinator._grid_charge_soc_cap_reached = AsyncMock(return_value=(False, 0.63, 1.0))
+    coordinator._tesla_force_charge_should_yield_to_live_solar = lambda _: False
+    coordinator._mains_limit_blocks_grid_charge = lambda _: False
+    coordinator._supports_target_charge_power = lambda: True
+    coordinator._minutes_to_demand_start = lambda: None
+    coordinator._is_in_demand_window = lambda: False
+    action = _self_consumption_action()
+    action.action = "charge"
+    action.power_w = 5000
+    return coordinator, battery, failure, action
+
+
+def test_tesla_charge_refused_for_managed_ev_holds_battery(opt_module):
+    """Ticket 223: a refused charge must not leave the battery feeding the car.
+
+    In a 0c window Smart Schedule owned the car and native Max charge was
+    refused (managed_ev_ownership_present). The old marker kept the Powerwall
+    in self-consumption, so it discharged into the car.
+    """
+    async def run():
+        coordinator, battery, failure, action = _managed_ev_refusal_coordinator(opt_module)
+
+        await coordinator._execute_optimizer_action(action)
+
+        battery.force_charge.assert_awaited_once()
+        battery.set_tesla_idle_hold.assert_awaited_once_with(63)
+        assert coordinator._last_executed_action == "idle"
+        assert coordinator._last_executed_planned_action == "charge"
+        assert coordinator._pre_idle_backup_reserve == 20
+
+        # While the refusal is recent the hold stays: no reserve restore, no
+        # retry that would let the battery feed the car in between.
+        await coordinator._execute_optimizer_action(action)
+        battery.force_charge.assert_awaited_once()
+        battery.set_backup_reserve.assert_not_awaited()
+        battery.set_tesla_idle_hold.assert_awaited_once()
+        assert coordinator._last_executed_action == "idle"
+
+        # Once the refusal is no longer recent (the car stopped), the next
+        # cycle leaves the hold and the charge goes ahead.
+        failure["value"] = None
+        battery.force_charge.side_effect = None
+        battery.force_charge.return_value = True
+        coordinator._restore_pre_idle_backup_reserve = AsyncMock(return_value=True)
+        await coordinator._execute_optimizer_action(action)
+        coordinator._restore_pre_idle_backup_reserve.assert_awaited_once()
+        assert battery.force_charge.await_count == 2
+        assert coordinator._last_executed_action == "charge"
+        assert coordinator._managed_ev_refusal_hold is False
+
+    from unittest.mock import AsyncMock
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", ["gateway_unreachable", "command_failed"])
+def test_tesla_charge_refused_for_other_reasons_keeps_retry_marker(opt_module, reason):
+    """Only the managed-EV refusal holds; other refusals keep retrying."""
+    async def run():
+        coordinator, battery, _, action = _managed_ev_refusal_coordinator(
+            opt_module, reason=reason
+        )
+
+        await coordinator._execute_optimizer_action(action)
+
+        battery.set_tesla_idle_hold.assert_not_awaited()
+        assert coordinator._last_executed_action == "self_consumption"
+
+    asyncio.run(run())
+
+
+def test_non_tesla_charge_refusal_does_not_use_tesla_hold(opt_module):
+    async def run():
+        coordinator, battery, _, action = _managed_ev_refusal_coordinator(opt_module)
+        coordinator.battery_system = "sigenergy"
+        assert await coordinator._hold_after_managed_ev_charge_refusal(battery, action) is False
+        battery.set_tesla_idle_hold.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_managed_ev_refusal_message_is_classified():
+    module = importlib.import_module("power_sync.optimization.battery_controller")
+    assert module.classify_command_failure(
+        "Native Powerwall control did not start: managed_ev_ownership_present"
+    ) == "managed_ev_charging"
+
+
+def test_tesla_refusal_hold_then_planned_ev_grid_hold_keeps_one_no_discharge_hold(opt_module):
+    """A managed-EV refusal hold and a planned EV grid hold share one hold.
+
+    Ticket 223's refusal hold and ticket 477's planned ``ev_grid_battery_hold``
+    IDLE both use the no-discharge hold. When a planned EV hold follows a
+    refusal, the hold must stay in place (no reserve restore in between) and
+    the refusal guard must keep blocking a charge retry while the refusal is
+    recent. Leaving IDLE releases the hold once and clears both owners.
+    """
+    from unittest.mock import AsyncMock
+
+    async def run():
+        coordinator, battery, failure, action = _managed_ev_refusal_coordinator(opt_module)
+        hold_reason = opt_module.EV_GRID_BATTERY_HOLD_REASON
+
+        await coordinator._execute_optimizer_action(action)
+        assert coordinator._last_executed_action == "idle"
+        assert coordinator._managed_ev_refusal_hold is True
+        assert getattr(coordinator, "_idle_ev_grid_hold_applied", False) is False
+
+        ev_hold = _self_consumption_action()
+        ev_hold.action = "idle"
+        ev_hold.power_w = 0
+        ev_hold.reason = hold_reason
+        # The boundary dedup must not skip the planned EV hold as "same idle".
+        assert coordinator._idle_hold_kind_changed(ev_hold, "idle") is True
+
+        await coordinator._execute_optimizer_action(ev_hold)
+        assert coordinator._last_executed_action == "idle"
+        assert coordinator._idle_ev_grid_hold_applied is True
+        battery.set_backup_reserve.assert_not_awaited()
+        assert battery.set_tesla_idle_hold.await_count == 2
+        assert all(c.args == (63,) for c in battery.set_tesla_idle_hold.await_args_list)
+
+        # Charge planned again while the refusal is still recent: stay held.
+        await coordinator._execute_optimizer_action(action)
+        battery.force_charge.assert_awaited_once()
+        battery.set_backup_reserve.assert_not_awaited()
+        assert coordinator._last_executed_action == "idle"
+
+        # Refusal no longer recent: leave the hold once, clear both owners.
+        failure["value"] = None
+        battery.force_charge.side_effect = None
+        battery.force_charge.return_value = True
+        coordinator._restore_pre_idle_backup_reserve = AsyncMock(return_value=True)
+        await coordinator._execute_optimizer_action(action)
+        coordinator._restore_pre_idle_backup_reserve.assert_awaited_once()
+        assert coordinator._last_executed_action == "charge"
+        assert coordinator._managed_ev_refusal_hold is False
+        assert coordinator._idle_ev_grid_hold_applied is False
+
+    asyncio.run(run())

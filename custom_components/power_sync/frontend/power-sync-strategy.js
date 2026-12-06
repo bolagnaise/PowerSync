@@ -6417,6 +6417,10 @@ class PowerSyncEVPanel extends HTMLElement {
     if (!state.enabled || presentation?.status === 'no_plan') {
       return '<div class="planned-window" role="status">No Smart Schedule window is planned for this EV.</div>';
     }
+    if (presentation?.status === 'unmet') {
+      const detail = presentation.reason ? ` ${this._escHtml(presentation.reason)}.` : '';
+      return `<div class="planned-window" role="status">No Smart Schedule window fits before this EV's departure time.${detail} Check its departure time, target and maximum grid price.</div>`;
+    }
     if (presentation?.status === 'stale') {
       return '<div class="planned-window" role="status">Smart Schedule plan is stale; waiting for a refreshed plan.</div>';
     }
@@ -9607,21 +9611,19 @@ function _boardCards(ctx) {
     });
   }
 
-  if (hasE('load_forecast_today_remaining') || hasE('load_forecast_tomorrow') || hasOptimizer) {
+  if (hasOptimizer) {
+    add({ key: 'bp48', title: 'Planned battery power', meta: 'Next 48 hours, kW', native: 'ps-battery-plan-card', config: {} });
+  }
+
+  // The load totals live in this card; there is no separate Load forecast card.
+  if (hasOptimizer || hasE('load_forecast_today_remaining') || hasE('load_forecast_tomorrow')) {
     add({
-      key: 'forecast', title: 'Load forecast', native: 'ps-load-forecast-card',
+      key: 'sl48', title: 'Solar and load forecast', meta: 'Next 48 hours, kW', native: 'ps-solar-load-card',
       config: { entities: {
+        solar: se('solar_power'),
         todayRemaining: se('load_forecast_today_remaining'), tomorrow: se('load_forecast_tomorrow'),
         away: reg('switch', 'away_mode'),
       } },
-    });
-  }
-
-  if (hasOptimizer) {
-    add({ key: 'bp48', title: 'Planned battery power', meta: 'Next 48 hours, kW', native: 'ps-battery-plan-card', config: {} });
-    add({
-      key: 'sl48', title: 'Solar and load forecast', meta: 'Next 48 hours, kW', native: 'ps-solar-load-card',
-      config: { entities: { solar: se('solar_power') } },
     });
   }
 

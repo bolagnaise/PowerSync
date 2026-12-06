@@ -15,12 +15,13 @@ import calendar
 import hashlib
 import json
 import logging
+import copy
 import math
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
-from functools import cached_property
+from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping
 
 if TYPE_CHECKING:
@@ -45,6 +46,8 @@ from .battery_optimizer import (
     BatteryOptimizer,
     OptimizerResult,
 )
+from .negative_import import NEGATIVE_IMPORT_GRID_ONLY_REASON
+from ..demand_charge_config import configured_demand_window, demand_import_objective_prices
 from .cost_neutral import (
     CostNeutralBudget,
     CostNeutralPlan,
@@ -64,6 +67,16 @@ from .external_energy_resource import (
     expand_external_energy_sessions,
     reduce_external_energy_ledger,
     resolve_external_energy_sessions,
+)
+from .near_term import (
+    NEAR_TERM_MAX_PLAN_AGE,
+    NEAR_TERM_SLOW_CYCLE_SECONDS,
+    NearTermSnapshot,
+    build_near_term_inputs,
+    near_term_result_usable,
+    patch_schedule,
+    patch_series,
+    prepare_near_term_optimizer,
 )
 from .planning_run import OptimizationRun, OptimizerPlanSuperseded
 from .schedule_reader import OptimizationSchedule, ScheduleAction
@@ -503,6 +516,7 @@ class OptimizationConfig:
     max_grid_import_w: int | None = None
     max_grid_export_w: int | None = None
     allow_grid_charge: bool = True
+    block_battery_export: bool = False
     max_grid_charge_price: float | None = None
     min_export_price: float = DEFAULT_OPTIMIZATION_MIN_EXPORT_PRICE
     grid_charge_soc_cap: float = 1.0
@@ -1081,6 +1095,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # complete and re-command the battery after disable() already
         # restored normal operation.
         self._price_reoptimize_task: asyncio.Task | None = None
+        self._price_replan_pending = False
+        # Near-term repair of the committed plan against a fresh live price.
+        self._near_term_task: asyncio.Task | None = None
+        self._near_term_pending = False
+        self._near_term_snapshot: NearTermSnapshot | None = None
+        self._near_term_status: dict[str, Any] | None = None
+        self._plan_revision = 0
+        self._last_full_cycle_s: float | None = None
 
     def _monitoring_mode_active(self) -> bool:
         """Return True when monitoring mode should block hardware writes."""
@@ -1320,6 +1342,55 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         wanted = getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
         return wanted != bool(getattr(self, "_idle_ev_grid_hold_applied", False))
+
+    @staticmethod
+    def _managed_ev_charge_refusal(battery) -> dict[str, Any] | None:
+        """Return a fresh Tesla charge refusal caused by a managed EV session."""
+        recent = getattr(battery, "recent_command_failure", None)
+        try:
+            failure = recent() if callable(recent) else None
+        except Exception:  # noqa: BLE001 - a diagnostic read must not stop control
+            return None
+        if (
+            isinstance(failure, dict)
+            and failure.get("command") == "force_charge"
+            and failure.get("reason") == "managed_ev_charging"
+        ):
+            return failure
+        return None
+
+    async def _hold_after_managed_ev_charge_refusal(self, battery, action) -> bool:
+        """Hold the Powerwall when its planned charge is refused for a managed EV.
+
+        Native Tesla charging is refused while PowerSync charges a car on the
+        same site and the gateway enforces no site import cap. Keeping the
+        previous action marker left the Powerwall in self-consumption, so it
+        discharged into the car during the cheap window it was meant to fill
+        (ticket 223). The battery cannot charge, so hold it at its current SOC
+        through the Preserve Home Battery no-discharge path (backup reserve)
+        and let the grid serve the house and the car.
+        """
+        if self.battery_system != "tesla":
+            return False
+        if self._managed_ev_charge_refusal(battery) is None:
+            return False
+        if await self._set_idle_hold_mode(battery, preserve_charge=True) is False:
+            _LOGGER.warning(
+                "Optimizer: Tesla charge was refused for a managed EV and the "
+                "battery hold was not confirmed; the next cycle retries"
+            )
+            return False
+        from ..action_events import publish_optimizer_action
+
+        self._managed_ev_refusal_hold = True
+        self._last_executed_planned_action = action.action
+        self._last_executed_action = "idle"
+        publish_optimizer_action(self, action, "runtime_target", "idle")
+        _LOGGER.info(
+            "Optimizer: Tesla charge refused while PowerSync charges a car on "
+            "this site; holding the battery so it does not feed the car"
+        )
+        return True
 
     @restoration_work
     async def _release_scheduled_ev_no_discharge_mode(self, reason: str = "") -> bool:
@@ -2572,6 +2643,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             run.superseded.set()
         self._current_schedule = None
         self._last_optimizer_result = None
+        self._near_term_snapshot = None
+        self._near_term_status = None
         self._last_update_time = None
         self._last_published_optimizer_parameters = None
         self._last_ev_charge_by_vehicle_w = None
@@ -4038,6 +4111,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _powerwall_remaining_block(self, direction) -> timedelta | None:
         """Time left in the current contiguous planned force block."""
         actions = getattr(getattr(self, "_current_schedule", None), "actions", None) or []
+        if not actions:
+            return None
         current = self._get_current_action()
         matching = CHARGE_ACTIONS if direction == "charge" else EXPORT_ACTIONS
         if current is None or getattr(current, "action", None) not in matching:
@@ -5978,6 +6053,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             from ..const import (
                 CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
                 CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
+                CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT,
                 CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS,
                 CONF_OPTIMIZATION_BATTERY_EFFICIENCY_LEARNING,
                 CONF_OPTIMIZATION_DISABLE_IDLE,
@@ -5997,6 +6073,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._entry.data.get(CONF_OPTIMIZATION_ALLOW_GRID_CHARGE, True),
             )
             self._config.allow_grid_charge = bool(allow_grid_charge)
+            self._config.block_battery_export = (
+                self._entry.options.get(
+                    CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT,
+                    self._entry.data.get(CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT, False),
+                )
+                is True
+            )
+            if self._config.block_battery_export:
+                _LOGGER.info("Smart Optimization battery export: BLOCKED by user setting")
             try:
                 self._config.grid_charge_blackout_windows = (
                     normalize_grid_charge_blackout_windows(
@@ -6499,8 +6584,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         while crossing into the next billing interval must not be discarded by
         the elapsed-time duplicate guard.
         """
-        data = getattr(self.price_coordinator, "data", None)
-        if type(self.price_coordinator).__name__ == "OctopusPriceCoordinator" and isinstance(data, dict):
+        source = getattr(self, "price_coordinator", None)
+        data = getattr(source, "data", None)
+        if type(source).__name__ == "OctopusPriceCoordinator" and isinstance(data, dict):
             if data.get("revision"):
                 return ("octopus", data["revision"])
             # The REST fallback has no upstream revision, but an in-window
@@ -6608,13 +6694,33 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_price_triggered_optimization = now
         self._last_price_triggered_generation = generation
 
-        # Re-optimize with new prices and update dashboard sensors. Track the
-        # task handle so disable() can cancel it — otherwise a price-solve
-        # already in flight when disable() runs would complete afterwards
-        # and re-command the battery (see OB-10).
-        self._price_reoptimize_task = self.hass.async_create_background_task(
-            self._run_optimization(), "powersync_price_reoptimize"
-        )
+        # A full solve can outlast a 5-minute interval on small hosts. Repair
+        # the committed plan's next two hours against this price right away;
+        # the full solve below still replaces it when it finishes.
+        self._schedule_near_term_refresh()
+
+        # Re-optimize with new prices and update dashboard sensors. A price
+        # that arrives while another solve holds the lock is queued, never
+        # dropped: the drain loop re-solves with the newest prices as soon as
+        # the lock frees. Track the task handle so disable() can cancel it —
+        # otherwise a price-solve already in flight when disable() runs would
+        # complete afterwards and re-command the battery (see OB-10).
+        self._price_replan_pending = True
+        task = getattr(self, "_price_reoptimize_task", None)
+        if task is None or task.done():
+            self._price_reoptimize_task = self.hass.async_create_background_task(
+                self._run_price_updates(), "powersync_price_reoptimize"
+            )
+
+    async def _run_price_updates(self) -> None:
+        """Drain queued price generations through the ordinary guarded solve."""
+        while getattr(self, "_price_replan_pending", False) and self._enabled:
+            self._price_replan_pending = False
+            if getattr(self, "_economic_replan_pending", False):
+                # A queued settings re-plan has not read prices yet and will
+                # use the newest ones; a second full solve would only repeat it.
+                continue
+            await self._run_optimization(force=True, execution_trigger="price_update")
 
     async def _run_octopus_price_updates(self) -> None:
         """Drain the newest rate revision through the ordinary guarded solve."""
@@ -7113,6 +7219,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for attr in (
             "_polling_task", "_initial_opt_task", "_deferred_restore_task",
             "_settings_reoptimize_task", "_price_reoptimize_task",
+            "_near_term_task",
         ):
             task = getattr(self, attr, None)
             if task is not None and task is not asyncio.current_task() and not task.done():
@@ -7124,6 +7231,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self._current_schedule = None
         self._last_optimizer_result = None
+        self._near_term_snapshot = None
+        self._near_term_status = None
         self._last_update_time = None
         self._last_ev_charge_by_vehicle_w = None
         self._last_ev_charge_schedule_updated = None
@@ -8410,6 +8519,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._settings_reoptimize_requested = False
             self._economic_replan_pending = False
             self._planning_started_at = dt_util.now()
+            cycle_started = time.monotonic()
             self._solve_live_prices_c = self._live_current_prices_c()
             self._optimizer.terminal_weight = self._profit_max_terminal_weight()
             octopus_revision = (
@@ -8498,6 +8608,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # applied to this solve's display series.
             self._last_priced_import_mask = None
             self._last_optimizer_price_valid_slots = None
+            # Record the raw rows and interval this solve prices against, in
+            # the same synchronous step as the price read, so a near-term
+            # repair can apply only the live change since this solve.
+            run_price_generation = self._price_update_generation_key()
+            solve_price_rows = self._amber_price_rows()
             prices = await self._get_price_forecast()
             if prices:
                 self._last_acquisition_reference_import_prices = (
@@ -8685,6 +8800,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             import_prices = prices[0] if prices else []
             export_prices = prices[1] if prices else []
+            schedule_timestamps = self._price_timestamps(len(import_prices))
+            demand = configured_demand_window(self._entry)
+            demand_slots = [
+                demand.overlaps(stamp, self._config.interval_minutes)
+                for stamp in schedule_timestamps
+            ] if demand is not None else None
 
             # Convert forecasts from Watts (forecaster output) to kW (LP input)
             solar_forecast = [v / 1000.0 for v in solar] if solar else []
@@ -8711,8 +8832,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             production_covers_site = bool(
                 production and production.can_project()
             )
+            grid_only_slots = None
+            can_project_grid_only = getattr(production, "can_project_grid_only", None)
+            if callable(can_project_grid_only) and can_project_grid_only():
+                valid_prices = self._last_optimizer_price_valid_slots
+                grid_only_slots = [
+                    (demand_slots is None or not demand_slots[slot])
+                    and math.isfinite(price) and price < 0 and (
+                        valid_prices is None
+                        or (slot < len(valid_prices) and valid_prices[slot])
+                    )
+                    for slot, price in enumerate(import_prices)
+                ]
             solar_forecast = planned_solar(
-                solar_forecast, import_prices, enabled=production_covers_site
+                solar_forecast, import_prices, enabled=production_covers_site,
+                demand_slots=demand_slots,
             )
 
             solver_solar_forecast = list(solar_forecast)
@@ -8818,6 +8952,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 load_forecast,
                 soc,
             )
+            if demand_slots is not None:
+                grid_charge_allowed = [
+                    allowed and not protected
+                    for allowed, protected in zip(grid_charge_allowed, demand_slots, strict=True)
+                ]
             grid_charge_allowed = self._apply_custom_tariff_quota_grid_charge_limit(
                 grid_charge_allowed,
                 solar_forecast,
@@ -8854,7 +8993,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ]
             self._sync_grid_export_cap_to_optimizer()
             self._sync_optimizer_discharge_limits()
-            schedule_timestamps = self._price_timestamps(len(import_prices))
             manual_control_projection = build_manual_control_projection(
                 self._get_active_force_state(),
                 schedule_timestamps,
@@ -8952,6 +9090,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 len(import_prices),
                 cost_neutral_export_prices,
             )
+            if grid_only_slots:
+                for slot, grid_only in enumerate(grid_only_slots):
+                    if grid_only:
+                        battery_export_allowed[slot] = False
+                        priority_export_slots[slot] = False
             # Keep the exact fresh-solve masks used by execution commitment
             # checks. Recomputing these later can observe a different quota or
             # provider state from the schedule currently being executed.
@@ -9119,6 +9262,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                 ]
 
+            solver_import_prices = demand_import_objective_prices(
+                import_prices,
+                export_prices,
+                demand_slots,
+                getattr(self._optimizer, "economic_round_trip_efficiency", 0.8464),
+            )
+
             async def _run_optimizer_once(
                 reserve_floor: float | None = None,
                 export_reserve_floor: float | list[float] | None = None,
@@ -9141,7 +9291,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     job = asyncio.ensure_future(self.hass.async_add_executor_job(
                         run.solve,
                         self._optimizer.optimize,
-                        import_prices,
+                        solver_import_prices,
                         export_prices,
                         solar_forecast,
                         load_forecast if load_override is None else load_override,
@@ -9189,6 +9339,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         ),
                         calibration_soc_ceilings,
                         calibration_soc_floors,
+                        *([grid_only_slots] if grid_only_slots is not None else []),
                     ))
                     try:
                         solved = await asyncio.shield(job)
@@ -9622,6 +9773,32 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._apply_auto_reserve_recommendation(reference_result)
             self._current_schedule = result.schedule
             self._last_optimizer_result = result
+            self._plan_revision = getattr(self, "_plan_revision", 0) + 1
+            self._last_full_cycle_s = time.monotonic() - cycle_started
+            self._near_term_status = None
+            self._near_term_snapshot = self._capture_near_term_snapshot(
+                result,
+                timestamps=schedule_timestamps,
+                import_prices=import_prices,
+                export_prices=export_prices,
+                solar_kw=solar_forecast,
+                load_kw=load_forecast,
+                acquisition_cost_kwh=acq_cost,
+                battery_export_allowed=battery_export_allowed,
+                battery_charge_blocked=battery_charge_blocked,
+                grid_charge_allowed=grid_charge_allowed,
+                priority_export_slots=priority_export_slots,
+                grid_export_limits_w=grid_export_limits_w,
+                profit_max_solar_export_slots=profit_max_solar_export_slots,
+                cost_neutral_active=cost_neutral_plan is not None,
+                manual_control_active=manual_control_payload is not None,
+                calibration_active=any(
+                    value is not None
+                    for series in (calibration_soc_ceilings, calibration_soc_floors)
+                    for value in (series or ())
+                ),
+                price_rows=solve_price_rows,
+            )
             self._cost_neutral_status = cost_neutral_status
             self._planning_started_at = None
             self._last_published_optimizer_parameters = resolved_parameters
@@ -9890,6 +10067,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._octopus_price_pending = True
                 _LOGGER.info("Octopus rates changed during solve; discarding superseded execution")
                 return False
+            if run_price_generation != self._price_update_generation_key():
+                # A newer price interval settled while this plan was solving.
+                # Repair its next two hours against that price before acting,
+                # rather than executing a decision that is already stale.
+                if await self._apply_near_term_refresh(reason="solve_commit"):
+                    current_action = self._get_current_action()
             await self._execute_current_action_and_publish(
                 current_action,
                 execution_trigger=execution_trigger,
@@ -9945,6 +10128,298 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # includes the hardware target just accepted. The finally preserves
             # the successfully computed plan if a hardware write raises.
             self.async_set_updated_data(self.get_api_data())
+
+    def _amber_price_rows(self) -> list[dict[str, Any]]:
+        """Copy the raw Amber-format current and forecast rows."""
+        data = getattr(getattr(self, "price_coordinator", None), "data", None)
+        if not isinstance(data, dict):
+            return []
+        rows: list[dict[str, Any]] = []
+        for key in ("current", "forecast"):
+            values = data.get(key)
+            if isinstance(values, list):
+                rows.extend(dict(row) for row in values if isinstance(row, dict))
+        return rows
+
+    def _near_term_exclusion(
+        self,
+        result: OptimizerResult,
+        *,
+        manual_control_active: bool,
+        calibration_active: bool,
+    ) -> str | None:
+        """Why a committed plan cannot be repaired locally, or ``None``.
+
+        The repair re-solves two hours with the plan's end state. Anything
+        whose policy depends on more than that window, or that post-processes
+        the solved schedule, keeps waiting for the full solve.
+        """
+        if self._electricity_provider() != "amber":
+            return "provider_not_amber"
+        if (
+            getattr(result, "degraded", False)
+            or getattr(result, "solver_used", None) != "highs"
+            or not getattr(result, "feasible", False)
+        ):
+            return "plan_not_solved"
+        if manual_control_active:
+            return "manual_control"
+        if any(
+            getattr(action, "reason", None) == NEGATIVE_IMPORT_GRID_ONLY_REASON
+            for action in getattr(getattr(result, "schedule", None), "actions", None) or ()
+        ):
+            return "negative_import_grid_only"
+        if calibration_active or getattr(self, "_calibration_reserve_override", None) is not None:
+            return "controlled_calibration"
+        if getattr(self, "battery_system", None) == "amber_smartshift":
+            return "amber_smartshift"
+        if self._should_spread_import_schedule() or self._should_spread_export_schedule():
+            return "spread_schedule"
+        if (
+            getattr(self, "_last_import_bonus_group_ids", None)
+            or getattr(self, "_last_export_bonus_group_ids", None)
+            or any(getattr(self, "_last_zerohero_bonus_prices", None) or ())
+            or any(getattr(self, "_last_zerocharge_bonus_prices", None) or ())
+            or any(getattr(result, "free_import_command_slots", None) or ())
+        ):
+            return "provider_quota"
+        if self._external_energy_resource_config() is not None:
+            return "external_energy"
+        return None
+
+    def _capture_near_term_snapshot(
+        self,
+        result: OptimizerResult,
+        *,
+        timestamps: list[datetime],
+        import_prices: list[float],
+        export_prices: list[float],
+        solar_kw: list[float],
+        load_kw: list[float],
+        acquisition_cost_kwh: float,
+        battery_export_allowed: bool | list[bool],
+        battery_charge_blocked: list[bool],
+        grid_charge_allowed: list[bool],
+        priority_export_slots: list[bool],
+        grid_export_limits_w: list[float | None] | None,
+        profit_max_solar_export_slots: list[bool],
+        cost_neutral_active: bool,
+        manual_control_active: bool,
+        calibration_active: bool,
+        price_rows: list[dict[str, Any]],
+    ) -> NearTermSnapshot | None:
+        """Record the committed plan's inputs for later near-term repairs."""
+        try:
+            reason = self._near_term_exclusion(
+                result,
+                manual_control_active=manual_control_active,
+                calibration_active=calibration_active,
+            )
+            if reason is not None:
+                self._near_term_status = {"state": "unavailable", "reason": reason}
+                return None
+            optimizer = self._optimizer
+            price_valid_slots = getattr(self, "_last_optimizer_price_valid_slots", None)
+            return NearTermSnapshot(
+                committed_at=dt_util.now(),
+                interval_minutes=max(1, int(self._config.interval_minutes or 5)),
+                timestamps=list(timestamps),
+                import_prices=list(import_prices),
+                export_prices=list(export_prices),
+                solar_kw=list(solar_kw),
+                load_kw=list(load_kw),
+                cost_function=self._cost_function.value,
+                acquisition_cost_kwh=float(acquisition_cost_kwh or 0.0),
+                battery_export_allowed=(
+                    battery_export_allowed
+                    if isinstance(battery_export_allowed, bool)
+                    else list(battery_export_allowed)
+                ),
+                battery_charge_blocked=list(battery_charge_blocked),
+                allow_grid_charge=bool(self._config.allow_grid_charge),
+                grid_charge_allowed=list(grid_charge_allowed),
+                priority_export_slots=list(priority_export_slots),
+                disable_idle=self._should_disable_idle_schedule(),
+                grid_export_limits_w=(
+                    list(grid_export_limits_w)
+                    if grid_export_limits_w is not None
+                    else None
+                ),
+                prevent_simultaneous_grid_flow=False,
+                profit_max_solar_export_slots=list(profit_max_solar_export_slots),
+                price_valid_slots=(
+                    list(price_valid_slots) if price_valid_slots is not None else None
+                ),
+                acquisition_cost_known_zero=bool(
+                    getattr(self, "_last_acquisition_cost_known_zero", False)
+                ),
+                cost_neutral_active=bool(cost_neutral_active),
+                backup_reserve=result.modeled_backup_reserve,
+                export_reserve_floor=result.modeled_export_reserve_floor,
+                export_reserve_floor_slots=(
+                    list(result.modeled_export_reserve_floor_slots)
+                    if result.modeled_export_reserve_floor_slots is not None
+                    else None
+                ),
+                pre_window_slot=getattr(optimizer, "pre_window_slot", None),
+                pre_window_soc_target=float(
+                    getattr(optimizer, "pre_window_soc_target", 0.0) or 0.0
+                ),
+                plan_actions=list(result.schedule.actions),
+                plan_battery_to_grid_w=list(result.battery_to_grid_w or []),
+                plan_grid_export_w=list(result.grid_export_w or []),
+                price_rows=list(price_rows or []),
+                optimizer_template=copy.copy(optimizer),
+                plan_revision=getattr(self, "_plan_revision", 0),
+            )
+        except Exception as err:  # Diagnostic capability only.
+            _LOGGER.debug("Near-term plan refresh unavailable: %s", err)
+            self._near_term_status = {"state": "unavailable", "reason": "capture_failed"}
+            return None
+
+    def _schedule_near_term_refresh(self) -> None:
+        """Queue a near-term repair when a full solve is busy or slow."""
+        if not getattr(self, "_enabled", False):
+            return
+        if getattr(self, "_near_term_snapshot", None) is None:
+            return
+        lock = getattr(self, "_optimization_lock", None)
+        busy = lock is not None and lock.locked()
+        slow = (getattr(self, "_last_full_cycle_s", None) or 0.0) >= NEAR_TERM_SLOW_CYCLE_SECONDS
+        if not busy and not slow:
+            return
+        self._near_term_pending = True
+        task = getattr(self, "_near_term_task", None)
+        if task is None or task.done():
+            self._near_term_task = self.hass.async_create_background_task(
+                self._run_near_term_refreshes(), "powersync_near_term_refresh"
+            )
+
+    async def _run_near_term_refreshes(self) -> None:
+        """Apply queued near-term repairs, then act on the repaired slot."""
+        while getattr(self, "_near_term_pending", False) and getattr(self, "_enabled", False):
+            self._near_term_pending = False
+            if await self._apply_near_term_refresh(reason="price_update"):
+                await self._execute_cached_current_action_if_changed(
+                    allow_during_solve=True
+                )
+                self.async_set_updated_data(self.get_api_data())
+
+    async def _apply_near_term_refresh(self, *, reason: str) -> bool:
+        """Repair the committed plan's next two hours against the live price.
+
+        Returns True when the current schedule was replaced. Any failure keeps
+        the committed plan unchanged; the full solve remains the fallback.
+        """
+        snapshot = getattr(self, "_near_term_snapshot", None)
+        if (
+            snapshot is None
+            or not getattr(self, "_enabled", False)
+            or getattr(self, "_current_schedule", None) is None
+            or getattr(self, "_last_optimizer_result", None) is None
+        ):
+            return False
+        now = dt_util.now()
+        if now - snapshot.committed_at > NEAR_TERM_MAX_PLAN_AGE:
+            self._near_term_status = {"state": "skipped", "reason": "plan_too_old"}
+            return False
+        if not self._energy_telemetry_ready():
+            return False
+        soc, _capacity = await self._get_battery_state()
+        initial_solar = (
+            self._battery_provenance_solar_kwh
+            if self._battery_provenance_is_usable()
+            else 0.0
+        )
+        inputs = build_near_term_inputs(
+            snapshot,
+            now=now,
+            soc=soc,
+            live_rows=self._amber_price_rows(),
+            initial_solar_energy_kwh=initial_solar,
+        )
+        if inputs is None:
+            return False
+        optimizer = prepare_near_term_optimizer(snapshot, inputs.start, inputs.window)
+        if optimizer is None:
+            return False
+        economic_revision = getattr(self, "_economic_mode_revision", 0)
+        started = time.monotonic()
+        try:
+            result = await self.hass.async_add_executor_job(
+                partial(optimizer.optimize, **inputs.kwargs)
+            )
+        except Exception as err:
+            _LOGGER.warning(
+                "Near-term plan refresh failed; keeping the committed plan: %s", err
+            )
+            self._near_term_status = {"state": "failed", "reason": type(err).__name__}
+            return False
+        elapsed = time.monotonic() - started
+        problem = near_term_result_usable(result, inputs)
+        if problem is not None:
+            _LOGGER.info(
+                "Near-term plan refresh discarded (%s); keeping the committed plan",
+                problem,
+            )
+            self._near_term_status = {"state": "discarded", "reason": problem}
+            return False
+        committed = self._last_optimizer_result
+        if (
+            not getattr(self, "_enabled", False)
+            or self._near_term_snapshot is not snapshot
+            or getattr(self, "_plan_revision", 0) != snapshot.plan_revision
+            or getattr(self, "_economic_mode_revision", 0) != economic_revision
+            or committed is None
+            or self._current_schedule is None
+        ):
+            # A newer full plan or a settings change won while this solved.
+            return False
+        start = inputs.start
+        previous = self._current_schedule.actions[start]
+        schedule = patch_schedule(
+            self._current_schedule,
+            snapshot.plan_actions,
+            start,
+            result.schedule.actions,
+        )
+        current = schedule.actions[start]
+        status = {
+            "state": "applied",
+            "reason": reason,
+            "applied_at": now.isoformat(),
+            "start_slot": start,
+            "window_slots": inputs.window,
+            "import_price_change_c": round(inputs.import_delta * 100.0, 2),
+            "export_price_change_c": round(inputs.export_delta * 100.0, 2),
+            "terminal_soc_floor": round(inputs.terminal_floor, 4),
+            "solve_time_s": round(elapsed, 3),
+            "planned_action": previous.action,
+            "current_action": current.action,
+        }
+        self._current_schedule = schedule
+        self._last_optimizer_result = dataclass_replace(
+            committed,
+            schedule=schedule,
+            grid_import_w=patch_series(committed.grid_import_w, start, result.grid_import_w),
+            grid_export_w=patch_series(committed.grid_export_w, start, result.grid_export_w),
+            battery_to_grid_w=patch_series(
+                committed.battery_to_grid_w, start, result.battery_to_grid_w
+            ),
+            lp_stats={**(committed.lp_stats or {}), "near_term_refresh": status},
+        )
+        self._near_term_status = status
+        _DECISION_LOGGER.info(
+            "Near-term plan refresh (%s, %.2fs): import %+.1fc, export %+.1fc; "
+            "current slot %s -> %s",
+            reason,
+            elapsed,
+            inputs.import_delta * 100.0,
+            inputs.export_delta * 100.0,
+            previous.action,
+            current.action,
+        )
+        return True
 
     async def _wait_for_restart_force_restore(self) -> bool:
         """Wait for stale optimizer force cleanup before dispatching hardware."""
@@ -10036,8 +10511,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await asyncio.sleep(60)
 
     @optimizer_work
-    async def _execute_cached_current_action_if_changed(self) -> None:
-        """Apply the cached schedule action when coordinator refresh crosses a boundary."""
+    async def _execute_cached_current_action_if_changed(
+        self,
+        *,
+        allow_during_solve: bool = False,
+    ) -> None:
+        """Apply the cached schedule action when coordinator refresh crosses a boundary.
+
+        ``allow_during_solve`` lets a near-term repair of the committed plan
+        act while a slow full solve holds the optimisation lock. Execution is
+        still serialised on ``_execute_lock`` with the solve's own commit.
+        """
         if not getattr(self, "_enabled", False):
             return
         if not getattr(self, "_executor", None):
@@ -10045,7 +10529,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         revision = getattr(self, "_economic_mode_revision", 0)
 
         optimization_lock = getattr(self, "_optimization_lock", None)
-        if optimization_lock is not None and optimization_lock.locked():
+        if (
+            not allow_during_solve
+            and optimization_lock is not None
+            and optimization_lock.locked()
+        ):
             return
 
         current_action = self._get_current_action()
@@ -10345,6 +10833,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._config.disable_idle_enabled
             or getattr(getattr(self, "energy_coordinator", None), "supports_idle_hold", True) is False
         )
+
+    def supports_negative_import_hold(self) -> bool:
+        """Use dispatch paths that hold battery output while grid-connected."""
+        battery = getattr(self, "battery_system", None)
+        if battery == "tesla":
+            runtime = self.hass.data.get(DOMAIN, {}).get(self.entry_id, {})
+            return (
+                callable(runtime.get("async_zero_power_optimizer_idle"))
+                and self._supports_local_powerwall_target_power("charge")
+            )
+        energy = getattr(self, "energy_coordinator", None)
+        if not callable(getattr(energy, "set_backup_mode", None)):
+            return False
+        if getattr(energy, "supports_idle_hold", True) is False:
+            return False
+        if battery == "goodwe":
+            return bool(getattr(energy, "_ems_prefix", None))
+        # These modes leave independent PV production controls in place.
+        # Sigenergy's Idle mode replaces the EMS mode required by its DC cap.
+        return battery in {"foxess", "sungrow", "fronius_reserva", "saj_h2"}
 
     def _adopt_solved_ev_series(self, result: Any) -> None:
         """Publish the solved EV draw everywhere the overlay used to go.
@@ -10786,6 +11294,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         result = getattr(self, "_last_optimizer_result", None)
         if action_name is not None and getattr(result, "degraded", False):
             return "self_consumption"
+        if timestamp is not None and action_name in {"charge", "idle"} and self._is_in_demand_window_at(timestamp):
+            return "self_consumption"
         if action_name != "idle":
             return action_name
         # No Idle takes precedence over every optimizer hold, including Charge
@@ -10793,8 +11303,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # emitted trajectory is modeled the same way, so a stale schedule
         # cannot publish IDLE after the setting is enabled.
         if self._should_disable_idle_schedule():
-            return "self_consumption"
-        if timestamp is not None and self._is_in_demand_window_at(timestamp):
             return "self_consumption"
         return action_name
 
@@ -11067,7 +11575,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             gap_end = idx
             gap_slots = gap_end - gap_start
 
-            if any(pos in fixed_manual_positions for pos in range(gap_start, gap_end)):
+            if any(
+                pos in fixed_manual_positions
+                or getattr(actions[pos], "reason", None) == NEGATIVE_IMPORT_GRID_ONLY_REASON
+                for pos in range(gap_start, gap_end)
+            ):
                 continue
             if preserve_ev_sources and any(
                 actions[pos].ev_charge_w > 1e-9 for pos in range(gap_start, gap_end)
@@ -11086,6 +11598,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     export_prices,
                 )
             ):
+                continue
+            if self._user_blocks_battery_export():
                 continue
             min_export_price = normalize_min_export_price(
                 getattr(self._config, "min_export_price", 0.0)
@@ -11525,7 +12039,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 min_export_price,
             )
         )
-        if hard_runtime_block or not price_is_usable:
+        if (
+            hard_runtime_block
+            or not price_is_usable
+            or self._user_blocks_battery_export()
+        ):
             return None
 
         export_allowed_slots = getattr(
@@ -11822,6 +12340,68 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         entry_data = self.hass.data.get(DOMAIN, {}).get(self.entry_id, {})
         return entry_data.get("sigenergy_curtailment_state") == "curtailed"
+
+    def _site_export_curtailment_active(self) -> bool:
+        """Return True while any PowerSync curtailment is blocking export now.
+
+        A Profit Max solar-export hold stops battery charging so surplus solar
+        is exported. While curtailment holds export at zero, that surplus has
+        nowhere to go and the inverter clips PV to the house load instead.
+        """
+        from ..const import DOMAIN
+
+        hass = getattr(self, "hass", None)
+        domain_data = getattr(hass, "data", {}) if hass is not None else {}
+        if not isinstance(domain_data, dict):
+            return False
+        entry_data = domain_data.get(DOMAIN, {}).get(
+            getattr(self, "entry_id", None), {}
+        )
+        if not isinstance(entry_data, dict):
+            return False
+        return any(
+            isinstance(key, str)
+            and key.endswith("_curtailment_state")
+            and value == "curtailed"
+            for key, value in entry_data.items()
+        )
+
+    def _curtailment_export_floor_per_kwh(self) -> float:
+        """Return the user's curtailment entry threshold in $/kWh."""
+        from ..curtailment_config import get_curtailment_price_thresholds
+
+        enter_cents, _ = get_curtailment_price_thresholds(
+            getattr(self, "_entry", None)
+        )
+        return enter_cents / 100.0
+
+    def _solar_export_blocked_by_curtailment(self, action: Any) -> str | None:
+        """Return why a solar-export hold would only clip solar right now."""
+        if self._site_export_curtailment_active():
+            return "export curtailment is active"
+        export_prices = getattr(self, "_last_export_prices", None)
+        if not export_prices:
+            return None
+        current_export = self._current_effective_export_price_for_action(
+            export_prices,
+            action,
+        )
+        if current_export is None:
+            # Same fallback as the discharge/export threshold override.
+            current_export = export_prices[0]
+        try:
+            current_export = float(current_export)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(current_export):
+            return None
+        floor = self._curtailment_export_floor_per_kwh()
+        if current_export < floor:
+            return (
+                f"export price {current_export * 100:.1f}c/kWh is below the "
+                f"{floor * 100:.1f}c curtailment threshold"
+            )
+        return None
 
     async def _force_discharge_through_export_guard(
         self,
@@ -12740,10 +13320,55 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         runtime_action = self._effective_runtime_action(
             getattr(action, "action", None),
         )
+        demand = configured_demand_window(getattr(self, "_entry", None))
+        demand_protected = self._is_in_demand_window() or (
+            demand is not None and demand.overlaps(dt_util.now(), 2)
+        )
+        if demand_protected and runtime_action in {"charge", "idle"}:
+            runtime_action = "self_consumption"
+        production = getattr(getattr(self, "hass", None), "data", {}).get(DOMAIN, {}).get(
+            getattr(self, "entry_id", None), {}
+        ).get("solar_production_runtime")
+        optimizer_stop_active = getattr(production, "optimizer_stop_active", None)
+        negative_import_stop = bool(callable(optimizer_stop_active) and optimizer_stop_active())
+        may_stop_pv = getattr(production, "can_stop_for_optimizer", None)
+        negative_import_requested = bool(callable(may_stop_pv) and may_stop_pv())
+        negative_import_hold = bool(
+            negative_import_stop and not demand_protected and runtime_action != "charge"
+            and not degraded and self.supports_negative_import_hold()
+        )
+        if negative_import_hold:
+            runtime_action = "idle"
+        elif (
+            (negative_import_requested and runtime_action in EXPORT_ACTIONS | {"off_grid", "solar_export"})
+            or (
+                getattr(action, "reason", None) == NEGATIVE_IMPORT_GRID_ONLY_REASON
+                and getattr(action, "action", None) == "idle"
+            )
+        ):
+            runtime_action = "self_consumption"
+        if runtime_action == "solar_export":
+            curtailment_block = self._solar_export_blocked_by_curtailment(action)
+            if curtailment_block:
+                # Blocking charge while export is curtailed clips PV to the
+                # house load with the battery not full (ticket #191).
+                _LOGGER.info(
+                    "Profit Max: solar-export hold skipped because %s; "
+                    "letting the battery absorb surplus solar",
+                    curtailment_block,
+                )
+                runtime_action = "self_consumption"
         battery_export_price_blocked = False
         min_export_price = normalize_min_export_price(
             getattr(self._config, "min_export_price", 0.0)
         )
+        if runtime_action in EXPORT_ACTIONS and self._user_blocks_battery_export():
+            _LOGGER.info(
+                "Optimizer: battery export blocked by Block battery export "
+                "setting; restoring self_consumption"
+            )
+            runtime_action = "self_consumption"
+            battery_export_price_blocked = True
         if runtime_action in EXPORT_ACTIONS:
             settlement_export_prices = getattr(
                 self,
@@ -12884,14 +13509,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and force_state.get("source") == "optimizer"
             and force_state.get("type") == "charge"
         )
-        if (
-            not user_force_active
-            and (runtime_action == "charge" or optimizer_charge_active)
-            and self._amber_spike_protected_slots(1, dt_util.now())[0]
+        if not user_force_active and (
+            (demand_protected and optimizer_charge_active)
+            or ((runtime_action == "charge" or optimizer_charge_active)
+                and self._amber_spike_protected_slots(1, dt_util.now())[0])
         ):
             _LOGGER.info(
-                "Optimizer: Amber Spike Protection blocks automatic grid charge; "
-                "restoring self_consumption"
+                "Optimizer: %s blocks automatic grid charge; restoring self_consumption",
+                "demand window" if demand_protected else "Amber Spike Protection",
             )
             restore_success = False
             if hasattr(battery, "restore_normal"):
@@ -12900,7 +13525,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 restore_success = await fenced_call(self, lambda: battery.set_self_consumption_mode(), 'set_self_consumption_mode')
             if restore_success is False:
                 _LOGGER.warning(
-                    "Optimizer: spike-protection restore failed; retaining force "
+                    "Optimizer: grid-charge protection restore failed; retaining force "
                     "state for retry"
                 )
                 return
@@ -13194,6 +13819,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         allow_boundary_overrun=False,
                         minimum_minutes=self._config.interval_minutes + 5,
                     )
+                    if force_type == "charge" and demand is not None:
+                        minutes_to_demand = self._minutes_to_demand_start()
+                        if minutes_to_demand is not None:
+                            extend_mins = min(extend_mins, max(1, minutes_to_demand - 1))
                     targetless_window_shortened = False
                     if (
                         force_type == "discharge"
@@ -13775,10 +14404,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 effective_action = "self_consumption"
 
-            if effective_action == "idle" and self._is_in_demand_window():
-                _LOGGER.info(
-                    "Optimizer: Overriding IDLE → self_consumption during demand charge window"
-                )
+            if effective_action in {"charge", "idle"} and self._is_in_demand_window():
                 effective_action = "self_consumption"
 
             # The optimizer reserve is for charge/discharge decisions only.
@@ -13798,7 +14424,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     EV_GRID_BATTERY_HOLD_REASON,
                 )
             )
-            if effective_action == "idle" and not economic_hold:
+            if effective_action == "idle" and not economic_hold and not negative_import_hold:
                 try:
                     soc_now, _ = await self._get_battery_state()
                     opt_reserve = self.active_optimizer_reserve
@@ -13850,7 +14476,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         effective_action = "self_consumption"
 
             preserve_active = self._scheduled_ev_preserve_active()
-            if preserve_active and effective_action in (
+            if preserve_active and not (negative_import_hold or demand_protected) and effective_action in (
                 "discharge",
                 "export",
                 "consume",
@@ -13863,13 +14489,28 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         effective_action,
                     )
                 effective_action = "no_discharge"
-            elif not preserve_active:
-                await self._release_scheduled_ev_no_discharge_mode("preserve inactive")
+            elif not preserve_active or demand_protected:
+                await self._release_scheduled_ev_no_discharge_mode(
+                    "demand window" if demand_protected else "preserve inactive"
+                )
 
             # When transitioning from IDLE to another action, immediately undo
             # what IDLE did (restore work mode and backup_reserve) before
             # executing the new LP action.
             prev = self._last_executed_action
+            if (
+                prev == "idle"
+                and effective_action == "charge"
+                and getattr(self, "_managed_ev_refusal_hold", False)
+                and self.battery_system == "tesla"
+                and self._managed_ev_charge_refusal(battery) is not None
+            ):
+                # Retrying would restore the reserve and let the battery feed
+                # the car until the same refusal returns. Retry once the
+                # refusal is no longer recent (the car may have stopped).
+                self._last_executed_planned_action = action.action
+                publish_optimizer_action(self, action, "runtime_target", "idle")
+                return
             if prev == "idle" and effective_action == "charge":
                 charge_headroom_blocked = getattr(self, "_cloud_tariff_charge_headroom_blocked", None)
                 if self.battery_system == "tesla" and charge_headroom_blocked is not None:
@@ -13886,6 +14527,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         return
             if prev == "idle" and effective_action != "idle":
                 self._idle_ev_grid_hold_applied = False
+                self._managed_ev_refusal_hold = False
                 if getattr(self, "_idle_no_discharge_active", False):
                     if not await self._restore_idle_no_discharge_mode(
                         "optimizer action transition"
@@ -14213,6 +14855,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             **self._charge_grid_target_kwargs(action),
                         ), 'force_charge')
                         if force_result is False:
+                            if await self._hold_after_managed_ev_charge_refusal(
+                                battery, action
+                            ):
+                                return
                             _LOGGER.warning(
                                 "Optimizer: force-charge command failed — keeping "
                                 "previous action marker so the next cycle retries"
@@ -14236,6 +14882,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             **self._charge_grid_target_kwargs(action),
                         ), 'force_charge')
                         if force_result is False:
+                            if await self._hold_after_managed_ev_charge_refusal(
+                                battery, action
+                            ):
+                                return
                             _LOGGER.warning(
                                 "Optimizer: force-charge command failed — keeping "
                                 "previous action marker so the next cycle retries"
@@ -14453,12 +15103,25 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "EV hold ended"
                     ):
                         return
-                if await self._set_idle_hold_mode(
-                    battery,
-                    preserve_charge=(
-                        ev_grid_hold or self._should_disable_idle_schedule()
-                    ),
-                ) is False:
+                if negative_import_hold:
+                    # Admission may have changed while clearing a previous dispatch.
+                    if not optimizer_stop_active():
+                        self._schedule_settings_reoptimization()
+                        return
+                    if self.battery_system == "tesla":
+                        zero_hold = self.hass.data[DOMAIN][self.entry_id]["async_zero_power_optimizer_idle"]
+                        held = await fenced_call(self, zero_hold, "negative_import_idle")
+                    else:
+                        held = await self._set_idle_hold_mode(battery, preserve_charge=True)
+                    failed = held is not True
+                else:
+                    failed = await self._set_idle_hold_mode(
+                        battery,
+                        preserve_charge=(
+                            ev_grid_hold or self._should_disable_idle_schedule()
+                        ),
+                    ) is False
+                if failed:
                     _LOGGER.warning(
                         "Optimizer: IDLE command failed — keeping previous action "
                         "marker so the next cycle retries"
@@ -14963,6 +15626,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             publish_optimizer_action(self, action, "failed")
             _LOGGER.error("Failed to execute optimizer action: %s", e)
 
+    def _user_blocks_battery_export(self) -> bool:
+        """Return whether the user's Block battery export setting is on.
+
+        It removes every automatic battery-to-grid export (planned, priority,
+        bridged and executed). Natural solar export and explicit manual force
+        discharge are unchanged.
+        """
+        config = getattr(self, "_config", None)
+        return getattr(config, "block_battery_export", False) is True
+
     def _battery_export_price_status(self, action: Any | None = None) -> dict[str, Any]:
         """Describe the price gate, independently of solar and execution state."""
         floor = normalize_min_export_price(
@@ -14977,7 +15650,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if prices else None
         )
         allowed = floor <= 0 or export_price_allows_battery_export(price, floor)
-        if floor <= 0:
+        user_blocked = self._user_blocks_battery_export()
+        if user_blocked:
+            allowed = False
+            reason = "blocked_by_setting"
+        elif floor <= 0:
             reason = "disabled"
         elif price is None or not math.isfinite(price):
             reason = "price_unavailable"
@@ -14986,7 +15663,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             reason = "price_at_or_above_minimum"
         return {
-            "enabled": floor > 0,
+            "enabled": floor > 0 or user_blocked,
             "minimum_price_c_per_kwh": round(floor * 100, 3),
             "evaluated_price_c_per_kwh": (
                 round(price * 100, 6)
@@ -15010,6 +15687,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._calibration_blocks_battery_export():
             # Tesla refuses forced export during calibration and the gateway
             # can import at peak instead. Plan self-consumption until it ends.
+            return allowed
+        if self._user_blocks_battery_export():
             return allowed
 
         slot_sources = [
@@ -15074,6 +15753,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         allowed = [False] * n
         if self._calibration_blocks_battery_export():
+            return allowed
+        if self._user_blocks_battery_export():
             return allowed
         slot_sources = [
             self._agl_battery_reward_export_slots(n, export_prices),
@@ -16077,6 +16758,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 deadline_target_kwh = required_kwh
                 deadline_capacity_remaining_kwh = reachable_kwh
         margin = 0.001  # Internal 0.1c/kWh anti-churn margin; not user config.
+        # Slots priced below the curtailment threshold are curtailed to zero
+        # export, so a charge hold there clips solar instead of exporting it.
+        curtailment_floor = margin
+        floor_resolver = getattr(self, "_curtailment_export_floor_per_kwh", None)
+        if callable(floor_resolver):
+            try:
+                curtailment_floor = max(margin, float(floor_resolver()))
+            except (TypeError, ValueError):
+                curtailment_floor = margin
+        curtailed_resolver = getattr(self, "_site_export_curtailment_active", None)
+        export_curtailed_now = bool(
+            callable(curtailed_resolver) and curtailed_resolver()
+        )
         current_slot_status: dict[str, Any] | None = None
         rejection_counts: dict[str, int] = {}
 
@@ -16138,6 +16832,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             if export_prices[idx] <= margin:
                 _record_slot(idx, "non_positive_export_price", **slot_details)
+                continue
+            if export_prices[idx] < curtailment_floor:
+                _record_slot(idx, "below_curtailment_threshold", **slot_details)
+                continue
+            if idx == 0 and export_curtailed_now:
+                _record_slot(idx, "export_curtailed", **slot_details)
                 continue
             deferred_kwh = min(
                 remaining_headroom_kwh,
@@ -17169,29 +17869,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _apply_demand_charge_penalty(
         self, import_prices: list[float]
     ) -> list[float]:
-        """Add import price penalty during demand charge windows.
-
-        During configured demand charge peak periods, adds a penalty to
-        import prices that strongly discourages grid imports. The LP will
-        prefer battery discharge or self-consumption during these windows.
-        """
-        if not self._entry or not import_prices:
+        """Value avoided demand imports without modifying settlement prices."""
+        window = configured_demand_window(self._entry)
+        if window is None or not import_prices:
             return import_prices
 
-        from ..const import (
-            CONF_DEMAND_CHARGE_ENABLED,
-            CONF_DEMAND_CHARGE_RATE,
-            CONF_DEMAND_CHARGE_START_TIME,
-            CONF_DEMAND_CHARGE_END_TIME,
-            CONF_DEMAND_CHARGE_DAYS,
-        )
-
-        enabled = self._entry.options.get(
-            CONF_DEMAND_CHARGE_ENABLED,
-            self._entry.data.get(CONF_DEMAND_CHARGE_ENABLED, False),
-        )
-        if not enabled:
-            return import_prices
+        from ..const import CONF_DEMAND_CHARGE_RATE
 
         rate = self._entry.options.get(
             CONF_DEMAND_CHARGE_RATE,
@@ -17200,120 +17883,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if rate <= 0:
             return import_prices
 
-        start_str = self._entry.options.get(
-            CONF_DEMAND_CHARGE_START_TIME,
-            self._entry.data.get(CONF_DEMAND_CHARGE_START_TIME, "14:00"),
-        )
-        end_str = self._entry.options.get(
-            CONF_DEMAND_CHARGE_END_TIME,
-            self._entry.data.get(CONF_DEMAND_CHARGE_END_TIME, "20:00"),
-        )
-        days = self._entry.options.get(
-            CONF_DEMAND_CHARGE_DAYS,
-            self._entry.data.get(CONF_DEMAND_CHARGE_DAYS, "All Days"),
-        )
-
-        # Parse start/end times
-        try:
-            s_parts = start_str.split(":")
-            start_min = int(s_parts[0]) * 60 + int(s_parts[1])
-            e_parts = end_str.split(":")
-            end_min = int(e_parts[0]) * 60 + int(e_parts[1])
-        except (ValueError, IndexError):
-            return import_prices
-
-        # Penalty: rate/10 converts $/kW/month to aggressive $/kWh penalty
+        # Convert the configured demand charge rate to an optimisation price.
+        # A negative retail rate must never make a protected import attractive.
         penalty = rate / 10.0
-
         now = dt_util.now()
         interval = self._config.interval_minutes
+        start = now.replace(minute=now.minute // interval * interval, second=0, microsecond=0)
         adjusted = list(import_prices)
-        penalised = 0
-
-        for t in range(len(adjusted)):
-            ts = now + timedelta(minutes=t * interval)
-            weekday = ts.weekday()
-
-            # Day filter
-            if days == "Weekdays Only" and weekday >= 5:
-                continue
-            if days == "Weekends Only" and weekday < 5:
-                continue
-
-            current_min = ts.hour * 60 + ts.minute
-
-            # Time window check (handles overnight wrap)
-            in_window = False
-            if end_min <= start_min:
-                in_window = current_min >= start_min or current_min < end_min
-            else:
-                in_window = start_min <= current_min < end_min
-
-            if in_window:
-                adjusted[t] += penalty
-                penalised += 1
-
-        if penalised:
-            _LOGGER.info(
-                "Demand charge penalty: +$%.2f/kWh on %d intervals (%s-%s, %s)",
-                penalty, penalised, start_str, end_str, days,
-            )
-
+        count = 0
+        for index, timestamp in enumerate(self._interval_timestamps(start, len(adjusted), interval)):
+            if window.overlaps(timestamp, interval):
+                adjusted[index] = max(adjusted[index] + penalty, penalty)
+                count += 1
+        if count:
+            _LOGGER.info("Demand charge penalty applies to %d optimiser intervals", count)
         return adjusted
 
     def _is_in_demand_window(self) -> bool:
-        """Check if the current time is within a demand charge window."""
-        if not self._entry:
-            return False
-
-        from ..const import (
-            CONF_DEMAND_CHARGE_ENABLED,
-            CONF_DEMAND_CHARGE_START_TIME,
-            CONF_DEMAND_CHARGE_END_TIME,
-            CONF_DEMAND_CHARGE_DAYS,
-        )
-
-        enabled = self._entry.options.get(
-            CONF_DEMAND_CHARGE_ENABLED,
-            self._entry.data.get(CONF_DEMAND_CHARGE_ENABLED, False),
-        )
-        if not enabled:
-            return False
-
-        start_str = self._entry.options.get(
-            CONF_DEMAND_CHARGE_START_TIME,
-            self._entry.data.get(CONF_DEMAND_CHARGE_START_TIME, "14:00"),
-        )
-        end_str = self._entry.options.get(
-            CONF_DEMAND_CHARGE_END_TIME,
-            self._entry.data.get(CONF_DEMAND_CHARGE_END_TIME, "20:00"),
-        )
-        days = self._entry.options.get(
-            CONF_DEMAND_CHARGE_DAYS,
-            self._entry.data.get(CONF_DEMAND_CHARGE_DAYS, "All Days"),
-        )
-
-        try:
-            s_parts = start_str.split(":")
-            start_min = int(s_parts[0]) * 60 + int(s_parts[1])
-            e_parts = end_str.split(":")
-            end_min = int(e_parts[0]) * 60 + int(e_parts[1])
-        except (ValueError, IndexError):
-            return False
-
-        now = dt_util.now()
-        weekday = now.weekday()
-
-        if days == "Weekdays Only" and weekday >= 5:
-            return False
-        if days == "Weekends Only" and weekday < 5:
-            return False
-
-        current_min = now.hour * 60 + now.minute
-
-        if end_min <= start_min:
-            return current_min >= start_min or current_min < end_min
-        return start_min <= current_min < end_min
+        """Check if now is within the site's local demand charge window."""
+        window = configured_demand_window(getattr(self, "_entry", None))
+        return window is not None and window.contains(dt_util.now())
 
     def _is_near_demand_window(self, lead_minutes: int = 30) -> bool:
         """Check if current time is within lead_minutes before or inside a demand charge window."""
@@ -17482,57 +18071,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self._is_in_demand_window()
 
     def _is_in_demand_window_at(self, ts: datetime) -> bool:
-        """Check if a given timestamp falls within a demand charge window."""
-        if not self._entry:
+        """Check a timestamp against the configured local demand window."""
+        window = configured_demand_window(getattr(self, "_entry", None))
+        if window is None:
             return False
-
-        from ..const import (
-            CONF_DEMAND_CHARGE_ENABLED,
-            CONF_DEMAND_CHARGE_START_TIME,
-            CONF_DEMAND_CHARGE_END_TIME,
-            CONF_DEMAND_CHARGE_DAYS,
-        )
-
-        enabled = self._entry.options.get(
-            CONF_DEMAND_CHARGE_ENABLED,
-            self._entry.data.get(CONF_DEMAND_CHARGE_ENABLED, False),
-        )
-        if not enabled:
-            return False
-
-        start_str = self._entry.options.get(
-            CONF_DEMAND_CHARGE_START_TIME,
-            self._entry.data.get(CONF_DEMAND_CHARGE_START_TIME, "14:00"),
-        )
-        end_str = self._entry.options.get(
-            CONF_DEMAND_CHARGE_END_TIME,
-            self._entry.data.get(CONF_DEMAND_CHARGE_END_TIME, "20:00"),
-        )
-        days = self._entry.options.get(
-            CONF_DEMAND_CHARGE_DAYS,
-            self._entry.data.get(CONF_DEMAND_CHARGE_DAYS, "All Days"),
-        )
-
-        try:
-            s_parts = start_str.split(":")
-            start_min = int(s_parts[0]) * 60 + int(s_parts[1])
-            e_parts = end_str.split(":")
-            end_min = int(e_parts[0]) * 60 + int(e_parts[1])
-        except (ValueError, IndexError):
-            return False
-
-        weekday = ts.weekday()
-
-        if days == "Weekdays Only" and weekday >= 5:
-            return False
-        if days == "Weekends Only" and weekday < 5:
-            return False
-
-        current_min = ts.hour * 60 + ts.minute
-
-        if end_min <= start_min:
-            return current_min >= start_min or current_min < end_min
-        return start_min <= current_min < end_min
+        localize = getattr(dt_util, "as_local", None)
+        return window.contains(localize(ts) if callable(localize) else ts)
 
     def _get_demand_window_config(self) -> dict[str, Any] | None:
         """Get demand window configuration for API response, or None if disabled."""
@@ -23704,6 +24248,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     round(self._soc_ratio(self._config.grid_charge_soc_cap, 1.0) * 100)
                 ),
                 "allow_grid_charge": self._config.allow_grid_charge,
+                "block_battery_export": self._user_blocks_battery_export(),
                 "grid_charge_blackout_windows": self._grid_charge_blackout_windows(),
                 "amber_forecast_confidence_enabled": self.amber_forecast_confidence_enabled,
                 "spread_export_enabled": self.spread_export_enabled,
@@ -24489,7 +25034,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "max_grid_import_w", "max_grid_export_w",
             "max_grid_charge_price", "min_export_price", "grid_charge_soc_cap",
             "grid_charge_blackout_windows",
-            "allow_grid_charge", "backup_reserve", "horizon_hours",
+            "allow_grid_charge", "block_battery_export",
+            "backup_reserve", "horizon_hours",
             "backup_energy_wh", "backup_energy_max_power_w",
             "backup_energy_start", "backup_energy_end",
         ]
@@ -24503,6 +25049,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 reserve = config_updates["backup_reserve"]
                 if reserve > 1:
                     config_updates["backup_reserve"] = reserve / 100
+            if "block_battery_export" in config_updates:
+                raw_block = config_updates["block_battery_export"]
+                config_updates["block_battery_export"] = raw_block is True or (
+                    isinstance(raw_block, str)
+                    and raw_block.strip().lower() in {"true", "1", "on", "yes"}
+                )
             if "max_grid_charge_price" in config_updates:
                 config_updates["max_grid_charge_price"] = (
                     self._normalize_optional_price(
@@ -24652,6 +25204,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     CONF_OPTIMIZATION_HORIZON,
                     CONF_OPTIMIZATION_BATTERY_CAPACITY_WH,
                     CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
+                    CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT,
                     CONF_OPTIMIZATION_MAX_CHARGE_W,
                     CONF_OPTIMIZATION_MAX_DISCHARGE_W,
                     CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
@@ -24763,6 +25316,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     new_data[CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS] = windows
                 if "allow_grid_charge" in settings:
                     new_options[CONF_OPTIMIZATION_ALLOW_GRID_CHARGE] = bool(settings["allow_grid_charge"])
+                if "block_battery_export" in config_updates:
+                    new_options[CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT] = (
+                        config_updates["block_battery_export"]
+                    )
                 # Prevent reload from API-driven options update — only when
                 # this write actually changes persisted state (see the
                 # "enabled" toggle above for why an unconditional set is a bug).

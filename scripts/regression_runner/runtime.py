@@ -148,8 +148,11 @@ def replay(bundle, component_root, *, allow_changed_source=False):
     if dependencies | {"allow_greedy_fallback"} != set(contract.STATE_FIELDS):
         raise contract.ContractError("unsupported_state_dependencies")
     import inspect
-    if tuple(inspect.signature(module.BatteryOptimizer.optimize).parameters)[1:] != contract.INPUT_FIELDS:
+    parameters = tuple(inspect.signature(module.BatteryOptimizer.optimize).parameters)[1:]
+    if parameters not in (contract.INPUT_FIELDS, contract.LEGACY_INPUT_FIELDS):
         raise contract.ContractError("unsupported_signature")
+    if parameters == contract.LEGACY_INPUT_FIELDS and bundle["inputs"].get("grid_only_slots") is not None:
+        raise contract.ContractError("unsupported_grid_only_slots")
     for name, expected in contract.CLASS_FIELDS.items():
         if tuple(field.name for field in fields(getattr(module, name))) != expected:
             raise contract.ContractError("unsupported_dataclass")
@@ -166,7 +169,7 @@ def replay(bundle, component_root, *, allow_changed_source=False):
         optimizer.allow_greedy_fallback = False
     for key, value in bundle["state"].items():
         setattr(optimizer, key, contract.decode(value, module))
-    inputs = {key: contract.decode(value, module) for key, value in bundle["inputs"].items()}
+    inputs = {key: contract.decode(value, module) for key, value in bundle["inputs"].items() if key in parameters}
     before_codec = contract.Codec()
     before = contract.state_snapshot(optimizer, before_codec)
     import time

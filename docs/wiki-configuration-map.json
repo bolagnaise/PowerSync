@@ -9,25 +9,25 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "2c59a54960cd7e0726c924b55d8e272a37b8886615c18f1b57bdd5f324bdfef3",
-      "const.py": "0d7390f6f8cf3747bed0a6d1a0bb601a1fa7730da2c2da869d57b4383c952829",
+      "config_flow.py": "e5141b1af77cbe96aa0520d2851938e3108a1796d6b4acdbc4bfe461275f3a48",
+      "const.py": "5f1477564ef39e310370582feeab5b2293f0da5ee092a39c1cc46d88df86d1c5",
       "battery_backend/profiles.py": "d308ecc78740d8dfc9cd895e4b9750a02859d46e5f0863dd5c098b8aaab2bcc2",
       "battery_backend/discovery.py": "3a8c88c00d6c57f6101d55056968524d7971d1ac3b8e16365923bca978f9489b",
-      "settings_metadata.py": "913295806df38f52982803891aae03a9c5493545011d98c2d6ad0631eb24d0a8",
-      "strings.json": "a15f0b6b6d180ac1b21316351ae0d214447279d4006fcb342da698a5bbb0dc35",
-      "translations/en.json": "a15f0b6b6d180ac1b21316351ae0d214447279d4006fcb342da698a5bbb0dc35",
-      "services.yaml": "4227d61e8e79a22a7b5f13b3c205bf41ef85226896452f6787fb443eba20b980",
+      "settings_metadata.py": "a87911595289a146af2c38c8f8bc1f7c289ec6b0ce37e58e6620d9910a6a7aa7",
+      "strings.json": "312d15d33d17a4719377738aca49536bedb3d83d55057faafa8a327fffb3ec97",
+      "translations/en.json": "312d15d33d17a4719377738aca49536bedb3d83d55057faafa8a327fffb3ec97",
+      "services.yaml": "3a1e95af42f1a39a050a64bc5b7534ded955e1d4abb1c44ed2f2479b857e00b3",
       "switch.py": "dd6651ab5bb1b3558b468b6bd9422142deb5ff833bb79ed5b4e9d4191499fbe5",
-      "select.py": "8d5d7dbd06e0919d3ba84b52660f342dde1583bf9d8d57c2bb5bcbd2ca655d99",
+      "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
       "number.py": "40580ccd7a21f43aa78d46c101c83f1da6a6eaf2f178d2ea8e2ecd299da14263",
       "sensor.py": "708404eed4212c68dc06240fc1eaca26e0b967cce059bb2a3d6b7c19608c06a7",
       "binary_sensor.py": "2a35b3dadb1a63f97f5ec8a1094c470d563717b87cceeb844b252894ccb049ae",
       "button.py": "69368d0dc0f8a1a9e336fed0da117103676670003db81d3360fc24bc0e6123b0",
-      "automations/actions.py": "a9ff43ea79a212f69e6ec3aa5f4a1a7ed90e44e5390ed88e6e445a530016c6f1",
+      "automations/actions.py": "b519a1232a834b578337eaccfb1f3936a1cc2507b42a296b0c0cd482c80047d4",
       "licensing/presentation.py": "08d0d4fa48c5360b7d72c69bb92a790f8afad5cf7a4b3e455d598cfad6a22c44",
       "amber_smartshift/__init__.py": "979f85cb66d8ca1e88394cb74ecc275645f2c7598aac3e65f43e4180293ee032",
       "amber_smartshift/client.py": "c713ecb9e1f3ea26ddea2d0b058dc69e779192cdd3a747ee8cf30277358620ec",
-      "amber_smartshift/runtime.py": "250d0a6c04bea921e297f8a60abce039d99e5cfee91838f90e0c847e0c434466",
+      "amber_smartshift/runtime.py": "06eff5da142b80dc3ca4f9a1416636968a9d19da4a99983b61d0b924dc89f388",
       "amber_smartshift/controls.py": "5d6f9cb7876cc5f2d138ab67d9f5106de02e44ccc7e18b880f16eb300b71f68f",
       "amber_smartshift/flow.py": "e88b4b6c79f6f5483adda57840bdad52f339de109048ee3087a6a357809aa71e",
       "amber_smartshift/entities.py": "a2502634cf192a529d1d2e82fd38ec8983527e9841851bf8f4d77d77b9ad9406"
@@ -1000,9 +1000,11 @@
       "options.weather_options.solar_forecast_provider": "Solar forecast provider",
       "options.weather_options.solar_nowcast_enabled": "Live solar forecast correction",
       "options.weather_options.solcast_api_key": "Solcast API key",
+      "options.weather_options.solcast_api_url": "Solcast API URL (optional proxy)",
       "options.weather_options.solcast_enabled": "Enable Solcast solar forecast",
       "options.weather_options.solcast_estimate_type": "Solcast estimate",
       "options.weather_options.solcast_resource_id": "Solcast resource ID(s)",
+      "options.weather_options.solcast_verify_ssl": "Verify the proxy's SSL certificate",
       "options.weather_options.weather_display_location": "Weather display location",
       "options.weather_options.weather_entity": "Home Assistant weather entity",
       "options.weather_options.weather_location": "Weather location",
@@ -6576,6 +6578,26 @@
       "source_line": 15372,
       "group": null,
       "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "weather_options",
+      "field": "solcast_api_url",
+      "label": "Solcast API URL (optional proxy)",
+      "page": "Weather-and-Solar-Forecasts.md",
+      "source_line": 16145,
+      "group": null,
+      "rendering": "optional URL field; validated, blank calls Solcast directly"
+    },
+    {
+      "scope": "options",
+      "form": "weather_options",
+      "field": "solcast_verify_ssl",
+      "label": "Verify the proxy's SSL certificate",
+      "page": "Weather-and-Solar-Forecasts.md",
+      "source_line": 16146,
+      "group": null,
+      "rendering": "boolean; applies only to a custom endpoint"
     },
     {
       "scope": "options",
@@ -12889,6 +12911,10 @@
       "page": "Weather-and-Solar-Forecasts",
       "status": "documented"
     },
+    "options.weather_options.solcast_api_url": {
+      "page": "Weather-and-Solar-Forecasts",
+      "status": "documented"
+    },
     "options.weather_options.solcast_enabled": {
       "page": "Weather-and-Solar-Forecasts",
       "status": "documented"
@@ -12898,6 +12924,10 @@
       "status": "documented"
     },
     "options.weather_options.solcast_resource_id": {
+      "page": "Weather-and-Solar-Forecasts",
+      "status": "documented"
+    },
+    "options.weather_options.solcast_verify_ssl": {
       "page": "Weather-and-Solar-Forecasts",
       "status": "documented"
     },

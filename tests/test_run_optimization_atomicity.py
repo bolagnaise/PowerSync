@@ -13,6 +13,7 @@ import copy
 import logging
 import re
 import textwrap
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from pathlib import Path
@@ -180,14 +181,16 @@ def _publication_pipeline(*, reference_override=True):
         "load_forecast", "battery_export_allowed", "spread_export_prices",
         "cost_neutral_export_prices", "schedule_timestamps", "native_home_load_w",
         "cost_neutral_import_prices", "battery_charge_blocked", "cost_neutral_slots",
-        "priority_export_slots",
+        "priority_export_slots", "grid_charge_allowed", "profit_max_solar_export_slots",
+        "calibration_soc_ceilings", "calibration_soc_floors", "solve_price_rows",
     ), [])
     namespace.update(solve_reserve_override=0.0 if reference_override else None,
                      soc=0.8, reference_reserve_floor=0.0 if reference_override else 0.2,
                      manual_control_projection=None, octopus_revision=None,
                      cost_neutral_cap=None, cost_neutral_forecast_import_cost=None,
                      cost_neutral_fixed_cost_allowance=None, cost_neutral_plan=None,
-                     cost_neutral_status={},
+                     cost_neutral_status={}, acq_cost=0.0, grid_export_limits_w=None,
+                     manual_control_payload=None, time=time, cycle_started=time.monotonic(),
                      solve_timestamp=None, _LOGGER=logging.getLogger(__name__),
                      dt_util=SimpleNamespace(now=lambda: datetime(2026, 1, 1, tzinfo=timezone.utc)))
     exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])),
@@ -222,6 +225,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(
                                 degraded=degraded)
         old_time = datetime(2025, 12, 31, tzinfo=timezone.utc)
         adopted = []
+        snapshots = []
         committed_prices = []
         committed_reserves = []
         superseded = False
@@ -252,6 +256,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(
             _restore_bridged_export_gap_provenance=lambda *args: None,
             _set_forecast_bridge_reserve_recommendation=lambda *args: None,
             _adopt_solved_ev_series=adopted.append,
+            _capture_near_term_snapshot=lambda result, **kwargs: snapshots.append(result),
             _commit_price_forecast_cache=lambda *args: committed_prices.append(args),
             _stage_auto_reserve_recommendation=stage_reserve,
             _apply_auto_reserve_recommendation=committed_reserves.append,
@@ -267,6 +272,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(
             assert subject._last_update_time is old_time
             assert subject._octopus_schedule_revision == "old"
             assert adopted == []
+            assert snapshots == []
             assert committed_prices == []
             assert committed_reserves == []
 
@@ -319,6 +325,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(
             assert subject._last_update_time != old_time
             assert subject._octopus_schedule_revision is None
             assert adopted == [expected]
+            assert snapshots == [expected]
             assert len(committed_prices) == 1
             assert committed_reserves == ([reference] if rerun and not degraded else [])
             if retain_reference:

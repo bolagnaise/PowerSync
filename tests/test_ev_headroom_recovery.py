@@ -583,3 +583,77 @@ async def test_vehicle_not_stopped_reports_refusing_stop_fields(recovery_case, v
     assert report['sample_age_seconds'] is not None
     assert a.store.data['managed'][VIN] == before and VIN in a.budget.managed
     assert VIN not in repr(answer)
+
+
+def unresolved_native_start(c):
+    """Ticket 230: a Fleet Start stayed sent_unknown and pins headroom recovery."""
+    ev, route = ended_session_route(c)
+    ledger = c.a.runtime[ev.RECOVERY_KEY]['vehicles'][VIN]
+    ledger['attempts']['unknown'] = dict(attempt_id='unknown', route=deepcopy(route),
+        entity_id=route['entity_id'], outcome='sent_unknown', operation='start',
+        submitted_epoch=NOW - 30000)
+    return ev, ledger
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['reconciled', 'reconciled_and_settled', 'unconfirmed'])
+async def test_native_recovery_hold_runs_live_reconciliation_before_settlement(
+        recovery_case, monkeypatch, outcome):
+    c, a = recovery_case, recovery_case.a
+    ev, ledger = unresolved_native_start(c)
+    native = importlib.import_module(a.m.__package__ + '.tesla_native_recovery')
+    monkeypatch.setattr(ev, '_sidecar_ready', lambda runtime: True)
+    route = ev.get_headroom_recovery_route(a.hass, a.entry, VIN)
+    assert route['kind'] == 'blocked' and route['reason'] == 'native_recovery'
+    calls = []
+
+    async def reconcile(hass, entry, vin, *, authorize, **kwargs):
+        # Explicit recovery uses the live, read-only reader, never cached-only.
+        assert vin == VIN and authorize() is True and 'cached_only' not in kwargs
+        assert c.reads == c.meters == []
+        calls.append(kwargs)
+        if outcome == 'unconfirmed':
+            a.runtime.setdefault(ev._SIDECAR_STATE_KEY, {}).setdefault(
+                native.RESULT_KEY, {})[VIN] = {
+                    'success': False, 'error': 'fresh_stopped_vehicle_reports_unavailable'}
+            return False
+        ledger['attempts']['unknown']['recovery_retired'] = {
+            'state': 'native_state_reconciled', 'historical_outcome': 'unknown'}
+        if outcome == 'reconciled_and_settled':
+            a.budget.managed.pop(VIN)
+        return True
+
+    monkeypatch.setattr(native, 'async_reconcile_native_history', reconcile)
+    response = await recover(c)
+    assert len(calls) == 1
+    if outcome == 'unconfirmed':
+        assert response['error'] == 'native_recovery_unconfirmed'
+        assert response['native_reconciliation']['error'] == 'fresh_stopped_vehicle_reports_unavailable'
+        assert response['native_reconciliation_from_this_request'] is True
+        assert response['preflight']['control_route']['reason'] == 'native_recovery'
+        assert VIN in a.budget.managed and c.reads == c.meters == []
+        return
+    assert response['success'] and response['reservation_cleared']
+    assert VIN not in a.budget.managed
+    if outcome == 'reconciled':
+        # The existing two-sample stop proof still settles the reservation.
+        assert len(c.reads) == len(c.meters) == 2
+    else:
+        assert response['native_recovery'] == 'reconciled' and c.reads == c.meters == []
+
+
+@pytest.mark.asyncio
+async def test_native_recovery_hold_without_sidecar_never_reads(recovery_case, monkeypatch):
+    c, a = recovery_case, recovery_case.a
+    unresolved_native_start(c)
+    native = importlib.import_module(a.m.__package__ + '.tesla_native_recovery')
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail('Reconciliation needs a loaded command journal')
+
+    monkeypatch.setattr(native, 'async_reconcile_native_history', forbidden)
+    response = await recover(c)
+    assert response['error'] == 'native_recovery_unconfirmed'
+    assert response['native_reconciliation_from_this_request'] is False
+    assert 'native_recovery' not in response
+    assert VIN in a.budget.managed and c.reads == c.meters == []

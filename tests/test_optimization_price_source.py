@@ -2930,7 +2930,8 @@ def test_configured_optimizer_builds_and_publishes_without_solar_runtime(
     solar_module = types.ModuleType("power_sync.solar_production")
     solar_calls = []
 
-    def planned_solar(solar, prices, *, enabled):
+    def planned_solar(solar, prices, *, enabled, demand_slots=None):
+        assert demand_slots is None
         solar_calls.append(enabled)
         return list(solar)
 

@@ -700,3 +700,32 @@ async def test_unknown_or_invalid_cap_still_refuses_enforced_managed_admission(c
     budget.armed_sites.add('site')
     record = {'site': 'site', 'identity': 'provider:car', 'reserved_w': 4600}
     assert await budget.admit_managed('VIN', record, {**managed_evidence(), 'cap_w': cap}, lambda: True) is None
+
+
+@pytest.mark.asyncio
+async def test_unaligned_ble_car_reading_counts_the_full_reservation_instead_of_refusing():
+    """Live 2026-12-05 08:00: a Boost on W3RT1E was refused with ~11 kW spare.
+
+    The car's BLE bridge reports every 10-20 s, so its last reading was 9-11 s
+    older than the 2 s Powerwall meter, and every unaligned rate increase was
+    refused as "Waiting for shared site charging headroom". An unaligned car
+    reading must not offset its reservation, but it is no reason to refuse.
+    """
+    async def admit(**changes):
+        budget = m.SharedRateBudget(Store(), clock=lambda: NOW)
+        budget.armed_sites.add('site')
+        record = {'site': 'site', 'identity': 'provider:car', 'reserved_w': 7680,
+                  'operation': 'rate', 'target_amps': 32, 'uncertain': True}
+        evidence = {**managed_evidence(), 'grid_w': 400, 'cap_w': 12000, 'actual_ev_w': 240,
+                    'vehicle_at': NOW-10, 'meter_at': NOW, **changes}
+        return await budget.admit_managed('VIN', record, evidence, lambda: True)
+
+    assert await admit() is not None  # 400 + 7680 fits under 12000
+    assert await admit(vehicle_at=NOW-40) is not None
+    assert await admit(vehicle_at=None, actual_ev_w=math.nan) is not None
+    # Without an aligned reading the car's 3840 W cannot offset the reservation.
+    assert await admit(grid_w=5000, actual_ev_w=3840) is None
+    assert await admit(grid_w=5000, actual_ev_w=3840, vehicle_at=NOW-2) is not None
+    # The meter itself must still be fresh and finite.
+    assert await admit(meter_at=NOW-16, vehicle_at=NOW-16) is None
+    assert await admit(grid_w=math.nan) is None

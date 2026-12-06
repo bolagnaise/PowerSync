@@ -1069,3 +1069,94 @@ def test_stored_battery_health_capacity_uses_bms_current_capacity():
     )
 
     assert coordinator._stored_battery_health_capacity_kwh(hass, "entry-1") == 43.25
+
+
+class _HeaderRecordingSession(_SequenceSession):
+    def __init__(self, responses: list[_FakeResponse]) -> None:
+        super().__init__(responses)
+        self.headers: list[dict] = []
+
+    def get(self, url, *args, **kwargs):
+        self.headers.append(dict(kwargs.get("headers") or {}))
+        return super().get(url, *args, **kwargs)
+
+
+def test_fetch_with_retry_rebuilds_observation_claim_after_cloud_fence_503(monkeypatch):
+    """Ticket 224: a newer write fenced the GET's claim; retries must not reuse it."""
+    session = _HeaderRecordingSession(
+        [
+            _FakeResponse(503, '{"error":"authentication_temporarily_unavailable"}'),
+            _FakeResponse(200, payload={"response": {"percentage_charged": 41}}),
+        ]
+    )
+    claims = iter(["1000", "2000"])
+    built: list[dict] = []
+
+    def build_headers():
+        headers = {
+            "Authorization": "Bearer psync_test_token",
+            "X-PowerSync-Control-Mode": "actuating",
+            "X-PowerSync-Control-Observed-At": next(claims),
+        }
+        built.append(headers)
+        return headers
+
+    async def no_sleep(_delay):
+        return None
+
+    monkeypatch.setattr(coordinator.asyncio, "sleep", no_sleep)
+
+    result = asyncio.run(
+        coordinator._fetch_with_retry(
+            session,
+            f"{coordinator.POWERSYNC_API_BASE_URL}/api/1/energy_sites/1/live_status",
+            build_headers,
+            max_retries=3,
+        )
+    )
+
+    assert result == {"response": {"percentage_charged": 41}}
+    assert len(built) == 2
+    assert [h["X-PowerSync-Control-Observed-At"] for h in session.headers] == ["1000", "2000"]
+
+
+def test_fetch_with_retry_still_accepts_static_headers(monkeypatch):
+    session = _HeaderRecordingSession(
+        [
+            _FakeResponse(503, "busy"),
+            _FakeResponse(200, payload={"ok": True}),
+        ]
+    )
+
+    async def no_sleep(_delay):
+        return None
+
+    monkeypatch.setattr(coordinator.asyncio, "sleep", no_sleep)
+
+    result = asyncio.run(
+        coordinator._fetch_with_retry(
+            session, "https://example.test", {"Authorization": "Bearer amber"}, max_retries=2,
+        )
+    )
+
+    assert result == {"ok": True}
+    assert session.headers == [{"Authorization": "Bearer amber"}] * 2
+
+
+@pytest.mark.parametrize("endpoint", ["live_status", "site_info"])
+def test_tesla_polls_pass_a_per_attempt_header_factory(endpoint):
+    import ast
+
+    tree = ast.parse((ROOT / "coordinator.py").read_text())
+    calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", None) == "_fetch_with_retry"
+        and len(node.args) >= 3
+        and endpoint in ast.unparse(node.args[1])
+    ]
+    assert calls, endpoint
+    for call in calls:
+        factory = call.args[2]
+        assert isinstance(factory, ast.Lambda)
+        assert "self._tesla_headers" in ast.unparse(factory.body)

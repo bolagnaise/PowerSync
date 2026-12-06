@@ -49,6 +49,7 @@ from .planning_run import (
     OptimizationRun,
     OptimizerPlanSuperseded,
 )
+from .negative_import import NEGATIVE_IMPORT_GRID_ONLY_REASON
 from .schedule_reader import ScheduleAction, OptimizationSchedule
 
 _LOGGER = logging.getLogger(__name__)
@@ -691,6 +692,7 @@ class _LpMatrix:
 # instance or in a previous result that a later pass may replace.
 _SOLVER_CYCLE = ContextVar("power_sync_solver_cycle", default=None)
 _SOLVER_BENCHMARK = ContextVar("power_sync_solver_benchmark", default=None)
+_GRID_ONLY_SLOTS: ContextVar[tuple[bool, ...]] = ContextVar("power_sync_grid_only_slots", default=())
 
 
 def _finite_stat(value):
@@ -1522,6 +1524,7 @@ class BatteryOptimizer:
         initial_solar_energy_kwh: float = 0.0,
         soc_ceiling_slots: list[float | None] | None = None,
         soc_floor_slots: list[float | None] | None = None,
+        grid_only_slots: list[bool] | None = None,
     ) -> OptimizerResult:
         """Run the LP optimization with optional SOC targets.
 
@@ -1568,6 +1571,7 @@ class BatteryOptimizer:
             price_valid_slots=price_valid_slots,
             acquisition_cost_known_zero=acquisition_cost_known_zero,
             initial_solar_energy_kwh=initial_solar_energy_kwh,
+            grid_only_slots=grid_only_slots,
             )
 
         def _checked(result: OptimizerResult) -> OptimizerResult:
@@ -1671,6 +1675,10 @@ class BatteryOptimizer:
                 lost_value,
             )
 
+    def _grid_only_at(self, slot: int) -> bool:
+        slots = _GRID_ONLY_SLOTS.get()
+        return slot < len(slots) and slots[slot]
+
     def _optimize_core(
         self,
         import_prices: list[float],
@@ -1706,6 +1714,7 @@ class BatteryOptimizer:
         price_valid_slots: list[bool] | None = None,
         acquisition_cost_known_zero: bool = False,
         initial_solar_energy_kwh: float = 0.0,
+        grid_only_slots: list[bool] | None = None,
     ) -> OptimizerResult:
         """
         Run the LP optimization.
@@ -1857,6 +1866,14 @@ class BatteryOptimizer:
             elif mode == "export":
                 allow_battery_export[idx] = True
                 block_battery_charge[idx] = True
+        grid_only = tuple(
+            bool(slot) and manual_mode_slots[idx] is None
+            for idx, slot in enumerate((grid_only_slots or [])[:n_steps])
+        )
+        for idx, blocked in enumerate(grid_only):
+            if blocked:
+                allow_battery_export[idx] = False
+                profit_max_solar_export_slots[idx] = False
         grid_charge_allowed = (
             self._block_partial_quota_charge_without_power_control(
                 import_prices,
@@ -2054,6 +2071,7 @@ class BatteryOptimizer:
         cycle = _SOLVER_CYCLE.get()
         if cycle is not None and self.terminal_weight == 0.3:
             cycle["profit_max_refill_valid_slots"] = tuple(price_valid_slots)
+        grid_only_token = _GRID_ONLY_SLOTS.set(grid_only)
         try:
             if HIGHS_AVAILABLE:
                 try:
@@ -2340,6 +2358,7 @@ class BatteryOptimizer:
                 self.export_reserve_floor_slots = previous_export_floor_slots
             self._active_grid_export_limits_w = previous_grid_export_limits
             self._prevent_simultaneous_grid_flow = previous_direction_guard
+            _GRID_ONLY_SLOTS.reset(grid_only_token)
 
     def _align_forecasts(
         self,
@@ -3751,13 +3770,17 @@ class BatteryOptimizer:
 
         try:
             fixed_manual_modes = list(manual_mode_slots or [None] * n)
+            fixed_modes = [
+                "grid_only" if self._grid_only_at(slot) else mode
+                for slot, mode in enumerate(fixed_manual_modes)
+            ]
             fixed_manual_charge = list(manual_required_charge_kw or [0.0] * n)
             fixed_manual_discharge = list(
                 manual_required_discharge_kw or [0.0] * n
             )
             mode_slots: list[str | None] | None = (
-                list(fixed_manual_modes)
-                if any(mode is not None for mode in fixed_manual_modes)
+                list(fixed_modes)
+                if any(mode is not None for mode in fixed_modes)
                 else None
             )
             required_self_use_kw: list[float] | None = None
@@ -3896,7 +3919,7 @@ class BatteryOptimizer:
                     result.schedule,
                     n,
                 )
-                for idx, fixed_mode in enumerate(fixed_manual_modes[:n]):
+                for idx, fixed_mode in enumerate(fixed_modes[:n]):
                     if fixed_mode is not None:
                         next_modes[idx] = fixed_mode
                 if mode_slots is not None and self._mode_constraints_match(
@@ -7041,7 +7064,7 @@ class BatteryOptimizer:
                 ))  # battery_charge
 
         for t in range(p_n):
-            if p_mode[t] in ("charge", "idle"):
+            if p_mode[t] in ("charge", "idle", "grid_only"):
                 bounds.append((0, 0.0))
                 continue
             if p_mode[t] == "self_use":
@@ -8369,7 +8392,7 @@ class BatteryOptimizer:
                 capacity_kwh=cap,
                 efficiency=eff,
                 dt_hours=dt,
-                max_discharge_kw=self.max_discharge_kw,
+                max_discharge_kw=0.0 if self._grid_only_at(t) else self.max_discharge_kw,
                 natural_floor_soc=self_consumption_floor,
             )
             ev_power_kw = float(ev_slot["load_kw"])
@@ -8384,7 +8407,7 @@ class BatteryOptimizer:
             net_load = house_load[t] + ev_power_kw - solar[t]
             charge_kw = 0.0
             discharge_kw = 0.0
-            if net_load > 0 and not ev_slot["preserve_home_battery"]:
+            if net_load > 0 and not ev_slot["preserve_home_battery"] and not self._grid_only_at(t):
                 # Home needs power: discharge the battery to serve load only,
                 # bounded by the discharge rate and the energy available above
                 # the reserve floor.
@@ -8857,7 +8880,7 @@ class BatteryOptimizer:
         )
         soc_tracker = soc_0
         for spread, t, net_load in spreads:
-            if manual_control_slots[t] is not None:
+            if manual_control_slots[t] is not None or self._grid_only_at(t):
                 continue
             max_grid_export_kw = _max_grid_export_kw(t)
             battery_export_allowed = (
@@ -9918,7 +9941,7 @@ class BatteryOptimizer:
                 capacity_kwh=cap,
                 efficiency=eff,
                 dt_hours=dt,
-                max_discharge_kw=self.max_discharge_kw,
+                max_discharge_kw=0.0 if self._grid_only_at(t) else self.max_discharge_kw,
                 natural_floor_soc=self_consumption_floor,
             )
             ev_power_kw = float(ev_slot["load_kw"])
@@ -9983,6 +10006,8 @@ class BatteryOptimizer:
                 # draw before applying floors and deadline protection below.
                 discharge_kw = min(self.max_discharge_kw, max(0.0, net_load))
 
+            if self._grid_only_at(t):
+                discharge_kw = 0.0
             max_charge_room_kw = max(0.0, (1.0 - soc) * cap / (eff * dt))
             charge_kw = min(charge_kw, max_charge_room_kw)
             discharge_floor = self_consumption_floor
@@ -11224,6 +11249,12 @@ class BatteryOptimizer:
                             0.0, solar[t] - load[t] + reported_discharge_w / 1000.0,
                         ) * 1000.0
 
+            if self._grid_only_at(t):
+                reported_discharge_w = 0.0
+                if action != "charge":
+                    action = "idle"
+                    power_w = 0.0
+                    reported_charge_w = 0.0
             source_charge_room_kw = max(0.0, (1.0 - soc) * cap / (eff * dt))
             effective_charge_kw = reported_charge_w / 1000
             effective_discharge_kw = reported_discharge_w / 1000
@@ -11268,7 +11299,9 @@ class BatteryOptimizer:
                 control_source="manual" if manual_mode is not None else None,
                 control_action=manual_mode,
                 reason=(
-                    "profit_max_solar_export"
+                    NEGATIVE_IMPORT_GRID_ONLY_REASON
+                    if self._grid_only_at(t)
+                    else "profit_max_solar_export"
                     if action == "solar_export"
                     else (action_reason if action == "idle" else None)
                 ),

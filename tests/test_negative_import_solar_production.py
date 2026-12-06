@@ -703,6 +703,154 @@ def test_runtime_current_retail_stop_expiry_outage_and_disabled_option_recovery(
     run(scenario())
 
 
+@pytest.fixture
+def optimizer_stop_rig(runtime_rig):
+    runtime, _, _, _, _, data = runtime_rig
+    runtime.entry.options[pv.ENABLED] = False
+    runtime.entry.options[pv.ALL_PV] = False
+    runtime._curtailment_configured = lambda: True
+    data["optimization_coordinator"] = SimpleNamespace(
+        enabled=True, supports_negative_import_hold=lambda: True,
+    )
+    return runtime_rig
+
+
+@pytest.mark.parametrize("end", ["zero", "outage", "disabled", "manual", "monitoring", "curtailment_disabled", "hold_unavailable"])
+def test_smart_optimisation_stops_configured_pv_without_a_separate_opt_in(optimizer_stop_rig, end):
+    runtime, store, states, calls, _, data = optimizer_stop_rig
+
+    async def scenario():
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "off"
+        assert data["solar_production_stop"]["optimizer_stop_active"]
+        assert runtime.can_project_grid_only()
+        # The control applies to the configured source without asserting
+        # that every other source at the site was also stopped.
+        assert not runtime.can_project()
+        assert store.data["records"][0]["optimizer_owned"]
+
+        if end == "zero":
+            states["sensor.import_price"].state = "0"
+        elif end == "outage":
+            states["binary_sensor.grid_connected"].state = "off"
+        elif end == "disabled":
+            data["optimization_coordinator"].enabled = False
+        elif end == "manual":
+            data["optimization_coordinator"]._get_active_force_state = (
+                lambda: {"active": True, "source": "user"}
+            )
+        elif end == "monitoring":
+            runtime._optimizer_permission = lambda: False
+        elif end == "hold_unavailable":
+            data["optimization_coordinator"].supports_negative_import_hold = lambda: False
+        else:
+            runtime._curtailment_configured = lambda: False
+
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "on"
+        assert not data["solar_production_stop"]["optimizer_stop_active"]
+        assert not store.data["records"]
+        assert [(domain, service) for domain, service, _ in calls if domain == "switch"] == [
+            ("switch", "turn_off"), ("switch", "turn_on"),
+        ]
+
+    run(scenario())
+
+
+def test_smart_optimisation_keeps_solar_running_without_a_battery_hold(optimizer_stop_rig):
+    runtime, _, states, calls, _, data = optimizer_stop_rig
+    data["optimization_coordinator"].supports_negative_import_hold = lambda: False
+
+    run(runtime.tick())
+
+    assert states["switch.pv_enable"].state == "on"
+    assert not [call for call in calls if call[0] == "switch"]
+
+
+def test_demand_window_restores_solar_before_start_and_releases_the_veto_at_end(optimizer_stop_rig, monkeypatch):
+    runtime, store, states, calls, _, data = optimizer_stop_rig
+    clock = SimpleNamespace(now=lambda: datetime(2026, 12, 7, 13, 58, tzinfo=timezone.utc))
+    util = ModuleType("homeassistant.util")
+    util.dt = clock
+    monkeypatch.setitem(sys.modules, "homeassistant.util", util)
+    runtime.entry.options.update({
+        "demand_charge_enabled": True,
+        "demand_charge_start_time": "14:00",
+        "demand_charge_end_time": "20:00",
+        "demand_charge_days": "Weekdays Only",
+    })
+
+    async def scenario():
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "off"
+        clock.now = lambda: datetime(2026, 12, 7, 13, 59, 15, tzinfo=timezone.utc)
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "on"
+        assert data["solar_production_stop"]["state"] == "demand_window"
+        assert not runtime.can_project_grid_only()
+        assert not store.data["records"]
+        clock.now = lambda: datetime(2026, 12, 7, 14, 0, tzinfo=timezone.utc)
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "on"
+        clock.now = lambda: datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc)
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "off"
+    run(scenario())
+    assert len([call for call in calls if call[0] == "switch"]) == 3
+
+
+def test_demand_slots_keep_their_solar_forecast_at_negative_import_prices():
+    assert pv.planned_solar([2.0, 2.0, 2.0], [-0.50] * 3, enabled=True,
+                            demand_slots=[False, True, False]) == [0.0, 2.0, 0.0]
+
+
+def test_optimizer_preserves_existing_pv_setting_if_permission_changes_before_a_write(optimizer_stop_rig):
+    runtime, store, states, calls, _, data = optimizer_stop_rig
+    original_save = store.async_save
+
+    async def save_then_disable(snapshot):
+        await original_save(snapshot)
+        data["optimization_coordinator"].enabled = False
+
+    runtime.entry.options[pv.ENABLED] = True
+    store.async_save = save_then_disable
+    run(runtime.tick())
+    assert states["switch.pv_enable"].state == "on"
+    assert not [call for call in calls if call[0] == "switch"]
+
+
+def test_optimizer_uses_both_configured_native_dc_and_separate_ac_pv(optimizer_stop_rig):
+    runtime, _, _, _, _, data = optimizer_stop_rig
+    runtime.entry.options.update({
+        pv.ENTITIES: [],
+        "battery_system": "sigenergy",
+        "sigenergy_dc_curtailment_enabled": True,
+        "ac_inverter_curtailment_enabled": True,
+        "inverter_brand": "fronius",
+        "inverter_host": "ac-inverter",
+    })
+    data["sigenergy_coordinator"] = SimpleNamespace(host="hybrid", port=502, slave_id=247)
+    assert [target["brand"] for target in runtime.optimizer_targets()] == ["sigenergy", "fronius"]
+    runtime.entry.options["sigenergy_dc_curtailment_enabled"] = False
+    assert [target["brand"] for target in runtime.optimizer_targets()] == ["fronius"]
+
+
+def test_optimizer_requires_fresh_native_grid_evidence_without_grid_entity(optimizer_stop_rig):
+    runtime, _, _, _, _, data = optimizer_stop_rig
+    del runtime.entry.options["solar_production_grid_connected_entity"]
+    energy_data = {"last_update": datetime.now(timezone.utc), "grid_status": "Active"}
+    data["optimization_coordinator"].energy_coordinator = SimpleNamespace(data=energy_data)
+    assert runtime.grid_connected()
+    energy_data["grid_status"] = "Inactive"
+    assert not runtime.grid_connected()
+    energy_data.update(grid_status=None, grid_power=0.7, grid_power_valid=True)
+    assert runtime.grid_connected()
+    energy_data["grid_power_valid"] = False
+    assert not runtime.grid_connected()
+    energy_data.update(grid_status="Active", last_update=datetime.now(timezone.utc) - timedelta(seconds=91))
+    assert not runtime.grid_connected()
+
+
 def test_runtime_never_stops_without_fresh_grid_connection_proof(runtime_rig):
     runtime,_,states,calls,_,data=runtime_rig
     states["binary_sensor.grid_connected"].last_updated=datetime.now(timezone.utc)-timedelta(minutes=2)
