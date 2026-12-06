@@ -29034,6 +29034,39 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     "discharging below restore SOC while export is stopped"
                 )
                 return False
+            # Load-following caps solar at site load plus the battery's
+            # *current* charge, so an idle battery can never start charging
+            # under it. When solar is pinned at the cap and the battery has
+            # room, release it and let the battery absorb the surplus. A
+            # zero-export site limit is not a solar cap and keeps the hold
+            # above. If the battery still does not charge, the export check
+            # re-curtails and the release waits out a cooldown.
+            control_mode = entry_data.get("inverter_control_mode")
+            cap_w = entry_data.get("inverter_power_limit_w")
+            controller = entry_data.get("inverter_controller")
+            if (
+                control_mode is not None
+                and control_mode == INVERTER_CONTROL_MODE_LOAD_FOLLOWING
+                and getattr(controller, "last_curtail_mode", None) != "native_export"
+                and battery_has_room
+                and -50 <= battery_power <= 50
+                and import_price is not None and import_price >= 0
+                and grid_power is not None and grid_power >= -100
+                and isinstance(cap_w, (int, float))
+                and cap_w > 0
+                and solar_power >= cap_w - max(200.0, 0.1 * cap_w)
+            ):
+                now_s = time.monotonic()
+                last_probe_s = entry_data.get("ac_load_following_release_at")
+                if last_probe_s is None or now_s - last_probe_s >= 600:
+                    entry_data["ac_load_following_release_at"] = now_s
+                    _LOGGER.info(
+                        f"🔋 AC-COUPLED: Load-following cap {cap_w:.0f}W is "
+                        f"holding solar at {solar_power:.0f}W while the battery "
+                        f"is idle with room (SOC={battery_soc:.0f}%) - releasing "
+                        f"so the battery can charge"
+                    )
+                    return False
             _LOGGER.info(
                 f"🔌 AC-COUPLED: Existing curtailment is preventing export at "
                 f"uneconomic price ({export_earnings:.2f}c/kWh) - holding limit "
