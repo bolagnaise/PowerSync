@@ -23,6 +23,7 @@ from dataclasses import dataclass, field, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping
+from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
     from ..flow_power import FlowPowerPlanSnapshot
@@ -253,6 +254,7 @@ EXTERNAL_ENERGY_LEDGER_STORE_VERSION = 1
 INITIAL_OPTIMIZATION_DELAY_SECONDS = 90.0
 FIXED_OPTIMIZATION_INTERVAL_MINUTES = DEFAULT_OPTIMIZATION_INTERVAL
 FLOW_POWER_NEM_TZ = timezone(timedelta(hours=10))
+DAY_AHEAD_MARKET_TZ = ZoneInfo("Europe/Berlin")
 EXPORT_ACTIONS = {"discharge", "export"}
 SELF_USE_ACTIONS = {"consume", "self_consumption"}
 CHARGE_ACTIONS = {"charge"}
@@ -1574,7 +1576,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return True
 
         if self.battery_system == "goodwe":
-            if preserve_charge:
+            # Self-consumption lets the battery power the house during a
+            # planned hold. Use the EMS conserve hold when that control path
+            # is configured; direct control has no verified hold. If conserve
+            # is not confirmed, still leave any earlier forced mode below.
+            if (
+                not preserve_charge
+                and getattr(self.energy_coordinator, "_ems_prefix", None)
+                and await fenced_call(self, lambda: self.energy_coordinator.set_backup_mode(), 'set_backup_mode') is True
+            ):
+                _LOGGER.info(
+                    "Optimizer: IDLE — GoodWe conserve hold at %d%% SOC "
+                    "(DOD unchanged)",
+                    soc_pct,
+                )
+            elif preserve_charge:
                 if not self.energy_coordinator or not hasattr(
                     self.energy_coordinator, "set_backup_mode"
                 ):
@@ -18122,12 +18138,36 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "artificial_uplift_kwh": uplift_kwh,
         }
 
+    @staticmethod
+    def _day_ahead_firm_steps(window_start: datetime, interval_minutes: int) -> int:
+        """Return how many slots are covered by published day-ahead prices.
+
+        European day-ahead auctions fix prices for whole delivery days in
+        Central European time. The next day's results are published around
+        13:00; waiting until 14:00 allows for delayed publication. A sensor
+        may carry predictions beyond that, which remain uncertain.
+        """
+        local = window_start.astimezone(DAY_AHEAD_MARKET_TZ)
+        days = 2 if local.hour >= 14 else 1
+        firm_end = datetime.combine(
+            local.date() + timedelta(days=days),
+            datetime.min.time(),
+            tzinfo=DAY_AHEAD_MARKET_TZ,
+        )
+        # Convert first: same-zone subtraction ignores DST changes.
+        seconds = (
+            firm_end.astimezone(timezone.utc) - window_start.astimezone(timezone.utc)
+        ).total_seconds()
+        return max(0, int(seconds // (max(1, interval_minutes) * 60)))
+
     def _apply_confidence_decay(
         self,
         import_prices: list[float],
         export_prices: list[float],
         confidence_horizon_hours: float = 6.0,
         decay_rate: float = 0.15,
+        firm_import_steps: int = 0,
+        firm_export_steps: int = 0,
     ) -> tuple[list[float], list[float]]:
         """Pull far-future prices toward median to reflect forecast uncertainty.
 
@@ -18144,6 +18184,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         and won't pre-charge overnight for a spike 18h away when cheaper
         daytime charging is available. Above-median export prices (spikes)
         are still decayed to prevent over-valuing speculative opportunities.
+
+        The first firm_import_steps/firm_export_steps slots hold published
+        prices rather than forecasts and are never decayed.
         """
         import math
 
@@ -18158,7 +18201,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for t, price in enumerate(import_prices):
             hours_ahead = (t * interval) / 60.0
             excess = max(0.0, hours_ahead - confidence_horizon_hours)
-            if excess > 0 and price > import_median:
+            if t >= firm_import_steps and excess > 0 and price > import_median:
                 confidence = math.exp(-decay_rate * excess)
                 decayed_import.append(import_median + (price - import_median) * confidence)
             else:
@@ -18168,7 +18211,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for t, price in enumerate(export_prices):
             hours_ahead = (t * interval) / 60.0
             excess = max(0.0, hours_ahead - confidence_horizon_hours)
-            if excess > 0 and price > export_median:
+            if t >= firm_export_steps and excess > 0 and price > export_median:
                 confidence = math.exp(-decay_rate * excess)
                 decayed_export.append(export_median + (price - export_median) * confidence)
             else:
@@ -19741,9 +19784,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 confidence_horizon_hours=decay_horizon,
                             )
                         else:
+                            firm_steps = (
+                                self._day_ahead_firm_steps(current_window, interval)
+                                if _provider == "epex"
+                                else 0
+                            )
                             import_prices, export_prices = self._apply_confidence_decay(
                                 import_prices, export_prices,
                                 confidence_horizon_hours=decay_horizon,
+                                firm_import_steps=min(firm_steps, display_import_steps),
+                                firm_export_steps=min(firm_steps, display_export_steps),
                             )
 
                         # Keep the successfully built price values coupled to

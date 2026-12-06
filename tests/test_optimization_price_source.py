@@ -4382,3 +4382,48 @@ def test_amber_spike_labels_align_to_schedule_for_the_explainer(opt_module):
     }
     coordinator._electricity_provider = lambda: "octopus"
     assert coordinator._amber_spike_labels(timestamps) is None
+
+
+@pytest.mark.parametrize(
+    ("hour_utc", "month", "day", "hours"),
+    [
+        (7, 12, 6, 16),  # 08:00 CET: rest of today only
+        (12, 12, 6, 11),  # 13:00 CET: tomorrow not assumed published yet
+        (13, 12, 6, 34),  # 14:00 CET: through the end of tomorrow
+        (13, 3, 28, 33),  # 14:00 CET; tomorrow is a 23-hour day
+    ],
+)
+def test_day_ahead_firm_steps_follow_market_publication_ticket_477(
+    opt_module, hour_utc, month, day, hours
+):
+    start = datetime(2026, month, day, hour_utc, tzinfo=timezone.utc)
+    steps = opt_module.OptimizationCoordinator._day_ahead_firm_steps(start, 5)
+    assert steps == hours * 12
+
+
+@pytest.mark.parametrize("profit_max", [False, True])
+def test_epex_published_evening_peak_is_not_decayed_ticket_477(
+    opt_module, monkeypatch, profit_max
+):
+    """Seen at 05:00 CET, today's 18:00 peak is already a published price."""
+    now = datetime(2026, 12, 6, 4, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda *a, **k: now)
+    values = {
+        (now + timedelta(hours=h)).isoformat(): 50.0 if h in (13, 25) else 20.0
+        for h in range(30)
+    }
+    coordinator = _coordinator_with_epex_provider(
+        opt_module,
+        [_State("sensor.actual_import_price", "20", unit="ct/kWh",
+                attributes={"price_values": values})],
+    )
+    coordinator._config = opt_module.OptimizationConfig(horizon_hours=30)
+    coordinator._config.profit_max_enabled = profit_max
+    # The shared fixture stubs the decay; exercise the real one.
+    coordinator.__dict__.pop("_apply_confidence_decay", None)
+
+    imports, _ = asyncio.run(coordinator._get_price_forecast())
+
+    assert imports[13 * 12] == pytest.approx(0.50)
+    # Tomorrow's prices are not published at 05:00, so a prediction still decays.
+    assert 0.20 < imports[25 * 12] < 0.50

@@ -9354,6 +9354,44 @@ def test_goodwe_idle_does_not_write_dod_reserve_hold(opt_module):
     assert coordinator._last_executed_action == "idle"
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_goodwe_ems_idle_holds_battery_instead_of_powering_house_ticket_477(
+    opt_module, confirmed
+):
+    """A planned hold must hold on EMS control. An unconfirmed hold still
+    returns to self-consumption so an earlier forced charge cannot persist."""
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.80)
+    coordinator.battery_system = "goodwe"
+    coordinator._config.backup_reserve = 0.20
+    conserve_calls = []
+
+    async def set_backup_mode():
+        conserve_calls.append(True)
+        return confirmed
+
+    coordinator.energy_coordinator = SimpleNamespace(
+        _ems_prefix="goodwe", set_backup_mode=set_backup_mode
+    )
+
+    async def run():
+        await coordinator._execute_optimizer_action(
+            SimpleNamespace(action="idle", power_w=0)
+        )
+        assert conserve_calls == [True]
+        assert battery.self_consumption_calls == (0 if confirmed else 1)
+        assert battery.backup_reserve_calls == []
+        assert coordinator._last_executed_action == "idle"
+        # Leaving the hold must return the inverter to normal operation.
+        before = battery.self_consumption_calls
+        await coordinator._execute_optimizer_action(
+            SimpleNamespace(action="self_consumption", power_w=0)
+        )
+        assert battery.self_consumption_calls == before + 1
+
+    asyncio.run(run())
+
+
 def test_goodwe_no_idle_overrides_residual_hold_without_entering_conserve(
     opt_module,
 ):
