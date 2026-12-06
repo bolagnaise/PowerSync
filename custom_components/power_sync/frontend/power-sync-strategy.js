@@ -6417,6 +6417,10 @@ class PowerSyncEVPanel extends HTMLElement {
     if (!state.enabled || presentation?.status === 'no_plan') {
       return '<div class="planned-window" role="status">No Smart Schedule window is planned for this EV.</div>';
     }
+    if (presentation?.status === 'unmet') {
+      const detail = presentation.reason ? ` ${this._escHtml(presentation.reason)}.` : '';
+      return `<div class="planned-window" role="status">No Smart Schedule window fits before this EV's departure time.${detail} Check its departure time, target and maximum grid price.</div>`;
+    }
     if (presentation?.status === 'stale') {
       return '<div class="planned-window" role="status">Smart Schedule plan is stale; waiting for a refreshed plan.</div>';
     }

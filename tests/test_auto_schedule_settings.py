@@ -933,6 +933,42 @@ def test_auto_schedule_plan_presentation_distinguishes_no_plan_and_stale():
     ).plan_presentation_snapshot(now)["status"] == "stale"
 
 
+def test_auto_schedule_fresh_empty_plan_is_unmet_not_stale():
+    """Ticket 231: a plan regenerated every 5 min with no window that fits the
+    09:00 departure (0 windows, can_meet=False) showed "plan is stale"."""
+    now = datetime(2026, 12, 6, 10, 15, tzinfo=timezone.utc)
+    warning = "Planned 0.0kWh but need 15.3kWh within configured price and site limits"
+    plan = ev_planner.ChargingPlan(
+        vehicle_id="LRWY0000000006919",
+        current_soc=57,
+        target_soc=80,
+        target_time="2026-12-07T09:00:00",
+        energy_needed_kwh=15.3,
+        windows=[],
+        can_meet_target=False,
+        warning=warning,
+    )
+    snapshot = ev_planner.AutoScheduleState(
+        vehicle_id="LRWY0000000006919",
+        current_plan=plan,
+        last_plan_update=now,
+    ).plan_presentation_snapshot(now)
+    assert snapshot["status"] == "unmet"
+    assert snapshot["window"] is None
+    assert snapshot["reason"] == warning
+    assert snapshot["target_time"] == "2026-12-07T09:00:00"
+    assert snapshot["last_plan_update"] == now.isoformat()
+
+    # Already at target: an empty plan that meets its goal plans nothing.
+    met = ev_planner.ChargingPlan(
+        vehicle_id="tessy", current_soc=80, target_soc=80, target_time=None,
+        energy_needed_kwh=0, windows=[], can_meet_target=True,
+    )
+    assert ev_planner.AutoScheduleState(
+        vehicle_id="tessy", current_plan=met, last_plan_update=now,
+    ).plan_presentation_snapshot(now)["status"] == "no_plan"
+
+
 def test_auto_schedule_plan_presentation_says_charging_outside_planned_windows():
     """Live 2026-12-02: a car charging on free grid showed "Next 12:00" as its window."""
     plan = types.SimpleNamespace(windows=[

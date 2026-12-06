@@ -5445,9 +5445,23 @@ class AutoScheduleState:
         if not windows and self.is_charging:
             return _charging_now()
         if not windows:
-            status = "no_plan" if self.current_plan is None else "stale"
+            # A freshly computed plan can be empty because no window fits the
+            # deadline within the price/site limits. That is a current result,
+            # not a stale one; ticket 231 waited on "stale" for a plan that was
+            # regenerated every five minutes.
+            if (
+                self.current_plan is not None
+                and getattr(self.current_plan, "can_meet_target", True) is False
+            ):
+                return {
+                    "status": "unmet",
+                    "window": None,
+                    "reason": getattr(self.current_plan, "warning", None) or None,
+                    "target_time": getattr(self.current_plan, "target_time", None),
+                    "last_plan_update": last_update,
+                }
             return {
-                "status": status,
+                "status": "no_plan",
                 "window": None,
                 "last_plan_update": self.last_plan_update.isoformat()
                 if self.last_plan_update else None,
