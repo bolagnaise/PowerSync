@@ -229,12 +229,22 @@ def _sync_powerwall_settings_issue(hass, entry_id, record):
     if not record:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
         return
+    incident_id = str(record.get("id", "unknown"))
     existing = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
-    if (existing is not None and (existing.translation_placeholders or {}).get("incident_id")
-            != str(record.get("id", "unknown"))):
-        # HA keeps an ignored issue ignored when the same ID is re-created.
-        # A different incident must not inherit dismissal of an older notice.
-        ir.async_delete_issue(hass, DOMAIN, issue_id)
+    # A dismissal belongs to one incident. Carry it in the persisted issue data
+    # so a transient in-flight write notice cannot undo it for that incident.
+    dismissed_incident = None
+    if existing is not None:
+        shown = (existing.translation_placeholders or {}).get("incident_id")
+        dismissed_incident = (getattr(existing, "data", None) or {}).get("dismissed_incident_id")
+        if existing.dismissed_version is not None:
+            dismissed_incident = shown
+        elif dismissed_incident == shown:
+            dismissed_incident = None  # the user restored this incident's notice
+        if shown != incident_id:
+            # HA keeps an ignored issue ignored when the same ID is re-created.
+            # A different incident must not inherit dismissal of an older notice.
+            ir.async_delete_issue(hass, DOMAIN, issue_id)
     basis = (record.get("restore_basis") or {}).get("force_mode_state") or {}
     restore_summary = {label: basis[key] for key, label in (
         ("saved_operation_mode", "Mode"), ("saved_backup_reserve", "Backup reserve (%)"),
@@ -245,9 +255,10 @@ def _sync_powerwall_settings_issue(hass, entry_id, record):
     ir.async_create_issue(
         hass, DOMAIN, issue_id, is_fixable=False, is_persistent=True,
         severity=ir.IssueSeverity.WARNING, translation_key="powerwall_settings_uncertain",
+        data={"dismissed_incident_id": dismissed_incident} if dismissed_incident else None,
         translation_placeholders={
             "entry_id": entry_id, "site_id": str(record.get("site_id", "unknown")),
-            "incident_id": str(record.get("id", "unknown")),
+            "incident_id": incident_id,
             "updates": json.dumps(record.get("updates", {})),
             "status": ("Local settings resumed under supervision; the original request outcome remains recorded."
                        if record.get("supervised_local_recovery") else
@@ -260,6 +271,10 @@ def _sync_powerwall_settings_issue(hass, entry_id, record):
             "restore_basis": json.dumps(restore_summary) if restore_summary else "No saved forcing baseline",
         },
     )
+    if dismissed_incident == incident_id:
+        current = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+        if current is not None and current.dismissed_version is None:
+            ir.async_ignore_issue(hass, DOMAIN, issue_id, True)
 
 
 async def _run_optional_write_guard(
