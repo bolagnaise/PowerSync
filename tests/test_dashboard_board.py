@@ -1840,6 +1840,63 @@ def test_settings_save_requires_successful_write_and_matching_readback():
     assert len(out["rejected"]["calls"]) == 1
 
 
+def test_settings_save_accepts_an_unset_grid_import_limit():
+    """Ticket 483: no import limit reads back as null and must not block saving."""
+    out = _run_board(r"""
+  (async () => {
+    const results = {};
+    for (const [name, before, typed, after] of [
+      ['untouched', null, null, null], ['blank', null, '', null], ['zero', null, '0', null],
+      ['cleared', 7000, '0', null], ['clearedBlank', 7000, '', null], ['stale', 7000, '0', 7000], ['set', null, '7000', 7000],
+      ['planned', 0, '0', 0],
+    ]) {
+      const dialog = new T.PsSettingsDialog();
+      const posts = [], errors = [], nodes = {};
+      let closed = false, importLimit = before, blocked = false;
+      dialog.isConnected = true;
+      dialog._gateFields = async fields => ({ fields, hidden: false });
+      dialog._busy = () => {};
+      dialog._error = message => errors.push(message);
+      const opener = { closest: () => ({}), getRootNode: () => ({}) };
+      dialog.querySelectorAll = () => [];
+      dialog.querySelector = sel => {
+        const field = sel.match(/name="(.*?)"/)?.[1];
+        if (field === 'block_battery_export') return { checked: true };
+        if (field) return { value: typed ?? nodes['[data-body]'].innerHTML.match(/name="max_grid_import_w"[^>]*value="(.*?)"/)[1] };
+        return nodes[sel] ||= {
+          addEventListener() {}, removeAttribute() {}, showModal() {}, focus() {},
+          close() { closed = true; }, reportValidity: () => true, getRootNode: () => ({}),
+        };
+      };
+      const hass = { callApi: async (method, path, data) => {
+        if (method === 'POST') { posts.push(data); blocked = true; importLimit = after; return { success: true }; }
+        return { success: true, block_battery_export: blocked, config: { max_grid_import_w: importLimit } };
+      } };
+      await dialog.open(hass, { editor: 'optimizer', label: 'Smart Optimization' }, opener);
+      const required = /name="max_grid_import_w"[^>]*required/.test(nodes['[data-body]'].innerHTML);
+      await dialog._save();
+      results[name] = { posts, errors, closed, required };
+    }
+    console.log(JSON.stringify(results));
+  })().catch(err => { console.error(err); process.exit(1); });
+""")
+    for name in ("untouched", "blank", "zero", "planned"):
+        assert out[name] == {
+            "posts": [{"block_battery_export": True}],
+            "errors": [],
+            "closed": True,
+            "required": False,
+        }, name
+    for name in ("cleared", "clearedBlank"):
+        assert out[name]["posts"] == [{"max_grid_import_w": 0, "block_battery_export": True}]
+        assert out[name]["closed"] is True, name
+    assert out["set"]["posts"][0]["max_grid_import_w"] == 7000
+    assert out["set"]["closed"] is True
+    # A limit that did not clear is still reported.
+    assert out["stale"]["closed"] is False
+    assert "could not be confirmed" in out["stale"]["errors"][0]
+
+
 def test_settings_toggle_keeps_entity_index_when_an_earlier_row_is_missing():
     out = _run_board(r"""
   const card = new T.PsSettingsCard();

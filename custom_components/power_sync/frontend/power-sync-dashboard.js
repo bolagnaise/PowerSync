@@ -1579,7 +1579,7 @@ const PS_SETTING_FIELDS = {
   battery_capacity_wh: { label: 'Usable battery capacity', unit: 'Wh', min: 1 },
   max_charge_w: { label: 'Maximum battery charge power', unit: 'W', min: 1 },
   max_discharge_w: { label: 'Maximum battery discharge power', unit: 'W', min: 1 },
-  max_grid_import_w: { label: 'Maximum grid import', unit: 'W', min: 0, help: 'Zero uses the system default.' },
+  max_grid_import_w: { label: 'Maximum grid import', unit: 'W', min: 0, blankIsZero: true, help: 'Blank or zero uses the system default.' },
   max_grid_export_w: { label: 'Maximum grid export', unit: 'W', min: 0, nullable: true, help: 'Leave blank to use the system limit. Zero prevents planned export.' },
   allow_grid_charge: { label: 'Allow grid charging', type: 'checkbox' },
   block_battery_export: { label: 'Block battery export', type: 'checkbox', help: 'Keeps stored battery energy for your home. Solar can still export.' },
@@ -1622,6 +1622,15 @@ function psHasVehicleOrCharger(hass) {
   });
 }
 
+// The running optimizer reports an unset limit as null; the form saves it as 0.
+function psSettingValues(data) {
+  const values = { ...data, ...(data.config || {}) };
+  for (const [key, f] of Object.entries(PS_SETTING_FIELDS)) {
+    if (f.blankIsZero && values[key] === null) values[key] = 0;
+  }
+  return values;
+}
+
 class PsSettingsDialog extends HTMLElement {
   async open(hass, row, opener) {
     this._hass = hass;
@@ -1652,7 +1661,7 @@ class PsSettingsDialog extends HTMLElement {
     try {
       const data = await this._load();
       if (!this.isConnected) return;
-      this._values = { ...data, ...(data.config || {}) };
+      this._values = psSettingValues(data);
       const schema = data.settings_schema?.fields;
       this._fields = this._editor.fields.filter(key => key in this._values && (!schema || key in schema));
       const { fields, hidden } = await this._gateFields(this._fields);
@@ -1694,7 +1703,7 @@ class PsSettingsDialog extends HTMLElement {
     }
     const input = f.type === 'select'
       ? `<select class="pick" ${attrs}>${f.options.map(([v, text]) => `<option value="${psEsc(v)}" ${v === value ? 'selected' : ''}>${psEsc(text)}</option>`).join('')}</select>`
-      : `<input class="pick" type="${f.type || 'number'}" ${attrs} value="${psEsc(value ?? '')}" ${f.nullable ? '' : 'required'} ${f.min == null ? '' : `min="${f.min}"`} ${f.max == null ? '' : `max="${f.max}"`} step="${f.step || (f.type === 'time' ? 60 : 1)}">`;
+      : `<input class="pick" type="${f.type || 'number'}" ${attrs} value="${psEsc(value ?? '')}" ${f.nullable || f.blankIsZero ? '' : 'required'} ${f.min == null ? '' : `min="${f.min}"`} ${f.max == null ? '' : `max="${f.max}"`} step="${f.step || (f.type === 'time' ? 60 : 1)}">`;
     return `<label class="field" for="setting-${key}"><span class="lab">${label}${help}</span>${input}</label>`;
   }
 
@@ -1733,7 +1742,7 @@ class PsSettingsDialog extends HTMLElement {
       const result = await this._hass.callApi('POST', this._editor.path, patch);
       if (!result || result.success === false) throw new Error(result?.error || 'The settings update was rejected.');
       const data = await this._load();
-      const saved = { ...data, ...(data.config || {}) };
+      const saved = psSettingValues(data);
       if (Object.keys(expected).some(key => saved[key] !== expected[key])) {
         throw new Error('The saved values could not be confirmed. Check the settings before saving again.');
       }
