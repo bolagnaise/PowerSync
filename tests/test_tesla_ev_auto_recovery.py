@@ -45,7 +45,7 @@ def worker(c):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
     {"platform": platform, "operation": "start", "only_start": True}
-    for platform in ("tesla_fleet", "teslemetry", "tessie")
+    for platform in ("teslemetry", "tessie")
 ], indirect=True)
 async def test_worker_recovers_first_native_start_without_dynamic_session(case):
     c = case
@@ -797,3 +797,105 @@ async def test_finite_pre_journal_release_keeps_release_guards(case, blocker):
     assert released is (blocker in {"clean", "ended_no_owner"})
     assert ledger["route"] == (None if released else pinned)
     assert not c.hass.services.calls
+
+
+def _slow_poll_reports(c, monkeypatch):
+    """Fleet's ten-minute poll: one stopped report that does not advance."""
+    from power_sync import tesla_native_recovery as native
+    stamp = time.time() - 30
+
+    async def cached(*_args):
+        c.calls.append(("existing", {}))
+        return SimpleNamespace(**c.binding, source_charge_timestamp=stamp,
+            charge_state="Stopped", charger_actual_current=0, charger_power=0,
+            requested_current=6, charge_limit_soc=80)
+
+    monkeypatch.setattr(native, "_cached_vehicle_report", cached)
+    monkeypatch.setattr(native, "CACHED_TIMEOUT_SECONDS", 0.08)
+    monkeypatch.setattr(native, "SAMPLE_SECONDS", 0.03)
+
+
+def _allow_live_reads(c, monkeypatch):
+    from power_sync import tesla_ev_observation as observation
+    monkeypatch.setattr(observation, "async_read_tesla_vehicle", c.live_read)
+    monkeypatch.setattr(observation, "async_read_independent_tesla_vehicle", c.live_independent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    {"platform": "tesla_fleet", "operation": "start", "only_start": True}], indirect=True)
+async def test_fleet_start_hold_clears_without_a_user_action(case, monkeypatch):
+    """Ticket 231: solar surplus gave the held car 0 kW, so nothing ever read it."""
+    c = case
+    _slow_poll_reports(c, monkeypatch)
+    _allow_live_reads(c, monkeypatch)
+    assert recovery.get_vehicle_route(c.hass, c.entry, VIN_A)["reason"] == "native_recovery"
+    await worker(c).async_tick()
+    assert recovery.get_vehicle_route(c.hass, c.entry, VIN_A)["kind"] == "ha"
+    independent = [kw for name, kw in c.calls if name == "independent"]
+    assert len(independent) == 2 and not any(kw["allow_paid_refresh"] for kw in independent)
+    assert not c.hass.services.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    {"platform": "tesla_fleet", "operation": "start", "only_start": True}], indirect=True)
+async def test_fleet_live_read_keeps_hold_on_a_charging_car_and_backs_off(case, monkeypatch):
+    c = case
+    _allow_live_reads(c, monkeypatch)
+    before = deepcopy(c.runtime[recovery.RECOVERY_KEY])
+
+    async def charging(sample, index):
+        sample.charge_state = "Charging"
+        sample.charger_actual_current = 6
+        sample.charger_power = 1
+
+    c.hook["read"] = charging
+    instance = worker(c)
+    await instance.async_tick()
+    assert [name for name, _ in c.calls] == ["cache", "independent"]
+    assert c.runtime[recovery.RECOVERY_KEY] == before
+    # Polls may shorten the cached retry, never the live one.
+    producer = ("tesla_fleet", "native-entry", "native-device")
+    module = importlib.import_module("power_sync.tesla_ev_auto_recovery")
+    clock = {"now": time.time()}
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: clock["now"]))
+    assert not instance._take_live_read(VIN_A, producer)
+    granted = 0
+    for _ in range(24 * 60):
+        clock["now"] += 60
+        granted += instance._take_live_read(VIN_A, producer)
+    assert 20 <= granted <= 30
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    {"platform": platform, "operation": "start", "only_start": True}
+    for platform in ("teslemetry", "tessie")], indirect=True)
+async def test_other_native_providers_still_use_existing_reports_only(case, monkeypatch):
+    c = case
+    _slow_poll_reports(c, monkeypatch)
+    await worker(c).async_tick()
+    assert {name for name, _ in c.calls} == {"existing"}
+    assert recovery.get_vehicle_route(c.hass, c.entry, VIN_A)["reason"] == "native_recovery"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    {"platform": "tesla_fleet", "operation": "start", "only_start": True}], indirect=True)
+async def test_foreground_request_preempts_background_live_read(case, monkeypatch):
+    from power_sync import tesla_native_recovery as native
+    c = case
+    _allow_live_reads(c, monkeypatch)
+    monkeypatch.setattr(native, "SAMPLE_SECONDS", 10)
+    first = asyncio.Event()
+
+    async def accepted(sample, index):
+        first.set()
+
+    c.hook["read"] = accepted
+    task = asyncio.create_task(worker(c).async_tick())
+    await first.wait()
+    monkeypatch.setattr(native, "SAMPLE_SECONDS", 0.001)
+    assert await native.async_reconcile_native_history(c.hass, c.entry, VIN_A, authorize=lambda: True)
+    assert task.done()

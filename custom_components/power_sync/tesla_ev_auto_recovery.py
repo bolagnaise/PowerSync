@@ -23,6 +23,9 @@ MAX_RETRY_SECONDS = 3600
 HELD_LOG_REPEAT_SECONDS = 1800
 # At most one independent cloud read per held vehicle in this interval.
 EXPIRY_READ_INTERVAL_SECONDS = 5 * 60
+# Native integrations that poll too slowly to ever supply two stopped reports
+# inside the proof window. Tesla Fleet refreshes a vehicle every ten minutes.
+LIVE_READ_PLATFORMS = frozenset({"tesla_fleet"})
 _LOGGER = logging.getLogger(__name__)
 install_vin_log_filter(_LOGGER)
 
@@ -46,6 +49,24 @@ class NativeRecoveryWorker:
         self.stock_checked_at = {}
         self.held_logged = {}
         self.expiry_read_at = {}
+        self.live_reads = {}
+
+    def _take_live_read(self, vin, producer):
+        """Whether this attempt may read the car instead of its cached reports.
+
+        Never wakes the car or uses a paid refresh. Backs off on its own clock
+        because ordinary polls shorten the cached retry, and repeated reads
+        would otherwise keep an idle car awake.
+        """
+        if producer[0] not in LIVE_READ_PLATFORMS:
+            return False
+        count, due = self.live_reads.get(vin, (0, 0))
+        now = time.time()
+        if now < due:
+            return False
+        self.live_reads[vin] = (count + 1, now + min(
+            MAX_RETRY_SECONDS, EXPIRY_READ_INTERVAL_SECONDS * 2 ** min(count, 6)))
+        return True
 
     def current(self):
         return (not self.closed
@@ -261,6 +282,9 @@ class NativeRecoveryWorker:
                 record = await self._reserve(vin, getattr(observed, "source_charge_timestamp", None))
                 if record is None:
                     continue
+                live = self._take_live_read(vin, candidates[2])
+                if live:
+                    record["acquisition"] = "live_vehicle_read"
                 def authorized():
                     return (self.current()
                         and self.runtime[recovery._SIDECAR_STATE_KEY].get(STATE_KEY, {}).get(vin, {}).get("token") == record["token"])
@@ -268,7 +292,10 @@ class NativeRecoveryWorker:
                 cancelled = False
                 try:
                     success = await async_reconcile_native_history(self.hass, self.entry, vin,
-                        authorize=authorized, allow_paid_refresh=False, cached_only=True)
+                        authorize=authorized, allow_paid_refresh=False,
+                        cached_only=not live, background=True)
+                    if success:
+                        self.live_reads.pop(vin, None)
                 except asyncio.CancelledError:
                     cancelled = True
                     raise

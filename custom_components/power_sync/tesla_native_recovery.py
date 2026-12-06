@@ -117,7 +117,8 @@ def _sample(observation, vin, producer, after):
             "field_provenance": deepcopy(dict(getattr(observation, "field_provenance", {})))}
 
 
-async def async_reconcile_native_history(hass, entry, vin, *, authorize, allow_paid_refresh=True, cached_only=False):
+async def async_reconcile_native_history(hass, entry, vin, *, authorize, allow_paid_refresh=True, cached_only=False,
+                                         background=False):
     """Try once, read only, then durably release this exact operational hold.
 
     No control, wake, retry loop, historical value reconstruction or outcome
@@ -131,7 +132,7 @@ async def async_reconcile_native_history(hass, entry, vin, *, authorize, allow_p
 
     runtime = manager._runtime(hass, entry)
     passive = runtime.get(ACTIVE_KEY) if runtime is not None else None
-    if (not cached_only and isinstance(passive, dict) and passive.get("cached_only")
+    if (not cached_only and not background and isinstance(passive, dict) and passive.get("background")
             and passive.get("vehicle_id") == vin):
         task = passive.get("task")
         if isinstance(task, asyncio.Task) and task is not asyncio.current_task() and not task.done():
@@ -200,7 +201,7 @@ async def async_reconcile_native_history(hass, entry, vin, *, authorize, allow_p
         and callable(refresh_meter))
     receipts = []
     token = {"token": uuid4().hex, "vehicle_id": vin, "interrupted": False,
-             "interrupt_event": asyncio.Event(), "cached_only": cached_only,
+             "interrupt_event": asyncio.Event(), "background": background or cached_only,
              "task": asyncio.current_task()}
     runtime[ACTIVE_KEY] = token
 
