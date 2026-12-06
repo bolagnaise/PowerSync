@@ -4225,8 +4225,9 @@ class ChargingPlanner:
                 charging_power_step_kw=charging_power_step_kw,
                 allow_grid_import=False,
             )
+            solar_option = None
             if solar_power > 0 and solar_surplus_price_allows_charging(price.export_cents, solar_policy):
-                charging_options.append({
+                solar_option = {
                     "hour": display_start,
                     "hour_dt": hour_dt,
                     "bounded_start": bounded_start,
@@ -4239,7 +4240,8 @@ class ChargingPlanner:
                     "actual_price": price.import_cents,  # Store actual price for reference
                     "confidence": surplus.confidence if surplus is not None else 0.5,
                     "usable_fraction": usable_fraction,
-                })
+                }
+                charging_options.append(solar_option)
 
             # Grid option. Respect the home battery's optimizer allocation and
             # use only remaining site capacity. Free/negative grid can use all
@@ -4254,6 +4256,8 @@ class ChargingPlanner:
                 minimum_charging_power_kw=minimum_charging_power_kw,
                 charging_power_step_kw=charging_power_step_kw,
             )
+            if solar_option is not None:
+                solar_option["budget_kw"] = max(available_power, solar_power)
 
             # When grid is free (0c) or negative, use full charger power - don't reduce for solar
             # Solar forecast is uncertain, but free grid is guaranteed
@@ -4290,6 +4294,7 @@ class ChargingPlanner:
                     "identity": option_identity,
                     "source": grid_source,
                     "power_kw": grid_power,
+                    "budget_kw": available_power,
                     "cost_cents": price.import_cents,
                     "actual_price": price.import_cents,
                     "confidence": 0.95,
@@ -4371,19 +4376,41 @@ class ChargingPlanner:
         solar_energy = 0
         grid_energy = 0
         total_cost = 0
-        used_intervals = set()
+        used_intervals: Dict[Any, set] = {}
+        interval_power_kw: Dict[Any, float] = {}
 
         for option in charging_options:
             if energy_allocated >= energy_needed_kwh:
                 break
 
             # Skip duplicate source intervals, but allow distinct EPEX slots
-            # within the same clock hour to contribute independently.
+            # within the same clock hour to contribute independently. A paid
+            # grid option is sized as the top-up above forecast solar, so it
+            # shares its interval with the solar option ("spare solar first,
+            # then grid at or below your price limit"). Free grid already uses
+            # all headroom and claims the whole interval.
             interval_key = option["identity"]
-            if interval_key in used_intervals:
+            family = "solar" if "solar" in option["source"] else "grid"
+            claimed = used_intervals.setdefault(interval_key, set())
+            if family in claimed:
                 continue
 
             usable = option.get("usable_fraction", 1.0)
+            if claimed:
+                # The other family already uses part of this interval. Keep
+                # the pair within the charger and the interval's EV budget
+                # (site import headroom plus spare solar).
+                other_kw = interval_power_kw.get(interval_key, 0.0)
+                option = {
+                    **option,
+                    "power_kw": min(
+                        option["power_kw"],
+                        option["budget_kw"] - other_kw,
+                        charger_power_kw - other_kw,
+                    ),
+                }
+                if option["power_kw"] <= 0.5:
+                    continue
             energy_this_hour = min(option["power_kw"] * usable, energy_needed_kwh - energy_allocated)
             hour_dt = option["hour_dt"]
             start_time = option["hour"]
@@ -4412,7 +4439,13 @@ class ChargingPlanner:
                 grid_energy += energy_this_hour
                 total_cost += energy_this_hour * option["cost_cents"]
 
-            used_intervals.add(interval_key)
+            if family == "grid" and option["cost_cents"] <= FREE_GRID_PRICE_EPSILON_CENTS:
+                claimed.update(("solar", "grid"))
+            else:
+                claimed.add(family)
+            interval_power_kw[interval_key] = (
+                interval_power_kw.get(interval_key, 0.0) + option["power_kw"]
+            )
 
         # Sort windows by time for display
         windows.sort(key=lambda w: _forecast_instant(w.start_time))
@@ -4721,6 +4754,7 @@ class ChargingPlanner:
             )
 
         # Check if we're in a planned window
+        active_windows = []
         for window in plan.windows:
             try:
                 window_start, window_end, comparison_now = (
@@ -4730,20 +4764,40 @@ class ChargingPlanner:
                         now,
                     )
                 )
-
-                if window_start <= comparison_now < window_end:
-                    if window.source == "solar_surplus":
-                        solar_allowed, solar_reason = _solar_export_gate()
-                        if not solar_allowed:
-                            return False, solar_reason, "waiting"
-                    _LOGGER.debug(
-                        f"In planned window: {window_start.strftime('%H:%M')}-{window_end.strftime('%H:%M')} "
-                        f"({window.source}, {window.price_cents_kwh:.1f}c/kWh)"
-                    )
-                    return True, f"In planned {window.source} window ({window.price_cents_kwh:.0f}c)", window.source
             except Exception as e:
                 _LOGGER.debug(f"Error parsing window time: {e}")
                 continue
+            if window_start <= comparison_now < window_end:
+                active_windows.append((window, window_start, window_end))
+        # A Cheapest plan can top up a solar interval from grid at or below
+        # the price limit. Run that grid window (the car still takes spare
+        # solar first) while the live price remains within the limit;
+        # otherwise follow the solar window as before.
+        if len(active_windows) > 1 and active_windows[0][0].source == "solar_surplus":
+            plan_limit = getattr(plan, "max_grid_price_cents", None)
+            grid_price_ok = (
+                not no_grid
+                and current_price_cents is not None
+                and (
+                    plan_limit is None
+                    or price_within_limit_cents(current_price_cents, plan_limit)
+                )
+            )
+            if grid_price_ok:
+                active_windows.sort(
+                    key=lambda item: 0 if str(item[0].source).startswith("grid") else 1
+                )
+        if active_windows:
+            window, window_start, window_end = active_windows[0]
+            if window.source == "solar_surplus":
+                solar_allowed, solar_reason = _solar_export_gate()
+                if not solar_allowed:
+                    return False, solar_reason, "waiting"
+            _LOGGER.debug(
+                f"In planned window: {window_start.strftime('%H:%M')}-{window_end.strftime('%H:%M')} "
+                f"({window.source}, {window.price_cents_kwh:.1f}c/kWh)"
+            )
+            return True, f"In planned {window.source} window ({window.price_cents_kwh:.0f}c)", window.source
 
         # A partially usable free period may not appear in a time-critical
         # plan when it cannot supply all energy required before departure.
@@ -7853,8 +7907,13 @@ class AutoScheduleExecutor:
                     )
                 )
                 if window_start <= comparison_now < window_end:
-                    current_window = window
-                    break
+                    # A solar interval can carry a concurrent grid top-up;
+                    # report the window whose source is actually running.
+                    if current_window is None:
+                        current_window = window
+                    if window.source == source:
+                        current_window = window
+                        break
             except (TypeError, ValueError):
                 continue
 
@@ -8159,10 +8218,14 @@ class AutoScheduleExecutor:
                     continue
                 if end <= start:
                     continue
-                events.setdefault(start, []).append((other_id, power_kw, 1))
-                events.setdefault(end, []).append((other_id, power_kw, -1))
+                # A Cheapest interval can pair a solar window with its grid
+                # top-up; those draws add. Same-family overlaps stay one draw.
+                family = "solar" if "solar" in str(window.source) else "grid"
+                key = (other_id, family)
+                events.setdefault(start, []).append((key, power_kw, 1))
+                events.setdefault(end, []).append((key, power_kw, -1))
 
-        active: dict[str, Counter[float]] = {}
+        active: dict[tuple[str, str], Counter[float]] = {}
         times = []
         powers = []
         for instant, changes in sorted(events.items()):
@@ -8173,7 +8236,8 @@ class AutoScheduleExecutor:
                     del counts[power_kw]
                 if not counts:
                     del active[other_id]
-            # Even overlapping legacy windows describe one physical car.
+            # Even overlapping legacy windows of one source family describe
+            # one physical draw; a solar window and its grid top-up add.
             total = sum(max(counts) for counts in active.values())
             if not powers or abs(total - powers[-1]) > 1e-9:
                 times.append(instant)
