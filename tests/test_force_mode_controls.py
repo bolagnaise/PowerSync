@@ -11,6 +11,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from conftest import load_power_sync_function
@@ -4619,7 +4620,7 @@ def test_goodwe_entity_mode_prefers_solar_first_charge_and_export_discharge_mode
     assert '"charge_pv", power_w, fallback_option="charge_battery"' in charge_source
     assert '"sell_power", power_w, fallback_option="discharge_battery"' in discharge_source
     assert 'return await self._ems_set_mode("conserve", 0)' in hold_source
-    assert "GoodWe Hold SoC requires EMS entity control" in hold_source
+    assert "return await self._controller.set_backup_mode()" in hold_source
     assert '"auto",' in restore_source
     assert "reset_power_limit=True" in restore_source
     assert "restore_operation_mode=True" in restore_source
@@ -4929,44 +4930,47 @@ def test_goodwe_entity_force_discharge_marks_echo_as_unverified_before_ui_update
     )
 
 
-def test_goodwe_hold_soc_dispatches_conserve_and_rejects_unverified_udp_path():
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_goodwe_hold_soc_routes_to_selected_control_path(confirmed):
     source = COORDINATOR_PATH.read_text()
     tree = ast.parse(source)
     method = _find_class_method(tree, "GoodWeEnergyCoordinator", "set_backup_mode")
     method_source = ast.get_source_segment(source, method)
     assert method_source is not None
 
-    warnings: list[str] = []
-    namespace = {
-        "_LOGGER": SimpleNamespace(
-            warning=lambda message, *args: warnings.append(message % args if args else message)
-        )
-    }
+    namespace = {}
     exec(textwrap.dedent(method_source), namespace)
     set_backup_mode = namespace["set_backup_mode"]
 
-    calls: list[tuple[str, int]] = []
-
-    async def _ems_set_mode(mode: str, power_w: int) -> bool:
-        calls.append((mode, power_w))
-        return True
-
+    ems_set_mode = AsyncMock(return_value=confirmed)
+    direct_controller = SimpleNamespace(
+        connect=AsyncMock(),
+        set_backup_mode=AsyncMock(return_value=confirmed),
+    )
     ems_self = SimpleNamespace(
         _ems_prefix="goodwe",
-        _ems_set_mode=_ems_set_mode,
+        _ems_set_mode=ems_set_mode,
+        _controller=direct_controller,
         _native_control_allowed=lambda _operation: True,
     )
-    assert asyncio.run(set_backup_mode(ems_self)) is True
-    assert calls == [("conserve", 0)]
+    assert asyncio.run(set_backup_mode(ems_self)) is confirmed
+    ems_set_mode.assert_awaited_once_with("conserve", 0)
+    direct_controller.set_backup_mode.assert_not_awaited()
 
-    udp_self = SimpleNamespace(
+    direct_self = SimpleNamespace(
         _ems_prefix=None,
+        _connected=False,
+        _controller=direct_controller,
         _native_control_allowed=lambda _operation: True,
     )
-    assert asyncio.run(set_backup_mode(udp_self)) is False
-    assert warnings == [
-        "GoodWe Hold SoC requires EMS entity control; direct UDP hold semantics are not verified"
-    ]
+    assert asyncio.run(set_backup_mode(direct_self)) is confirmed
+    direct_controller.connect.assert_awaited_once()
+    direct_controller.set_backup_mode.assert_awaited_once()
+    assert direct_self._connected is True
+    ems_set_mode.assert_awaited_once()
+
+    direct_self._controller = None
+    assert asyncio.run(set_backup_mode(direct_self)) is False
 
 
 def test_goodwe_hold_cleanup_waits_for_success_and_bypasses_monitoring_gate():
