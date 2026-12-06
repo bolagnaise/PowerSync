@@ -139,6 +139,12 @@ def optimizer_settings_schema(*, local_power_control: bool = False) -> dict[str,
                 "order": 40,
                 "capability": "grid_charge",
             },
+            "block_battery_export": {
+                "category": "behaviour",
+                "owner": "optimizer",
+                "section": "grid_site_constraints",
+                "order": 41,
+            },
             "hardware_backup_reserve": {
                 "category": "system",
                 "owner": "optimizer",
@@ -297,6 +303,7 @@ def optimizer_settings_groups() -> dict[str, Any]:
             "collapsed": True,
             "fields": [
                 "allow_grid_charge",
+                "block_battery_export",
                 "max_grid_charge_price",
                 "min_export_price",
                 "grid_charge_soc_cap",

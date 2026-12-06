@@ -2152,6 +2152,8 @@ CONF_OPTIMIZATION_MAX_DISCHARGE_W = "optimization_max_discharge_w"
 CONF_OPTIMIZATION_MAX_GRID_IMPORT_W = "optimization_max_grid_import_w"
 CONF_OPTIMIZATION_MAX_GRID_EXPORT_W = "optimization_max_grid_export_w"
 CONF_OPTIMIZATION_ALLOW_GRID_CHARGE = "optimization_allow_grid_charge"
+# Hard stop on intentional battery-to-grid export (solar export unaffected).
+CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT = "optimization_block_battery_export"
 CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE = "optimization_max_grid_charge_price"
 CONF_OPTIMIZATION_MIN_EXPORT_PRICE = "optimization_min_export_price"
 CONF_OPTIMIZATION_GRID_CHARGE_SOC_CAP = "optimization_grid_charge_soc_cap"

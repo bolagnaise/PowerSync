@@ -1582,6 +1582,7 @@ const PS_SETTING_FIELDS = {
   max_grid_import_w: { label: 'Maximum grid import', unit: 'W', min: 0, help: 'Zero uses the system default.' },
   max_grid_export_w: { label: 'Maximum grid export', unit: 'W', min: 0, nullable: true, help: 'Leave blank to use the system limit. Zero prevents planned export.' },
   allow_grid_charge: { label: 'Allow grid charging', type: 'checkbox' },
+  block_battery_export: { label: 'Block battery export', type: 'checkbox', help: 'Keeps stored battery energy for your home. Solar can still export.' },
   grid_charge_soc_cap: { label: 'Grid charge ceiling', unit: '%', min: 0, max: 100, ratio: true },
   use_historical_ev_data: { label: 'Use historical car data', type: 'checkbox', requires: 'vehicle', help: 'Expects weekday car charging while the car is away. Live car data takes over when it returns.' },
   ev_integration: { label: 'Include PowerSync car charging plans', type: 'checkbox', requires: 'vehicle', help: 'Adds planned car charging to the battery plan.' },
@@ -1598,7 +1599,7 @@ const PS_SETTING_FIELDS = {
 };
 const PS_SETTING_EDITORS = {
   auto_update: { path: 'power_sync/auto_update/settings', entityScoped: true, fields: ['auto_update_time'] },
-  optimizer: { path: 'power_sync/optimization/settings', fields: ['backup_reserve', 'battery_capacity_wh', 'max_charge_w', 'max_discharge_w', 'max_grid_import_w', 'max_grid_export_w', 'allow_grid_charge', 'grid_charge_soc_cap', 'ev_integration', 'use_historical_ev_data', 'battery_efficiency_learning_enabled'] },
+  optimizer: { path: 'power_sync/optimization/settings', fields: ['backup_reserve', 'battery_capacity_wh', 'max_charge_w', 'max_discharge_w', 'max_grid_import_w', 'max_grid_export_w', 'allow_grid_charge', 'block_battery_export', 'grid_charge_soc_cap', 'ev_integration', 'use_historical_ev_data', 'battery_efficiency_learning_enabled'] },
   reserve: { path: 'power_sync/optimization/settings', fields: ['backup_reserve'] },
   cost_neutral: { path: 'power_sync/optimization/settings', fields: ['daily_supply_charge'] },
   charge_by_time: { path: 'power_sync/optimization/settings', fields: ['charge_by_time_target_soc', 'charge_by_time_target_time'] },

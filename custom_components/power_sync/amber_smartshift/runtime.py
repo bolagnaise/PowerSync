@@ -235,6 +235,8 @@ class AmberBatteryCoordinator(DataUpdateCoordinator):
                 raw_price = self._current_price("feedIn")
                 # Public Amber feed-in is a cost; PowerSync uses positive earnings.
                 earnings = -raw_price if raw_price is not None else None
+                if self.option("optimization_block_battery_export", False) is True:
+                    raise HomeAssistantError("Block battery export setting prevents battery export")
                 floor = number(self.option("optimization_min_export_price", 0))
                 if earnings is None or earnings <= 0 or floor is None or earnings < max(0, floor):
                     raise HomeAssistantError("Current Amber export price does not permit battery export")
