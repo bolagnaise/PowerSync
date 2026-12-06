@@ -12309,6 +12309,68 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         entry_data = self.hass.data.get(DOMAIN, {}).get(self.entry_id, {})
         return entry_data.get("sigenergy_curtailment_state") == "curtailed"
 
+    def _site_export_curtailment_active(self) -> bool:
+        """Return True while any PowerSync curtailment is blocking export now.
+
+        A Profit Max solar-export hold stops battery charging so surplus solar
+        is exported. While curtailment holds export at zero, that surplus has
+        nowhere to go and the inverter clips PV to the house load instead.
+        """
+        from ..const import DOMAIN
+
+        hass = getattr(self, "hass", None)
+        domain_data = getattr(hass, "data", {}) if hass is not None else {}
+        if not isinstance(domain_data, dict):
+            return False
+        entry_data = domain_data.get(DOMAIN, {}).get(
+            getattr(self, "entry_id", None), {}
+        )
+        if not isinstance(entry_data, dict):
+            return False
+        return any(
+            isinstance(key, str)
+            and key.endswith("_curtailment_state")
+            and value == "curtailed"
+            for key, value in entry_data.items()
+        )
+
+    def _curtailment_export_floor_per_kwh(self) -> float:
+        """Return the user's curtailment entry threshold in $/kWh."""
+        from ..curtailment_config import get_curtailment_price_thresholds
+
+        enter_cents, _ = get_curtailment_price_thresholds(
+            getattr(self, "_entry", None)
+        )
+        return enter_cents / 100.0
+
+    def _solar_export_blocked_by_curtailment(self, action: Any) -> str | None:
+        """Return why a solar-export hold would only clip solar right now."""
+        if self._site_export_curtailment_active():
+            return "export curtailment is active"
+        export_prices = getattr(self, "_last_export_prices", None)
+        if not export_prices:
+            return None
+        current_export = self._current_effective_export_price_for_action(
+            export_prices,
+            action,
+        )
+        if current_export is None:
+            # Same fallback as the discharge/export threshold override.
+            current_export = export_prices[0]
+        try:
+            current_export = float(current_export)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(current_export):
+            return None
+        floor = self._curtailment_export_floor_per_kwh()
+        if current_export < floor:
+            return (
+                f"export price {current_export * 100:.1f}c/kWh is below the "
+                f"{floor * 100:.1f}c curtailment threshold"
+            )
+        return None
+
     async def _force_discharge_through_export_guard(
         self,
         battery: Any,
@@ -13253,6 +13315,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         ):
             runtime_action = "self_consumption"
+        if runtime_action == "solar_export":
+            curtailment_block = self._solar_export_blocked_by_curtailment(action)
+            if curtailment_block:
+                # Blocking charge while export is curtailed clips PV to the
+                # house load with the battery not full (ticket #191).
+                _LOGGER.info(
+                    "Profit Max: solar-export hold skipped because %s; "
+                    "letting the battery absorb surplus solar",
+                    curtailment_block,
+                )
+                runtime_action = "self_consumption"
         battery_export_price_blocked = False
         min_export_price = normalize_min_export_price(
             getattr(self._config, "min_export_price", 0.0)
@@ -16596,6 +16669,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 deadline_target_kwh = required_kwh
                 deadline_capacity_remaining_kwh = reachable_kwh
         margin = 0.001  # Internal 0.1c/kWh anti-churn margin; not user config.
+        # Slots priced below the curtailment threshold are curtailed to zero
+        # export, so a charge hold there clips solar instead of exporting it.
+        curtailment_floor = margin
+        floor_resolver = getattr(self, "_curtailment_export_floor_per_kwh", None)
+        if callable(floor_resolver):
+            try:
+                curtailment_floor = max(margin, float(floor_resolver()))
+            except (TypeError, ValueError):
+                curtailment_floor = margin
+        curtailed_resolver = getattr(self, "_site_export_curtailment_active", None)
+        export_curtailed_now = bool(
+            callable(curtailed_resolver) and curtailed_resolver()
+        )
         current_slot_status: dict[str, Any] | None = None
         rejection_counts: dict[str, int] = {}
 
@@ -16657,6 +16743,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             if export_prices[idx] <= margin:
                 _record_slot(idx, "non_positive_export_price", **slot_details)
+                continue
+            if export_prices[idx] < curtailment_floor:
+                _record_slot(idx, "below_curtailment_threshold", **slot_details)
+                continue
+            if idx == 0 and export_curtailed_now:
+                _record_slot(idx, "export_curtailed", **slot_details)
                 continue
             deferred_kwh = min(
                 remaining_headroom_kwh,

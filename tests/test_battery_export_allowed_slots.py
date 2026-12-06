@@ -5839,6 +5839,109 @@ def test_solar_export_action_records_effective_only_after_hold_confirmation(opt_
     assert battery.force_discharge_calls == []
 
 
+@pytest.mark.parametrize(
+    "runtime,options,export_price",
+    [
+        # Ticket #191: Sungrow load-following curtailment held export at 0 W
+        # while a solar-export hold blocked charging at 20% SOC.
+        ({"sungrow_curtailment_state": "curtailed"}, {}, 0.05),
+        ({"sigenergy_curtailment_state": "curtailed"}, {}, 0.05),
+        ({}, {"curtailment_export_threshold_cents": 5.0}, 0.02),
+        ({}, {}, -0.017),
+    ],
+)
+@pytest.mark.parametrize("hold_active", [False, True])
+def test_solar_export_hold_never_runs_while_export_is_curtailed(
+    opt_module, runtime, options, export_price, hold_active
+):
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.20)
+    coordinator.battery_system = "sungrow"
+    coordinator._entry = SimpleNamespace(options=options, data={})
+    coordinator.hass.data = {"power_sync": {"entry-1": dict(runtime)}}
+    coordinator._last_export_prices = [export_price]
+    hold = _FakeSolarExportHold()
+    hold.active = hold_active
+    coordinator._solar_export_hold = hold
+    action = SimpleNamespace(
+        action="solar_export",
+        power_w=4000,
+        timestamp=datetime(2026, 12, 5, 20, 0, tzinfo=timezone.utc),
+    )
+
+    asyncio.run(coordinator._execute_optimizer_action(action))
+
+    assert hold.applied == []
+    assert hold.active is False
+    assert hold.cleared == (
+        ["transition_to_self_consumption"] if hold_active else []
+    )
+    assert coordinator._last_executed_action == "self_consumption"
+    assert battery.force_charge_calls == []
+    assert battery.force_discharge_calls == []
+
+
+def test_solar_export_hold_still_runs_above_curtailment_threshold(opt_module):
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.20)
+    coordinator.battery_system = "sungrow"
+    coordinator._entry = SimpleNamespace(
+        options={"curtailment_export_threshold_cents": 5.0}, data={}
+    )
+    coordinator.hass.data = {
+        "power_sync": {"entry-1": {"sungrow_curtailment_state": "normal"}}
+    }
+    coordinator._last_export_prices = [0.06]
+    hold = _FakeSolarExportHold()
+    coordinator._solar_export_hold = hold
+    action = SimpleNamespace(
+        action="solar_export",
+        power_w=4000,
+        timestamp=datetime(2026, 12, 5, 20, 0, tzinfo=timezone.utc),
+    )
+
+    asyncio.run(coordinator._execute_optimizer_action(action))
+
+    assert hold.applied == [("entry-1", action.timestamp.isoformat())]
+    assert coordinator._last_executed_action == "solar_export"
+
+
+@pytest.mark.parametrize(
+    "runtime,options,export_price,expected_reason",
+    [
+        ({"sungrow_curtailment_state": "curtailed"}, {}, 0.20, "export_curtailed"),
+        (
+            {},
+            {"curtailment_export_threshold_cents": 5.0},
+            0.03,
+            "below_curtailment_threshold",
+        ),
+        ({"sungrow_curtailment_state": "normal"}, {}, 0.20, "selected"),
+    ],
+)
+def test_profit_max_does_not_select_holds_into_curtailed_export(
+    opt_module, runtime, options, export_price, expected_reason
+):
+    coordinator = _sigenergy_profit_max_coordinator(opt_module, export_limit_kw=5.0)
+    coordinator.battery_system = "sungrow"
+    coordinator._entry = SimpleNamespace(options=options, data={})
+    coordinator.hass = SimpleNamespace(data={"power_sync": {"entry-1": runtime}})
+
+    selected = coordinator._profit_max_solar_export_slots(
+        [0.30, 0.30, 0.30, 0.30],
+        [export_price, 0.0, 0.0, 0.0],
+        [6.0, 6.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 1.0],
+        0.20,
+        [False] * 4,
+        [False] * 4,
+    )
+
+    status = coordinator._solar_export_capability_status
+    assert status["current_slot"]["reason"] == expected_reason, status
+    assert selected[0] is (expected_reason == "selected")
+
+
 def test_cached_dynamic_solar_export_waits_for_its_settled_feed_in_interval(opt_module):
     """A prior forecast must not block charging at an unpriced tariff boundary."""
     battery = _FakeBattery()
