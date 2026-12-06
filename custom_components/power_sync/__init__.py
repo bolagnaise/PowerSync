@@ -5036,6 +5036,11 @@ class AEMOSpikeManager:
                 "aemo_spike_enabled", self.entry.data.get("aemo_spike_enabled", False)
             ) is True
             and not self._monitoring()
+            # Ticket 483: spike export is automatic battery export.
+            and self.entry.options.get(
+                "optimization_block_battery_export",
+                self.entry.data.get("optimization_block_battery_export", False),
+            ) is not True
         )
 
     def _event_route_lock(self):
@@ -5649,6 +5654,11 @@ class GenericAEMOSpikeManager:
                 "aemo_spike_enabled", self.entry.data.get("aemo_spike_enabled", False)
             ) is True
             and not self._monitoring()
+            # Ticket 483: spike export is automatic battery export.
+            and self.entry.options.get(
+                "optimization_block_battery_export",
+                self.entry.data.get("optimization_block_battery_export", False),
+            ) is not True
         )
 
     async def stop(self) -> None:
@@ -54284,7 +54294,11 @@ class OptimizationSettingsView(HomeAssistantView):
                 changes.append(f"Set grid charging to {settings['allow_grid_charge']}")
 
             if "block_battery_export" in settings:
-                block_export = settings["block_battery_export"] is True
+                raw_block = settings["block_battery_export"]
+                block_export = raw_block is True or (
+                    isinstance(raw_block, str)
+                    and raw_block.strip().lower() in {"true", "1", "on", "yes"}
+                )
                 new_options[CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT] = block_export
                 changes.append(f"Set block battery export to {block_export}")
 
