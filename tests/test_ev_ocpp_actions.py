@@ -370,6 +370,7 @@ def _reset_ev_action_module_state():
         actions._phase_load_management_targets,
         actions._ev_wake_lock,
         actions._ev_scheduled_stop,
+        actions._charge_complete_notified_at,
     )
     for state in mutable_state:
         state.clear()
@@ -9728,6 +9729,67 @@ def test_solar_surplus_completion_handoff_notifies_only_for_eligible_accepted_ve
     assert len(messages) == 2
     assert "charge complete" in messages[0]
     assert "Ready" in messages[1]
+
+
+def test_solar_surplus_completion_notice_is_sent_once_per_completion(monkeypatch):
+    vin_done = "5YJTEST0000000001"
+    hass = _Hass([])
+    planner = types.ModuleType("power_sync.automations.ev_charging_planner")
+    planner.discover_all_tesla_vehicles = AsyncMock(return_value=[{"vin": vin_done, "name": "TESSY"}])
+    planner.is_ev_plugged_in = AsyncMock(return_value=True)
+    monkeypatch.setitem(sys.modules, "power_sync.automations.ev_charging_planner", planner)
+    stop = AsyncMock(return_value=True)
+    notify = AsyncMock()
+    monkeypatch.setattr(actions, "_action_stop_ev_charging_dynamic", stop)
+    monkeypatch.setattr(actions, "_send_expo_push", notify)
+    params = {"owner_mode": "solar_surplus", "dynamic_mode": "solar_surplus",
+              "vehicle_vin": vin_done, "charger_type": "tesla"}
+
+    for _ in range(3):
+        asyncio.run(actions._solar_surplus_switch_to_next_vehicle(hass, _Entry(), "entry-1", vin_done, params))
+
+    assert stop.await_count == 3
+    assert notify.await_count == 1
+    assert "charge complete" in notify.await_args_list[0].args[2]
+
+    # A later accepted charge makes the next completion notify again.
+    actions._clear_charge_complete_notice("entry-1", vin_done)
+    asyncio.run(actions._solar_surplus_switch_to_next_vehicle(hass, _Entry(), "entry-1", vin_done, params))
+    assert notify.await_count == 2
+
+
+def test_solar_surplus_dynamic_start_blocks_tesla_reporting_charge_complete(monkeypatch):
+    vin = "5YJTEST0000000001"
+    ev_planner = types.ModuleType("power_sync.automations.ev_charging_planner")
+    ev_planner.is_ev_plugged_in = AsyncMock(return_value=True)
+    # One percent under the limit: the SOC check alone would let it start.
+    ev_planner.get_ev_battery_level = AsyncMock(return_value=79.0)
+    monkeypatch.setitem(sys.modules, "power_sync.automations.ev_charging_planner", ev_planner)
+    monkeypatch.setattr(actions, "_solar_surplus_tesla_charge_limit", AsyncMock(return_value=80))
+    complete = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_is_vehicle_charge_complete", complete)
+    hass = _Hass([])
+
+    result = asyncio.run(
+        actions._action_start_ev_charging_dynamic(
+            hass,
+            _Entry(),
+            {
+                "vehicle_vin": vin,
+                "dynamic_mode": "solar_surplus",
+                "owner_mode": "solar_surplus",
+                "charger_type": "tesla",
+            },
+            context=None,
+        )
+    )
+
+    assert result is False
+    assert actions._dynamic_ev_state == {}
+    complete.assert_awaited()
+    last_command = hass.data["power_sync"]["entry-1"]["ev_last_command"][vin]
+    assert last_command["command"] == "start_solar_surplus"
+    assert last_command["reason"] == "Tesla reports charge complete"
 
 
 def test_solar_surplus_dynamic_start_blocks_unplugged_ev(monkeypatch):
