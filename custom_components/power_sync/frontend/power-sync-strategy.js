@@ -9607,21 +9607,19 @@ function _boardCards(ctx) {
     });
   }
 
-  if (hasE('load_forecast_today_remaining') || hasE('load_forecast_tomorrow') || hasOptimizer) {
+  if (hasOptimizer) {
+    add({ key: 'bp48', title: 'Planned battery power', meta: 'Next 48 hours, kW', native: 'ps-battery-plan-card', config: {} });
+  }
+
+  // The load totals live in this card; there is no separate Load forecast card.
+  if (hasOptimizer || hasE('load_forecast_today_remaining') || hasE('load_forecast_tomorrow')) {
     add({
-      key: 'forecast', title: 'Load forecast', native: 'ps-load-forecast-card',
+      key: 'sl48', title: 'Solar and load forecast', meta: 'Next 48 hours, kW', native: 'ps-solar-load-card',
       config: { entities: {
+        solar: se('solar_power'),
         todayRemaining: se('load_forecast_today_remaining'), tomorrow: se('load_forecast_tomorrow'),
         away: reg('switch', 'away_mode'),
       } },
-    });
-  }
-
-  if (hasOptimizer) {
-    add({ key: 'bp48', title: 'Planned battery power', meta: 'Next 48 hours, kW', native: 'ps-battery-plan-card', config: {} });
-    add({
-      key: 'sl48', title: 'Solar and load forecast', meta: 'Next 48 hours, kW', native: 'ps-solar-load-card',
-      config: { entities: { solar: se('solar_power') } },
     });
   }
 
