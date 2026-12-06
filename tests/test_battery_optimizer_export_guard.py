@@ -4278,6 +4278,7 @@ def test_curtailment_forecast_preserves_solar_for_the_chosen_dispatch(
     namespace = dict(self=coordinator, solar=[v * 1000 for v in solar],
                      load=[v * 1000 for v in load], soc=starting_soc,
                      export_prices=exports, import_prices=imports,
+                     demand_slots=None,
                      DOMAIN="power_sync", _LOGGER=logging.getLogger(__name__),
                      __package__="power_sync.optimization")
     exec(compile(ast.Module(body=body[start:end + 1], type_ignores=[]),
