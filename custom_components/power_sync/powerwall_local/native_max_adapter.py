@@ -87,6 +87,8 @@ class NativeMaxChargeAdapter:
         self._export_untracked_ready = False
         self.ev_coexistence = False
         self._ev_coexistence_verified = False
+        self._coexistence_provenance_stale = False
+        self._coexistence_config_age_s = None
         self.export_preparation_required = False
 
     def _can_prepare_untracked_export(self, config):
@@ -308,6 +310,13 @@ class NativeMaxChargeAdapter:
         config_observed = getattr(self._snapshot, "config_observed_monotonic", None)
         if (type(config_observed) not in (int, float) or not math.isfinite(config_observed)
                 or not 0 <= self.monotonic() - config_observed <= 5):
+            # Only the evidence age failed. A recurring guard may take one
+            # fresh full read before refusing (ticket #228).
+            self._coexistence_provenance_stale = True
+            self._coexistence_config_age_s = (
+                self.monotonic() - config_observed
+                if type(config_observed) in (int, float) and math.isfinite(config_observed)
+                else None)
             return False
         key = ("optimization_max_grid_import_w" if self.direction == "charge"
                else "optimization_max_grid_export_w")
@@ -331,6 +340,8 @@ class NativeMaxChargeAdapter:
             return self._deny("native_max_direction_changed")
         self.ev_coexistence = False
         self._ev_coexistence_verified = False
+        self._coexistence_provenance_stale = False
+        self._coexistence_config_age_s = None
         self.export_preparation_required = False
         try:
             config = dict(self.config())
@@ -371,7 +382,10 @@ class NativeMaxChargeAdapter:
             if (any(r.get("site") == self.site for r in self.budget.managed.values())
                     and not self._ev_coexistence_verified
                     and not self.export_preparation_required):
-                return self._deny("managed_ev_ownership_present")
+                return self._deny(
+                    "managed_ev_ownership_present",
+                    config_evidence_stale=self._coexistence_provenance_stale,
+                    config_age_s=self._coexistence_config_age_s)
             if self.direction == "discharge":
                 if not isinstance(info, dict) or "min_site_meter_power_ac" not in info:
                     return self._deny("native_export_limit_missing")
@@ -541,6 +555,20 @@ class NativeMaxChargeAdapter:
                 self._observed_at = self._sample_started(self._snapshot, started)
             self.guard_denial_reason = "native_max_policy_denied"
             permitted = self._forcing_permitted(preparing=preparing)
+            if (not permitted and native_config is None and self.direction == "charge"
+                    and self.guard_denial_reason == "managed_ev_ownership_present"
+                    and self._coexistence_provenance_stale):
+                # A slow gateway read, or the live-data-only refresh above,
+                # leaves no fresh config provenance even though the site's
+                # limits still allow coexistence. Ending an active charge for
+                # that hands EV demand to the battery (ticket #228). Take one
+                # fresh full read; evidence that stays stale still refuses.
+                started = self.monotonic()
+                self._snapshot = await asyncio.wait_for(self.client.get_snapshot(), timeout=10)
+                self._observed_at = self._sample_started(self._snapshot, started)
+                if not self.authority():
+                    return False
+                permitted = self._forcing_permitted(preparing=preparing)
             if (not permitted and self.direction == "charge" and callable(reconcile)
                     and self.guard_denial_reason == "managed_ev_ownership_present"
                     and any(record.get("site") == self.site

@@ -3763,3 +3763,63 @@ async def test_no_limit_coexistence_still_needs_fresh_explicit_no_cap_evidence(s
     await s.adapter.guard()
     assert s.adapter.ev_coexistence is False
     assert not s.state.events
+
+
+@pytest.mark.asyncio
+async def test_slow_watch_read_keeps_free_window_charge_with_managed_ev(setup):
+    """Ticket #228: a slow gateway read must not end an active charge.
+
+    On a no-limit site a managed EV can coexist with native charging. When
+    one recurring guard read took longer than five seconds, the live-data-only
+    refresh replaced the snapshot with one carrying no config provenance. The
+    coexistence proof failed, the watch loop restored self-consumption and the
+    cars drained the Powerwall during free import. One fresh full read must
+    renew the proof; consistently stale evidence still fails closed.
+    """
+    s = setup
+    s.state.config['site_info']['max_site_meter_power_ac'] = 1e9
+    s.settings['optimization_max_grid_import_w'] = 0
+    await s.budget.admit_managed(
+        'VIN', {'site': 'site', 'identity': 'provider:car', 'reserved_w': 11000},
+        {}, lambda: True,
+    )
+    status = await s.session.start(120)
+    try:
+        assert status['active']
+        await s.session._cancel_watch()
+        original = s.adapter.client.get_snapshot
+        slow = {'reads': 1}
+
+        async def slow_snapshot():
+            snapshot = await original()
+            if slow['reads']:
+                slow['reads'] -= 1
+                s.state.at += 6  # The gateway answered six seconds later.
+            return snapshot
+
+        async def live_data_only(config):
+            snapshot = await original()
+            snapshot.raw = {'config': deepcopy(config)}
+            snapshot.config_observed_monotonic = None
+            return snapshot
+
+        s.adapter.client.get_snapshot = slow_snapshot
+        s.adapter.client.get_control_snapshot = live_data_only
+        events = deepcopy(s.state.events)
+        assert await s.adapter.guard() is True
+        assert s.adapter.guard_denial_reason is None
+        assert s.adapter.ev_coexistence is True
+        assert s.state.events == events  # Read-only renewal.
+
+        # Evidence that stays stale after the fresh read still fails closed.
+        async def always_stale():
+            snapshot = await original()
+            snapshot.config_observed_monotonic = s.state.at - 6
+            return snapshot
+
+        s.adapter.client.get_snapshot = always_stale
+        assert not await s.adapter.guard()
+        assert s.adapter.guard_denial_reason == 'managed_ev_ownership_present'
+    finally:
+        s.adapter.client.get_snapshot = original
+        await s.session.stop()
