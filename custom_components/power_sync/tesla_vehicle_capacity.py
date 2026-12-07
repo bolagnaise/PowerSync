@@ -27,6 +27,8 @@ MEASURED_ORIGIN = "tesla_measured"
 SETTLED_SECONDS = 600
 _KWH_PER_UNIT = {"Wh": 0.001, "kWh": 1.0, "MWh": 1000.0}
 
+_REMEMBERED = "power_sync_teslemetry_battery_kwh"
+
 _MODELS = {
     "model3": "Model 3",
     "modely": "Model Y",
@@ -148,6 +150,12 @@ def detected_identity(hass: Any, vehicle_id: Any) -> dict[str, Any]:
         except Exception:
             _LOGGER.debug("Teslemetry battery size lookup failed", exc_info=True)
             measured = None
+        # Keep the last result while the car charges or drives, so a car without
+        # a saved profile doesn't fall back to its badge mid-charge.
+        remembered = hass.data.setdefault(_REMEMBERED, {})
+        if measured is not None:
+            remembered[vin] = measured
+        measured = remembered.get(vin)
         if measured is not None:
             found["provider_battery_capacity_kwh"] = measured
     return found

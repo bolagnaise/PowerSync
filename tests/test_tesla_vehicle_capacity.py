@@ -106,6 +106,13 @@ def test_unsettled_or_unusable_teslemetry_readings_keep_the_badge(monkeypatch, r
     assert detect.detected_identity(hass, VIN) == {"vehicle_model": "Model Y", "vehicle_trim": "74d"}
 
 
+def test_a_measured_size_is_kept_while_the_car_charges(monkeypatch):
+    hass, states = _teslemetry(monkeypatch)
+    measured = detect.detected_identity(hass, VIN)
+    states["sensor.energy"].last_changed += timedelta(seconds=3590)
+    assert detect.detected_identity(hass, VIN) == measured
+
+
 def test_a_turned_off_teslemetry_sensor_keeps_the_badge(monkeypatch):
     hass, states = _teslemetry(monkeypatch)
     del states["sensor.energy"]
