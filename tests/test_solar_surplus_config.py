@@ -127,6 +127,7 @@ def test_solar_price_gate_blocks_high_or_missing_price_but_allows_deadline():
 # --- Shared surplus reserves -----------------------------------------------------
 
 from power_sync.solar_surplus_config import (  # noqa: E402
+    battery_at_solar_surplus_minimum,
     forecast_ev_surplus_kw,
     get_household_buffer_kw,
     get_parallel_charge_rate_kw,
@@ -156,10 +157,29 @@ def test_live_parallel_reserve_follows_battery_state():
     config = {"allow_parallel_charging": True, "max_battery_charge_rate_kw": 4.0, "min_battery_soc": 80}
     assert parallel_battery_reserve_kw(config, 50, 0.0, "grid_based") == 4.0  # below minimum
     assert parallel_battery_reserve_kw(config, 90, 0.0, "grid_based") == 0.0  # idle above minimum
-    assert parallel_battery_reserve_kw(config, 90, 1.0, "grid_based") == 4.0  # charging
-    assert parallel_battery_reserve_kw(config, 90, 1.0, "direct") == 3.0      # tops up measured charge
+    assert parallel_battery_reserve_kw(config, 90, 1.0, "grid_based") == 0.0  # charging above minimum
+    assert parallel_battery_reserve_kw(config, 50, 1.0, "direct") == 3.0  # tops up measured charge
     assert parallel_battery_reserve_kw(config, 99, 1.0, "grid_based") == 0.0  # full
     assert parallel_battery_reserve_kw({}, 50, 1.0, "grid_based") == 0.0      # disabled
+
+
+def test_solar_surplus_minimum_requires_valid_known_soc():
+    config = {"home_battery_minimum": 80, "min_battery_soc": 20}
+    for soc in (None, True, "90", -1, 101, float("nan"), float("inf")):
+        assert not battery_at_solar_surplus_minimum(config, soc)
+    assert not battery_at_solar_surplus_minimum(config, 79.9)
+    assert battery_at_solar_surplus_minimum(config, 80)
+    assert battery_at_solar_surplus_minimum(config, 100)
+
+
+def test_parallel_reserve_keeps_unknown_soc_and_nearly_full_behavior():
+    config = {
+        "allow_parallel_charging": True,
+        "max_battery_charge_rate_kw": 4,
+        "home_battery_minimum": 100,
+    }
+    assert parallel_battery_reserve_kw(config, None, 1, "direct") == 3
+    assert parallel_battery_reserve_kw(config, 99, 1, "grid_based") == 0
 
 
 # Live 2026-12-03: 15 kW reserve, direct method, Powerwall holding at 98.87%.
@@ -173,55 +193,47 @@ def test_reserve_never_withholds_power_the_site_is_exporting():
     ) == 0.0
     assert parallel_battery_reserve_kw(
         _TAPER_CONFIG, 98.87, 0.4, "grid_based", grid_kw=-7.0, acceptance_key="site"
+    ) == 0.0
+    # Reaching the minimum releases the reserve even without a grid reading.
+    assert parallel_battery_reserve_kw(_TAPER_CONFIG, 98.87, 0.4, "direct") == 0.0
+
+
+def test_unknown_soc_export_caps_parallel_reserve_to_observed_acceptance():
+    assert parallel_battery_reserve_kw(
+        _TAPER_CONFIG, None, 0.4, "direct", grid_kw=-7.0, acceptance_key="site",
+    ) == 0.0
+    assert parallel_battery_reserve_kw(
+        _TAPER_CONFIG, None, 0.4, "grid_based", grid_kw=-7.0, acceptance_key="site",
     ) == 0.4
-    # Without a grid reading the full reserve still applies (old callers).
-    assert parallel_battery_reserve_kw(_TAPER_CONFIG, 98.87, 0.4, "direct") == 14.6
+    assert parallel_battery_reserve_kw(
+        _TAPER_CONFIG, None, 0.4, "direct", grid_kw=0.0, acceptance_key="site",
+    ) == 14.6
 
 
 def test_learned_acceptance_holds_once_the_ev_absorbs_the_export():
-    parallel_battery_reserve_kw(
-        _TAPER_CONFIG, 98.87, 0.4, "direct", grid_kw=-7.0, acceptance_key="site"
-    )
-    # EV now uses the export; no export left to prove acceptance again. The
-    # reserve must not jump back to 15 kW and stop the car (oscillation).
-    assert parallel_battery_reserve_kw(
-        _TAPER_CONFIG, 98.88, 0.4, "direct", grid_kw=0.0, acceptance_key="site"
-    ) == 0.0
-    # Battery starved below what it took: top it back up to that rate only.
-    assert abs(parallel_battery_reserve_kw(
-        _TAPER_CONFIG, 98.88, 0.1, "direct", grid_kw=0.0, acceptance_key="site"
-    ) - 0.3) < 1e-9
-    # Seen taking more without export: the learned rate rises with it.
-    assert parallel_battery_reserve_kw(
-        _TAPER_CONFIG, 98.88, 2.0, "grid_based", grid_kw=0.0, acceptance_key="site"
-    ) == 2.0
-    assert parallel_battery_reserve_kw(
-        _TAPER_CONFIG, 98.88, 0.5, "direct", grid_kw=0.0, acceptance_key="site"
-    ) == 1.5
+    from power_sync.solar_surplus_config import _battery_acceptance_cap_kw
+
+    assert _battery_acceptance_cap_kw("site", 98.87, 0.4, -7.0) == 0.4
+    assert _battery_acceptance_cap_kw("site", 98.88, 0.1, 0.0) == 0.4
+    assert _battery_acceptance_cap_kw("site", 98.88, 2.0, 0.0) == 2.0
+    assert _battery_acceptance_cap_kw("site", 98.88, 0.5, 0.0) == 2.0
 
 
 def test_learned_acceptance_is_forgotten_when_the_battery_falls():
-    parallel_battery_reserve_kw(
-        _TAPER_CONFIG, 98.9, 0.4, "direct", grid_kw=-7.0, acceptance_key="site"
-    )
-    assert parallel_battery_reserve_kw(
-        _TAPER_CONFIG, 97.0, 0.4, "direct", grid_kw=0.0, acceptance_key="site"
-    ) == 14.6
-    # Sites are independent.
-    parallel_battery_reserve_kw(
-        _TAPER_CONFIG, 98.9, 0.4, "direct", grid_kw=-7.0, acceptance_key="a"
-    )
-    assert parallel_battery_reserve_kw(
-        _TAPER_CONFIG, 98.9, 0.4, "direct", grid_kw=0.0, acceptance_key="b"
-    ) == 14.6
+    from power_sync.solar_surplus_config import _battery_acceptance_cap_kw
+
+    assert _battery_acceptance_cap_kw("site", 98.9, 0.4, -7.0) == 0.4
+    assert _battery_acceptance_cap_kw("site", 97.0, 0.4, 0.0) is None
+    assert _battery_acceptance_cap_kw("a", 98.9, 0.4, -7.0) == 0.4
+    assert _battery_acceptance_cap_kw("b", 98.9, 0.4, 0.0) is None
 
 
 def test_import_or_small_export_does_not_teach_acceptance():
     assert parallel_battery_reserve_kw(
-        _TAPER_CONFIG, 90, 7.8, "direct", grid_kw=-0.05, acceptance_key="site"
+        _TAPER_CONFIG, None, 7.8, "direct", grid_kw=-0.05, acceptance_key="site"
     ) == 7.2
     assert parallel_battery_reserve_kw(
-        _TAPER_CONFIG, 90, 7.8, "direct", grid_kw=0.0, acceptance_key="site"
+        _TAPER_CONFIG, None, 7.8, "direct", grid_kw=0.0, acceptance_key="site"
     ) == 7.2
 
 
