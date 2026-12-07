@@ -155,6 +155,21 @@
         },
         "submit": "Connect"
       },
+      "solplanet_battery": {
+        "title": "Solplanet battery connection",
+        "description": "PowerSync reads telemetry and controls the battery through the selected Solplanet integration.\n\n**Inverter AC capacity** sets the inverter rating and the maximum battery charge and discharge power. **Inverter efficiency** estimates the DC input capacity available for PV and battery discharge.\n\n**Dynamic adjustment of battery output to avoid PV curtailment** uses live PV readings and periodic probes to leave room for solar during battery export. When off, PowerSync uses the requested discharge power without this adjustment, so PV may be curtailed. The optimizer battery capacity defaults to 51.2 kWh.",
+        "data": {
+          "solplanet_inverter_ac_limit_kw": "Inverter AC capacity",
+          "solplanet_inverter_efficiency_percent": "Inverter efficiency",
+          "solplanet_dynamic_export_adjustment": "Dynamic adjustment of battery output to avoid PV curtailment"
+        },
+        "data_description": {
+          "solplanet_inverter_ac_limit_kw": "Maximum combined PV and battery AC output in kW. Also used as the maximum battery charge and discharge power. PowerSync subtracts its current solar forecast before scheduling battery export.",
+          "solplanet_inverter_efficiency_percent": "AC/DC conversion efficiency used to work out how much PV plus battery DC power the inverter can handle (AC capacity divided by efficiency) when exporting from the battery without curtailing PV. Default 94%.",
+          "solplanet_dynamic_export_adjustment": "Adjust battery discharge using live PV readings and periodic probes. When off, PowerSync uses the requested discharge power without PV headroom adjustment; PV may be curtailed."
+        },
+        "submit": "Connect"
+      },
       "amber_site_selection": {
         "title": "Select your Amber site",
         "description": "Your Amber account has multiple sites. Select the NMI associated with this location.",
@@ -468,6 +483,21 @@
           "optimization_max_grid_export_w": "Site/DNSP export cap in kW. Auto-detected only when your inverter reports its own export limit; otherwise Profit Max solar export stays off until you set this. Set 0 for zero-export sites. This does not limit battery power used by house loads.",
           "optimization_max_grid_import_w": "Maximum site grid import in kW. Set 0 for no site import cap.",
           "optimization_allow_grid_charge": "When disabled, the planner will not schedule forced grid charging."
+        },
+        "submit": "Save"
+      },
+      "solplanet_connection": {
+        "title": "Solplanet connection",
+        "description": "Adjust inverter AC capacity. PowerSync uses it as both the battery charge and discharge power limit and retains the Solplanet integration selected during setup.",
+        "data": {
+          "solplanet_inverter_ac_limit_kw": "Inverter AC capacity",
+          "solplanet_inverter_efficiency_percent": "Inverter efficiency",
+          "solplanet_dynamic_export_adjustment": "Dynamic adjustment of battery output to avoid PV curtailment"
+        },
+        "data_description": {
+          "solplanet_inverter_ac_limit_kw": "Maximum combined PV and battery AC output in kW. Also used as the maximum battery charge and discharge power. PowerSync subtracts its current solar forecast before scheduling battery export.",
+          "solplanet_inverter_efficiency_percent": "AC/DC conversion efficiency used to work out how much PV plus battery DC power the inverter can handle (AC capacity divided by efficiency) when exporting from the battery without curtailing PV. Default 94%.",
+          "solplanet_dynamic_export_adjustment": "Adjust battery discharge using live PV readings and periodic probes. When off, PowerSync uses the requested discharge power without PV headroom adjustment; PV may be curtailed."
         },
         "submit": "Save"
       },
@@ -1025,7 +1055,7 @@
           "amber_site_id": "If you have multiple Amber NMIs, select the one associated with this Powerwall.",
           "auto_sync_enabled": "When enabled, PowerSync uploads a new TOU tariff schedule to your battery every 5 minutes based on current Amber prices.",
           "amber_forecast_type": "Predicted is balanced. Low assumes cheaper prices (more aggressive charging). High assumes expensive prices (more conservative).",
-          "battery_curtailment_enabled": "Stop battery export when earnings fall below the configured threshold (negative earnings by default). This controls the battery/Tesla path only; supported DC solar curtailment has its own opt-in."
+          "battery_curtailment_enabled": "Stop battery export when earnings fall below the configured threshold (negative earnings by default). The control method depends on the selected battery system; supported DC solar curtailment has its own opt-in."
         },
         "submit": "Finish"
       },
@@ -1081,7 +1111,7 @@
           "ac_inverter_curtailment_enabled": "Enable separate AC-coupled inverter shutdown"
         },
         "data_description": {
-          "battery_curtailment_enabled": "Stop battery export when earnings fall below the configured threshold (negative earnings by default). This controls the battery/Tesla path only; supported DC solar curtailment has its own opt-in.",
+          "battery_curtailment_enabled": "Stop battery export when earnings fall below the configured threshold (negative earnings by default). The control method depends on the selected battery system; supported DC solar curtailment has its own opt-in.",
           "ac_inverter_curtailment_enabled": "Shut down a separate AC-coupled or string solar inverter (Fronius, Sungrow, GoodWe, Enphase) when export earnings drop below the configured threshold (negative earnings by default). Do not enable this for the hybrid battery inverter already configured as the battery system."
         },
         "submit": "Next"
@@ -1389,6 +1419,9 @@
       "saj_connect_failed": "Failed to validate SAJ H2 entities. Check the selected integration entry and try again.",
       "fronius_reserva_missing_entities": "Could not find the required Fronius GEN24 storage entities in the selected fronius_modbus integration entry. The first missing entity was: {first_missing}. Make sure the integration is installed, the system is online, and storage entities have been created in Home Assistant.",
       "fronius_reserva_connect_failed": "Failed to validate Fronius GEN24 storage entities. Check the selected integration entry and try again.",
+      "solplanet_missing_entities": "Could not find the required Solplanet battery, meter, work-mode, and schedule entities in the selected integration entry. The first missing entity was: {first_missing}. Make sure the battery and meter entities are enabled and available.",
+      "solplanet_connect_failed": "Failed to validate Solplanet entities. Check the selected integration entry and try again.",
+      "solplanet_schedule_service_unavailable": "Update the Solplanet integration to a version that provides the Replace Schedule Day and Clear Schedule actions, then reload it and try again.",
       "neovolt_missing_entities": "Could not find the required Neovolt entities in the selected Neovolt integration entry. Make sure the integration is installed, the system is online, and its entities have been created in Home Assistant.",
       "neovolt_connect_failed": "Failed to validate Neovolt entities. Check the selected integration entry and try again.",
       "neovolt_capacity_invalid": "Enter positive battery capacities in kWh, separated by commas.",
@@ -1420,6 +1453,7 @@
       "esy_sunhome_not_installed": "The ESY Sunhome integration is not installed. Install it via HACS (search 'ESY Sunhome') and add a device before continuing.",
       "saj_h2_not_installed": "The SAJ H2 Modbus integration is not installed. Install it via HACS (search 'SAJ H2 Inverter Modbus') and add your inverter before continuing.",
       "fronius_reserva_not_installed": "The Fronius Modbus integration is not installed. Install it via HACS and add your GEN24 BYD or Reserva storage system before continuing.",
+      "solplanet_not_installed": "The Solplanet Home Assistant integration is not installed or no configured Solplanet entry was selected. Install and configure it before continuing.",
       "neovolt_not_installed": "The Neovolt Modbus integration is not installed. Install it via HACS and add your Neovolt/Bytewatt system before continuing.",
       "solax_not_installed": "The Solax Modbus integration is not installed. Install it via HACS (search 'Solax Modbus') and add your inverter before continuing.",
       "monitoring_cleanup_failed": "Monitoring Mode was not enabled because PowerSync could not safely release its current battery control. Check the logs and try again."
@@ -1428,6 +1462,12 @@
   "options": {
     "error": {
       "invalid_tesla_site": "Select a Tesla energy site from the list.",
+      "invalid_solplanet_meter": "Select a meter belonging to the configured Solplanet integration.",
+      "solplanet_missing_entities": "Could not find the required Solplanet battery, meter, work-mode, and schedule entities in the selected integration entry. The first missing entity was: {first_missing}. Make sure the battery and meter entities are enabled and available.",
+      "solplanet_connect_failed": "Failed to validate Solplanet entities. Check the selected integration entry and try again.",
+      "solplanet_schedule_service_unavailable": "Update the Solplanet integration to a version that provides the Replace Schedule Day and Clear Schedule actions, then reload it and try again.",
+      "solplanet_meter_required": "Select the Solplanet meter to use for export curtailment.",
+      "solplanet_meter_not_found": "No meter devices are available in the configured Solplanet integration. Enable the meter device and try again.",
       "no_energy_sites": "No Tesla energy sites found for this account.",
       "invalid_auth": "The Tesla API connection could not be authenticated. Check your selected provider and sign in again.",
       "optimizer_pairing_no_code": "There is no pairing code in this dialog. If the original HA dialog is still open, choose Finish pairing there. Otherwise choose Start pairing here, approve the new code in your account, then choose Finish pairing in this dialog within ten minutes.",
@@ -1565,6 +1605,8 @@
           "fronius_reserva_connection": "Fronius GEN24 storage connection",
           "neovolt_connection": "Neovolt connection",
           "solaredge_connection": "SolarEdge connection",
+          "solplanet_connection": "Solplanet connection",
+
           "anker_solix": "Anker Solix connection",
           "custom_battery": "Custom external controller",
           "optimization": "Smart Optimization",
@@ -2022,6 +2064,21 @@
         },
         "submit": "Save"
       },
+      "solplanet_connection": {
+        "title": "Solplanet connection",
+        "description": "PowerSync reads telemetry and controls the battery through the Solplanet integration selected during setup.\n\n**Inverter AC capacity** sets the inverter rating and the maximum battery charge and discharge power. **Inverter efficiency** estimates the DC input capacity available for PV and battery discharge.\n\n**Dynamic adjustment of battery output to avoid PV curtailment** uses live PV readings and periodic probes to leave room for solar during battery export. When off, PowerSync uses the requested discharge power without this adjustment, so PV may be curtailed. Changes reload the integration.",
+        "data": {
+          "solplanet_inverter_ac_limit_kw": "Inverter AC capacity",
+          "solplanet_inverter_efficiency_percent": "Inverter efficiency",
+          "solplanet_dynamic_export_adjustment": "Dynamic adjustment of battery output to avoid PV curtailment"
+        },
+        "data_description": {
+          "solplanet_inverter_ac_limit_kw": "Maximum combined PV and battery AC output in kW. Also used as the maximum battery charge and discharge power.",
+          "solplanet_inverter_efficiency_percent": "Assumed conversion efficiency used to estimate DC input capacity for the PV headroom calculation. Default 94%.",
+          "solplanet_dynamic_export_adjustment": "Adjust battery discharge using live PV readings and periodic probes. When off, PowerSync uses the requested discharge power without PV headroom adjustment; PV may be curtailed."
+        },
+        "submit": "Save"
+      },
       "optimization": {
         "title": "Smart Optimization settings",
         "description": "Configure the optimiser from one screen. Related controls are grouped below without moving optimiser functions to other settings areas.\n\n**Live status:** {optimizer_runtime_status}",
@@ -2470,7 +2527,7 @@
           "update_amber_token": "Paste a new Amber API token to rotate it. Leave blank to keep your current token.",
           "auto_sync_enabled": "When enabled, PowerSync uploads a new TOU tariff schedule to your battery every 5 minutes based on current Amber prices.",
           "amber_forecast_type": "Predicted is balanced. Low assumes cheaper prices (more aggressive charging). High assumes expensive prices (more conservative).",
-          "battery_curtailment_enabled": "Stop battery export when earnings fall below the configured threshold (negative earnings by default). This controls the battery/Tesla path only; supported DC solar curtailment has its own opt-in.",
+          "battery_curtailment_enabled": "Stop battery export when earnings fall below the configured threshold (negative earnings by default). The control method depends on the selected battery system; supported DC solar curtailment has its own opt-in.",
           "spike_protection_enabled": "Block automatic Smart Optimization grid charging during Amber spike or potential-spike intervals. Keep real prices for charts and cost accounting. Native tariff sync raises protected buy rates to discourage charging. This does not block household imports or manual Force Charge.",
           "ac_inverter_curtailment_enabled": "Shut down a separate AC-coupled or string solar inverter (Fronius, Sungrow, GoodWe, Enphase) when export earnings drop below the configured threshold (negative earnings by default). Do not enable this for the hybrid battery inverter already configured as the battery system.",
           "forecast_discrepancy_alert": "Send a mobile notification when Amber predicted and High (higher-price) forecasts diverge significantly. Indicates the forecast spread is large and conservative scheduling may be preferable.",
@@ -2887,6 +2944,7 @@
         "description": "Configure export curtailment and optional PV production stopping during negative retail import prices. Each has its own permission and controls.",
         "data": {
           "battery_curtailment_enabled": "Enable battery export curtailment",
+          "solplanet_meter_device_id": "Solplanet grid meter",
           "ac_inverter_curtailment_enabled": "Enable separate AC-coupled inverter shutdown",
           "curtailment_export_threshold_cents": "Curtail below export earnings",
           "curtailment_control_in_monitoring_mode": "Allow curtailment control in Monitoring Mode",
@@ -2901,7 +2959,8 @@
           "solar_production_grid_connected_entity": "Grid connected sensor (optional for Tesla)"
         },
         "data_description": {
-          "battery_curtailment_enabled": "Stop battery export when earnings fall below the configured threshold (negative earnings by default). This controls the battery/Tesla path only; supported DC solar curtailment has its own opt-in.",
+          "battery_curtailment_enabled": "Stop battery export when earnings fall below the configured threshold (negative earnings by default). The control method depends on the selected battery system; supported DC solar curtailment has its own opt-in.",
+          "solplanet_meter_device_id": "Choose the Solplanet main grid meter. PowerSync selects it automatically only when exactly one meter with readable settings is available.",
           "ac_inverter_curtailment_enabled": "Shut down a separate AC-coupled or string solar inverter (Fronius, Sungrow, GoodWe, Enphase) when export earnings drop below the configured threshold (negative earnings by default). Do not enable this for the hybrid battery inverter already configured as the battery system.",
           "curtailment_export_threshold_cents": "The normal automatic trigger is below 0 c/kWh; export at exactly 0 c/kWh is not curtailed. A non-zero custom threshold retains a 0.2c/kWh release deadband.",
           "curtailment_control_in_monitoring_mode": "When explicitly enabled, automatic curtail and restore commands may run while Monitoring Mode continues to block every unrelated battery, EV, and inverter dispatch command. Curtailment can change solar output or inverter export settings.",
@@ -3259,12 +3318,15 @@
     },
     "abort": {
       "solar_production_restore_pending": "The saved PV production setting could not be restored. Settings were not changed. Check inverter availability and retry.",
+      "solplanet_not_installed": "The Solplanet Home Assistant integration is not installed or no configured Solplanet entry was selected. Install and configure it before continuing.",
       "esy_sunhome_not_installed": "The ESY Sunhome integration is not installed. Install it via HACS (search 'ESY Sunhome') and add a device before continuing.",
       "fronius_reserva_not_installed": "The Fronius Modbus integration is not installed. Install it via HACS and add your GEN24 BYD or Reserva storage system before continuing.",
       "monitoring_cleanup_failed": "Monitoring Mode was not enabled because PowerSync could not safely release its current battery control. Check the logs and try again.",
       "neovolt_not_installed": "The Neovolt Modbus integration is not installed. Install it via HACS and add your Neovolt/Bytewatt system before continuing.",
       "saj_h2_not_installed": "The SAJ H2 Modbus integration is not installed. Install it via HACS (search 'SAJ H2 Inverter Modbus') and add your inverter before continuing.",
-      "solax_not_installed": "The Solax Modbus integration is not installed. Install it via HACS (search 'Solax Modbus') and add your inverter before continuing."
+      "solax_not_installed": "The Solax Modbus integration is not installed. Install it via HACS (search 'Solax Modbus') and add your inverter before continuing.",
+      "solplanet_curtailment_restore_pending": "The previous Solplanet meter limit could not be restored. The meter selection was not changed; check the Solplanet integration and retry."
+
     }
   },
   "issues": {

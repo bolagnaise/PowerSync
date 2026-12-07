@@ -206,6 +206,30 @@ def test_site_live_status_skips_an_unusable_coordinator_for_a_usable_one():
     assert status["grid_power"] == -2500
 
 
+def test_site_live_status_uses_solplanet_telemetry_and_rejects_stale_data():
+    from datetime import datetime, timedelta, timezone
+    from power_sync.automations.live_status import site_live_status
+
+    now = datetime.now(timezone.utc)
+    coordinator = _site(last_update_success_time=now)
+    coordinator.data = {
+        "telemetry_ready": True,
+        "solar_power": 7.3,
+        "grid_power": -2.0,
+        "battery_power": -3.0,
+        "load_power": 2.3,
+        "battery_level": 75,
+    }
+    entry_data = {"solplanet_coordinator": coordinator}
+    status, configured = site_live_status(entry_data, now)
+    assert configured is True
+    assert status["solar_power"] == 7300
+    assert status["battery_soc"] == 75
+
+    coordinator.last_update_success_time = now - timedelta(minutes=10)
+    assert site_live_status(entry_data, now) == (None, True)
+
+
 @pytest.mark.parametrize("problem", [
     {"last_update_success": False},
     {"data": {"telemetry_ready": False, "grid_power": 0, "solar_power": 0, "battery_power": 0}},

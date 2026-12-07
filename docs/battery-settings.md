@@ -32,7 +32,119 @@ data:
   until: "18:30"
 ```
 
-Existing `duration: Custom` discharge automations still resolve the saved custom duration. The same value is accepted for charge. Provider restrictions still apply: Amber overrides support at most 240 minutes; FoxESS supports at most 1092 minutes; SolaX and Neovolt must support the requested native duration. SolaX native charge schedules cannot represent an exact 24-hour window. Unsupported requests fail before taking ownership or changing an existing timer.
+Existing `duration: Custom` discharge automations still resolve the saved custom duration. The same value is accepted for charge. Provider restrictions still apply: Amber overrides support at most 240 minutes; FoxESS supports at most 1092 minutes; SolaX and Neovolt must support the requested native duration. Solplanet dispatch uses the integration's 1–4 hour schedule slots, cannot cross midnight, and rejects requests that do not fit. It replaces that day's complete schedule, including any previously configured slots. SolaX native charge schedules cannot represent an exact 24-hour window. Unsupported requests fail before taking ownership or changing an existing timer.
+
+### Solplanet Home Assistant integration
+
+PowerSync's Solplanet compatibility requires the
+[Solplanet Home Assistant integration by calvinbui](https://github.com/calvinbui/home-assistant-solplanet).
+Install and configure it in Home Assistant first, then select its integration
+entry in PowerSync.
+
+In Home Assistant, enable the Solplanet meter's **Import current limit** and
+**Export current limit** sensors. These diagnostic entities are disabled by
+default; open the Solplanet integration's meter device, show disabled entities,
+and enable them individually.
+
+Select **Solplanet — via Solplanet Home Assistant integration** and enter the
+inverter AC capacity. PowerSync uses that value as both the maximum battery
+charge and discharge power. The optimizer battery capacity remains at its
+existing value (51.2 kWh by default for new entries). PowerSync uses the
+selected integration entry's battery, meter, work-mode, schedule power, and
+Schedule Configured entities. Battery power is treated as negative while
+charging and positive while discharging; grid power is positive while
+importing and negative while exporting. When no house-load sensor is available,
+PowerSync estimates load from solar, grid, and battery power.
+
+Solplanet inverters can prioritise battery discharge over PV generation.
+When battery output approaches the inverter's capacity, the inverter may
+curtail PV to stay within its output limit. PowerSync's dynamic adjustment
+reduces the battery discharge limit to leave room for PV, then adjusts it as
+conditions change. This is an estimate based on available telemetry and
+assumed efficiency, so it cannot guarantee that PV will never be curtailed.
+
+Set **Inverter AC capacity** to the inverter's total AC rating.
+**Dynamic adjustment of battery output to avoid PV curtailment** is on by
+default, including for existing installations. When off, PowerSync sends the
+requested battery discharge power without a PV reserve, live adjustments or
+curtailment probes; PV may be curtailed. The battery maximum, configured grid
+export limit and network export guard still apply. Changing this setting reloads
+the integration.
+
+When dynamic adjustment is on, PowerSync uses
+live Solplanet PV and battery power, not inverter AC output, to manage
+headroom during a PowerSync-requested battery export. At the
+start it reserves the measured PV plus 200 W. It then targets the inverter's
+DC input capacity minus measured PV minus 50 W. DC capacity is the AC rating
+divided by the **Inverter efficiency** setting, which defaults to 94% (10,000 W
+AC is about 10,638 W DC) and accepts 50-100%, subject to the requested power and
+battery maximum. It increases the battery limit in steps of at most 250 W,
+or reduces it when PV needs the capacity. Changes of 100 W or less are
+ignored to limit unnecessary writes, so actual headroom can differ from 50 W.
+The efficiency is a setting, not a measurement. When both the current
+optimizer solar forecast and fresh measured PV are strictly below 200 W,
+PowerSync bypasses the PV reserve, headroom and probes and applies the permitted
+requested battery power. It returns to live-PV feedback when either reading is
+200 W or higher or the forecast is missing or stale. Stale or missing live
+telemetry still holds the last limit. A forecast is fresh for up to twice the
+configured optimization interval.
+
+About every five minutes, when the battery is discharging close to its limit,
+PowerSync briefly reduces the limit by 200 W to reveal capacity for potentially
+curtailed PV. It waits for fresh, settled readings and requires a measured
+battery decrease of at least 200 W before completing the probe. Because this
+equals the probe step, measurement variation may prevent confirmation even if
+the battery responded. For the probe result it uses
+the higher of the pre- and post-probe PV readings. A probe that cannot confirm
+a decrease is abandoned after three fresh samples. The requested power, battery
+maximum and network export guard continue to apply. For optimizer exports the
+requested battery power is the planned total `battery_discharge_w`, including
+the household contribution, rather than the grid-export `power_w`. The
+configured grid-export limit and network guard still constrain the command.
+Manual exports use their requested power.
+
+The Solplanet coordinator checks every 30 seconds; the Solplanet integration
+normally updates these sensors every 60 seconds. PowerSync requires paired
+PV and battery readings no more than 150 seconds old, and waits for new
+readings at least 60 seconds after a power change. If readings are stale or
+unavailable, it holds the last limit and logs a warning. If they are unavailable
+when an export starts, it reserves only 200 W until readings return, so PV can be
+curtailed. Failed writes are retried; stopping or replacing an export ends
+tracking. Tracking is in memory and is not recovered after a Home Assistant
+restart until PowerSync issues a new discharge command. This feedback reduces
+curtailment but cannot prevent it between readings, and changing clouds can
+affect probe results. Verify the behavior on your inverter before relying on it.
+
+Adjustments change the schedule output-power number, leaving schedule slots
+unchanged. The Solplanet integration still reads and writes the full schedule
+payload internally. Optimizer hardware-window extensions can still replace the
+schedule, retaining the current live limit unless the low-solar bypass applies.
+
+For temporary diagnostics, INFO logs include `Solplanet export initial decision`,
+`Solplanet export decision` and `Solplanet export result`. They show the
+requested export power received by the Solplanet coordinator (which may already
+have been limited by a network guard), measured and effective PV, the reserve
+or buffer, inverter capacity, calculated headroom, bypass status and the proposed
+battery limit. The logged headroom ceiling is informational during bypass.
+Result entries report the guard-authorized limit and whether a schedule write
+was confirmed; they do not prove the inverter physically reached that power.
+Decision entries are emitted for fresh, settled readings during an active export.
+
+PowerSync requires the integration's **Replace Schedule Day** and
+**Clear Schedule** actions. A force charge/discharge replaces that day's
+complete slot list with the temporary slot. `pin` uses the requested charge
+power, capped at the configured charge maximum; `pout` uses the live-headroom
+discharge limit described above, capped by the requested and configured
+discharge maximums. It then selects Custom mode. On restore, PowerSync calls
+**Clear Schedule** with `day: all` and selects Self-consumption mode, removing
+schedule slots from every day. Update
+the Solplanet integration if either action is unavailable.
+
+Temporary charge, discharge, and zero-power hold use the most recent half-hour
+boundary. Solplanet's integration restricts a slot to 1–4 whole hours and
+disallows crossing midnight. The optimizer refreshes an active hold on its
+normal control cycle; verify the inverter's response before relying on a
+temporary schedule.
 
 The classic dashboard provides an editable custom duration and finish-at controls too. A request or countdown confirms command handling; fresh battery/grid telemetry is needed to establish the physical result. Safety limits, power limits, and restoration rules still apply.
 

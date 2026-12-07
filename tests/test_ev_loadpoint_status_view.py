@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import math
 from pathlib import Path
 from types import SimpleNamespace
-
-import importlib.util
 
 import pytest
 
@@ -368,6 +367,8 @@ def test_loadpoint_site_snapshot_preserves_unavailable_home_load():
 
     coordinator.data["load_power"] = 0.0
     assert site_snapshot(view)["load_power_kw"] == 0.0
+
+
 
 
 def test_loadpoint_site_snapshot_keeps_stale_core_telemetry_unavailable():
