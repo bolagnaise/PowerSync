@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
+import sys
+from datetime import datetime, timedelta, timezone
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -61,6 +63,53 @@ def test_tessie_measures_the_pack_and_nested_reports_work():
     assert detect.detected_identity(_Hass([("tessie", TESSIE)]), VIN)[
         "provider_battery_capacity_kwh"] == 77.7
     assert detect.detected_identity(_Hass([("tesla_fleet", NESTED)]), VIN)["vehicle_model"] == "Model 3"
+
+
+def _teslemetry(monkeypatch, *, energy="48.2", unit="kWh", level="62", energy_age=3600, level_age=3600):
+    """Teslemetry's streamed sensors, each unchanged for the given seconds."""
+    now = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
+
+    def state(value, age, unit=None):
+        return SimpleNamespace(state=value, last_changed=now - timedelta(seconds=age),
+                               attributes={"unit_of_measurement": unit})
+
+    states = {"sensor.energy": state(energy, energy_age, unit), "sensor.level": state(level, level_age, "%")}
+    ids = {f"{VIN}-energy_remaining": "sensor.energy", f"{VIN}-charge_state_battery_level": "sensor.level"}
+    registry = SimpleNamespace(async_get_entity_id=lambda domain, platform, uid:
+                               ids.get(uid) if (domain, platform) == ("sensor", "teslemetry") else None)
+    for name, attribute, module in (
+        ("homeassistant.helpers", "entity_registry", SimpleNamespace(async_get=lambda _hass: registry)),
+        ("homeassistant.util", "dt", SimpleNamespace(utcnow=lambda: now)),
+    ):
+        monkeypatch.setitem(sys.modules, f"{name}.{attribute}", module)
+        parent = sys.modules.get(name) or ModuleType(name)
+        monkeypatch.setitem(sys.modules, name, parent)
+        monkeypatch.setattr(parent, attribute, module, raising=False)
+    hass = _Hass([("teslemetry", FLEET)])
+    hass.states = SimpleNamespace(get=states.get)
+    return hass, states
+
+
+@pytest.mark.parametrize("readings", [{}, {"energy": "48200", "unit": "Wh"}])
+def test_teslemetry_energy_sensor_measures_the_pack(monkeypatch, readings):
+    hass, _states = _teslemetry(monkeypatch, **readings)
+    assert detect.detected_identity(hass, VIN) == {
+        "vehicle_model": "Model Y", "vehicle_trim": "74d", "provider_battery_capacity_kwh": 77.7}
+
+
+@pytest.mark.parametrize("readings", [
+    {"energy_age": 60}, {"level_age": 60}, {"energy": "unknown"}, {"level": "unavailable"},
+    {"unit": "GJ"}, {"level": "20"},
+])
+def test_unsettled_or_unusable_teslemetry_readings_keep_the_badge(monkeypatch, readings):
+    hass, _states = _teslemetry(monkeypatch, **readings)
+    assert detect.detected_identity(hass, VIN) == {"vehicle_model": "Model Y", "vehicle_trim": "74d"}
+
+
+def test_a_turned_off_teslemetry_sensor_keeps_the_badge(monkeypatch):
+    hass, states = _teslemetry(monkeypatch)
+    del states["sensor.energy"]
+    assert detect.detected_identity(hass, VIN) == {"vehicle_model": "Model Y", "vehicle_trim": "74d"}
 
 
 @pytest.mark.parametrize("data", [

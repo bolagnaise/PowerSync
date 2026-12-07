@@ -4,6 +4,7 @@ Reads only what Tesla Fleet, Teslemetry or Tessie already has in memory. It
 makes no API request, sends no command and never wakes the car.
 
 * Tessie reports the energy in the battery, so size = energy / charge level.
+  Teslemetry does too, once its "Energy remaining" sensor is turned on.
 * All three report Tesla's model and trim badge (``Model Y``, ``74d``), which
   ``ev_vehicle_capacity`` turns into an estimate.
 """
@@ -20,6 +21,11 @@ MIN_MEASURED_SOC = 30.0
 # Smaller differences are temperature and rounding noise, not a new size.
 CAPACITY_CHANGE_KWH = 1.5
 MEASURED_ORIGIN = "tesla_measured"
+
+# Teslemetry streams energy and charge level separately. Both must have stopped
+# changing, or a charging car's older energy reading would be paired with a newer level.
+SETTLED_SECONDS = 600
+_KWH_PER_UNIT = {"Wh": 0.001, "kWh": 1.0, "MWh": 1000.0}
 
 _MODELS = {
     "model3": "Model 3",
@@ -82,6 +88,34 @@ def _reports(hass: Any, vin: str) -> Iterator[Mapping[str, Any]]:
                     yield data
 
 
+def _teslemetry_measured_kwh(hass: Any, vin: str) -> float | None:
+    """Pack size from Teslemetry's streamed sensors, when both are settled."""
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.util import dt as dt_util
+
+    registry = er.async_get(hass)
+
+    def settled(key: str) -> Any:
+        entity_id = registry.async_get_entity_id("sensor", "teslemetry", f"{vin}-{key}")
+        state = hass.states.get(entity_id) if entity_id else None
+        if state is None:
+            return None
+        age = (dt_util.utcnow() - state.last_changed).total_seconds()
+        return state if age >= SETTLED_SECONDS else None
+
+    energy = settled("energy_remaining")
+    level = settled("charge_state_battery_level") or settled("charge_state_usable_battery_level")
+    if energy is None or level is None:
+        return None
+    scale = _KWH_PER_UNIT.get(energy.attributes.get("unit_of_measurement"))
+    value = _finite(energy.state)
+    if scale is None or value is None:
+        return None
+    return measured_capacity_kwh(
+        {"energy_remaining": value * scale, "battery_level": level.state}
+    )
+
+
 def detected_identity(hass: Any, vehicle_id: Any) -> dict[str, Any]:
     """Return what the Tesla integrations know about one VIN's battery."""
     vin = str(vehicle_id or "").strip().upper()
@@ -107,6 +141,14 @@ def detected_identity(hass: Any, vehicle_id: Any) -> dict[str, Any]:
             found["vehicle_trim"] = trim
         measured = measured_capacity_kwh(_section(data, "charge_state"))
         if measured is not None and "provider_battery_capacity_kwh" not in found:
+            found["provider_battery_capacity_kwh"] = measured
+    if "provider_battery_capacity_kwh" not in found:
+        try:
+            measured = _teslemetry_measured_kwh(hass, vin)
+        except Exception:
+            _LOGGER.debug("Teslemetry battery size lookup failed", exc_info=True)
+            measured = None
+        if measured is not None:
             found["provider_battery_capacity_kwh"] = measured
     return found
 

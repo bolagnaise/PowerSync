@@ -106,7 +106,7 @@ When a native-solar ownership hold exists, competing PowerSync windows do not be
 PowerSync uses the car's battery size to work out how long charging will take. It uses the first of these it has:
 
 1. The size you enter under **EV Charging → Smart Schedule → Capacity override**.
-2. The size reported by the car. Tessie provides the energy reading this needs.
+2. A size worked out from the energy left in the car's battery. Tessie provides this automatically. For Teslemetry, turn on the car's **Energy remaining** sensor in Home Assistant, which is off by default. Tesla Fleet doesn't provide it.
 3. An estimate from Tesla's model and trim badge, through Tesla Fleet, Teslemetry or Tessie.
 4. 60 kWh.
 
