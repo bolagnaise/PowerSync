@@ -599,6 +599,120 @@ def test_runtime_blackout_cancels_only_optimizer_owned_force_charge(opt_module):
     assert coordinator._last_executed_action is None
 
 
+def _goodwe_full_coordinator(opt_module, **overrides):
+    """GoodWe site charging at 100% while negative-priced solar exports."""
+    coordinator = _coordinator(
+        opt_module,
+        provider="amber",
+        battery_system="goodwe",
+        battery_curtailment_enabled=overrides.get("curtailment", True),
+    )
+    coordinator.battery_system = "goodwe"
+    coordinator.entry_id = "entry-1"
+    coordinator._supports_local_powerwall_target_power = lambda: False
+    coordinator._powerwall_service_power = lambda *_a, **_k: 1
+    goodwe = SimpleNamespace(
+        _controller=SimpleNamespace(
+            uses_ems_load_following=overrides.get("load_following", True)
+        ),
+        last_update_success=True,
+        data={
+            "battery_level": overrides.get("soc", 100),
+            "grid_power": overrides.get("grid", -6.7),
+            "last_update": opt_module.dt_util.utcnow()
+            - timedelta(seconds=overrides.get("age", 10)),
+        },
+    )
+    runtime = {
+        "goodwe_coordinator": goodwe,
+        "goodwe_curtail_export_uneconomic": overrides.get("uneconomic", True),
+    }
+    coordinator.hass = SimpleNamespace(data={"power_sync": {"entry-1": runtime}})
+    return coordinator, goodwe, runtime
+
+
+@pytest.mark.parametrize("overrides,expected", [
+    ({}, True),
+    ({"soc": 99}, False),
+    ({"grid": 0.5}, False),
+    ({"uneconomic": False}, False),
+    ({"load_following": False}, False),
+    ({"curtailment": False}, False),
+    ({"age": 300}, False),
+    ({"soc": None}, False),
+])
+def test_goodwe_full_charge_yields_to_load_following(opt_module, overrides, expected):
+    """#29: a charge at 100% suspended BuyPower while 6.7 kW exported at -27c."""
+    coordinator, _goodwe, _runtime = _goodwe_full_coordinator(opt_module, **overrides)
+    reached, _soc, _cap = asyncio.run(coordinator._grid_charge_soc_cap_reached())
+    assert reached is expected
+
+
+def test_goodwe_full_charge_yield_does_not_alternate(opt_module):
+    """Working curtailment removes the export; that must not resume charging."""
+    coordinator, goodwe, runtime = _goodwe_full_coordinator(opt_module)
+
+    def reached():
+        return asyncio.run(coordinator._grid_charge_soc_cap_reached())[0]
+
+    assert reached()
+    goodwe.data.update(grid_power=0.0, battery_level=98)
+    assert reached()
+    goodwe.data["battery_level"] = 96
+    assert not reached()
+    goodwe.data["battery_level"] = 98
+    assert not reached()
+    goodwe.data.update(grid_power=-6.7, battery_level=100)
+    assert reached()
+    runtime["goodwe_curtail_export_uneconomic"] = False
+    assert not reached()
+
+
+def test_goodwe_full_charge_execution_releases_only_optimizer_charge(opt_module):
+    """The charge is released once, then left alone so curtailment can hold."""
+    coordinator, _goodwe, _runtime = _goodwe_full_coordinator(opt_module)
+    calls = []
+
+    class Battery:
+        async def restore_normal(self):
+            calls.append("restore")
+            return True
+
+        async def force_charge(self, **_kwargs):
+            calls.append("charge")
+            return True
+
+    force = {"active": True, "type": "charge", "source": "user"}
+    coordinator._enabled = True
+    coordinator._executor = SimpleNamespace(battery_controller=Battery())
+    coordinator._optimizer_restore_in_progress = False
+    coordinator._effective_runtime_action = lambda action: action
+    coordinator._solar_export_hold = None
+    coordinator._monitoring_mode_active = lambda: False
+    coordinator._scheduled_ev_preserve_active = lambda: False
+    coordinator._grid_charge_blackout_active_now = lambda: False
+    coordinator._amber_spike_protected_slots = lambda *_a: [False]
+    coordinator._optimizer_force_state = {"active": True, "scope": "optimizer"}
+    coordinator._clear_optimizer_force_state = lambda: force.update(active=False)
+    coordinator._force_state_clearer = None
+    coordinator._get_active_force_state = lambda: dict(force)
+    coordinator._last_executed_action = "charge"
+    coordinator._last_executed_planned_action = "charge"
+    action = SimpleNamespace(action="charge", power_w=0)
+
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert calls == []
+
+    force.update(source="optimizer", scope="optimizer")
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert calls == ["restore"]
+    assert force["active"] is False
+    assert coordinator._last_executed_action == "self_consumption"
+
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert calls == ["restore"]
+
+
 @pytest.mark.parametrize("source", ["optimizer", "user", None])
 @pytest.mark.parametrize("restore_success", [True, False])
 def test_runtime_amber_spike_blocks_cached_charge_and_retries_restore(

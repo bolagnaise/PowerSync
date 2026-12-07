@@ -465,6 +465,50 @@ def test_actual_setup_persistence_callback_requires_verified_durable_save(env):
     assert env.inverter.frames == []
 
 
+@pytest.mark.parametrize("enabled,monitoring,opt_in,expected", [
+    (True, False, False, True),
+    (False, False, False, False),
+    (True, True, False, False),
+    (True, True, True, True),
+])
+def test_actual_setup_permission_follows_goodwe_curtailment_toggle(
+    env, enabled, monitoring, opt_in, expected
+):
+    """#29: the gate read other brands' toggles, so GoodWe was always refused."""
+    root = Path(__file__).parents[1] / "custom_components/power_sync"
+    tree = ast.parse((root / "__init__.py").read_text())
+    wiring = next(n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Attribute) and n.func.attr == "set_restore_persistence")
+    wanted = {wiring.args[1].id, "_monitoring_mode_allows_curtailment"}
+    nodes = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in wanted]
+    config = ast.parse((root / "curtailment_config.py").read_text())
+    nodes += [n for n in config.body if isinstance(n, ast.FunctionDef)
+              and n.name == "get_effective_solar_curtailment_configuration"]
+    for node in nodes:
+        node.returns = None
+        for arg in node.args.args:
+            arg.annotation = None
+        for child in ast.walk(node):
+            if isinstance(child, ast.FunctionDef):
+                child.returns = None
+                for arg in child.args.args:
+                    arg.annotation = None
+    options = {"CONF_BATTERY_SYSTEM": "goodwe", "CONF_BATTERY_CURTAILMENT_ENABLED": enabled}
+    namespace = {name: name for name in (
+        "CONF_BATTERY_SYSTEM", "CONF_BATTERY_CURTAILMENT_ENABLED",
+        "CONF_SIGENERGY_DC_CURTAILMENT_ENABLED", "CONF_ALPHAESS_DC_CURTAILMENT_ENABLED",
+        "CONF_SOLAREDGE_DC_CURTAILMENT_ENABLED", "BATTERY_SYSTEM_SIGENERGY",
+        "BATTERY_SYSTEM_ALPHAESS", "BATTERY_SYSTEM_SOLAREDGE", "DOMAIN",
+        "CONF_CURTAILMENT_CONTROL_IN_MONITORING_MODE",
+        "DEFAULT_CURTAILMENT_CONTROL_IN_MONITORING_MODE")}
+    namespace.update(entry=NS(options=options, data={}, entry_id="entry"), hass=NS(data={}),
+                     _is_monitoring_mode=lambda: monitoring, _entry_value=lambda *_a: opt_in)
+    exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), "gate", "exec"), namespace)
+    env.controller.set_restore_persistence(env.persist, namespace[wiring.args[1].id])
+    assert run(env.controller.curtail()) is expected
+    assert env.inverter.frames == ([(47511, [9, 0])] if expected else [])
+
+
 @pytest.mark.parametrize("original,new,address,baseline", [
     ("export_limit", "ems_load_following", 47509, [0, 5000]),
     ("ems_load_following", "export_limit", 47511, [1, 321]),

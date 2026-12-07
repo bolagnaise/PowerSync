@@ -13147,6 +13147,63 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             soc /= 100.0
         return max(0.0, min(1.0, soc))
 
+    def _goodwe_full_charge_blocks_curtailment(self) -> float | None:
+        """Return live SOC when a full-battery charge only blocks curtailment.
+
+        GoodWe load-following curtailment and force charge share the EMS mode
+        register, so an active charge suspends curtailment. Once the battery is
+        full the charge stores nothing and the surplus solar is exported at a
+        negative price instead. Entry needs measured export at a full battery;
+        a small SOC margin then stops the two modes alternating, because
+        working curtailment removes the export that started it.
+        """
+        was_yielding = getattr(self, "_goodwe_full_charge_yield", False)
+        self._goodwe_full_charge_yield = False
+        if getattr(self, "battery_system", None) != "goodwe":
+            return None
+        from ..curtailment_config import get_effective_solar_curtailment_configuration
+
+        runtime = getattr(getattr(self, "hass", None), "data", {}).get(
+            DOMAIN, {}
+        ).get(getattr(self, "entry_id", None), {})
+        coordinator = runtime.get("goodwe_coordinator")
+        controller = getattr(coordinator, "_controller", None)
+        entry = getattr(self, "_entry", None)
+        if (
+            getattr(controller, "uses_ems_load_following", False) is not True
+            or runtime.get("goodwe_curtail_export_uneconomic") is not True
+            or entry is None
+            or not get_effective_solar_curtailment_configuration(entry)[0]
+        ):
+            return None
+        data = getattr(coordinator, "data", None)
+        if (
+            getattr(coordinator, "last_update_success", False) is not True
+            or not isinstance(data, dict)
+            or data.get("telemetry_ready", True) is not True
+        ):
+            return None
+        stamp = data.get("last_update")
+        if not isinstance(stamp, datetime) or stamp.tzinfo is None:
+            return None
+        if not timedelta(0) <= dt_util.utcnow() - stamp <= timedelta(seconds=120):
+            return None
+        try:
+            soc_pct = float(data.get("battery_level"))
+            grid_kw = float(data.get("grid_power"))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(soc_pct) or not math.isfinite(grid_kw):
+            return None
+        if was_yielding:
+            yielding = soc_pct >= 97.0
+        else:
+            yielding = soc_pct >= 99.5 and grid_kw < -0.25
+        if not yielding:
+            return None
+        self._goodwe_full_charge_yield = True
+        return min(soc_pct, 100.0) / 100.0
+
     async def _grid_charge_soc_cap_reached(
         self,
     ) -> tuple[bool, float | None, float]:
@@ -13173,6 +13230,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # live local SOC to avoid repeated refusals from cached Fleet SOC.
                 soc = raw_soc / 100.0
                 return soc >= cap - (0.0001 if cap < 0.999 else 0), soc, cap
+        full_soc = self._goodwe_full_charge_blocks_curtailment()
+        if full_soc is not None:
+            return True, full_soc, cap
         if cap >= 0.999:
             return False, None, cap
 

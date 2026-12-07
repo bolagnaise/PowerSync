@@ -119,6 +119,9 @@ ESA/EHA-G20. Requirements and safeguards:
   PowerSync releases its claim without overwriting that setting.
 - Force charge and force discharge release the hold first. Curtailment does
   not resume until the force mode ends.
+- If the optimizer is charging but the battery is already full and solar is
+  exporting at an uneconomic price, PowerSync ends that charge so curtailment
+  can resume. A charge you start yourself is left running.
 - An interrupted release is persisted across restarts and retried with the
   saved EMS baseline, even if you have since switched methods.
 

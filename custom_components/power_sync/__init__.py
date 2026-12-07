@@ -25467,6 +25467,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             direct_dc_enabled
         )
 
+    def _goodwe_curtailment_write_allowed() -> bool:
+        """Fail closed before a GoodWe curtailment write.
+
+        GoodWe uses the general battery curtailment opt-in. The direct-DC
+        opt-ins belong to other brands, so that gate never permits GoodWe.
+        """
+        battery_export_enabled, _direct_dc = (
+            get_effective_solar_curtailment_configuration(entry)
+        )
+        return battery_export_enabled and _monitoring_mode_allows_curtailment(
+            battery_export_enabled
+        )
+
     def _demand_grid_charging_protection_active(
         now: datetime | None = None,
         *,
@@ -27943,7 +27956,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         goodwe_controller.set_restore_persistence(
             _persist_goodwe_shared_restore,
-            _direct_dc_curtailment_write_allowed,
+            _goodwe_curtailment_write_allowed,
         )
     if stored_goodwe_curtailment_restore_state and goodwe_controller:
         restore_snapshot = getattr(
