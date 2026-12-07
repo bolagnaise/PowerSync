@@ -323,7 +323,7 @@ def direct_hold_controller(battery_hold_module):
     stub = ast.ClassDef(
         name="Coordinator", bases=[], keywords=[], body=members, decorator_list=[],
     )
-    namespace = {}
+    namespace = {"DOMAIN": "power_sync"}
     tree = ast.fix_missing_locations(ast.Module(body=[stub], type_ignores=[]))
     exec(compile(tree, str(path), "exec"), namespace)
     inverter = _EmsInverter()
@@ -331,6 +331,8 @@ def direct_hold_controller(battery_hold_module):
     coordinator._controller = _controller(battery_hold_module, inverter)
     coordinator._connected = True
     coordinator._ems_prefix = None
+    coordinator._entry_id = "entry"
+    coordinator.hass = types.SimpleNamespace(data={})
     coordinator._native_control_allowed = lambda operation: True
     return coordinator, inverter
 
