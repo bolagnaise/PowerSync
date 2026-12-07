@@ -26,6 +26,8 @@ EXPIRY_READ_INTERVAL_SECONDS = 5 * 60
 # Native integrations that poll too slowly to ever supply two stopped reports
 # inside the proof window. Tesla Fleet refreshes a vehicle every ten minutes.
 LIVE_READ_PLATFORMS = frozenset({"tesla_fleet"})
+# A car's charging reservation must be this old before its first live check.
+HEADROOM_SETTLE_SECONDS = 120
 _LOGGER = logging.getLogger(__name__)
 install_vin_log_filter(_LOGGER)
 
@@ -50,6 +52,7 @@ class NativeRecoveryWorker:
         self.held_logged = {}
         self.expiry_read_at = {}
         self.live_reads = {}
+        self.headroom_reads = {}
 
     def _take_live_read(self, vin, producer):
         """Whether this attempt may read the car instead of its cached reports.
@@ -223,6 +226,65 @@ class NativeRecoveryWorker:
                 self.hass, self.entry, vin, automatic=True, background_authorize=authorized,
             )
 
+    async def _recover_headroom(self):
+        """Check one idle Fleet car that still reserves site charging power.
+
+        A Start to a sleeping, unplugged car leaves a reservation which blocks
+        Powerwall export. Passive settlement needs two reports read as they
+        arrive, and an idle Fleet car may sleep before its second ten-minute
+        poll (ticket #231: held for hours). This runs the same read-only proof
+        as recover_ev_headroom: no wake, paid refresh or vehicle command.
+        Returns whether this tick made an attempt.
+        """
+        from .native_rate_budget import RUNTIME_KEY, site_identity, vin_label
+
+        budget = self.hass.data.get(RUNTIME_KEY)
+        managed = getattr(budget, "managed", None)
+        if not isinstance(managed, dict) or not managed:
+            self.headroom_reads.clear()
+            return False
+        from homeassistant.helpers import entity_registry as er
+        from .ev_headroom_recovery import async_recover_ev_headroom
+        from .native_rate_admission import _managed_reconcile_allowed
+
+        for vin in set(self.headroom_reads) - set(managed):
+            self.headroom_reads.pop(vin)
+        site = site_identity(self.entry)
+        now = time.time()
+        for vin, record in tuple(managed.items()):
+            submitted = record.get("submitted_at")
+            if (record.get("entry_id") != self.entry.entry_id or record.get("site") != site
+                    or type(submitted) not in (int, float) or not math.isfinite(submitted)
+                    or now - submitted < HEADROOM_SETTLE_SECONDS):
+                continue
+            registration = er.async_get(self.hass).async_get(record.get("entity_id"))
+            if getattr(registration, "platform", None) not in LIVE_READ_PLATFORMS:
+                continue
+            attempt, count, due = self.headroom_reads.get(vin, (None, 0, 0))
+            if attempt != record.get("attempt_id"):
+                count, due = 0, 0
+            if (now < due or not self._writers_free(vin)
+                    or not _managed_reconcile_allowed(self.hass, budget, vin, record)
+                    or (recovery.get_headroom_recovery_route(self.hass, self.entry, vin)
+                        or {}).get("kind") == "blocked"
+                    or budget.site_armed(site) or budget.native_max_claim(site)
+                    or budget.admission_lock(site).locked()):
+                continue
+            # Repeated reads would keep an idle car awake, so back off hourly.
+            self.headroom_reads[vin] = (record.get("attempt_id"), count + 1, now + min(
+                MAX_RETRY_SECONDS, EXPIRY_READ_INTERVAL_SECONDS * 2 ** min(count, 6)))
+            # Fleet has no paid refresh; the reader only uses one on Teslemetry.
+            result = await async_recover_ev_headroom(
+                self.hass, self.entry, vin, allow_provider_refresh=True)
+            if result.get("reservation_cleared"):
+                _LOGGER.info("Automatic EV headroom recovery cleared the reservation for %s",
+                             vin_label(vin))
+            else:
+                _LOGGER.debug("Automatic EV headroom recovery for %s remains pending: %s",
+                              vin_label(vin), result.get("error"))
+            return True
+        return False
+
     async def async_tick(self, _now=None):
         if not self.current() or (self.task is not None and not self.task.done()):
             return
@@ -230,6 +292,11 @@ class NativeRecoveryWorker:
         try:
             if self.runtime.get(ACTIVE_KEY) is not None:
                 return
+            try:
+                if await self._recover_headroom():
+                    return
+            except Exception:  # must not stop the command recovery below
+                _LOGGER.exception("Automatic EV headroom recovery remains pending")
             root = self.runtime.get(recovery.RECOVERY_KEY)
             if not isinstance(root, dict) or not isinstance(root.get("vehicles"), dict):
                 return

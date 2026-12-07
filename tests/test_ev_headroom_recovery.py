@@ -657,3 +657,112 @@ async def test_native_recovery_hold_without_sidecar_never_reads(recovery_case, m
     assert response['native_reconciliation_from_this_request'] is False
     assert 'native_recovery' not in response
     assert VIN in a.budget.managed and c.reads == c.meters == []
+
+
+@pytest_asyncio.fixture
+async def auto_case(recovery_case, monkeypatch):
+    """Ticket 231: an unplugged Fleet car whose reservation blocked export."""
+    c, a = recovery_case, recovery_case.a
+    module = importlib.import_module(a.m.__package__ + '.tesla_ev_auto_recovery')
+    for registration in c.registry.entities.values():
+        registration.platform = 'tesla_fleet'
+    a.provider.runtime_data.vehicles[0].device.identifiers = {('tesla_fleet', VIN)}
+    a.hass.config_entries.async_entries = lambda domain: [a.provider] if domain == 'tesla_fleet' else []
+    record = a.budget.managed[VIN]
+    record.update(identity=a.m._identity(c.registry.entities['switch.car_charge']),
+                  identities=[a.m._identity(c.registry.entities['switch.car_charge'])],
+                  attempt_id='first')
+    observation = replace(c.observation, domain='tesla_fleet')
+    c.vehicle = {}
+
+    async def read(hass, vin, **kwargs):
+        assert vin == VIN and kwargs['allow_paid_refresh'] is False and kwargs['authorize']()
+        c.reads.append(kwargs)
+        if c.vehicle.get('asleep'):
+            return None
+        fields = {key: value for key, value in c.vehicle.items() if key != 'asleep'}
+        charge = dict(observation.raw_charge_state, timestamp=c.now[0])
+        if 'charge_state' in fields:
+            charge['charging_state'] = fields['charge_state']
+        return replace(observation, source_charge_timestamp=c.now[0], origin='native_cloud',
+                       raw_charge_state=charge, **fields)
+    monkeypatch.setattr(c.r, 'async_read_independent_tesla_vehicle', read)
+    c.worker = module.NativeRecoveryWorker(a.hass, a.entry, a.runtime)
+    a.runtime[module.WORKER_KEY] = c.worker
+    monkeypatch.setattr(c.worker, 'current', lambda: not c.worker.closed)
+    return c
+
+
+@pytest.mark.asyncio
+async def test_worker_clears_idle_fleet_reservation_without_manual_action(auto_case):
+    c = auto_case
+    await c.worker.async_tick()
+    assert VIN not in c.a.budget.managed and VIN not in c.a.store.data['managed']
+    assert len(c.reads) == 2
+    await c.worker.async_tick()
+    assert len(c.reads) == 2 and not c.worker.headroom_reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('vehicle', [
+    {'asleep': True}, {'charge_state': 'Charging'}, {'charger_power': 1},
+    {'charger_actual_current': 1},
+])
+async def test_worker_keeps_unproven_fleet_reservation_and_backs_off(auto_case, vehicle):
+    c = auto_case
+    c.vehicle.update(vehicle)
+    start, times, last = c.now[0], [], 0
+    while c.now[0] < start + 4 * 3600:
+        await c.worker.async_tick()
+        if len(c.reads) != last:
+            times.append(c.now[0] - start)
+            last = len(c.reads)
+        c.now[0] += 60
+    assert VIN in c.a.budget.managed
+    assert times == [0, 300, 900, 2100, 4500, 8100, 11700]
+
+
+@pytest.mark.asyncio
+async def test_worker_rechecks_soon_after_a_new_command(auto_case):
+    c = auto_case
+    c.vehicle['asleep'] = True
+    await c.worker.async_tick()
+    c.now[0] += 60
+    c.a.budget.managed[VIN].update(attempt_id='second', submitted_at=c.now[0])
+    c.vehicle.clear()
+    await c.worker.async_tick()
+    assert len(c.reads) == 1 and VIN in c.a.budget.managed
+    c.now[0] += 120
+    await c.worker.async_tick()
+    assert VIN not in c.a.budget.managed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('blocker', [
+    'owner', 'task', 'native_max', 'armed', 'busy', 'other_entry', 'other_site', 'teslemetry', 'writer',
+])
+async def test_worker_headroom_check_respects_existing_fences(auto_case, monkeypatch, blocker):
+    c, a = auto_case, auto_case.a
+    record, pending = a.budget.managed[VIN], None
+    if blocker == 'owner':
+        a.runtime['ev_recovered_ownership'] = {VIN: {'owner': 'smart_schedule'}}
+    elif blocker == 'task':
+        pending = a.budget.managed_tasks[VIN] = asyncio.get_running_loop().create_future()
+    elif blocker == 'native_max':
+        monkeypatch.setattr(a.budget, 'native_max_claim', lambda site: {'token': 'x'})
+    elif blocker == 'armed':
+        a.budget.armed_sites.add('site')
+    elif blocker == 'busy':
+        await a.budget.admission_lock('site').acquire()
+    elif blocker == 'other_entry':
+        record['entry_id'] = 'removed'
+    elif blocker == 'other_site':
+        record['site'] = 'other'
+    elif blocker == 'teslemetry':
+        c.registry.entities['switch.car_charge'].platform = 'teslemetry'
+    else:
+        monkeypatch.setattr(c.worker, '_writers_free', lambda vin: False)
+    await c.worker.async_tick()
+    assert VIN in a.budget.managed and not c.reads
+    if pending is not None:
+        pending.cancel()
