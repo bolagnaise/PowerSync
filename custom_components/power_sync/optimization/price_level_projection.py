@@ -37,6 +37,7 @@ class PriceLevelPolicyDecision:
     should_charge: bool
     reason: str
     mode: str = ""
+    price_too_high: bool = False
 
     @property
     def trigger(self) -> str | None:
@@ -79,6 +80,7 @@ def classify_price_level_policy(
             False,
             f"Recovery: EV {ev_soc_percent:g}% < {recovery_soc:g}%, "
             f"but price {price:.1f}c > {recovery_price_cents:g}c",
+            price_too_high=True,
         )
 
     soc_label = f"{ev_soc_percent:g}%" if soc_known else "unknown"
@@ -106,7 +108,7 @@ def classify_price_level_policy(
             f"EV SOC unknown, price {price:.1f}c > recovery price "
             f"{recovery_price_cents:g}c"
         )
-    return PriceLevelPolicyDecision(False, reason)
+    return PriceLevelPolicyDecision(False, reason, price_too_high=True)
 
 
 @dataclass(frozen=True)

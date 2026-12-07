@@ -51803,6 +51803,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         if v.get("active") and v.get("params", {}).get("dynamic_mode") == "solar_surplus"
                     )
                     surplus_session_active = len(active_surplus_vids) > 0
+                    price_level_handover = entry_data.pop(
+                        "price_level_solar_handover", set()
+                    )
 
                     if surplus_enabled and live_status:
                         # Get vehicle charger config from store
@@ -51913,6 +51916,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
                             if vc.get("vehicle_id"):
                                 params["vehicle_vin"] = vc["vehicle_id"]
+                                if vc["vehicle_id"] in price_level_handover:
+                                    params["_price_level_handover"] = True
                             if vc.get("display_name"):
                                 params["vehicle_name"] = vc["display_name"]
 

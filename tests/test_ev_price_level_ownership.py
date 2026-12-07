@@ -4053,6 +4053,166 @@ def test_price_level_applies_limit_grid_import_to_running_session(
     assert params.get("no_grid_import", False) is (not applies)
 
 
+def _price_crossing_executor(monkeypatch, fake_actions, *, spare_kw=3.0, solar_w=8800,
+                             battery_soc=100, surplus_enabled=True):
+    """A Price-Level Tesla session charging at 16A, with Solar Surplus configured."""
+    fake_actions._dynamic_ev_state = {"entry-1": {VIN: {
+        "active": True, "current_amps": 16,
+        "params": {"owner_mode": "price_level_opportunity", "charger_type": "tesla",
+                   "min_charge_amps": 5, "voltage": 240, "phases": 1},
+    }}}
+    fake_actions._calculate_solar_surplus = lambda *_args, **_kwargs: spare_kw
+    monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", _one_vehicle)
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    monkeypatch.setattr(ev_planner, "is_ev_actively_charging", AsyncMock(return_value=False))
+    clock = [1000.0]
+    monkeypatch.setattr(ev_planner.time, "monotonic", lambda: clock[0])
+    hass = _FakeHass(price_settings={
+        "opportunity_price_cents": 5, "recovery_soc": 40, "home_battery_minimum": 0,
+    })
+    runtime = hass.data["power_sync"]["entry-1"]
+    runtime["automation_store"]._data["solar_surplus_config"] = {
+        "enabled": surplus_enabled, "home_battery_minimum": 10,
+    }
+    runtime["ev_ownership"] = {
+        VIN: {"owner": "powersync", "owner_mode": "price_level_opportunity"}
+    }
+    executor = ev_planner.PriceLevelChargingExecutor(hass, _FakeConfigEntry())
+    executor.live_status = {
+        "grid_power": 0, "solar_power": solar_w, "battery_power": 0,
+        "battery_soc": battery_soc, "ev_power": 3840,
+    }
+    executor._get_ev_soc = AsyncMock(return_value=81)
+    executor.apply_preserve_home_battery = AsyncMock()
+    state = executor._get_or_create_vehicle_state(VIN)
+    state.is_charging, state.charging_mode = True, "price_level_opportunity"
+
+    async def stop(reason, vehicle_vin=None):
+        state.is_charging = False
+        fake_actions._dynamic_ev_state.clear()
+        runtime["ev_ownership"].clear()
+        return True
+
+    async def start(mode, reason, vehicle_vin=None):
+        state.is_charging = True
+        return True
+
+    executor._stop_charging = AsyncMock(side_effect=stop)
+    executor._start_charging = AsyncMock(side_effect=start)
+    return executor, runtime, state, clock
+
+
+def test_price_rise_hands_a_solar_powered_charge_to_solar_surplus(monkeypatch, fake_actions):
+    """Ticket 410: 2.7c -> 11.0c -> 2.7c stopped and restarted a car running on solar."""
+    executor, runtime, state, _clock = _price_crossing_executor(monkeypatch, fake_actions)
+
+    asyncio.run(executor.evaluate_all_vehicles(11.0))
+    assert runtime.pop("price_level_solar_handover") == {VIN}
+    executor._stop_charging.assert_not_awaited()
+
+    # Solar Surplus took the session over; the price then falls again.
+    runtime["ev_ownership"][VIN] = {"owner": "powersync", "owner_mode": "solar_surplus"}
+    asyncio.run(executor.evaluate_all_vehicles(11.0))
+    executor._stop_charging.assert_not_awaited()
+    assert state.is_charging is False
+
+    asyncio.run(executor.evaluate_all_vehicles(2.7))
+    executor._start_charging.assert_awaited_once()
+
+
+@pytest.mark.parametrize("owner", [None, "boost", "smart_schedule"])
+def test_price_level_releases_a_handed_over_charge_that_moved_on(monkeypatch, fake_actions, owner):
+    executor, runtime, _state, _clock = _price_crossing_executor(monkeypatch, fake_actions)
+    asyncio.run(executor.evaluate_all_vehicles(11.0))
+    fake_actions._dynamic_ev_state.clear()
+    runtime["ev_ownership"].clear()
+    if owner:
+        runtime["ev_ownership"][VIN] = {"owner": "powersync", "owner_mode": owner}
+    asyncio.run(executor.evaluate_all_vehicles(2.7))
+    executor._stop_charging.assert_not_awaited()
+    executor._start_charging.assert_awaited_once()
+
+
+def test_failed_handover_check_still_stops(monkeypatch, fake_actions):
+    executor, _runtime, _state, _clock = _price_crossing_executor(monkeypatch, fake_actions)
+
+    def bad_reading(*_args, **_kwargs):
+        raise ValueError("bad reading")
+
+    fake_actions._calculate_solar_surplus = bad_reading
+    asyncio.run(executor.evaluate_all_vehicles(11.0))
+    executor._stop_charging.assert_awaited_once()
+
+
+def test_price_level_stops_when_solar_surplus_does_not_take_the_charge(monkeypatch, fake_actions):
+    executor, runtime, _state, _clock = _price_crossing_executor(monkeypatch, fake_actions)
+
+    asyncio.run(executor.evaluate_all_vehicles(11.0))
+    executor._stop_charging.assert_not_awaited()
+    runtime.pop("price_level_solar_handover")
+    asyncio.run(executor.evaluate_all_vehicles(11.0))
+    executor._stop_charging.assert_awaited_once()
+    assert "price_level_solar_handover" not in runtime
+
+
+@pytest.mark.parametrize("site", [
+    {"spare_kw": 0.5}, {"solar_w": 0}, {"battery_soc": 5}, {"battery_soc": None},
+    {"surplus_enabled": False},
+])
+def test_price_level_stops_at_once_without_spare_solar(monkeypatch, fake_actions, site):
+    executor, runtime, _state, _clock = _price_crossing_executor(
+        monkeypatch, fake_actions, **site)
+
+    asyncio.run(executor.evaluate_all_vehicles(11.0))
+
+    executor._stop_charging.assert_awaited_once()
+    assert "price_level_solar_handover" not in runtime
+
+
+def test_non_price_stop_is_not_offered_to_solar_surplus(monkeypatch, fake_actions):
+    executor, runtime, _state, _clock = _price_crossing_executor(monkeypatch, fake_actions)
+    executor._is_grid_charging_blocked_now = lambda: True
+
+    asyncio.run(executor.evaluate_all_vehicles(11.0))
+
+    executor._stop_charging.assert_awaited_once()
+    assert "price_level_solar_handover" not in runtime
+
+
+def test_bouncing_price_does_not_keep_restarting_the_car(monkeypatch, fake_actions):
+    """Ticket 410: at night every crossing of the limit stopped and started the car."""
+    executor, _runtime, state, clock = _price_crossing_executor(
+        monkeypatch, fake_actions, solar_w=0)
+
+    def check(price, seconds=300):
+        clock[0] += seconds
+        asyncio.run(executor.evaluate_all_vehicles(price))
+        return executor._start_charging.await_count
+
+    assert check(11.0) == 0
+    assert check(2.7) == 0
+    assert "for the price to settle" in state.last_decision_reason
+    assert check(11.0) == 0
+    assert check(2.7) == 0
+    assert check(2.7) == 1  # ten minutes at or below the limit
+    assert executor._stop_charging.await_count == 1
+
+
+@pytest.mark.parametrize("high_seconds,price", [(3600, 2.7), (300, 0)])
+def test_settled_or_free_price_restarts_without_waiting(
+    monkeypatch, fake_actions, high_seconds, price,
+):
+    executor, _runtime, _state, clock = _price_crossing_executor(
+        monkeypatch, fake_actions, solar_w=0)
+    asyncio.run(executor.evaluate_all_vehicles(11.0))
+    clock[0] += high_seconds
+    asyncio.run(executor.evaluate_all_vehicles(11.0))
+    clock[0] += 30
+    asyncio.run(executor.evaluate_all_vehicles(price))
+    executor._start_charging.assert_awaited_once()
+
+
 def test_price_level_leaves_solar_surplus_owned_session_alone(monkeypatch, fake_actions):
     fake_actions._dynamic_ev_state = {
         "entry-1": {

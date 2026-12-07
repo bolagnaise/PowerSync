@@ -52,6 +52,8 @@ def test_solar_surplus_uses_only_the_selected_loadpoints_charger_settings(
         "entry": types.SimpleNamespace(data={}, options={}),
         "configs_to_start": [{"vehicle_id": selected_id, "charger_type": "tesla"}],
         "surplus_config": {}, "min_battery_soc": 20, "allow_parallel": False,
+        # Price Level offered its running charge for one exact car only.
+        "price_level_handover": {selected_id if same_vehicle else other_id},
         "_LOGGER": logging.getLogger(__name__),
         "_action_start_ev_charging_dynamic": start,
         "get_auto_schedule_executor": lambda: executor,
@@ -62,6 +64,7 @@ def test_solar_surplus_uses_only_the_selected_loadpoints_charger_settings(
     asyncio.run(space["run"]())
     params = start.await_args.args[2]
     assert params["vehicle_vin"] == selected_id
+    assert params.get("_price_level_handover", False) is same_vehicle
     assert params["phases"] == (3 if same_vehicle else 1)
     assert params["max_charge_amps"] == (16 if same_vehicle else 32)
     assert params["charger_status_entity"] == (

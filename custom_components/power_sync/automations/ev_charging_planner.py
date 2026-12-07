@@ -9774,6 +9774,38 @@ class PriceLevelChargingState:
     zaptec_owned: bool = False
     # Phase 2 grace clocks for data that went missing mid-charge.
     missing_data: dict = field(default_factory=dict)
+    # The latest decision refused only because the price is above the limit.
+    price_too_high: bool = False
+    # The running charge was offered to Solar Surplus on the previous check.
+    solar_handover_offered: bool = False
+    # Monotonic clocks for a price that keeps crossing the limit.
+    price_stop_at: Optional[float] = None
+    price_last_high_at: float = 0.0
+
+
+# After a price stop, wait for the price to stay within the limit this long
+# before restarting the car. Prices that stayed high for longer than the window
+# are a normal price change, so a later cheap period starts without delay.
+PRICE_LEVEL_BOUNCE_SETTLE_SECONDS = 10 * 60
+PRICE_LEVEL_BOUNCE_WINDOW_SECONDS = 30 * 60
+
+
+def _price_level_bounce_wait_seconds(
+    state: PriceLevelChargingState, price_cents: Optional[float], now: float,
+) -> float:
+    """Return how long a restart waits after the price crossed the limit."""
+    if state.price_stop_at is None:
+        return 0.0
+    remaining = state.price_last_high_at + PRICE_LEVEL_BOUNCE_SETTLE_SECONDS - now
+    if (
+        remaining <= 0
+        or (price_cents is not None and price_cents <= 0)
+        or state.price_last_high_at - state.price_stop_at
+        >= PRICE_LEVEL_BOUNCE_WINDOW_SECONDS
+    ):
+        state.price_stop_at = None
+        return 0.0
+    return remaining
 
 
 def _get_active_dynamic_ev_mode(hass: "HomeAssistant", config_entry: "ConfigEntry", vehicle_id: str) -> Optional[str]:
@@ -11662,6 +11694,67 @@ class PriceLevelChargingExecutor:
         self._state = PriceLevelChargingState()  # Legacy single-vehicle state
         self._vehicle_states: Dict[str, PriceLevelChargingState] = {}  # Per-VIN state tracking
         self._preserve_home_battery_active = False
+        # Site reading for the current evaluation, set by the coordinator.
+        self.live_status: dict = {}
+
+    def _try_solar_handover(self, vehicle_vin: str) -> bool:
+        """Offer the charge, but never let a failed check hold back the Stop."""
+        try:
+            return self._offer_solar_handover(vehicle_vin)
+        except Exception as err:
+            _LOGGER.warning(
+                "Price-level charging: could not check Solar Surplus handover: %s", err,
+            )
+            return False
+
+    def _offer_solar_handover(self, vehicle_vin: str) -> bool:
+        """Offer a running Tesla charge to Solar Surplus instead of stopping it.
+
+        Only when the price alone ended the session and there is enough spare
+        solar to keep the car at its minimum current. Solar Surplus runs right
+        after this evaluation; an offer it does not take is stopped next time.
+        """
+        from ..solar_surplus_config import (
+            get_solar_surplus_min_battery_soc,
+            normalize_solar_surplus_config,
+        )
+        from .actions import _calculate_solar_surplus, _dynamic_ev_state
+        from .ev_ownership import owner_family
+
+        runtime = self.hass.data.get(self._domain, {}).get(self.config_entry.entry_id, {})
+        stored = getattr(runtime.get("automation_store"), "_data", {}) or {}
+        config = normalize_solar_surplus_config(stored.get("solar_surplus_config", {}))
+        session = _dynamic_ev_state.get(self.config_entry.entry_id, {}).get(vehicle_vin) or {}
+        params = session.get("params") or {}
+        live = self.live_status
+        if (
+            not config.get("enabled", False)
+            or not live
+            or live.get("grid_power") is None
+            or not session.get("active")
+            or params.get("charger_type", "tesla") != "tesla"
+            or owner_family(params.get("owner_mode")) != "price_level"
+        ):
+            return False
+        battery_soc = live.get("battery_soc")
+        if battery_soc is None or battery_soc < get_solar_surplus_min_battery_soc(config):
+            return False
+        kw_per_amp = (
+            float(params.get("voltage") or 240) * float(params.get("phases") or 1) / 1000
+        )
+        ev_kw = float(live.get("ev_power") or 0) / 1000
+        if ev_kw <= 0.05:
+            ev_kw = float(session.get("current_amps") or 0) * kw_per_amp
+        minimum_kw = max(1.0, float(params.get("min_charge_amps") or 5)) * kw_per_amp
+        # Solar itself must cover the minimum, so an overstated car draw at
+        # night can never look like spare solar.
+        if (
+            float(live.get("solar_power") or 0) / 1000 < minimum_kw
+            or _calculate_solar_surplus(live, ev_kw, config, self.hass) < minimum_kw
+        ):
+            return False
+        runtime.setdefault("price_level_solar_handover", set()).add(vehicle_vin)
+        return True
 
     def _get_settings(self) -> dict:
         """Get price-level charging settings from store."""
@@ -12708,6 +12801,7 @@ class PriceLevelChargingExecutor:
         """
         settings = self._get_settings()
         vehicle_state = self._get_or_create_vehicle_state(vehicle_vin)
+        vehicle_state.price_too_high = False
 
         _LOGGER.debug(
             f"Price-level charging decision for VIN {vehicle_vin}: enabled={settings.get('enabled')}, "
@@ -12778,6 +12872,9 @@ class PriceLevelChargingExecutor:
             opportunity_price_cents=settings.get("opportunity_price_cents", 10),
         )
         decision = _price_level_ride_out_price_gap(vehicle_state, decision)
+        vehicle_state.price_too_high = decision.price_too_high
+        if decision.price_too_high:
+            vehicle_state.price_last_high_at = time.monotonic()
         vehicle_state.last_decision = (
             "wants_charge" if decision.should_charge else "waiting"
         )
@@ -13502,6 +13599,21 @@ class PriceLevelChargingExecutor:
                     results[vin] = await self._evaluate_zaptec_loadpoint(vin, decision)
                 continue
 
+            if vehicle_state.solar_handover_offered and vehicle_state.is_charging:
+                from .ev_ownership import owner_family
+
+                # Another mode has the charge now, or it ended since. Price
+                # Level no longer owns it and may start again when the price
+                # falls. With no owner at a high price, the Stop below still runs.
+                owner = _get_active_dynamic_ev_mode(self.hass, self.config_entry, vin)
+                moved_on = owner_family(owner) != "price_level" if owner else should_charge
+                if moved_on:
+                    vehicle_state.is_charging = False
+                    vehicle_state.charging_mode = ""
+                    vehicle_state.solar_handover_offered = False
+            if should_charge:
+                vehicle_state.solar_handover_offered = False
+
             # Take action per vehicle
             # An away result is a scope boundary, not a stop decision. Price-level
             # policy only manages charging at home; charging at another location
@@ -13518,15 +13630,44 @@ class PriceLevelChargingExecutor:
                 # and Price-Level would never start this car again.
                 vehicle_state.is_charging = False
             elif should_charge and not vehicle_state.is_charging:
-                await self._start_charging(mode, reason, vehicle_vin=vin)
+                wait_seconds = _price_level_bounce_wait_seconds(
+                    vehicle_state, current_price_cents, time.monotonic(),
+                )
+                if wait_seconds > 0:
+                    vehicle_state.last_decision = "waiting"
+                    vehicle_state.last_decision_reason = (
+                        f"{reason}; waiting {max(1, round(wait_seconds / 60))} min "
+                        "for the price to settle before restarting"
+                    )
+                else:
+                    await self._start_charging(mode, reason, vehicle_vin=vin)
             elif not should_charge:
                 # Stop only if this executor started the session. External
                 # charging and other PowerSync modes (solar surplus, scheduled,
                 # auto-schedule) must not be treated as price-level ownership.
                 stop_due_to_state = vehicle_state.is_charging
 
-                if stop_due_to_state:
-                    await self._stop_charging(reason, vehicle_vin=vin)
+                if (
+                    stop_due_to_state
+                    and vehicle_state.price_too_high
+                    and not vehicle_state.solar_handover_offered
+                    and self._try_solar_handover(vin)
+                ):
+                    vehicle_state.solar_handover_offered = True
+                    vehicle_state.last_decision_reason = (
+                        f"{reason}; handing the running charge to Solar Surplus"
+                    )
+                    _LOGGER.info(
+                        "Price-level charging: offering %s (%s) to Solar Surplus - %s",
+                        name, vin, reason,
+                    )
+                elif stop_due_to_state:
+                    vehicle_state.solar_handover_offered = False
+                    if (
+                        await self._stop_charging(reason, vehicle_vin=vin)
+                        and vehicle_state.price_too_high
+                    ):
+                        vehicle_state.price_stop_at = time.monotonic()
                 else:
                     active_dynamic_mode = _get_active_dynamic_ev_mode(self.hass, self.config_entry, vin)
                     if active_dynamic_mode and _dynamic_ev_owner_suspended_control(
@@ -14677,6 +14818,7 @@ class EVChargingModeCoordinator:
         # Multi-vehicle evaluation for Price-Level charging
         # This handles per-vehicle start/stop directly
         if price_level_exec:
+            price_level_exec.live_status = live_status or {}
             vehicle_results = await price_level_exec.evaluate_all_vehicles(current_price_cents)
 
             # Log per-vehicle decisions

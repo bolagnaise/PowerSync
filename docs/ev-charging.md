@@ -1,7 +1,7 @@
 # EV charging and shared chargers
 
 - [EV charging actions in Home Assistant](#ev-charging-actions)
-- [Tessie Price Level handoff](#tessie-price-level-handoff)
+- [Price Level and Solar Surplus handover](#price-level-and-solar-surplus-handover)
 - [Zaptec Price Level charging](#zaptec-price-level-charging)
 - [EV SoC sensors with OCPP](#ev-soc-sensors-with-ocpp)
 - [Charging cost per vehicle with OCPP RFID cards](#charging-cost-per-vehicle-with-ocpp-rfid-cards)
@@ -100,11 +100,16 @@ To set it up, give each driver their own card and start one charge with each. Re
 
 PowerSync only reads the card that started a session. It doesn't change which cards your charger accepts; manage that in the charger or the OCPP integration. Full card numbers are never stored or shown. Sessions started remotely by PowerSync or the OCPP integration carry no card, so they use the selected EV or the only vehicle instead. This requires chargers connected through the HACS OCPP integration.
 
-## Tessie Price Level handoff
+## Price Level and Solar Surplus handover
 
-When Price Level takes over from Solar Surplus, PowerSync can keep your Tesla charging while it changes modes. It needs a fresh Tessie report for that car and checks that both the measured and requested current fit the incoming plan. If the plan prohibits grid imports, the vehicle report is unavailable, or transport recovery is pending, the normal start checks apply.
+When Price Level and Solar Surplus are both on, a charging Tesla keeps charging as control passes between them.
 
-If the Tessie report becomes unavailable or no longer fits the Price Level plan during the handoff, Solar Surplus keeps control and Price Level can try again at a later evaluation.
+- **The price rises above your limit:** Solar Surplus takes over if spare solar covers the car's minimum current and the home battery is above the Solar Surplus minimum. It then follows the available solar. Otherwise Price Level stops the car.
+- **The price falls back within your limit:** Price Level takes over and continues from the current charging rate, including when **Limit grid import** is on.
+
+The car must report that it is charging, and no earlier Tesla command can be waiting for confirmation. If either check fails, control changes with the usual stop and start.
+
+When Price Level does stop a Tesla because of the price, it waits until the price has stayed within your limit for 10 minutes before starting again. This keeps a price that moves around your limit from restarting the car repeatedly. Free or negative prices, and prices that stayed high for more than 30 minutes, start without this wait.
 
 ## Changing the Tesla BLE setup
 

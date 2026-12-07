@@ -21670,7 +21670,19 @@ async def _action_start_ev_charging_dynamic_locked(
         owner_mode=owner_mode,
         allow_takeover=allow_takeover,
     )
-    if not allowed:
+    # Price Level offers its running charge to Solar Surplus instead of
+    # stopping it when only the price ended the session. Nothing but that
+    # exact lease may be taken this way.
+    price_level_handover = (
+        params.get("_price_level_handover") is True
+        and owner_mode == "solar_surplus"
+        and dynamic_mode == "solar_surplus"
+        and params.get("charger_type", "tesla") == "tesla"
+        and _lease_id == vehicle_id
+        and (_lease or {}).get("owner") == "powersync"
+        and owner_family((_lease or {}).get("owner_mode")) == "price_level"
+    )
+    if not allowed and not price_level_handover:
         reason = block_reason or "another EV mode owns this loadpoint"
         _LOGGER.info(
             "Dynamic EV: %s start blocked for %s because %s",
@@ -21738,6 +21750,10 @@ async def _action_start_ev_charging_dynamic_locked(
             existing_owner_mode,
             owner_mode,
             allow_takeover=allow_takeover,
+        ) and not (
+            price_level_handover
+            and vid == vehicle_id
+            and owner_family(existing_owner_mode) == "price_level"
         ):
             reason = f"{existing_owner_mode} already owns this loadpoint"
             _LOGGER.info(
@@ -22150,6 +22166,25 @@ async def _action_start_ev_charging_dynamic_locked(
         smart_schedule_switch = (
             _switch_route is None or _switch_route.get("kind") == "ble"
         )
+    # Price Level and Solar Surplus pass a running charge to each other the same
+    # way (ticket 410). A settled native pin carries onto the new lease at the
+    # next rate command; an unresolved or cleanup-only route does not.
+    price_level_takeover = (
+        dynamic_mode == "battery_target"
+        and owner_family(owner_mode) == "price_level"
+        and allow_takeover
+        and isinstance(_lease, dict)
+        and _lease.get("owner_mode") == "solar_surplus"
+    )
+    price_level_switch = price_level_handover or price_level_takeover
+    if price_level_switch:
+        from ..tesla_ev_recovery import get_vehicle_route as _price_level_route
+
+        _running_route = _price_level_route(hass, config_entry, vehicle_id)
+        price_level_switch = _running_route is None or (
+            _running_route.get("kind") in {"ble", "ha"}
+            and not _running_route.get("cleanup_only")
+        )
     if (
         charger_type == "tesla"
         and (
@@ -22159,6 +22194,7 @@ async def _action_start_ev_charging_dynamic_locked(
                 and params.get("_user_initiated") is True
             )
             or smart_schedule_switch
+            or price_level_switch
         )
         and not params.get("quick_control")
         and handoff_observation is None
@@ -22190,6 +22226,23 @@ async def _action_start_ev_charging_dynamic_locked(
             boost_adoption_evidence = ", ".join(
                 sorted(adoption_snapshot["measurements"])
             )
+
+    if price_level_handover and boost_adoption_state is None:
+        # Price Level still owns the charge and stops it on its next check.
+        _LOGGER.info(
+            "Dynamic EV: Solar Surplus could not take over the running Price "
+            "Level charge for %s",
+            vehicle_id,
+        )
+        return False
+    adopted_at_running_rate = False
+    adopted_price_level = price_level_takeover and boost_adoption_state is not None
+    if adopted_price_level:
+        # Continue at the running current; the controller adjusts from there.
+        # A lower limit for this plan is still sent below.
+        running_amps = max(1, int(round(float(boost_adoption_state["current_amps"]))))
+        adopted_at_running_rate = start_amps >= running_amps
+        start_amps = min(start_amps, running_amps)
 
     # Stop any existing dynamic charging for this vehicle.  Record whether that
     # teardown actually commanded the charger off: cloud EV telemetry lags the
@@ -22518,7 +22571,7 @@ async def _action_start_ev_charging_dynamic_locked(
             raise asyncio.CancelledError
 
     initial_battery_acceptance_learner: Dict[str, Any] = {}
-    initial_amps_pre_set = False
+    initial_amps_pre_set = adopted_at_running_rate
     deferred_observed_amps: Optional[int] = None
     transport_pending = False
 
@@ -22817,6 +22870,9 @@ async def _action_start_ev_charging_dynamic_locked(
                 if handoff_observation is not None:
                     confirmed = True
                     evidence = f"Tessie reported {handoff_observation.charger_actual_current:g}A"
+                elif boost_adoption_state is not None:
+                    confirmed = True
+                    evidence = boost_adoption_evidence
                 elif already_physically_charging:
                     confirmed = True
                     evidence = ", ".join(
@@ -23356,7 +23412,12 @@ async def _action_start_ev_charging_dynamic_locked(
     # For solar_surplus mode, skip the immediate notification — a notification will be
     # sent when charging actually starts (after conditions are met) in _dynamic_ev_update
     notify_on_start = params.get("notify_on_start", True)
-    if notify_on_start and dynamic_mode != "solar_surplus" and not (transport_pending or zaptec_start_pending):
+    if (
+        notify_on_start
+        and dynamic_mode != "solar_surplus"
+        and not adopted_price_level
+        and not (transport_pending or zaptec_start_pending)
+    ):
         try:
             # Look up vehicle name from VIN, fallback to param or truncated VIN
             vehicle_name = params.get("vehicle_name")

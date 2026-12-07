@@ -23271,6 +23271,108 @@ def test_smart_schedule_switch_without_live_charging_keeps_stop_then_start(monke
     stop.assert_awaited_once()
 
 
+def _price_level_switch_params(vehicle_id, new_mode, **extra):
+    if new_mode == "solar_surplus":
+        return {"vehicle_vin": vehicle_id, "charger_type": "tesla", "dynamic_mode": "solar_surplus",
+                "owner_mode": new_mode, "max_charge_amps": 32, "_price_level_handover": True, **extra}
+    return {"vehicle_vin": vehicle_id, "charger_type": "tesla", "dynamic_mode": "battery_target",
+            "owner_mode": new_mode, "max_charge_amps": 32, "no_grid_import": True,
+            "allow_ownership_takeover": True, "require_physical_start_confirmation": True, **extra}
+
+
+_PINNED_TESSIE_ROUTE = {
+    "kind": "ha", "entity_id": "switch.car_charge", "session_scope": {"owner": "powersync"},
+}
+
+
+@pytest.mark.parametrize("route", [None, _PINNED_TESSIE_ROUTE])
+@pytest.mark.parametrize("old_mode,new_mode", [
+    ("price_level_opportunity", "solar_surplus"),
+    ("solar_surplus", "price_level_opportunity"),
+])
+def test_price_level_and_solar_surplus_pass_on_the_running_charge(
+    monkeypatch, old_mode, new_mode, route,
+):
+    """Ticket 410: each price crossing stopped and restarted a car charging on solar."""
+    from power_sync import tesla_ev_recovery
+    from power_sync.automations import ev_ownership
+
+    hass, entry, vin, old_state, stop, start, set_amps = (
+        _charging_smart_schedule_session_for_boost(monkeypatch, owner_mode=old_mode))
+    _stub_smart_schedule_switch_environment(monkeypatch)
+    monkeypatch.setattr(tesla_ev_recovery, "get_vehicle_route", Mock(return_value=route))
+    push = AsyncMock()
+    monkeypatch.setattr(actions, "_send_expo_push", push)
+
+    assert asyncio.run(actions._action_start_ev_charging_dynamic(
+        hass, entry, _price_level_switch_params(vin, new_mode))) is True
+
+    stop.assert_not_awaited()
+    start.assert_not_awaited()
+    push.assert_not_awaited()
+    assert set_amps == []
+    old_state["cancel_timer"].assert_called_once_with()
+    state = actions._dynamic_ev_state[entry.entry_id][vin]
+    assert state is not old_state
+    assert state["params"]["owner_mode"] == new_mode
+    assert state["charging_started"] is True
+    assert state["current_amps"] == 16
+    _, lease = ev_ownership.get_ev_ownership(hass, entry, vin)
+    assert lease["owner_mode"] == new_mode
+
+
+def test_price_level_takeover_sends_a_lower_plan_limit(monkeypatch):
+    hass, entry, vin, _old_state, stop, _start, set_amps = (
+        _charging_smart_schedule_session_for_boost(monkeypatch, owner_mode="solar_surplus"))
+    _stub_smart_schedule_switch_environment(monkeypatch)
+
+    assert asyncio.run(actions._action_start_ev_charging_dynamic(
+        hass, entry, _price_level_switch_params(
+            vin, "price_level_opportunity", start_amps=12))) is True
+
+    stop.assert_not_awaited()
+    assert set_amps == [(vin, 12)]
+
+
+@pytest.mark.parametrize("case", ["not_charging", "blocked_route", "cleanup_route", "no_offer"])
+def test_unsafe_price_level_handover_leaves_the_session_with_price_level(monkeypatch, case):
+    """Solar Surplus never sends a Stop of its own; Price Level keeps its session to stop."""
+    from power_sync import tesla_ev_recovery
+    from power_sync.automations import ev_ownership
+
+    hass, entry, vin, old_state, stop, start, _set_amps = (
+        _charging_smart_schedule_session_for_boost(
+            monkeypatch, owner_mode="price_level_opportunity",
+            physically_charging=case != "not_charging"))
+    _stub_smart_schedule_switch_environment(monkeypatch)
+    route = {"blocked_route": {"kind": "blocked", "reason": "native_recovery"},
+             "cleanup_route": {**_PINNED_TESSIE_ROUTE, "cleanup_only": True}}.get(case)
+    monkeypatch.setattr(tesla_ev_recovery, "get_vehicle_route", Mock(return_value=route))
+
+    assert asyncio.run(actions._action_start_ev_charging_dynamic(
+        hass, entry, _price_level_switch_params(
+            vin, "solar_surplus", _price_level_handover=case != "no_offer"))) is False
+
+    stop.assert_not_awaited()
+    start.assert_not_awaited()
+    assert actions._dynamic_ev_state[entry.entry_id][vin] is old_state
+    _, lease = ev_ownership.get_ev_ownership(hass, entry, vin)
+    assert lease["owner_mode"] == "price_level_opportunity"
+
+
+@pytest.mark.parametrize("owner_mode", ["smart_schedule", "boost", "manual"])
+def test_price_level_handover_cannot_take_another_owners_charge(monkeypatch, owner_mode):
+    hass, entry, vin, old_state, stop, _start, _set_amps = (
+        _charging_smart_schedule_session_for_boost(monkeypatch, owner_mode=owner_mode))
+    _stub_smart_schedule_switch_environment(monkeypatch)
+
+    assert asyncio.run(actions._action_start_ev_charging_dynamic(
+        hass, entry, _price_level_switch_params(vin, "solar_surplus"))) is False
+
+    stop.assert_not_awaited()
+    assert actions._dynamic_ev_state[entry.entry_id][vin] is old_state
+
+
 @pytest.mark.parametrize("readback,expected", [(5, True), (9, None), (12, None), (1, True)])
 def test_ble_rate_write_clamped_by_car_counts_as_received(monkeypatch, caplog, readback, expected):
     """Live 2026-12-01: a 1 A write read back 5 A first; the car got the write."""
