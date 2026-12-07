@@ -197,14 +197,24 @@ class GoodWeEntityTelemetryController:
             self._discover_entities()
 
     def _discover_entities(self) -> None:
-        """Populate logical entity map using preferred, goodwe, then single candidate prefix."""
+        """Map telemetry without borrowing sensors from unrelated devices.
+
+        An explicit prefix wins. Anything inferred must come from one GoodWe
+        config entry when the entity registry knows any: names such as
+        ``battery_soc`` are shared with cars and with PowerSync's own sensors.
+        """
         all_entity_ids = self._sensor_entity_ids()
+        goodwe_groups, own_ids = self._registry_scope(all_entity_ids)
         prefixes: list[str] = []
         for prefix in (self._preferred_prefix, "goodwe"):
             if prefix and prefix not in prefixes:
                 prefixes.append(prefix)
 
-        candidates = self._candidate_prefixes(all_entity_ids)
+        if goodwe_groups:
+            scoped_ids = sorted(set().union(*goodwe_groups.values()))
+        else:
+            scoped_ids = [eid for eid in all_entity_ids if eid not in own_ids]
+        candidates = self._candidate_prefixes(scoped_ids)
         if len(candidates) == 1 and candidates[0] not in prefixes:
             prefixes.append(candidates[0])
 
@@ -215,9 +225,39 @@ class GoodWeEntityTelemetryController:
                 self._prefix = prefix
                 return
 
-        fallback_map = self._entity_map_from_ids(all_entity_ids)
-        self._entity_map = fallback_map
+        # Sensors without a shared prefix: accept exactly one complete GoodWe
+        # source. Never assemble a battery from several devices.
+        complete = [
+            entity_map
+            for ids in goodwe_groups.values()
+            if self._required_present(
+                entity_map := self._entity_map_from_ids(sorted(ids))
+            )
+        ]
+        self._entity_map = complete[0] if len(complete) == 1 else {}
         self._prefix = self._preferred_prefix
+
+    def _registry_scope(
+        self, entity_ids: list[str]
+    ) -> tuple[dict[str, set[str]], set[str]]:
+        """Return GoodWe sensors by config entry, and PowerSync's own sensors."""
+        try:
+            from homeassistant.helpers import entity_registry as er
+
+            registry = er.async_get(self.hass)
+        except (ImportError, AttributeError, KeyError):
+            return {}, set()
+        groups: dict[str, set[str]] = {}
+        own_ids: set[str] = set()
+        for entity_id in entity_ids:
+            entry = registry.async_get(entity_id)
+            platform = getattr(entry, "platform", None)
+            if platform == "power_sync":
+                own_ids.add(entity_id)
+            elif platform == "goodwe":
+                source = str(getattr(entry, "config_entry_id", "") or "")
+                groups.setdefault(source, set()).add(entity_id)
+        return groups, own_ids
 
     def _entity_map_for_prefix(
         self,

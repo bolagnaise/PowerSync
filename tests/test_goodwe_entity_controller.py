@@ -344,6 +344,106 @@ def test_goodwe_entity_controller_autodetects_single_complete_prefix():
         restore_module()
 
 
+def _install_registry(monkeypatch, entries: dict[str, tuple[str, str]]) -> None:
+    registered = {
+        entity_id: types.SimpleNamespace(platform=platform, config_entry_id=source)
+        for entity_id, (platform, source) in entries.items()
+    }
+    helpers_module = types.ModuleType("homeassistant.helpers")
+    helpers_module.entity_registry = types.SimpleNamespace(
+        async_get=lambda _hass: types.SimpleNamespace(async_get=registered.get)
+    )
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers", helpers_module)
+
+
+_UNPREFIXED_GOODWE = {
+    "sensor.battery_state_of_charge": (64, "%"),
+    "sensor.battery_power": (1200, "W"),
+    "sensor.active_power": (2000, "W"),
+}
+
+
+@pytest.mark.parametrize("car_soc", ["sensor.xc40_battery_soc", "sensor.ev_battery_level"])
+def test_goodwe_entity_controller_never_uses_car_soc(monkeypatch, car_soc):
+    """Ticket 477: a car's SOC was shown as the home battery's."""
+    module, restore_module = _load_goodwe_entity_module()
+    try:
+        states = {key: _State(*value) for key, value in _UNPREFIXED_GOODWE.items()}
+        states[car_soc] = _State(31, "%")
+        _install_registry(monkeypatch, {
+            **{key: ("goodwe", "gw") for key in _UNPREFIXED_GOODWE},
+            car_soc: ("volvo", "car"),
+        })
+        controller = module.GoodWeEntityTelemetryController(_Hass(states), "my_goodwe")
+
+        assert asyncio.run(controller.connect())
+        assert controller.get_runtime_data()["battery_level"] == 64
+        assert car_soc not in controller.control_binding_entities()
+    finally:
+        restore_module()
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_goodwe_entity_controller_refuses_mixed_devices(monkeypatch, registered):
+    """A GoodWe with no SOC yet must wait, then recover, not borrow the car's SOC."""
+    module, restore_module = _load_goodwe_entity_module()
+    try:
+        states = {
+            "sensor.battery_power": _State(1200, "W"),
+            "sensor.active_power": _State(2000, "W"),
+            "sensor.xc40_battery_soc": _State(31, "%"),
+        }
+        _install_registry(monkeypatch, (
+            {key: ("goodwe", "gw") for key in _UNPREFIXED_GOODWE} if registered else {}
+        ))
+        hass = _Hass(states)
+        controller = module.GoodWeEntityTelemetryController(hass, "goodwe")
+        with pytest.raises(ValueError, match="goodwe_entity_missing_entities"):
+            asyncio.run(controller.connect())
+
+        if registered:
+            states["sensor.battery_state_of_charge"] = _State(64, "%")
+        else:
+            states.update(_state_map())
+        assert asyncio.run(controller.connect())
+        assert controller.get_runtime_data()["battery_level"] == 64
+    finally:
+        restore_module()
+
+
+def test_goodwe_entity_controller_refuses_two_unprefixed_sources(monkeypatch):
+    module, restore_module = _load_goodwe_entity_module()
+    try:
+        second = {"sensor.a_battery_soc": (20, "%"), "sensor.b_battery_power": (1, "W"),
+                  "sensor.c_active_power": (1, "W")}
+        both = {**_UNPREFIXED_GOODWE, **second}
+        _install_registry(monkeypatch, {
+            key: ("goodwe", "two" if key in second else "one") for key in both
+        })
+        controller = module.GoodWeEntityTelemetryController(
+            _Hass({key: _State(*value) for key, value in both.items()}), "goodwe")
+        with pytest.raises(ValueError, match="goodwe_entity_missing_entities"):
+            asyncio.run(controller.connect())
+    finally:
+        restore_module()
+
+
+def test_goodwe_entity_controller_ignores_powersync_own_sensors(monkeypatch):
+    module, restore_module = _load_goodwe_entity_module()
+    try:
+        own = {
+            "sensor.power_sync_battery_level": _State(31, "%"),
+            "sensor.power_sync_battery_power": _State(1, "kW"),
+            "sensor.power_sync_grid_power": _State(1, "kW"),
+        }
+        _install_registry(monkeypatch, {key: ("power_sync", "ps") for key in own})
+        controller = module.GoodWeEntityTelemetryController(_Hass(own), "goodwe")
+        with pytest.raises(ValueError, match="goodwe_entity_missing_entities"):
+            asyncio.run(controller.connect())
+    finally:
+        restore_module()
+
+
 def test_goodwe_entity_controller_computes_load_when_missing():
     module, restore_module = _load_goodwe_entity_module()
     try:
