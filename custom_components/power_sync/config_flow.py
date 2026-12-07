@@ -2029,6 +2029,23 @@ def resolve_goodwe_ems_entity_prefix(
     return typed_prefix
 
 
+async def validate_goodwe_ha_profile(
+    hass: HomeAssistant,
+    inferred_prefix: str,
+) -> tuple[str, str | None]:
+    """Return the EMS prefix and any error for the GoodWe HA-entity profile."""
+    ems_prefix = resolve_goodwe_ems_entity_prefix(hass, inferred_prefix)
+    if not ems_prefix or not _goodwe_ems_prefix_exists(hass, ems_prefix):
+        return "", "goodwe_ems_entities_missing"
+    # GoodWe sensors may have no shared prefix. Validation then reports the hint
+    # it was given, so an empty hint would look like a failure.
+    if not await resolve_goodwe_entity_telemetry_prefix(
+        hass, inferred_prefix or ems_prefix
+    ):
+        return "", "battery_integration_missing_telemetry"
+    return ems_prefix, None
+
+
 def resolve_goodwe_ems_control_mode(mode: str | None, prefix: str | None) -> str:
     """Return the GoodWe EMS control mode, preserving legacy prefix configs."""
     if mode in (GOODWE_EMS_CONTROL_DIRECT, GOODWE_EMS_CONTROL_ENTITY):
@@ -2051,7 +2068,10 @@ def resolve_goodwe_ems_control_mode_for_protocol(
     if (
         resolved_mode == GOODWE_EMS_CONTROL_DIRECT
         and protocol == "tcp"
-        and resolve_goodwe_ems_entity_prefix(hass, prefix)
+        # Resolving echoes an unmatched typed prefix, so check the entities.
+        and _goodwe_ems_prefix_exists(
+            hass, resolve_goodwe_ems_entity_prefix(hass, prefix)
+        )
     ):
         return GOODWE_EMS_CONTROL_ENTITY
     return resolved_mode
@@ -3027,16 +3047,11 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
 
                     if not errors and profile.profile_id == "goodwe_ha":
                         inferred_prefix = infer_entity_prefix(_canonical)
-                        telemetry_prefix = await resolve_goodwe_entity_telemetry_prefix(
-                            self.hass,
-                            inferred_prefix,
+                        ems_prefix, goodwe_error = await validate_goodwe_ha_profile(
+                            self.hass, inferred_prefix
                         )
-                        ems_prefix = resolve_goodwe_ems_entity_prefix(
-                            self.hass,
-                            inferred_prefix,
-                        )
-                        if not telemetry_prefix or not ems_prefix:
-                            errors["base"] = "goodwe_ems_entities_missing"
+                        if goodwe_error:
+                            errors["base"] = goodwe_error
                         else:
                             self._battery_profile_data = {
                                 CONF_GOODWE_EMS_ENTITY_PREFIX: ems_prefix,
@@ -9513,16 +9528,11 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                         errors["base"] = "battery_integration_missing_telemetry"
                     elif profile.profile_id == "goodwe_ha":
                         inferred_prefix = infer_entity_prefix(canonical)
-                        telemetry_prefix = await resolve_goodwe_entity_telemetry_prefix(
-                            self.hass,
-                            inferred_prefix,
+                        ems_prefix, goodwe_error = await validate_goodwe_ha_profile(
+                            self.hass, inferred_prefix
                         )
-                        ems_prefix = resolve_goodwe_ems_entity_prefix(
-                            self.hass,
-                            inferred_prefix,
-                        )
-                        if not telemetry_prefix or not ems_prefix:
-                            errors["base"] = "goodwe_ems_entities_missing"
+                        if goodwe_error:
+                            errors["base"] = goodwe_error
                         else:
                             user_input[CONF_GOODWE_EMS_ENTITY_PREFIX] = ems_prefix
 
