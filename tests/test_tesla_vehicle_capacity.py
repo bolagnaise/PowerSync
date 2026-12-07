@@ -46,6 +46,17 @@ def test_badge_is_read_from_the_integration(domain):
         "vehicle_model": "Model Y", "vehicle_trim": "74d"}
 
 
+@pytest.mark.parametrize(("package", "trim"), [
+    ("MY2025CNPlus", "74d L"), ("MY2021", "74d"), ("", "74d"),
+])
+def test_model_y_l_is_told_apart_from_other_model_ys(package, trim):
+    data = {**FLEET, "vehicle_config_efficiency_package": package}
+    found = detect.detected_identity(_Hass([("tesla_fleet", data)]), VIN)
+    assert found == {"vehicle_model": "Model Y", "vehicle_trim": trim}
+    profile = {"vehicle_id": VIN, "vehicle_model": "Model Y", "vehicle_trim": "74d"}
+    assert detect.update_profile(profile, found) is (trim != "74d")
+
+
 def test_tessie_measures_the_pack_and_nested_reports_work():
     assert detect.detected_identity(_Hass([("tessie", TESSIE)]), VIN)[
         "provider_battery_capacity_kwh"] == 77.7
@@ -77,7 +88,7 @@ def test_poor_readings_are_ignored(charge):
 @pytest.mark.parametrize(("model", "trim", "kwh"), [
     ("Model Y", "74d", 78), ("Tesla Model 3", "P74D", 78), ("Model 3", "50", 60),
     ("Model S", "100d", 100), ("Model Y", "99d", None), ("Model Y", None, None),
-    ("Model 3", "Long Range", 82),
+    ("Model 3", "Long Range", 82), ("Model Y", "74d L", 86), ("Model 3", "74d L", None),
 ])
 def test_badge_sizes(model, trim, kwh):
     assert capacity.known_model_capacity_kwh(model, trim) == kwh

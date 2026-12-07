@@ -110,7 +110,7 @@ PowerSync uses the car's battery size to work out how long charging will take. I
 3. An estimate from Tesla's model and trim badge, through Tesla Fleet, Teslemetry or Tessie.
 4. 60 kWh.
 
-PowerSync reads data those integrations already have, so this makes no extra Tesla requests and never wakes the car. A car connected only by Bluetooth doesn't report its model, so enter its size yourself.
+PowerSync reads data those integrations already have, so this makes no extra Tesla requests and never wakes the car. A car connected only by Bluetooth doesn't report its model, so enter its size yourself. After an update, a sleeping car's size appears once it next wakes.
 
 ## Rate management inside Tesla charge windows
 

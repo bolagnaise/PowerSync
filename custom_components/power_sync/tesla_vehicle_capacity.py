@@ -97,6 +97,11 @@ def detected_identity(hass: Any, vehicle_id: Any) -> dict[str, Any]:
         config = _section(data, "vehicle_config")
         model = _MODELS.get(str(config.get("car_type") or "").strip().lower())
         trim = str(config.get("trim_badging") or "").strip().lower()
+        # The Model Y L: same badge as other Model Ys, larger pack. Kept in the trim
+        # because a sleeping car's model is refreshed from the device list.
+        package = str(config.get("efficiency_package") or "").strip().lower()
+        if model == "Model Y" and trim == "74d" and package.endswith("cnplus"):
+            trim = "74d L"
         if model and trim and "vehicle_trim" not in found:
             found["vehicle_model"] = model
             found["vehicle_trim"] = trim

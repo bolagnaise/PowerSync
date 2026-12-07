@@ -156,14 +156,19 @@ _KNOWN_MODEL_CAPACITIES_KWH: Mapping[str, float] = {
 # Tesla's trim badge narrows down the pack. One badge covers several packs (74 is
 # roughly 72-79 kWh usable), so these lean high rather than start charging late.
 _TESLA_BADGE_CAPACITIES_KWH: Mapping[str, float] = {"50": 60.0, "62": 62.0, "74": 78.0}
+# The Model Y L has the same badge as other Model Ys; detection marks it ``74d L``.
+_TESLA_MODEL_Y_L_CAPACITY_KWH = 86.0
 
 
 def _tesla_badge_capacity_kwh(model_name: str, trim_name: str) -> float | None:
     """Return the pack size for a Tesla badge such as ``74d``, if known."""
     model = re.fullmatch(r"(?:tesla )?model ([3ysx])", model_name)
-    badge = re.fullmatch(r"p?(\d{2,3})d?", trim_name)
+    badge = re.fullmatch(r"p?(\d{2,3})d?( l)?", trim_name)
     if not model or not badge:
         return None
+    if badge.group(2):
+        known = model.group(1) == "y" and badge.group(1) == "74"
+        return _TESLA_MODEL_Y_L_CAPACITY_KWH if known else None
     if model.group(1) in "3y":
         return _TESLA_BADGE_CAPACITIES_KWH.get(badge.group(1))
     size = float(badge.group(1))
