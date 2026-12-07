@@ -33694,16 +33694,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             sungrow_coord, "curtailment_export_limit_owned", True
                         )
                     )
+                    # Ownership alone does not prove the register still holds it.
+                    contradicted_check = getattr(
+                        sungrow_coord, "curtailment_export_limit_contradicted", None
+                    )
+                    contradicted = bool(
+                        contradicted_check and contradicted_check(export_limit_w)
+                    )
                     if (
                         current_state == "curtailed"
                         and current_limit == export_limit_w
                         and still_owned
+                        and not contradicted
                     ):
                         _LOGGER.debug(
                             "Sungrow already curtailed at %dW, no action needed",
                             export_limit_w,
                         )
                     else:
+                        if current_state == "curtailed" and contradicted:
+                            _LOGGER.warning(
+                                "Sungrow export limit no longer matches active "
+                                "curtailment; reapplying the zero-export limit"
+                            )
                         _LOGGER.info(
                             "Sungrow curtailment TRIGGERED: export_earnings=%.2fc (below threshold), load=%dW -> zero-export limit",
                             export_earnings,

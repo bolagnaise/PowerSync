@@ -7793,6 +7793,9 @@ class SungrowEnergyCoordinator(DataUpdateCoordinator):
 
             if not await self._persist_export_control_state(target_export_w):
                 return False
+            # This write replaces any curtailment limit, so the following
+            # restore must not preserve the export target as curtailment.
+            self._export_limit_capture_source = "force_grid_export"
 
             forced_power_w = int(round(normal_limit_kw * 1000))
             limit_changed = False
@@ -8692,6 +8695,24 @@ class SungrowEnergyCoordinator(DataUpdateCoordinator):
             and getattr(self, "_export_limit_capture_source", None) == "curtailment"
         )
 
+    def curtailment_export_limit_contradicted(self, watts: int) -> bool:
+        """Whether the latest poll shows a looser export limit than curtailment set.
+
+        Missing registers are not a contradiction. Allow the controller's
+        non-zero minimum for an enabled limit.
+        """
+        data = getattr(self, "data", None) or {}
+        enabled = data.get("export_limit_enabled")
+        if enabled is False:
+            return True
+        if enabled is not True:
+            return False
+        try:
+            limit_w = float(data.get("export_limit_w"))
+        except (TypeError, ValueError):
+            return False
+        return limit_w > max(watts, 0) + 100
+
     async def set_curtailment_export_limit(self, watts: int) -> bool:
         """Apply a temporary optimizer curtailment limit with recoverable ownership."""
         if not self._native_control_allowed("Sungrow curtailment export limit"):
@@ -9134,6 +9155,15 @@ class DualSungrowCoordinator(DataUpdateCoordinator):
     async def set_export_limit(self, watts: int | None) -> bool:
         """Set export limit on primary only (it's grid-facing)."""
         return await self._coord1.set_export_limit(watts)
+
+    @property
+    def curtailment_export_limit_owned(self) -> bool:
+        """Whether the grid-facing inverter still holds the curtailment limit."""
+        return self._coord1.curtailment_export_limit_owned
+
+    def curtailment_export_limit_contradicted(self, watts: int) -> bool:
+        """Whether the grid-facing inverter reports a looser export limit."""
+        return self._coord1.curtailment_export_limit_contradicted(watts)
 
     async def set_curtailment_export_limit(self, watts: int) -> bool:
         """Apply a recoverable curtailment limit on the grid-facing inverter."""

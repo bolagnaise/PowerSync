@@ -2038,6 +2038,99 @@ def test_sungrow_curtailment_stays_idempotent_while_it_still_owns_the_limit():
     assert coordinator.apply_calls == []
 
 
+def _with_force_grid_export(coordinator):
+    async def _noop():
+        return None
+
+    async def _limit():
+        return 10.0
+
+    async def _true(*_a, **_k):
+        return True
+
+    coordinator._capture_discharge_limit_for_restore = _noop
+    coordinator._resolve_normal_discharge_limit_kw = _limit
+    coordinator._configured_optimization_discharge_limit_kw = lambda: 10.0
+    coordinator._controller.set_discharge_rate_limit = _true
+    coordinator._controller.force_discharge = _true
+    namespace = {"_LOGGER": SimpleNamespace(info=lambda *a, **k: None)}
+    exec(_coordinator_member_source("force_grid_export"), namespace)
+    return lambda watts: namespace["force_grid_export"](coordinator, 30, watts)
+
+
+def test_sungrow_optimizer_export_does_not_leave_its_limit_as_curtailment():
+    """Discord 191: an export target stayed enabled while curtailment read Active."""
+    coordinator = _sungrow_coordinator_under_test()
+    force_grid_export = _with_force_grid_export(coordinator)
+    entry_data = {"sungrow_coordinator": coordinator}
+    coordinator.set_export_limit = coordinator._controller.set_export_limit
+    handler, _hass = _load_sungrow_handler(entry_data)
+
+    async def scenario():
+        await handler(feedin_price=SUNGROW_NEGATIVE_FEEDIN_PRICE, import_price=10.0)
+        assert await force_grid_export(3750)
+        assert await coordinator.restore_normal()
+        await handler(feedin_price=SUNGROW_NEGATIVE_FEEDIN_PRICE, import_price=10.0)
+
+    asyncio.run(scenario())
+    assert coordinator._controller.export_limit_requests == [0, 3750, None, 0]
+    assert coordinator.curtailment_export_limit_owned is True
+    # The user's original baseline, not the export target, is still restored.
+    asyncio.run(coordinator.restore_curtailment_export_limit())
+    assert coordinator._controller.export_limit_requests[-1] is None
+
+
+@pytest.mark.parametrize(
+    "data,expected",
+    [
+        ({"export_limit_enabled": True, "export_limit_w": 3750}, [0]),
+        ({"export_limit_enabled": False, "export_limit_w": 50}, [0]),
+        ({"export_limit_enabled": True, "export_limit_w": 50}, []),
+        ({"export_limit_enabled": True, "export_limit_w": 0}, []),
+        ({"export_limit_enabled": True, "export_limit_w": None}, []),
+        ({"export_limit_enabled": None, "export_limit_w": None}, []),
+    ],
+)
+@pytest.mark.parametrize("dual", [False, True])
+def test_sungrow_curtailment_reapplies_when_readback_contradicts_it(data, expected, dual):
+    namespace: dict = {}
+    exec(_coordinator_member_source("curtailment_export_limit_contradicted"), namespace)
+    primary = _OwnershipAwareSungrowCoordinator(owned=True)
+    primary.data = data
+    check = namespace["curtailment_export_limit_contradicted"]
+    primary.curtailment_export_limit_contradicted = lambda w: check(primary, w)
+    coordinator = primary
+    if dual:
+        source = COORDINATOR_PATH.read_text()
+        cls = next(
+            n for n in ast.parse(source).body
+            if isinstance(n, ast.ClassDef) and n.name == "DualSungrowCoordinator"
+        )
+        cls.bases = []
+        cls.body = [
+            n for n in cls.body
+            if getattr(n, "name", "").startswith("curtailment_export_limit")
+            or getattr(n, "name", "") in (
+                "set_export_limit",
+                "set_curtailment_export_limit",
+                "restore_curtailment_export_limit",
+            )
+        ]
+        dual_ns: dict = {}
+        exec(compile(ast.Module([cls], []), "dual", "exec"), dual_ns)
+        coordinator = dual_ns["DualSungrowCoordinator"]()
+        coordinator._coord1 = primary
+    handler, _hass = _load_sungrow_handler(
+        {
+            "sungrow_curtailment_state": "curtailed",
+            "sungrow_power_limit_w": 0,
+            "sungrow_coordinator": coordinator,
+        }
+    )
+    asyncio.run(handler(feedin_price=SUNGROW_NEGATIVE_FEEDIN_PRICE, import_price=10.0))
+    assert primary.apply_calls == expected
+
+
 def test_sungrow_failed_curtailment_restore_does_not_latch_curtailed():
     """A restore with no ownership record must leave an honest 'pending'."""
     coordinator = _OwnershipAwareSungrowCoordinator(owned=False, restore_ok=False)
