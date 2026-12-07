@@ -9855,6 +9855,39 @@ class DiscoveredEntityEnergyCoordinator(
         """Compatibility no-op for Tesla monitoring profiles."""
 
 
+class SolplanetTelemetryCoordinator(DiscoveredEntityEnergyCoordinator):
+    """Read Solplanet telemetry without enabling any battery writes."""
+
+    def _read_numeric_state(self, key: str) -> tuple[float | None, str]:
+        value, unit = super()._read_numeric_state(key)
+        if key != "load_power" or value is not None:
+            return value, unit
+        powers = []
+        for role in ("solar_power", "grid_power", "battery_power"):
+            raw, source_unit = super()._read_numeric_state(role)
+            if raw is None:
+                return None, unit
+            power = normalize_custom_power_kw(raw, source_unit)
+            if power is None:
+                return None, unit
+            powers.append(max(0.0, power) if role == "solar_power" else power)
+        return max(0.0, sum(powers)), "kW"
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        measured_load, _ = super()._read_numeric_state("load_power")
+        data = await super()._async_update_data()
+        data["load_power_estimated"] = measured_load is None
+        data["raw_home_load_power"] = data["load_power"]
+        data["site_load_power"] = data["load_power"]
+        data["home_load_basis"] = "includes_ev"
+        data["control_available"] = False
+        data["battery_soh"], _ = super()._read_numeric_state("battery_soh")
+        return data
+
+    def startup_control_ready(self) -> bool:
+        return False
+
+
 class FoxESSEntityEnergyCoordinator(
     NativeBatteryIntegrationReadinessMixin,
     DataUpdateCoordinator,

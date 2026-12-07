@@ -26318,7 +26318,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 multipliers["grid_power"] = float(
                     canonical_catalog["grid_power_multiplier"]
                 )
-            discovered_coordinator = DiscoveredEntityEnergyCoordinator(
+            coordinator_class = DiscoveredEntityEnergyCoordinator
+            if battery_connection_profile.profile_id == "solplanet_ha":
+                from .coordinator import SolplanetTelemetryCoordinator
+                coordinator_class = SolplanetTelemetryCoordinator
+            discovered_coordinator = coordinator_class(
                 hass,
                 canonical_source_entities,
                 entry.entry_id,
@@ -26335,6 +26339,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 goodwe_coordinator = discovered_coordinator
             elif active_battery_system == BATTERY_SYSTEM_TESLA:
                 tesla_coordinator = discovered_coordinator
+            elif battery_connection_profile.profile_id == "solplanet_ha":
+                custom_energy_coordinator = discovered_coordinator
 
     if battery_connection_profile.route_kind == "ha_monitoring":
         _LOGGER.info(
@@ -27296,6 +27302,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         or esy_sunhome_coordinator or solax_coordinator or saj_h2_coordinator
         or fronius_reserva_coordinator or neovolt_coordinator
         or solaredge_coordinator or anker_solix_coordinator or amber_smartshift_coordinator
+        or (custom_energy_coordinator
+            if battery_connection_profile.profile_id == "solplanet_ha" else None)
     )
     if demand_charge_enabled and energy_coord_for_demand:
         demand_charge_rate = entry.options.get(
@@ -52123,6 +52131,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             elif is_amber_smartshift:
                 battery_system = "amber_smartshift"
                 energy_coordinator = amber_smartshift_coordinator
+            elif battery_connection_profile.profile_id == "solplanet_ha":
+                battery_system = "solplanet"
+                energy_coordinator = custom_energy_coordinator
             elif is_custom_battery:
                 battery_system = BATTERY_SYSTEM_CUSTOM
                 energy_coordinator = None

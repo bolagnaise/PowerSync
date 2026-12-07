@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import logging
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -89,6 +90,29 @@ def test_intelligent_flux_is_monitoring_even_without_manual_monitoring_setting()
     obj = optimizer_class()()
     obj.price_coordinator = source()
     obj.price_coordinator.data["octopus"] = {"external_battery_control": True}
+    assert obj._monitoring_mode_active() is True
+
+
+def test_monitoring_only_profile_blocks_optimizer_even_if_option_is_disabled(monkeypatch):
+    import types
+
+    obj = optimizer_class()()
+    obj._monitoring_mode_active.__func__.__globals__["CUSTOM_BATTERY_SYSTEM"] = "custom"
+    const = types.ModuleType("power_sync.const")
+    const.CONF_MONITORING_MODE = "monitoring_mode"
+    const.DOMAIN = "power_sync"
+    package = types.ModuleType("power_sync")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, "power_sync", package)
+    monkeypatch.setitem(sys.modules, "power_sync.const", const)
+    obj._monitoring_mode_active.__func__.__globals__["__package__"] = "power_sync.optimization"
+    obj.battery_system = "solplanet"
+    obj.entry_id = "entry"
+    obj.price_coordinator = None
+    obj.hass = NS(data={"power_sync": {"entry": {
+        "battery_connection_profile": NS(monitoring_only=True),
+    }}})
+    obj._entry = NS(data={"monitoring_mode": False}, options={"monitoring_mode": False})
     assert obj._monitoring_mode_active() is True
 
 
