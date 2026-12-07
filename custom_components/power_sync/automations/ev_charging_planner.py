@@ -12166,6 +12166,9 @@ class PriceLevelChargingExecutor:
                 and vehicle_id.isalnum()
                 and not vehicle_id.isdigit()
             )
+            from ..tesla_vehicle_capacity import with_detected_identity
+
+            known = with_detected_identity(self.hass, vehicle_id, config)
             try:
                 resolved_capacity = resolve_ev_battery_capacity(
                     manual_capacity_kwh=(
@@ -12175,11 +12178,11 @@ class PriceLevelChargingExecutor:
                         "charger_fallback_battery_capacity_kwh",
                         config.get("battery_capacity_kwh") if anonymous else None,
                     ),
-                    provider_capacity_kwh=config.get(
+                    provider_capacity_kwh=known.get(
                         "provider_battery_capacity_kwh"
                     ),
-                    model=config.get("vehicle_model", config.get("model")),
-                    trim=config.get("vehicle_trim", config.get("trim")),
+                    model=known.get("vehicle_model", known.get("model")),
+                    trim=known.get("vehicle_trim", known.get("trim")),
                     anonymous_loadpoint=anonymous,
                 )
                 capacity_source = resolved_capacity.battery_capacity_source

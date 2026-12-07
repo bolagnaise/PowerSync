@@ -17715,6 +17715,7 @@ class EVVehiclesView(HomeAssistantView):
                 vehicle_ids_match,
             )
             from .const import CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH
+            from .tesla_vehicle_capacity import with_detected_identity
 
             vehicle_configs = []
             for entry_data in self._hass.data.get(DOMAIN, {}).values():
@@ -17735,6 +17736,10 @@ class EVVehiclesView(HomeAssistantView):
                 provider_capacity = vehicle.get("provider_battery_capacity_kwh")
                 if provider_capacity is None:
                     provider_capacity = vehicle.get("battery_capacity_kwh")
+                if provider_capacity is None:
+                    provider_capacity = with_detected_identity(
+                        self._hass, stable_id, stored_config
+                    ).get("provider_battery_capacity_kwh")
                 anonymous = vehicle.get("brand") == "generic" or str(
                     stable_id or ""
                 ).lower().startswith("ocpp_")
@@ -17860,6 +17865,8 @@ class EVVehiclesSyncView(HomeAssistantView):
                                 existing["provider_battery_capacity_kwh"] = vehicle[
                                     "provider_battery_capacity_kwh"
                                 ]
+                                # A capacity sensor takes over from a measurement.
+                                existing.pop("provider_capacity_origin", None)
                             if existing != before:
                                 configs_updated += 1
 
@@ -19914,6 +19921,7 @@ class VehicleChargingConfigView(HomeAssistantView):
         from .automations.ev_vehicle_capacity import (
             resolve_ev_battery_capacity_contract,
         )
+        from .tesla_vehicle_capacity import with_detected_identity
 
         vehicle_id = str(config.get("vehicle_id") or "")
         charger_type = str(config.get("charger_type") or "").lower()
@@ -19925,7 +19933,7 @@ class VehicleChargingConfigView(HomeAssistantView):
             or (len(vehicle_id) == 17 and vehicle_id.isalnum())
         )
         return resolve_ev_battery_capacity_contract(
-            config,
+            with_detected_identity(self._hass, vehicle_id, config),
             anonymous_loadpoint=anonymous,
             shared_charger_fallback_capacity_kwh=(
                 self._generic_capacity_fallback()
