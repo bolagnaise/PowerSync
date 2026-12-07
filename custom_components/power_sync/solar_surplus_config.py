@@ -123,10 +123,8 @@ def get_stored_solar_surplus_config(entry_data: Mapping[str, Any] | None) -> dic
 
 # --- What every surplus calculation withholds from the EV -----------------------
 #
-# Live control, the Smart Schedule forecast and the optimizer all estimate how
-# much solar the EV may use. They read different inputs (meters or forecasts),
-# but the amounts withheld for the household and for the home battery must be
-# the same, or a plan promises solar that live control will not hand out.
+# Live control and Smart Schedule share the household margin and battery-rate
+# settings, but forecasts cannot apply the live battery SOC threshold.
 
 # At or above this SOC the battery cannot absorb a parallel-charge reserve.
 BATTERY_FULL_RESERVE_BYPASS_SOC = 99.0
@@ -156,6 +154,20 @@ def get_parallel_charge_rate_kw(config: Mapping[str, Any] | None) -> float:
     default = DEFAULT_SOLAR_SURPLUS_CONFIG["max_battery_charge_rate_kw"]
     value = _finite_float((config or {}).get("max_battery_charge_rate_kw", default) or 0.0)
     return max(0.0, default if value is None else value)
+
+
+def battery_at_solar_surplus_minimum(
+    config: Mapping[str, Any] | None, battery_soc: Any,
+) -> bool:
+    """Return whether a valid home-battery SOC has reached the EV threshold."""
+    if isinstance(battery_soc, bool) or not isinstance(battery_soc, (int, float)):
+        return False
+    soc = _finite_float(battery_soc)
+    return (
+        soc is not None
+        and 0 <= soc <= 100
+        and soc >= get_solar_surplus_min_battery_soc(config)
+    )
 
 
 # Export at least this large (kW) shows the battery is declining spare solar.
@@ -228,22 +240,27 @@ def parallel_battery_reserve_kw(
 ) -> float:
     """Return the live battery reserve to withhold from EV surplus.
 
-    The reserve applies only while the battery is below the configured minimum
-    or is charging, and never once it is full. The direct method already counts
-    measured battery charging as load, so it only tops the reserve up.
+    At or above the configured minimum, battery charging can be redirected to
+    the EV. Below it, the direct method counts battery charging as load, so the
+    reserve only tops the measured charge up. A nearly full battery also bypasses
+    the reserve; unknown SOC is not considered above minimum.
 
-    With a grid reading, the reserve never exceeds what the battery has shown
-    it will take (see ``_battery_acceptance_cap_kw``). Live 2026-12-03: a
-    Powerwall holding at 98.9% took 0.4 kW while the site exported 7 kW, and
-    the 15 kW reserve kept the EV stopped on all of it.
+    With unknown SOC, observed export can cap the reserve to the battery's
+    demonstrated acceptance. Below a known minimum the full reserve applies.
     """
     max_charge_kw = get_parallel_charge_rate_kw(config)
     if max_charge_kw <= 0:
         return 0.0
     soc = _finite_float(battery_soc) if battery_soc is not None else None
-    if soc is not None and soc >= BATTERY_FULL_RESERVE_BYPASS_SOC:
+    if battery_at_solar_surplus_minimum(config, battery_soc) or (
+        soc is not None and BATTERY_FULL_RESERVE_BYPASS_SOC <= soc <= 100
+    ):
         return 0.0
-    battery_below_min = soc is not None and soc < get_solar_surplus_min_battery_soc(config)
+    battery_below_min = (
+        soc is not None
+        and 0 <= soc <= 100
+        and soc < get_solar_surplus_min_battery_soc(config)
+    )
     if not battery_below_min and battery_charge_kw <= BATTERY_CHARGING_THRESHOLD_KW:
         return 0.0
     reserve_kw = max_charge_kw
@@ -270,13 +287,10 @@ def forecast_ev_surplus_kw(
 ) -> float:
     """Return forecast solar the EV may use, withholding what live control would.
 
-    Live control (``parallel_battery_reserve_kw``) withholds the full
-    parallel-charge rate while the battery is charging and nothing once it
-    stops or is full. With the optimizer's planned battery charge for the hour,
-    the forecast does the same. Without a plan there is no battery state to go
-    on, so the full rate is withheld. Live 2026-12-02: a flat 15 kW reserve in
-    every hour forecast no solar for a car charging on 13 kW of real surplus
-    while the battery was not charging.
+    The forecast has no battery SOC, so it conservatively withholds the full
+    parallel-charge rate when the battery is planned to charge. Without a plan
+    it also withholds the rate; when the battery is not planned to charge, no
+    battery reserve is needed.
     """
     reserve = get_parallel_charge_rate_kw(config)
     if planned_battery_charge_kw is not None:

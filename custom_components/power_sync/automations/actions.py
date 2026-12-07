@@ -13968,10 +13968,10 @@ def _calculate_solar_surplus(
     Calculate available solar surplus for EV charging.
 
     Two methods are supported:
-    - direct: surplus = solar - load - battery_charge - buffer
+    - direct: surplus = solar - load - battery_charge (below minimum) - buffer
     - grid_based (AmpPilot style): surplus = -grid + current_ev + battery_charge
-    When parallel charging is enabled, the configured battery charge rate is
-    reserved before EV amps are calculated.
+    Below the battery minimum, parallel charging reserves the configured
+    battery charge rate before EV amps are calculated.
 
     Args:
         live_status: Dict with solar_power, grid_power, battery_power, load_power (all in W)
@@ -14061,12 +14061,19 @@ def _calculate_solar_surplus(
         # IMPORTANT: If load sensor includes EV power (e.g., mobile connector), we need to
         # subtract it to get the "real" household load, then calculate true surplus
         battery_charge_kw = max(0, -battery_kw)
+        from ..solar_surplus_config import battery_at_solar_surplus_minimum
+
+        battery_charge_withheld_kw = (
+            0.0
+            if battery_at_solar_surplus_minimum(config, live_status.get("battery_soc"))
+            else battery_charge_kw
+        )
         real_household_load_kw = (
             load_kw
             if live_status.get("home_load_basis") == "excludes_ev"
             else load_kw - current_ev_power_kw
         )
-        surplus = solar_kw - real_household_load_kw - battery_charge_kw
+        surplus = solar_kw - real_household_load_kw - battery_charge_withheld_kw
         if calibration_drain and grid_kw <= config.get("grid_import_tolerance_kw", 0.1):
             # Calibration discharge is otherwise exported; offer it to the EV.
             surplus += max(0.0, battery_kw)
@@ -14076,7 +14083,8 @@ def _calculate_solar_surplus(
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
         _LOGGER.debug(
             f"Surplus calc (direct): solar={solar_kw:.2f}kW, load={load_kw:.2f}kW (real={real_household_load_kw:.2f}kW), "
-            f"bat_charge={battery_charge_kw:.2f}kW → raw={surplus:.2f}kW, "
+            f"bat_charge={battery_charge_kw:.2f}kW, "
+            f"battery_withheld={battery_charge_withheld_kw:.2f}kW → raw={surplus:.2f}kW, "
             f"buffer={buffer_kw:.2f}kW, battery_reserve={battery_reserve_kw:.2f}kW, "
             f"available={available_kw:.2f}kW"
         )
