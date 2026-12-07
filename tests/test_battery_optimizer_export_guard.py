@@ -301,6 +301,61 @@ def test_demand_import_protection_charges_before_demand_when_battery_is_at_reser
     assert retail_prices == [0.40, -0.15]
 
 
+@pytest.mark.parametrize("target", [.5, .8])
+@pytest.mark.parametrize("solar_scale", [.5, 1.0])
+@pytest.mark.parametrize("no_idle", [False, True])
+def test_charge_by_time_target_does_not_cap_profitable_charging(
+    battery_optimizer_module, target, solar_scale, no_idle,
+):
+    """The target is a minimum: a lower one must not cut the evening fill."""
+    start = datetime(2026, 12, 8, 9, 15)
+    stamps = [start + timedelta(minutes=5 * slot) for slot in range(576)]
+
+    def curve(points):
+        values = []
+        for stamp in stamps:
+            hour = stamp.hour + stamp.minute / 60
+            (x0, y0), (x1, y1) = next(
+                pair for pair in zip(points, points[1:]) if pair[0][0] <= hour < pair[1][0]
+            )
+            values.append(y0 + (y1 - y0) * (hour - x0) / (x1 - x0))
+        return values
+
+    retail = curve([(0, .175), (6, .17), (9, .12), (12.5, .113), (13.5, .09), (14.5, .08),
+        (15, .08), (16, .10), (18, .165), (19, .185), (21, .187), (24, .175)])
+    export = curve([(0, .10), (6, .095), (9, .05), (12, .033), (14, .005), (15, .005),
+        (16, .02), (16.5, .08), (18, .13), (19, .148), (20.99, .15), (21, .112), (24, .10)])
+    load = curve([(0, .8), (6, .8), (8, 1.2), (12, 2), (18, 2.5), (21, 2), (24, .9)])
+    solar = [solar_scale * v for v in curve([(0, 0), (6, 0), (8, 3), (12, 8), (14, 8), (16, 5), (19.5, 0), (24, 0)])]
+    demand = [15 <= s.hour < 21 for s in stamps]
+
+    def plan(soc_target):
+        optimizer = battery_optimizer_module.BatteryOptimizer(
+            capacity_wh=54_000, max_charge_w=20_000, max_discharge_w=20_000,
+            max_grid_export_w=30_000, backup_reserve=.2, hardware_reserve=.05,
+            efficiency=.803 ** .5, interval_minutes=5, horizon_hours=48,
+            allow_greedy_fallback=False,
+        )
+        if soc_target is not None:
+            optimizer.pre_window_soc_target = soc_target
+            optimizer.pre_window_slot = 69  # 15:00
+        result = optimizer.optimize(
+            import_prices=retail, export_prices=export, solar_forecast=solar,
+            load_forecast=load, current_soc=.08, acquisition_cost_kwh=.10,
+            allow_battery_export=True, allow_grid_charge=True,
+            grid_charge_allowed=[not slot for slot in demand],
+            schedule_timestamps=stamps, disable_idle=no_idle,
+        )
+        assert result.feasible and result.solver_used == "highs"
+        return result
+
+    without, with_target = plan(None), plan(target)
+    assert without.schedule.actions[68].soc > target + .05
+    assert with_target.schedule.actions[68].soc == pytest.approx(
+        without.schedule.actions[68].soc, abs=.01
+    )
+
+
 @pytest.mark.parametrize("load_scale", [1.0, 1.6])
 @pytest.mark.parametrize("hardware_reserve", [0.0, 0.1])
 def test_no_idle_charges_enough_for_the_whole_demand_window(
@@ -4306,10 +4361,10 @@ def test_pre_export_fill_target_leaves_room_for_forecast_solar(
     )
 
     assert result.feasible is True
-    assert max(action.soc for action in result.schedule.actions[:2]) <= 0.62
+    assert max(action.soc for action in result.schedule.actions[:2]) <= 0.72
     assert result.schedule.actions[3].soc >= 0.895
     early_grid_import_kwh = sum(result.grid_import_w[:2]) / 1000
-    assert early_grid_import_kwh <= 1.2
+    assert early_grid_import_kwh <= 2.2
 
 
 @pytest.mark.parametrize("starting_soc", [0.45, 0.99])
@@ -4434,9 +4489,9 @@ def test_pre_export_fill_uses_learned_kwh_shortfall_when_confident(
     )
 
     # Four kWh expected minus a learned 0.5 kWh shortfall leaves room down to
-    # 55% SOC, instead of the legacy 61% ceiling (80% credit + 3% buffer).
-    assert ceilings[1] == pytest.approx(0.55)
-    assert ceilings[2] == pytest.approx(0.55)
+    # 65% SOC, instead of the legacy 71% ceiling (80% credit + 3% buffer).
+    assert ceilings[1] == pytest.approx(0.65)
+    assert ceilings[2] == pytest.approx(0.65)
 
     result = optimizer.optimize(
         import_prices=[0.05] * 5,
