@@ -1537,6 +1537,30 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return True
 
+        # Solplanet's zero-power custom schedule is the hold primitive. Raising
+        # SOC min as well would be redundant and could persist after the
+        # temporary schedule is removed.
+        if self.battery_system == "solplanet":
+            if not self.energy_coordinator or not hasattr(
+                self.energy_coordinator, "set_backup_mode"
+            ):
+                _LOGGER.warning(
+                    "Optimizer: Solplanet IDLE schedule control is unavailable"
+                )
+                return False
+            if await fenced_call(
+                self,
+                lambda: self.energy_coordinator.set_backup_mode(),
+                "set_backup_mode",
+            ) is False:
+                return False
+            _LOGGER.info(
+                "Optimizer: IDLE — Solplanet zero-power schedule hold at %d%% SOC",
+                soc_pct,
+            )
+            self._idle_hold_reserve = None
+            return True
+
         # SAJ H2 holds SOC through its passive AppMode control. It has no
         # writable backup reserve, and the queued upstream switch transition
         # can explicitly fail verification. Preserve that result so the
@@ -12294,6 +12318,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # the battery output. Include the solved solar/load contribution
                 # so PV does not displace the planned battery export.
                 requested_w = self._solved_grid_export_power_w(action)
+            elif self.battery_system == "solplanet":
+                try:
+                    requested_w = float(getattr(action, "battery_discharge_w", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    requested_w = 0.0
+                if not math.isfinite(requested_w) or requested_w <= 0:
+                    _LOGGER.warning(
+                        "Optimizer: Solplanet export has no positive finite battery "
+                        "discharge target; commanding 0 W"
+                    )
+                    return 0.0
             else:
                 try:
                     requested_w = float(getattr(action, "power_w", 0.0) or 0.0)
@@ -18393,7 +18428,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         try:
             forecast_now_kw = max(0.0, float(solar_forecast[0]))
-        except (TypeError, ValueError, IndexError):
+        except (TypeError, ValueError, OverflowError, IndexError):
             return
         if not math.isfinite(forecast_now_kw):
             return
@@ -23916,6 +23951,41 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             data["battery_power_forecast"] = net_kw
 
         return data
+
+    def get_current_solar_forecast_kw(self) -> float | None:
+        """Return the current provider-neutral forecast when its optimizer run is fresh."""
+        forecast = getattr(self, "_last_solar_forecast", None)
+        updated_at = getattr(self, "_last_update_time", None)
+        if not forecast or not isinstance(updated_at, datetime):
+            return None
+        try:
+            current_kw = float(forecast[0])
+            now = dt_util.now()
+            now_utc = (
+                now.replace(tzinfo=timezone.utc)
+                if now.tzinfo is None
+                else now.astimezone(timezone.utc)
+            )
+            updated_utc = (
+                updated_at.replace(tzinfo=timezone.utc)
+                if updated_at.tzinfo is None
+                else updated_at.astimezone(timezone.utc)
+            )
+            age_seconds = (now_utc - updated_utc).total_seconds()
+            interval_minutes = max(
+                1,
+                int(getattr(self._config, "interval_minutes", 5) or 5),
+            )
+        except (TypeError, ValueError, IndexError):
+            return None
+        if (
+            not math.isfinite(current_kw)
+            or current_kw < 0
+            or age_seconds < 0
+            or age_seconds > 2 * interval_minutes * 60
+        ):
+            return None
+        return current_kw
 
     def _reserve_visibility(
         self,

@@ -8,7 +8,7 @@ import logging
 import math
 import re
 import time
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 import asyncio
 
 import aiohttp
@@ -79,6 +79,9 @@ from .tesla_ble_mapping import (
     parse_tesla_ble_vehicle_mapping,
 )
 from .teslemetry_sse import TeslemetryEnergySSEClient
+
+if TYPE_CHECKING:
+    from .inverters.solplanet_feedback import ExportSample
 
 _SOLCAST_ESTIMATE_FIELDS = {
     SOLCAST_ESTIMATE: ("pv_estimate", "pv_estimate50"),
@@ -11344,7 +11347,13 @@ class SolaxBatteryEnergyCoordinator(
             return self._energy_acc.publish_site_solar(site_solar_data)
         return site_solar_data
 
-    async def force_charge(self, duration_minutes: int, power_w: int) -> bool:
+    async def force_charge(
+        self,
+        duration_minutes: int,
+        power_w: int,
+        *,
+        preserve_restore_modes: bool = False,
+    ) -> bool:
         if not self._native_control_allowed("SolaX force_charge"):
             return False
         return await self._controller.force_charge(duration_minutes, power_w)
@@ -12039,7 +12048,13 @@ class SajH2EnergyCoordinator(
             return False
         return await self._controller.force_charge(duration_minutes, power_w)
 
-    async def force_discharge(self, duration_minutes: int, power_w: int) -> bool:
+    async def force_discharge(
+        self,
+        duration_minutes: int,
+        power_w: int,
+        *,
+        preserve_restore_modes: bool = False,
+    ) -> bool:
         if not self._native_control_allowed("SAJ H2 force_discharge"):
             return False
         return await self._controller.force_discharge(duration_minutes, power_w)
@@ -12428,6 +12443,377 @@ class NeovoltEnergyCoordinator(
 
     async def async_shutdown(self) -> None:
         await self._controller.disconnect()
+
+
+class SolplanetEnergyCoordinator(
+    NativeBatteryIntegrationReadinessMixin,
+    DataUpdateCoordinator,
+):
+    """Bridge Solplanet battery telemetry and schedule controls through HA."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        solplanet_entry_id: str,
+        battery_capacity_kwh: float = 51.2,
+        max_charge_kw: float = 5.0,
+        max_discharge_kw: float = 5.0,
+        inverter_ac_limit_kw: float = 10.0,
+        inverter_efficiency_percent: float = 94.0,
+        entry_id: str = "",
+        dynamic_export_adjustment: bool = True,
+    ) -> None:
+        from .inverters.solplanet import SolplanetBatteryController
+        from .inverters.solplanet_feedback import SolplanetExportFeedback
+
+        self._entry_id = entry_id
+        self._dynamic_export_adjustment = dynamic_export_adjustment
+        self._controller = SolplanetBatteryController(
+            hass,
+            config_entry_id=solplanet_entry_id,
+            battery_capacity_kwh=battery_capacity_kwh,
+            max_charge_kw=max_charge_kw,
+            max_discharge_kw=max_discharge_kw,
+            inverter_ac_limit_kw=inverter_ac_limit_kw,
+            inverter_efficiency_percent=inverter_efficiency_percent,
+        )
+        self._energy_acc = EnergyAccumulator(hass, "solplanet", entry_id)
+        self._validated = False
+        self._export_request: tuple[int, float] | None = None
+        self._export_feedback: SolplanetExportFeedback | None = None
+        self._export_telemetry_stale = False
+        self._control_lock = asyncio.Lock()
+
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=f"{DOMAIN}_solplanet_energy",
+            update_interval=timedelta(seconds=30),
+        )
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        if not self._energy_acc._last_update:
+            await self._energy_acc.async_restore()
+        try:
+            if not self._validated:
+                await self._controller.connect()
+                self._validated = True
+            status = self._controller.get_status()
+        except Exception as exc:
+            stale = self._native_stale_data()
+            if stale:
+                _LOGGER.warning("Solplanet entity read failed, returning stale data: %s", exc)
+                return stale
+            raise UpdateFailed(f"Solplanet entity read failed: {exc}") from exc
+
+        await self._refresh_export_from_live_pv()
+
+        solar_kw = status["solar_power"]
+        grid_kw = status["grid_power"]
+        battery_kw = status["battery_power"]
+        load_kw = status["load_power"]
+        telemetry_ready = status["telemetry_ready"]
+        if telemetry_ready:
+            buy, sell = _get_current_prices(self.hass, self._entry_id)
+            _update_energy_accumulator_with_ev_load(
+                self._energy_acc,
+                self.hass,
+                self._entry_id,
+                solar_kw,
+                grid_kw,
+                battery_kw,
+                load_kw,
+                buy,
+                sell,
+            )
+
+        data = {
+            "telemetry_ready": telemetry_ready,
+            "solar_power": solar_kw,
+            "solar_power_valid": solar_kw is not None,
+            "grid_power": grid_kw,
+            "battery_power": battery_kw,
+            "load_power": load_kw,
+            "raw_home_load_power": load_kw if telemetry_ready else None,
+            "site_load_power": load_kw if telemetry_ready else None,
+            "home_load_basis": "includes_ev" if telemetry_ready else "unknown",
+            "load_power_estimated": status.get("load_power_estimated", True),
+            "battery_level": status["battery_level"],
+            "battery_soh": status.get("battery_soh"),
+            "battery_capacity_kwh": status["battery_capacity_kwh"],
+            "battery_max_charge_power_w": status["battery_max_charge_power_w"],
+            "battery_max_discharge_power_w": status["battery_max_discharge_power_w"],
+            "battery_max_charge_power": status["battery_max_charge_power_w"] / 1000.0 if status["battery_max_charge_power_w"] else None,
+            "battery_max_discharge_power": status["battery_max_discharge_power_w"] / 1000.0 if status["battery_max_discharge_power_w"] else None,
+            "last_update": dt_util.utcnow(),
+            "control_available": self.startup_control_ready(),
+            "mode": status["mode"],
+            "energy_summary": self._energy_acc.as_dict(),
+        }
+        if getattr(self, "_additional_solar_enabled", False) is True or getattr(
+            self._energy_acc, "_solar_segment_seen", False
+        ) is True:
+            return self._energy_acc.publish_site_solar(data)
+        return data
+
+    async def force_charge(self, duration_minutes: int, power_w: int) -> bool:
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet force_charge"):
+                return False
+            self._export_request = None
+            self._export_feedback = None
+            return await self._controller.force_charge(duration_minutes, power_w)
+
+    def _low_solar_export_allowed(self, sample: ExportSample | None) -> bool:
+        """Bypass PV headroom only when both live PV and a fresh forecast are low."""
+        from .inverters.solplanet_feedback import LOW_SOLAR_THRESHOLD_W
+
+        if sample is None or not 0 <= sample.solar_w < LOW_SOLAR_THRESHOLD_W:
+            return False
+        runtime = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
+        optimizer = runtime.get("optimization_coordinator")
+        get_forecast = getattr(optimizer, "get_current_solar_forecast_kw", None)
+        forecast = get_forecast() if callable(get_forecast) else None
+        return (
+            not isinstance(forecast, bool)
+            and isinstance(forecast, (int, float))
+            and math.isfinite(forecast)
+            and 0 <= forecast < LOW_SOLAR_THRESHOLD_W / 1000
+        )
+
+    async def force_discharge(self, duration_minutes: int, power_w: int) -> bool:
+        from .inverters.solplanet_feedback import INITIAL_RESERVE_W, SolplanetExportFeedback
+
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet force_discharge"):
+                return False
+            requested_w = self._controller.discharge_power_limit_w(power_w)
+            if not self._dynamic_export_adjustment:
+                self._export_request = None
+                self._export_feedback = None
+                return await self._controller.force_discharge(duration_minutes, requested_w)
+            await self._controller._ensure_entities()
+            now = dt_util.utcnow()
+            sample = self._controller.export_sample(now)
+            bypass = self._low_solar_export_allowed(sample)
+            previous = self._export_request
+            feedback = self._export_feedback
+            last_power_w = self._controller._last_discharge_power_w
+            continuing = False
+            if (
+                previous is not None
+                and time.monotonic() < previous[1]
+                and feedback is not None
+                and last_power_w is not None
+            ):
+                continuing = True
+                initial_w = requested_w if bypass else min(requested_w, last_power_w)
+            else:
+                feedback = SolplanetExportFeedback(
+                    self._controller._inverter_ac_limit_w,
+                    self._controller._inverter_efficiency,
+                )
+                initial_w = feedback.initial_limit(requested_w, sample, bypass=bypass)
+                if sample is None:
+                    _LOGGER.warning(
+                        "Solplanet export has no fresh PV and battery telemetry; starting with "
+                        "only %d W reserved and holding until telemetry returns",
+                        INITIAL_RESERVE_W,
+                    )
+            self._export_request = None
+            self._export_feedback = None
+            result = await self._controller.force_discharge(
+                duration_minutes, initial_w,
+            )
+            _LOGGER.info(
+                "Solplanet export initial decision: mode=%s, measured_pv=%s, "
+                "inverter_capacity=%.0f W, initial_reserve=%d W, "
+                "requested_export=%s W, battery_maximum=%.0f W, "
+                "low_solar_bypass=%s, calculated_battery_limit=%d W, schedule_write=%s",
+                "continuation" if continuing else "new",
+                f"{sample.solar_w:.0f} W" if sample is not None else "unavailable",
+                self._controller._inverter_ac_limit_w, INITIAL_RESERVE_W,
+                power_w, self._controller._max_discharge_w, bypass, initial_w,
+                "succeeded" if result else "failed",
+            )
+            if result:
+                feedback.schedule_written(dt_util.utcnow())
+                self._export_feedback = feedback
+                self._export_telemetry_stale = sample is None
+                self._export_request = (
+                    int(requested_w),
+                    time.monotonic() + duration_minutes * 60,
+                )
+            return result
+
+    async def _refresh_export_from_live_pv(self) -> None:
+        """Adjust a PowerSync-owned export using fresh PV and battery readings."""
+        from .inverters.solplanet_feedback import PV_MARGIN_W
+
+        request = self._export_request
+        feedback = self._export_feedback
+        if request is None or feedback is None:
+            return
+        power_w, deadline = request
+        if time.monotonic() >= deadline:
+            return
+        now = dt_util.utcnow()
+        sample = self._controller.export_sample(now)
+        if sample is None:
+            if not self._export_telemetry_stale:
+                _LOGGER.warning(
+                    "Solplanet live export telemetry is stale or unavailable; "
+                    "holding the last discharge limit"
+                )
+                self._export_telemetry_stale = True
+            return
+        if self._export_telemetry_stale:
+            _LOGGER.info("Solplanet live export telemetry recovered")
+            self._export_telemetry_stale = False
+        current_w = self._controller._last_discharge_power_w
+        if current_w is None:
+            return
+        eligible_sample = (
+            (feedback.last_sample_at is None or sample.reported_at > feedback.last_sample_at)
+            and (feedback.settle_after is None or sample.reported_at >= feedback.settle_after)
+        )
+        baseline = feedback.probe_baseline
+        effective_pv_w = max(sample.solar_w, baseline.solar_w) if baseline else sample.solar_w
+        pv_headroom_w = max(0, int(feedback.dc_capacity_w - effective_pv_w - PV_MARGIN_W))
+        ceiling_w = min(power_w, pv_headroom_w)
+        bypass = self._low_solar_export_allowed(sample)
+        proposal = feedback.propose(sample, now, current_w, power_w, bypass=bypass)
+        if eligible_sample:
+            _LOGGER.info(
+                "Solplanet export decision: measured_pv=%.0f W, effective_pv=%.0f W, "
+                "measured_battery=%.0f W, inverter_capacity=%.0f W, buffer=%d W, "
+                "pv_headroom=%d W, requested_export=%d W, headroom_ceiling=%d W, "
+                "previous_battery_limit=%d W, low_solar_bypass=%s, "
+                "decision=%s, proposed_battery_limit=%d W",
+                sample.solar_w, effective_pv_w, sample.battery_w,
+                feedback.inverter_limit_w, PV_MARGIN_W, pv_headroom_w,
+                power_w, ceiling_w, current_w, bypass,
+                proposal[1] if proposal else "hold",
+                proposal[0] if proposal else current_w,
+            )
+        if proposal is None:
+            return
+        target_w, kind = proposal
+        if kind != "low_solar" and not self._controller.discharge_power_changed(target_w):
+            feedback.applied(sample, now, kind, wrote=False)
+            return
+
+        runtime = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
+        guard = runtime.get("network_export_guard")
+
+        async def write(guarded_w: float) -> bool:
+            async with self._control_lock:
+                if (
+                    self._export_request is not request
+                    or self._export_feedback is not feedback
+                    or time.monotonic() >= deadline
+                    or not self._native_control_allowed("Solplanet discharge refresh")
+                ):
+                    return False
+
+                async def apply(authorized_w: float) -> bool:
+                    latest = self._controller.export_sample(dt_util.utcnow())
+                    if (
+                        latest is None
+                        or latest.reported_at != sample.reported_at
+                        or (kind == "low_solar" and not self._low_solar_export_allowed(latest))
+                    ):
+                        _LOGGER.warning(
+                            "Solplanet export refresh skipped because its telemetry changed or expired"
+                        )
+                        return False
+                    wrote = (
+                        self._controller.discharge_power_limit_w(authorized_w) != current_w
+                        if kind == "low_solar"
+                        else self._controller.discharge_power_changed(authorized_w)
+                    )
+                    if wrote and not await self._controller.update_discharge_power(authorized_w):
+                        return False
+                    applied_kind = kind if authorized_w == target_w else "adjust"
+                    feedback.applied(sample, dt_util.utcnow(), applied_kind, wrote=wrote)
+                    _LOGGER.info(
+                        "Solplanet export result: decision=%s, proposed_battery_limit=%d W, "
+                        "guard_authorized=%.0f W, applied_battery_limit=%d W, schedule_write=%s",
+                        kind, target_w, authorized_w, self._controller._last_discharge_power_w,
+                        "succeeded" if wrote else "not needed",
+                    )
+                    return True
+
+                # The guard may have changed while waiting for the control lock.
+                # Do not invoke its stop callback while holding that lock.
+                if guard is not None:
+                    return await guard.async_guard_write(
+                        guarded_w, apply, stop_on_fault=False,
+                    )
+                return await apply(guarded_w)
+
+        try:
+            success = (
+                await guard.async_guard_write(target_w, write)
+                if guard is not None
+                else await write(target_w)
+            )
+            if not success:
+                _LOGGER.warning("Solplanet live export refresh was not applied")
+        except Exception as exc:
+            _LOGGER.warning("Solplanet live export refresh failed: %s", exc)
+
+    async def restore_normal(self) -> bool:
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet restore_normal"):
+                return False
+            self._export_request = None
+            self._export_feedback = None
+            domain_data = self.hass.data.get(DOMAIN, {})
+            runtime = (
+                domain_data.get(self._entry_id, {})
+                if isinstance(domain_data, dict)
+                else {}
+            )
+            force_state = (
+                runtime.get("force_mode_state")
+                if isinstance(runtime, dict)
+                else None
+            )
+            clear_owned_schedule = (
+                isinstance(force_state, dict)
+                and force_state.get("mode") in {"charge", "discharge"}
+            )
+            return await self._controller.restore_normal(
+                clear_owned_schedule=clear_owned_schedule
+            )
+
+    async def set_backup_mode(self) -> bool:
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet set_backup_mode"):
+                return False
+            self._export_request = None
+            self._export_feedback = None
+            return await self._controller.set_backup_mode()
+
+    async def restore_work_mode_from_idle(self) -> bool:
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet restore_work_mode_from_idle"):
+                return False
+            self._export_request = None
+            self._export_feedback = None
+            return await self._controller.restore_work_mode_from_idle()
+
+    async def set_backup_reserve(self, percent: int) -> bool:
+        if not self._native_control_allowed("Solplanet set_backup_reserve"):
+            return False
+        return await self._controller.set_backup_reserve(percent)
+
+    async def get_backup_reserve(self) -> int | None:
+        return await self._controller.get_backup_reserve()
+
+    async def async_shutdown(self) -> None:
+        await self._energy_acc.async_flush()
 
 
 class AnkerSolixEnergyCoordinator(

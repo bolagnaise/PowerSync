@@ -17,6 +17,7 @@ import ast
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 INIT_PATH = ROOT / "custom_components" / "power_sync" / "__init__.py"
@@ -192,6 +193,7 @@ def _base_namespace(**overrides) -> dict:
         is_saj_h2=False,
         is_fronius_reserva=False,
         is_neovolt=False,
+        is_solplanet=False,
         is_solaredge=False,
         is_anker_solix=False,
         is_amber_smartshift=False,
@@ -237,6 +239,31 @@ def _run_aemo_block(ns: dict):
     exec(src, ns, exec_ns)
     asyncio.run(exec_ns["_run"]())
     return aemo_spike_manager_cls, generic_aemo_spike_manager_cls
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("has_tesla_site", [False, True])
+def test_solplanet_uses_generic_aemo_manager_only_without_optimizer(enabled, has_tesla_site):
+    ns = _with_optimizer(
+        _base_namespace(is_solplanet=True, has_tesla_site=has_tesla_site), enabled
+    )
+    tesla, generic = _run_aemo_block(ns)
+    assert not tesla.created
+    assert len(generic.created) == (0 if enabled else 1)
+    if not enabled:
+        assert generic.created[0].kwargs["battery_type"] == "solplanet"
+
+
+def test_solplanet_aemo_manager_requires_enabled_spike_detection_and_region():
+    ns = _with_optimizer(
+        _base_namespace(is_solplanet=True, aemo_spike_enabled=False), False
+    )
+    _, generic = _run_aemo_block(ns)
+    assert not generic.created
+    ns = _with_optimizer(_base_namespace(is_solplanet=True), False)
+    ns["entry"].options.pop(CONF_AEMO_REGION)
+    _, generic = _run_aemo_block(ns)
+    assert not generic.created
 
 
 def _run_saving_session_block(ns: dict):
