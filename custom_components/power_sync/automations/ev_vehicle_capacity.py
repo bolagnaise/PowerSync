@@ -153,6 +153,23 @@ _KNOWN_MODEL_CAPACITIES_KWH: Mapping[str, float] = {
 }
 
 
+# Tesla's trim badge narrows down the pack. One badge covers several packs (74 is
+# roughly 72-79 kWh usable), so these lean high rather than start charging late.
+_TESLA_BADGE_CAPACITIES_KWH: Mapping[str, float] = {"50": 60.0, "62": 62.0, "74": 78.0}
+
+
+def _tesla_badge_capacity_kwh(model_name: str, trim_name: str) -> float | None:
+    """Return the pack size for a Tesla badge such as ``74d``, if known."""
+    model = re.fullmatch(r"(?:tesla )?model ([3ysx])", model_name)
+    badge = re.fullmatch(r"p?(\d{2,3})d?", trim_name)
+    if not model or not badge:
+        return None
+    if model.group(1) in "3y":
+        return _TESLA_BADGE_CAPACITIES_KWH.get(badge.group(1))
+    size = float(badge.group(1))
+    return size if 60 <= size <= 100 else None
+
+
 def known_model_capacity_kwh(model: Any, trim: Any = None) -> float | None:
     """Return an estimate only for an exact known model/trim label."""
     model_name = _normalize_model_name(model)
@@ -165,7 +182,7 @@ def known_model_capacity_kwh(model: Any, trim: Any = None) -> float | None:
     for candidate in candidates:
         if candidate in _KNOWN_MODEL_CAPACITIES_KWH:
             return _KNOWN_MODEL_CAPACITIES_KWH[candidate]
-    return None
+    return _tesla_badge_capacity_kwh(model_name, trim_name)
 
 
 def _valid_capacity_or_none(value: Any) -> float | None:

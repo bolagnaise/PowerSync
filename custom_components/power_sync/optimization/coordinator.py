@@ -20636,6 +20636,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> tuple[dict, dict, set[str]]:
         """Model Tesla and PowerSync windows once per physical vehicle."""
         from ..automations.ev_vehicle_capacity import resolve_ev_battery_capacity
+        from ..tesla_vehicle_capacity import with_detected_identity
         from .tesla_schedules import merge_native_schedules
         from ..tesla_schedule_planning import excluded_vins
 
@@ -20665,11 +20666,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             config = next((config for config in configs
                            if canonical.get(str(config.get("vehicle_id", "")))
                            == canonical.get(vin, vin)), {})
+            known = with_detected_identity(self.hass, vin, config)
             resolved_capacity = resolve_ev_battery_capacity(
-                manual_capacity_kwh=config.get("battery_capacity_kwh"),
-                provider_capacity_kwh=config.get("provider_battery_capacity_kwh"),
-                model=config.get("vehicle_model", config.get("model")),
-                trim=config.get("vehicle_trim", config.get("trim")),
+                manual_capacity_kwh=known.get("battery_capacity_kwh"),
+                provider_capacity_kwh=known.get("provider_battery_capacity_kwh"),
+                model=known.get("vehicle_model", known.get("model")),
+                trim=known.get("vehicle_trim", known.get("trim")),
             )
             capacities[vin] = resolved_capacity.effective_battery_capacity_kwh
             capacity_sources[vin] = resolved_capacity.battery_capacity_source

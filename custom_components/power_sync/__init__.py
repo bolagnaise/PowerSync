@@ -17571,7 +17571,8 @@ class EVVehiclesView(HomeAssistantView):
                         "vehicle_id": vin or str(device.id),
                         "vin": vin,
                         "display_name": device.name or f"Tesla {vehicle_id}",
-                        "model": device.model,
+                        "model": disc.get("model") or device.model,
+                        "trim": disc.get("trim"),
                         "battery_level": battery_level,
                         "charging_state": charging_state,
                         "charge_limit_soc": charge_limit,
@@ -21341,7 +21342,11 @@ class ChargingScheduleView(HomeAssistantView):
             entries = self._hass.config_entries.async_entries(DOMAIN)
             if entries:
                 config_options = {**entries[0].data, **entries[0].options}
-            matched_config = matched_config or {}
+            from .tesla_vehicle_capacity import with_detected_identity
+
+            matched_config = with_detected_identity(
+                self._hass, vehicle_id, matched_config
+            )
             stable_id = str(vehicle_id or "").lower()
             anonymous = (
                 vehicle_id == "_default"
@@ -23434,6 +23439,7 @@ class EVLoadpointStatusView(HomeAssistantView):
             from .const import CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH
             from .tesla_ev_observation import _canonical_vin
             from .tesla_ev_recovery import get_vehicle_route
+            from .tesla_vehicle_capacity import with_detected_identity
 
             for loadpoint in loadpoints:
                 loadpoint_id = loadpoint.get("loadpoint_id")
@@ -23503,6 +23509,9 @@ class EVLoadpointStatusView(HomeAssistantView):
                 ) and not (
                     stable_id.startswith(("ble_", "byd_"))
                     or (len(stable_id) == 17 and stable_id.isalnum())
+                )
+                vehicle_config = with_detected_identity(
+                    self._hass, loadpoint_id, vehicle_config
                 )
                 capacity = resolve_ev_battery_capacity(
                     manual_capacity_kwh=(
@@ -53062,6 +53071,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     from .tesla_ble_bridge_health import start as _start_ble_bridge_health
     _start_ble_bridge_health(hass, entry)
+
+    from .tesla_vehicle_capacity import start as _start_vehicle_capacity
+    _start_vehicle_capacity(hass, entry)
 
     _LOGGER.info("=" * 60)
     # Optional diagnostics must never make successful energy setup fail.

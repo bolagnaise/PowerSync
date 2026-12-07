@@ -6903,7 +6903,10 @@ class PowerSyncEVPanel extends HTMLElement {
         : (config.effective_battery_capacity_kwh ?? vehicle.effective_battery_capacity_kwh);
       const capacitySource = config.battery_capacity_source || vehicle.battery_capacity_source || 'default_estimate';
       const manualCapacity = config.battery_capacity_kwh ?? config.charger_fallback_battery_capacity_kwh ?? '';
-      const sourceLabel = capacitySource === 'manual' ? 'configured' : this._title(capacitySource);
+      const sourceLabel = {
+        manual: 'set by you', provider: 'from your car', model_estimate: 'estimated from your car model',
+        default_estimate: 'default, enter yours below',
+      }[capacitySource] || this._title(capacitySource);
       return `
         <div class="smart-row">
           <div class="smart-details">

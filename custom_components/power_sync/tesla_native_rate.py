@@ -363,6 +363,7 @@ class NativeRatePorts:
     async def read(self, vin):
         from homeassistant.util import dt as dt_util
         from .automations.ev_vehicle_capacity import resolve_ev_battery_capacity
+        from .tesla_vehicle_capacity import with_detected_identity
         from .powerwall_local.battery_dispatch import site_grid_limits_w
         if not self.current():
             return None
@@ -400,10 +401,11 @@ class NativeRatePorts:
         configs = store_data.get("vehicle_charging_configs", [])
         profile = next((value for value in configs if isinstance(value, dict)
             and str(value.get("vehicle_id", "")).upper() == vin), {}) if isinstance(configs, list) else {}
+        known = with_detected_identity(self.hass, vin, profile)
         capacity = resolve_ev_battery_capacity(manual_capacity_kwh=profile.get("battery_capacity_kwh"),
-            provider_capacity_kwh=profile.get("provider_battery_capacity_kwh"),
-            model=profile.get("vehicle_model", profile.get("model")),
-            trim=profile.get("vehicle_trim", profile.get("trim"))).effective_battery_capacity_kwh
+            provider_capacity_kwh=known.get("provider_battery_capacity_kwh"),
+            model=known.get("vehicle_model", known.get("model")),
+            trim=known.get("vehicle_trim", known.get("trim"))).effective_battery_capacity_kwh
         local = (self.runtime.get("powerwall_local") or {}).get("coordinator")
         snapshot = getattr(local, "data", None)
         meter_at = getattr(local, "last_success_ts", None) or 0

@@ -101,6 +101,17 @@ When a native-solar ownership hold exists, competing PowerSync windows do not be
 
 <a id="tesla-native-window-rate"></a>
 
+## Car battery size
+
+PowerSync uses the car's battery size to work out how long charging will take. It uses the first of these it has:
+
+1. The size you enter under **EV Charging → Smart Schedule → Capacity override**.
+2. The size reported by the car. Tessie provides the energy reading this needs.
+3. An estimate from Tesla's model and trim badge, through Tesla Fleet, Teslemetry or Tessie.
+4. 60 kWh.
+
+PowerSync reads data those integrations already have, so this makes no extra Tesla requests and never wakes the car. A car connected only by Bluetooth doesn't report its model, so enter its size yourself.
+
 ## Rate management inside Tesla charge windows
 
 Available in the Home Assistant integration from v2.12.1482.

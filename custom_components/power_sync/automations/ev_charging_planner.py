@@ -1238,6 +1238,17 @@ async def discover_all_tesla_vehicles(
             _LOGGER.debug(
                 f"Discovered Tesla vehicle: {device.name} (VIN: {device_vin})"
             )
+        from ..tesla_vehicle_capacity import detected_identity
+
+        for vehicle in by_vin.values():
+            found = detected_identity(hass, vehicle["vin"])
+            if found.get("vehicle_trim"):
+                vehicle["model"] = found["vehicle_model"]
+                vehicle["trim"] = found["vehicle_trim"]
+            if found.get("provider_battery_capacity_kwh") is not None:
+                vehicle["provider_battery_capacity_kwh"] = found[
+                    "provider_battery_capacity_kwh"
+                ]
         vehicles.extend(by_vin.values())
 
     # Method 2 — ESPHome Tesla BLE fallback. BLE-only setups don't register a
@@ -7295,6 +7306,18 @@ class AutoScheduleExecutor:
         charger_fallback = settings.charger_fallback_battery_capacity_kwh
         if charger_fallback is None:
             charger_fallback = config.get(CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH)
+        # A car whose charger settings were never opened has no stored profile.
+        from ..tesla_vehicle_capacity import with_detected_identity
+
+        known = with_detected_identity(
+            getattr(self, "hass", None),
+            vehicle_id,
+            {
+                "provider_battery_capacity_kwh": settings.provider_battery_capacity_kwh,
+                "vehicle_model": settings.vehicle_model,
+                "vehicle_trim": settings.vehicle_trim,
+            },
+        )
         resolved = resolve_ev_battery_capacity(
             manual_capacity_kwh=(
                 None if anonymous_loadpoint else settings.battery_capacity_kwh
@@ -7304,9 +7327,9 @@ class AutoScheduleExecutor:
                 if anonymous_loadpoint and settings.battery_capacity_kwh is not None
                 else charger_fallback
             ),
-            provider_capacity_kwh=settings.provider_battery_capacity_kwh,
-            model=settings.vehicle_model,
-            trim=settings.vehicle_trim,
+            provider_capacity_kwh=known["provider_battery_capacity_kwh"],
+            model=known["vehicle_model"],
+            trim=known["vehicle_trim"],
             anonymous_loadpoint=anonymous_loadpoint,
         )
         if anonymous_loadpoint:
