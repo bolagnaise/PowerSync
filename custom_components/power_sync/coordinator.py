@@ -2461,7 +2461,7 @@ class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
         )
 
     def async_start_boundary_polling(self):
-        """Poll at :10 and retry every 10 seconds until prices arrive."""
+        """Poll from :10 through :180 of each five-minute interval."""
         from homeassistant.helpers.event import async_track_utc_time_change
 
         self._boundary_poll_stopped = False
@@ -2480,14 +2480,18 @@ class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
             self._boundary_poll_task.cancel()
 
     async def _async_boundary_poll(self, now: datetime) -> None:
-        """Refresh once per boundary, retrying while current prices are missing."""
+        """Refresh at each boundary and retry missing prices for three minutes."""
         now = dt_util.utcnow()
+        if self._boundary_poll_stopped:
+            return
+        self._expire_current_prices(now)
         boundary = now.replace(
             minute=now.minute - now.minute % 5, second=0, microsecond=0,
         )
+        elapsed = (now - boundary).total_seconds()
         if (
-            self._boundary_poll_stopped
-            or (now - boundary).total_seconds() < 10
+            elapsed < 10
+            or elapsed > 180
             or self._boundary_poll_lock.locked()
         ):
             return
@@ -2504,6 +2508,41 @@ class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
                 await self.async_refresh()
             finally:
                 self._boundary_poll_task = None
+
+    def _retained_current_prices(self, now: datetime) -> list[dict[str, Any]]:
+        """Retain a complete pair for at most a minute after its interval ends."""
+        data = self.data if isinstance(self.data, dict) else {}
+        prices = data.get("current", [])
+        if not isinstance(prices, list) or len(prices) != 2:
+            return []
+        if any(not isinstance(row, dict) or row.get("price_available") is not True
+               for row in prices):
+            return []
+        if {row.get("channelType") for row in prices} != {"general", "feedIn"}:
+            return []
+        ends = {row.get("nemTime") for row in prices}
+        if len(ends) != 1:
+            return []
+        end_value = next(iter(ends))
+        if not isinstance(end_value, str):
+            return []
+        try:
+            end = datetime.fromisoformat(end_value.replace("Z", "+00:00"))
+            if end.utcoffset() is None or now.utcoffset() is None:
+                return []
+            if end - timedelta(minutes=5) <= now < end + timedelta(seconds=60):
+                return prices
+        except (ValueError, OverflowError):
+            pass
+        return []
+
+    def _expire_current_prices(self, now: datetime) -> None:
+        """Notify listeners when a retained price pair passes its grace period."""
+        if (isinstance(self.data, dict) and self.data.get("current")
+                and not self._retained_current_prices(now)):
+            _LOGGER.warning("Localvolts current prices expired; prices are unavailable")
+            self.data = {**self.data, "current": []}
+            self.async_update_listeners()
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from Localvolts API and convert to Amber-compatible format."""
@@ -2558,10 +2597,10 @@ class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
                 row for row in current_prices
                 if _localvolts_interval_is_current(row["nemTime"], now)
             ]
+            active = {}
             if matching_prices:
                 # Consumers use both first and last channel matches. Keep only
                 # the active pair in current; retain other intervals for planning.
-                active = {}
                 for row in matching_prices:
                     channel = row["channelType"]
                     previous = active.get(channel)
@@ -2569,26 +2608,28 @@ class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
                         not previous["price_available"] and row["price_available"]
                     ):
                         active[channel] = row
-                if all(
-                    active.get(channel, {}).get("price_available") is True
-                    for channel in ("general", "feedIn")
-                ):
-                    forecast_prices = [
-                        row for row in forecast_prices
-                        if not (
-                            row["channelType"] in active
-                            and _localvolts_interval_is_current(row["nemTime"], now)
-                        )
-                    ]
-                    forecast_prices.extend(
-                        row for row in current_prices
-                        if not _localvolts_interval_is_current(row["nemTime"], now)
+            if all(
+                active.get(channel, {}).get("price_available") is True
+                for channel in ("general", "feedIn")
+            ):
+                forecast_prices = [
+                    row for row in forecast_prices
+                    if not (
+                        row["channelType"] in active
+                        and _localvolts_interval_is_current(row["nemTime"], now)
                     )
-                    current_prices = list(active.values())
-                else:
-                    forecast_prices.extend(current_prices)
-                    previous_data = self.data if isinstance(self.data, dict) else {}
-                    current_prices = previous_data.get("current", [])
+                ]
+                forecast_prices.extend(
+                    row for row in current_prices
+                    if not _localvolts_interval_is_current(row["nemTime"], now)
+                )
+                current_prices = list(active.values())
+            else:
+                forecast_prices.extend(current_prices)
+                current_prices = self._retained_current_prices(now)
+                if not current_prices and isinstance(self.data, dict) and self.data.get("current"):
+                    _LOGGER.warning("Localvolts current prices expired; prices are unavailable")
+            forecast_prices = [row for row in forecast_prices if row["price_available"]]
             _LOGGER.debug(
                 "Localvolts data: %d current entries, %d forecast entries",
                 len(current_prices),

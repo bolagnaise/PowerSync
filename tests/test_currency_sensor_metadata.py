@@ -274,6 +274,17 @@ def test_gbp_price_sensor_uses_rate_unit_without_monetary_device_class():
     assert entity.extra_state_attributes["minor_price_unit"] == "p/kWh"
 
 
+def test_localvolts_price_sensor_does_not_restore_an_expired_price():
+    sensor = _sensor_module()
+    coordinator = sensor.LocalvoltsPriceCoordinator()
+    coordinator.data = {"current": []}
+    for key in ("current_import_price", "current_export_price"):
+        desc = next(d for d in sensor.PRICE_SENSORS if d.key == key)
+        entity = sensor.AmberPriceSensor(coordinator, desc, _entry("localvolts"))
+        entity._restored_native_value = 0.25
+        assert entity.native_value is None
+
+
 def test_requested_sek_on_gbp_source_keeps_native_sensor_value_and_unit():
     sensor = _sensor_module()
     desc = next(d for d in sensor.PRICE_SENSORS if d.key == "current_import_price")

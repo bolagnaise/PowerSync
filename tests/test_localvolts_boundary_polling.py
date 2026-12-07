@@ -16,6 +16,7 @@ import pytest
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "custom_components/power_sync/coordinator.py"
+SETUP_SOURCE = SOURCE.with_name("__init__.py")
 BASE = datetime(2026, 12, 3, 6, 0, tzinfo=timezone.utc)
 
 
@@ -24,6 +25,9 @@ class UpdateFailed(Exception):
 
 
 class FakeCoordinator:
+    def async_update_listeners(self):
+        self.notifications += 1
+
     async def async_refresh(self):
         try:
             self.data = await self._async_update_data()
@@ -81,6 +85,7 @@ def environment():
     coordinator._boundary_poll_stopped = False
     coordinator.data = None
     coordinator.last_update_success = False
+    coordinator.notifications = 0
     return namespace, coordinator, clock
 
 
@@ -184,7 +189,7 @@ def test_incomplete_current_interval_does_not_replace_previous_prices(environmen
         clock.now = BASE + timedelta(seconds=10)
         result = await coordinator._async_update_data()
         assert result["current"] == previous
-        assert any(not row["price_available"] for row in result["forecast"])
+        assert all(row["price_available"] for row in result["forecast"])
     asyncio.run(run())
 
 
@@ -222,7 +227,7 @@ def test_concurrent_ticks_do_not_issue_overlapping_requests(environment):
     asyncio.run(run())
 
 
-def test_retries_at_every_tick_until_next_interval(environment):
+def test_retries_every_ten_seconds_for_three_minutes_per_interval(environment):
     _, coordinator, clock = environment
     coordinator.client = FakeClient([[] for _ in range(30)])
 
@@ -230,14 +235,151 @@ def test_retries_at_every_tick_until_next_interval(environment):
         for seconds in range(10, 300, 10):
             clock.now = BASE + timedelta(seconds=seconds)
             await coordinator._async_boundary_poll(clock.now)
-        assert coordinator.client.calls == 29
+        assert coordinator.client.calls == 18
         clock.now = BASE + timedelta(minutes=5)
         await coordinator._async_boundary_poll(clock.now)
-        assert coordinator.client.calls == 29
+        assert coordinator.client.calls == 18
         clock.now += timedelta(seconds=10)
         await coordinator._async_boundary_poll(clock.now)
-        assert coordinator.client.calls == 30
+        assert coordinator.client.calls == 19
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("response", [
+    [interval(BASE + timedelta(minutes=5), sell=None)],
+    [interval(BASE, buy=1, sell=2)],
+    [interval(BASE + timedelta(minutes=5), quality="Fcst")],
+])
+def test_previous_pair_expires_after_one_minute_and_recovers(environment, response):
+    _, coordinator, clock = environment
+    coordinator.client = FakeClient([
+        [interval(BASE)], response, response,
+        [interval(BASE + timedelta(minutes=5), buy=8, sell=4)],
+    ])
+
+    async def run():
+        clock.now = BASE - timedelta(seconds=10)
+        coordinator.data = await coordinator._async_update_data()
+        previous = coordinator.data["current"]
+        clock.now = BASE + timedelta(seconds=59)
+        coordinator.data = await coordinator._async_update_data()
+        assert coordinator.data["current"] == previous
+        clock.now = BASE + timedelta(seconds=60)
+        coordinator.data = await coordinator._async_update_data()
+        assert coordinator.data["current"] == []
+        clock.now += timedelta(seconds=10)
+        coordinator.data = await coordinator._async_update_data()
+        assert [row["perKwh"] for row in coordinator.data["current"]] == [8, -4]
+    asyncio.run(run())
+
+
+def test_failed_requests_expire_retained_prices_while_poll_is_inflight(environment):
+    _, coordinator, clock = environment
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Client:
+        async def get_intervals(self, _nmi):
+            started.set()
+            await release.wait()
+            return []
+
+    coordinator.client = FakeClient([[interval(BASE)]])
+
+    async def run():
+        clock.now = BASE - timedelta(seconds=10)
+        coordinator.data = await coordinator._async_update_data()
+        coordinator.client = Client()
+        clock.now = BASE + timedelta(seconds=50)
+        task = asyncio.create_task(coordinator._async_boundary_poll(clock.now))
+        await started.wait()
+        clock.now = BASE + timedelta(seconds=60)
+        await coordinator._async_boundary_poll(clock.now)
+        assert coordinator.data["current"] == []
+        assert coordinator.notifications == 1
+        release.set()
+        await task
+        assert not coordinator.last_update_success
+        assert coordinator.data["current"] == []
+    asyncio.run(run())
+
+
+def test_no_active_pair_never_exposes_historical_or_future_prices(environment):
+    _, coordinator, clock = environment
+    coordinator.client = FakeClient([[
+        interval(BASE), interval(BASE + timedelta(minutes=10)),
+    ]])
+    clock.now = BASE + timedelta(seconds=10)
+    result = asyncio.run(coordinator._async_update_data())
+    assert result["current"] == []
+
+
+def test_missing_forecast_values_are_not_represented_as_zero(environment):
+    _, coordinator, clock = environment
+    coordinator.client = FakeClient([[
+        interval(BASE + timedelta(minutes=5), buy=0, sell=0),
+        interval(BASE + timedelta(minutes=10), quality="Fcst", buy=None, sell=None),
+    ]])
+    clock.now = BASE + timedelta(seconds=10)
+    result = asyncio.run(coordinator._async_update_data())
+    assert [row["perKwh"] for row in result["current"]] == [0, 0]
+    assert result["forecast"] == []
+
+
+def test_setup_registers_polling_unload_callback(environment):
+    _, coordinator, _ = environment
+    tree = ast.parse(SETUP_SOURCE.read_text())
+    setup = next(node for node in tree.body if getattr(node, "name", None) == "async_setup_entry")
+    registration = next(
+        node for node in ast.walk(setup)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name)
+        and node.test.id == "localvolts_coordinator"
+        and any(isinstance(child, ast.Attribute) and child.attr == "async_start_boundary_polling"
+                for child in ast.walk(node))
+    )
+    stops = []
+    coordinator.async_start_boundary_polling = lambda: coordinator.async_stop_boundary_polling
+    namespace = {
+        "localvolts_coordinator": coordinator,
+        "entry": SimpleNamespace(async_on_unload=stops.append),
+    }
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[registration], type_ignores=[])),
+                 str(SETUP_SOURCE), "exec"), namespace)
+    assert stops == [coordinator.async_stop_boundary_polling]
+    stops[0]()
+    assert coordinator._boundary_poll_stopped
+
+
+def test_tariff_sync_stops_when_localvolts_current_prices_are_missing():
+    tree = ast.parse(SETUP_SOURCE.read_text())
+    setup = next(node for node in tree.body if getattr(node, "name", None) == "async_setup_entry")
+    branch = next(
+        node for node in ast.walk(setup)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name)
+        and node.test.id == "use_localvolts"
+        and any(isinstance(child, ast.Attribute) and child.attr == "async_request_refresh"
+                for child in ast.walk(node))
+    )
+    function = ast.AsyncFunctionDef(
+        name="sync", args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[],
+                                      kw_defaults=[], defaults=[]),
+        body=[*branch.body, ast.Return(value=ast.Constant(value="continued"))],
+        decorator_list=[],
+    )
+    namespace = {"_LOGGER": logging.getLogger(__name__)}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])),
+                 str(SETUP_SOURCE), "exec"), namespace)
+
+    class Coordinator:
+        data = {"current": [], "forecast": [{"perKwh": 0}]}
+
+        async def async_request_refresh(self):
+            pass
+
+    namespace["localvolts_coordinator"] = Coordinator()
+    assert asyncio.run(namespace["sync"]()) is None
 
 
 def test_start_registers_ten_second_utc_timer_and_stop_unsubscribes(environment, monkeypatch):
