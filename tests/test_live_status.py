@@ -262,6 +262,31 @@ def test_site_live_status_rejects_fronius_values_retained_past_their_source_time
     assert site_live_status({"fronius_reserva_coordinator": fronius}, now)[0] is not None
 
 
+def test_cached_live_status_uses_fresh_fronius_and_rejects_stale_source():
+    from datetime import datetime, timedelta, timezone
+    from conftest import load_power_sync_function
+
+    now = datetime.now(timezone.utc)
+    coordinator = _site(last_update_success_time=now)
+    coordinator.data.update(
+        telemetry_ready=True,
+        telemetry_observed_at={key: now for key in ("load_power", "grid_power", "battery_power")},
+    )
+    entry_data = {"fronius_reserva_coordinator": coordinator}
+    namespace = {
+        "__package__": "power_sync",
+        "hass": SimpleNamespace(data={"power_sync": {"entry": entry_data}}),
+        "entry": SimpleNamespace(entry_id="entry"),
+        "DOMAIN": "power_sync",
+        "dt_util": SimpleNamespace(utcnow=lambda: now),
+        "_LOGGER": __import__("logging").getLogger(__name__),
+    }
+    load_power_sync_function("_get_cached_live_status", namespace)
+    assert namespace["_get_cached_live_status"]()["load_power"] == 2000
+    coordinator.data["telemetry_observed_at"]["load_power"] = now - timedelta(hours=1)
+    assert namespace["_get_cached_live_status"]() is None
+
+
 def test_status_views_read_the_site_through_the_shared_builder():
     """The status and price views must not pick coordinators or skip freshness themselves."""
     source = (ROOT / "__init__.py").read_text()

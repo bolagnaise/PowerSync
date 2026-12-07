@@ -133,6 +133,13 @@ BRAND_CASES = [
         '_restore_superseded("Neovolt restore")',
         'force_charge_state["active"] = False',
     ),
+    (
+        "Solplanet",
+        "await solplanet_restore_coord.restore_normal()",
+        "await solplanet_restore_coord.restore_normal()",
+        '_restore_superseded("Solplanet restore")',
+        'force_charge_state["active"] = False',
+    ),
 ]
 
 
@@ -156,22 +163,21 @@ def test_tesla_branch_still_has_restore_superseded_baseline():
 
 
 def test_modbus_brand_branches_recheck_restore_superseded_before_clearing_state():
-    """Each of the 12 Modbus/local brand branches must call
+    """Each of the 13 Modbus/local brand branches must call
     ``_restore_superseded(...)`` after their hardware-restore await and
     before unconditionally clearing force_*_state, mirroring the Tesla
     branch. This is the actual OB-9 regression check.
 
     The original OB-9 registry undercounted the branch set at 8; there are
-    12 (Solax, SAJ H2, Fronius Reserva and Neovolt share the identical
-    unguarded-clear shape). Guard the count so a future branch added to
+    13 including Solplanet. Guard the count so a future branch added to
     handle_restore_normal without a matching BRAND_CASES entry is caught.
     """
     source = INIT_PATH.read_text()
     tree = ast.parse(source)
     function = _find_function(tree, "handle_restore_normal")
 
-    assert len(BRAND_CASES) == 12, (
-        "expected 12 Modbus/local brand restore branches in handle_restore_normal"
+    assert len(BRAND_CASES) == 13, (
+        "expected 13 Modbus/local brand restore branches in handle_restore_normal"
     )
 
     for brand, call_marker, await_marker, guard, clear_marker in BRAND_CASES:
@@ -262,7 +268,7 @@ def test_every_restore_normal_await_branch_is_guarded_structurally():
     force-state clear.
 
     Unlike the marker-based cases above, this discovers branches automatically,
-    so a 13th brand added later without a guard fails here even if nobody
+    so a new brand added later without a guard fails here even if nobody
     remembers to extend ``BRAND_CASES``.
     """
     source = INIT_PATH.read_text()
@@ -278,10 +284,9 @@ def test_every_restore_normal_await_branch_is_guarded_structurally():
         and node.value.func.attr == "restore_normal"
     ]
 
-    # 12 brand branches: Sigenergy, FoxESS, GoodWe, AlphaESS, ESY Sunhome,
-    # Solax, SAJ H2, Fronius Reserva, Neovolt, SolarEdge, Anker Solix, Sungrow.
-    assert len(restore_awaits) == len(BRAND_CASES) == 12, (
-        f"expected 12 restore_normal awaits (one per brand branch), found "
+    # 13 brand branches, including Solplanet.
+    assert len(restore_awaits) == len(BRAND_CASES) == 13, (
+        f"expected 13 restore_normal awaits (one per brand branch), found "
         f"{len(restore_awaits)}; if a brand branch was added/removed, update "
         "BRAND_CASES and add its _restore_superseded guard"
     )

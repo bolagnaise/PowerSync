@@ -28673,40 +28673,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             from .automations.live_status import site_live_status
 
             entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
-            for coord_key in (
-                "tesla_coordinator",
-                "sigenergy_coordinator",
-                "sungrow_coordinator",
-                "foxess_coordinator",
-                "goodwe_coordinator",
-                "alphaess_coordinator",
-                "solax_coordinator",
-                "saj_h2_coordinator",
-                "fronius_reserva_coordinator",
-                "neovolt_coordinator",
-                "solplanet_coordinator",
-                "solaredge_coordinator",
-                "anker_solix_coordinator",
-            ):
-                coordinator = entry_data.get(coord_key)
-                data = getattr(coordinator, "data", None)
-                if not data:
-                    continue
-                if (
-                    coord_key == "fronius_reserva_coordinator"
-                    and not _fronius_snapshot_is_fresh(coordinator, data)
-                ):
-                    _LOGGER.warning(
-                        "Skipping Fronius load-following telemetry because "
-                        "the coordinator snapshot is not fresh"
-                    )
-                    return None
-                break
-
             live_status, _configured = site_live_status(entry_data, dt_util.utcnow())
-            if live_status is not None and entry_data.get("inverter_last_state") == "curtailed":
-                live_status["is_curtailed"] = True
-                live_status["ac_production_curtailed"] = True
             return live_status
 
         except Exception as e:
@@ -43790,7 +43757,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # These are mobile-only visual flags; clearing them on user-sourced
         # restores keeps the Controls screen in sync without forcing the
         # optimizer to touch them.
-        if solaredge_restore_coordinator is None and source in ("user", "manual", "unknown", "hold_soc_cleanup"):
+        if (
+            solaredge_restore_coordinator is None
+            and active_battery_system != BATTERY_SYSTEM_SOLPLANET
+            and source in ("user", "manual", "unknown", "hold_soc_cleanup")
+        ):
             if self_consumption_state.get("active"):
                 _clear_self_consumption_state()
             # GoodWe entity restore can report False without raising. Keep its
@@ -43822,76 +43793,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if not monitoring_mode:
                 suppress_notification = True
 
-        if active_battery_system == BATTERY_SYSTEM_SOLPLANET:
-            solplanet_restore_coord = entry_data.get("solplanet_coordinator")
-            if not solplanet_restore_coord:
-                return _restore_not_completed("Solplanet coordinator unavailable")
-            try:
-                restored = await solplanet_restore_coord.restore_normal()
-            except Exception as err:
-                _LOGGER.error(
-                    "Solplanet restore normal failed: %s",
-                    err,
-                    exc_info=True,
-                )
-                return _restore_not_completed("Solplanet restore normal failed")
-            if not restored:
-                return _restore_not_completed(
-                    "Solplanet did not confirm normal operation"
-                )
-
-            for state in (
-                force_charge_state,
-                force_discharge_state,
-                hold_soc_state,
-                self_consumption_state,
-            ):
-                if state.get("cancel_expiry_timer"):
-                    try:
-                        state["cancel_expiry_timer"]()
-                    except Exception:
-                        pass
-                state["cancel_expiry_timer"] = None
-                state["active"] = False
-                state["expires_at"] = None
-            force_charge_state["duration"] = None
-            force_discharge_state["duration"] = None
-            await persist_force_mode_state()
-            if not suppress_notification:
-                try:
-                    from .automations.actions import _send_expo_push
-                    await _send_expo_push(
-                        hass,
-                        "Battery",
-                        "Normal operation restored",
-                    )
-                except Exception as notify_err:
-                    _LOGGER.debug(
-                        "Could not send Solplanet restore notification: %s",
-                        notify_err,
-                    )
-            async_dispatcher_send(hass, f"{DOMAIN}_force_charge_state", {
-                "active": False,
-                "expires_at": None,
-                "duration": 0,
-            })
-            async_dispatcher_send(hass, f"{DOMAIN}_force_discharge_state", {
-                "active": False,
-                "expires_at": None,
-                "duration": 0,
-            })
-            _LOGGER.info("Solplanet normal operation restored")
-            return (
-                {"success": True, "error": None}
-                if confirm_restore or response_requested
-                else None
-            )
-
-        # SolarEdge must keep its existing force lifecycle intact until its
+        # SolarEdge and Solplanet keep their force lifecycle intact until their
         # controller confirms the restore. Other integrations retain the
         # historical pre-I/O cancellation rule so queued callbacks cannot race
         # their restore operations.
-        if solaredge_restore_coordinator is None:
+        if (
+            solaredge_restore_coordinator is None
+            and active_battery_system != BATTERY_SYSTEM_SOLPLANET
+        ):
             _cancel_all_force_timers("restore_normal")
             _command_generation[0] += 1
         _restore_generation = _command_generation[0]
@@ -43917,6 +43826,81 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 stage,
             )
             return True
+
+        if active_battery_system == BATTERY_SYSTEM_SOLPLANET:
+            solplanet_restore_coord = entry_data.get("solplanet_coordinator")
+            if not solplanet_restore_coord:
+                return _restore_not_completed("Solplanet coordinator unavailable")
+            try:
+                restored = await solplanet_restore_coord.restore_normal()
+                if _restore_superseded("Solplanet restore"):
+                    return _restore_not_completed("restoration superseded")
+                if not restored:
+                    return _restore_not_completed(
+                        "Solplanet did not confirm normal operation"
+                    )
+
+                _cancel_all_force_timers("confirmed Solplanet restore_normal")
+                _command_generation[0] += 1
+                _restore_generation = _command_generation[0]
+                force_charge_state["active"] = False
+                force_discharge_state["active"] = False
+                for state in (
+                    force_charge_state,
+                    force_discharge_state,
+                    hold_soc_state,
+                    self_consumption_state,
+                ):
+                    if state.get("cancel_expiry_timer"):
+                        state["cancel_expiry_timer"]()
+                    state["cancel_expiry_timer"] = None
+                    state["active"] = False
+                    state["expires_at"] = None
+                force_charge_state["duration"] = None
+                force_discharge_state["duration"] = None
+                persisted = await persist_force_mode_state()
+                if not _restore_current():
+                    return _restore_not_completed("restoration superseded")
+                if not persisted:
+                    return _restore_not_completed("restore state could not be persisted")
+                if not suppress_notification:
+                    try:
+                        from .automations.actions import _send_expo_push
+                        await _send_expo_push(
+                            hass,
+                            "Battery",
+                            "Normal operation restored",
+                        )
+                    except Exception as notify_err:
+                        _LOGGER.debug(
+                            "Could not send Solplanet restore notification: %s",
+                            notify_err,
+                        )
+                    if not _restore_current():
+                        return _restore_not_completed("restoration superseded")
+                async_dispatcher_send(hass, f"{DOMAIN}_force_charge_state", {
+                    "active": False,
+                    "expires_at": None,
+                    "duration": 0,
+                })
+                async_dispatcher_send(hass, f"{DOMAIN}_force_discharge_state", {
+                    "active": False,
+                    "expires_at": None,
+                    "duration": 0,
+                })
+                _LOGGER.info("Solplanet normal operation restored")
+                return (
+                    {"success": True, "error": None}
+                    if confirm_restore or response_requested
+                    else None
+                )
+            except Exception as err:
+                _LOGGER.error(
+                    "Solplanet restore normal failed: %s",
+                    err,
+                    exc_info=True,
+                )
+                return _restore_not_completed("Solplanet restore normal failed")
 
         try:
             restore_retry_count = int(call.data.get("_restore_retry", 0) or 0)

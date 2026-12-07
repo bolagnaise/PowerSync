@@ -9,7 +9,7 @@ import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -221,6 +221,105 @@ def test_solplanet_hold_and_backup_reserve_routing():
 
     assert '("solplanet_coordinator", "solplanet")' in source
     assert "solplanet_coord.set_backup_reserve(percent)" in source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "success", "failure", "exception", "newer_command", "newer_during_save", "save_failure",
+])
+async def test_solplanet_restore_preserves_newer_or_unconfirmed_control(outcome):
+    tree = ast.parse(INIT_PATH.read_text())
+    handler = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "handle_restore_normal"
+    )
+    helpers = [
+        copy.deepcopy(next(
+            node for node in handler.body
+            if isinstance(node, ast.FunctionDef) and node.name == name
+        ))
+        for name in ("_restore_current", "_restore_superseded")
+    ]
+    branch = copy.deepcopy(next(
+        node for node in handler.body
+        if isinstance(node, ast.If)
+        and any(
+            isinstance(child, ast.Attribute)
+            and child.attr == "restore_normal"
+            and isinstance(child.value, ast.Name)
+            and child.value.id == "solplanet_restore_coord"
+            for child in ast.walk(node)
+        )
+    ))
+    wrapper = ast.parse("async def run():\n    _restore_generation = _command_generation[0]\n")
+    wrapper.body[0].body.extend([*helpers, branch])
+    ast.fix_missing_locations(wrapper)
+
+    generation = [7]
+    charge = {"active": True, "expires_at": "old", "duration": 30}
+    discharge = {"active": False, "expires_at": None, "duration": None}
+    hold = {"active": False}
+    self_consumption = {"active": False}
+    cancel = Mock()
+    dispatch = Mock()
+    save = AsyncMock()
+
+    async def restore():
+        if outcome == "exception":
+            raise RuntimeError("offline")
+        if outcome == "newer_command":
+            generation[0] += 1
+            charge.update(active=True, expires_at="new", duration=60)
+        return outcome != "failure"
+
+    async def persist():
+        if outcome == "newer_during_save":
+            generation[0] += 1
+            charge.update(active=True, expires_at="new", duration=60)
+        return outcome != "save_failure"
+
+    save.side_effect = persist
+    namespace = {
+        "active_battery_system": "solplanet",
+        "BATTERY_SYSTEM_SOLPLANET": "solplanet",
+        "_command_generation": generation,
+        "_local_powerwall_generation_current": lambda: True,
+        "entry_data": {"solplanet_coordinator": SimpleNamespace(restore_normal=restore)},
+        "_restore_not_completed": lambda reason: {"success": False, "error": reason},
+        "_cancel_all_force_timers": cancel,
+        "force_charge_state": charge,
+        "force_discharge_state": discharge,
+        "hold_soc_state": hold,
+        "self_consumption_state": self_consumption,
+        "persist_force_mode_state": save,
+        "suppress_notification": True,
+        "async_dispatcher_send": dispatch,
+        "hass": object(),
+        "DOMAIN": "power_sync",
+        "confirm_restore": True,
+        "response_requested": True,
+        "_LOGGER": logging.getLogger(__name__),
+    }
+    exec(compile(wrapper, str(INIT_PATH), "exec"), namespace)
+    result = await namespace["run"]()
+
+    if outcome == "success":
+        assert result == {"success": True, "error": None}
+        assert charge["active"] is False
+        cancel.assert_called_once()
+        save.assert_awaited_once()
+        assert dispatch.call_count == 2
+    else:
+        assert result["success"] is False
+        assert charge["active"] is (outcome != "save_failure")
+        if outcome in ("newer_command", "newer_during_save"):
+            assert charge["expires_at"] == "new"
+        elif outcome != "save_failure":
+            assert charge["expires_at"] == "old"
+        dispatch.assert_not_called()
+        if outcome not in ("newer_during_save", "save_failure"):
+            cancel.assert_not_called()
+            save.assert_not_awaited()
 
 
 @pytest.mark.parametrize("succeeds", [True, False])

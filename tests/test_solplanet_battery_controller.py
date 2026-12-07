@@ -571,7 +571,9 @@ def _solplanet_coordinator_methods():
         "time": time, "math": math, "_LOGGER": logging.getLogger("t"),
         "ExportSample": ExportSample,
         "DOMAIN": "power_sync", "__package__": "power_sync",
-        "dt_util": sys.modules["homeassistant.util.dt"],
+        "dt_util": SimpleNamespace(
+            utcnow=lambda: datetime(2026, 11, 19, 14, 52, tzinfo=timezone.utc)
+        ),
     }
     exec(compile(ast.Module(body=funcs, type_ignores=[]), "c", "exec"), ns)
     return ns
@@ -593,6 +595,12 @@ def _live_test_setup(monkeypatch):
     )
     fake._low_solar_export_allowed = lambda sample: ns["_low_solar_export_allowed"](fake, sample)
     return ns, hass, fake, clock
+
+
+def test_live_export_fixture_does_not_depend_on_other_home_assistant_stubs(monkeypatch):
+    monkeypatch.setitem(sys.modules, "homeassistant.util.dt", types.ModuleType("homeassistant.util.dt"))
+    ns, _, _, clock = _live_test_setup(monkeypatch)
+    assert ns["dt_util"].utcnow() == clock.now
 
 
 def _report(hass, clock, *, seconds=60, solar=4000, battery=5500, inverter=None):

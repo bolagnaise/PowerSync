@@ -180,10 +180,10 @@ async def test_account_change_invalidates_previously_discovered_sites(recovery):
 def test_startup_with_missing_site_fails_before_token_or_coordinator_access():
     tree = ast.parse((COMPONENT / "__init__.py").read_text())
     setup = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "async_setup_entry")
-    branch = next(n.orelse for n in ast.walk(setup) if isinstance(n, ast.If) and any(
+    branch = next(n.body for n in ast.walk(setup) if isinstance(n, ast.If) and any(
         isinstance(item, ast.Assign) and isinstance(item.value, ast.Call)
         and isinstance(item.value.func, ast.Name) and item.value.func.id == "get_tesla_api_token"
-        for item in n.orelse))
+        for item in n.body))
     class NotReady(Exception):
         pass
     def unexpected(*args, **kwargs):
