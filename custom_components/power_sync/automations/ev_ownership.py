@@ -38,6 +38,8 @@ MANUAL_STOP_SAVE_TIMEOUT_SECONDS = 2
 RECOVERED_OWNERSHIP_MAX_AGE_SECONDS = 15 * 60
 EXTERNAL_COMMAND_SETTLE_SECONDS = 90
 POWERSYNC_STOP_CONFIRM_SECONDS = 15 * 60
+# A car can still report charging while it winds down after a Stop.
+STOP_CHARGING_EVIDENCE_GRACE_SECONDS = 60
 EV_QUICK_OBLIGATIONS_KEY = "ev_quick_control_obligations"
 EV_STARTS_IN_PROGRESS_KEY = "_ev_starts_in_progress"
 _EV_QUICK_TIMERS_KEY = "_ev_quick_control_timers"
@@ -1589,6 +1591,28 @@ def _bridge_confirms_stop(hass: Any, config_entry: Any, vehicle_id: Any, stop_at
     return bool(report) and report["timestamp"] > stop_time.timestamp()
 
 
+def _bridge_shows_charging_after_stop(
+    hass: Any, config_entry: Any, vehicle_id: Any, stop_at: Any
+) -> dict[str, Any] | None:
+    """The BLE bridge's charging report if receipted well after PowerSync's Stop.
+
+    A car that is still charging never sends the Stopped report the hold waits
+    for, so control stayed paused for the full window while it charged.
+    """
+    stop_time = _as_utc_datetime(stop_at)
+    if stop_time is None:
+        return None
+    try:
+        from ..native_rate_telemetry import ble_charging_report
+
+        report = ble_charging_report(hass, config_entry, normalize_vehicle_id(vehicle_id))
+    except Exception:  # noqa: BLE001 - confirmation is optional evidence
+        return None
+    if report and report["timestamp"] > stop_time.timestamp() + STOP_CHARGING_EVIDENCE_GRACE_SECONDS:
+        return report
+    return None
+
+
 def get_ev_ownerships(hass: Any, config_entry: Any) -> dict[str, dict[str, Any]]:
     """Return all active ownership leases for a config entry."""
     entry = _entry_data(hass, config_entry.entry_id)
@@ -2095,7 +2119,12 @@ def can_claim_ev_ownership(
         expired = expires_at is None or datetime.now(timezone.utc) >= expires_at
         confirmed = not expired and _bridge_confirms_stop(
             hass, config_entry, lease_id, lease.get("stop_command_at"))
-        if expired or confirmed or owner_family(owner_mode) in {"manual", "boost"}:
+        charging_report = None if expired or confirmed else _bridge_shows_charging_after_stop(
+            hass, config_entry, lease_id, lease.get("stop_command_at"))
+        charging_again = charging_report is not None
+        # Cabin preconditioning keeps drawing power after a Stop that worked.
+        preconditioning = bool(charging_report and charging_report.get("preconditioning"))
+        if expired or confirmed or charging_again or owner_family(owner_mode) in {"manual", "boost"}:
             release_ev_ownership(
                 hass,
                 config_entry,
@@ -2105,9 +2134,13 @@ def can_claim_ev_ownership(
                     if expired
                     else "The car's BLE bridge confirmed PowerSync's stop"
                     if confirmed
+                    else "The car's BLE bridge reports cabin preconditioning after PowerSync's stop"
+                    if preconditioning
+                    else "The car's BLE bridge reports it charging after PowerSync's stop"
+                    if charging_again
                     else f"{owner_mode} overrides PowerSync stop settling"
                 ),
-                command="external_policy_override",
+                command="stop_observed" if preconditioning else "external_policy_override",
                 source="powersync",
             )
             return True, None, None, None
