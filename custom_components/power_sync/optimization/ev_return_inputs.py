@@ -72,7 +72,9 @@ def telemetry_from_states(
         # HA appends _2, _3 to duplicate entity ids; match on the base name.
         name = re.sub(r"_\d+$", "", entity_id.lower())
         attrs = getattr(state, "attributes", None) or {}
-        if name.startswith("device_tracker.") and name.endswith("_location"):
+        if name.startswith("device_tracker.") and (
+            name.endswith("_location") or name == "device_tracker.location"
+        ):
             latitude, longitude = _number(attrs.get("latitude")), _number(attrs.get("longitude"))
         elif name.startswith("device_tracker.") and name.endswith("_route"):
             if str(state.state).lower() == "home":

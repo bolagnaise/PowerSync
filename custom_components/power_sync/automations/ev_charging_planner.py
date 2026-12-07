@@ -29,7 +29,7 @@ import re
 from homeassistant.util import dt as dt_util
 
 from ..sensitive_logging import obfuscate_log_arg, obfuscate_vin_tokens
-from ..registry_compat import iter_device_entries
+from ..registry_compat import is_vehicle_location_tracker, iter_device_entries
 from ..ev_load import is_current_ev_power_observation
 from .live_status import known_home_battery_soc
 from .stale_data import missing_data_grace_expired, missing_data_grace_minutes_left
@@ -1044,7 +1044,7 @@ async def get_ev_location(
             entity_id = entity.entity_id
             entity_id_lower = entity_id.lower()
 
-            if entity_id.startswith("device_tracker.") and "_location" in entity_id_lower:
+            if is_vehicle_location_tracker(entity):
                 state = hass.states.get(entity_id)
                 if state and state.state not in ("unavailable", "unknown", "None", None):
                     candidate_location = state.state.lower()
@@ -6714,7 +6714,7 @@ class AutoScheduleExecutor:
                 entity_id_lower = entity_id.lower()
 
                 # Check device_tracker for location (Tesla Fleet/Teslemetry)
-                if entity_id.startswith("device_tracker.") and "_location" in entity_id_lower:
+                if is_vehicle_location_tracker(entity):
                     state = self.hass.states.get(entity_id)
                     if state and state.state not in ("unavailable", "unknown", "None", None):
                         location = state.state.lower()

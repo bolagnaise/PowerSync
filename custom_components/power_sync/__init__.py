@@ -20,7 +20,7 @@ from .settings_metadata import (
     optimizer_settings_schema,
     split_optimizer_reserve_values,
 )
-from .registry_compat import iter_device_entries
+from .registry_compat import is_vehicle_location_tracker, iter_device_entries
 from .service_calls import make_service_call
 from .tesla_force_tariff import configured_force_discharge_prices
 from .tesla_calibration import (
@@ -1903,10 +1903,10 @@ def _exact_native_ev_site_presence(hass, vehicle_vin: str | None) -> str | None:
         if source not in native_sources or getattr(entity, "disabled_by", None):
             continue
         entity_id = entity.entity_id.lower()
-        if re.fullmatch(r"device_tracker\..*_location(?:_\d+)?", entity_id):
+        if is_vehicle_location_tracker(entity):
             state = hass.states.get(entity.entity_id)
             presence = _ev_tracker_site_presence(state)
-        elif re.fullmatch(r"binary_sensor\..*_located_at_home(?:_\d+)?", entity_id):
+        elif re.fullmatch(r"binary_sensor\.(?:.*_)?located_at_home(?:_\d+)?", entity_id):
             state = hass.states.get(entity.entity_id)
             presence = {"on": "home", "off": "away"}.get(getattr(state, "state", None))
         else:
@@ -2307,10 +2307,7 @@ def _get_ev_vehicle_status(hass, entry) -> dict:
                 continue
             state = hass.states.get(entity.entity_id)
             candidate_presence = None
-            if (
-                entity.domain == "device_tracker"
-                and "_location" in entity.entity_id.lower()
-            ):
+            if is_vehicle_location_tracker(entity):
                 candidate_presence = _ev_tracker_site_presence(state)
             elif (
                 entity.domain == "binary_sensor"
@@ -2735,7 +2732,7 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
             )
 
             # Away vehicles cannot be contributing to home EV power.
-            if domain == "device_tracker" and "_location" in eid:
+            if is_vehicle_location_tracker(entity):
                 candidate_presence = _ev_tracker_site_presence(state)
                 if candidate_presence == "home":
                     positive_native_reported_at = _latest_ev_observed_at(
@@ -18113,7 +18110,7 @@ class EVVehicleCommandView(HomeAssistantView):
             return site_presence == "home"
 
         # Preserve legacy lookup and unknown handling when no exact report exists.
-        home_entity = await self._get_tesla_ev_entity(r"binary_sensor\..*_located_at_home$", vehicle_vin)
+        home_entity = await self._get_tesla_ev_entity(r"binary_sensor\.(?:.*_)?located_at_home$", vehicle_vin)
         if home_entity:
             state = self._hass.states.get(home_entity)
             if state and state.state not in ("unavailable", "unknown"):
@@ -18122,7 +18119,7 @@ class EVVehicleCommandView(HomeAssistantView):
                 return is_home
 
         # Second try: device_tracker.*_location
-        location_entity = await self._get_tesla_ev_entity(r"device_tracker\..*_location$", vehicle_vin)
+        location_entity = await self._get_tesla_ev_entity(r"device_tracker\.(?:.*_)?location$", vehicle_vin)
         if location_entity:
             state = self._hass.states.get(location_entity)
             if state and state.state not in ("unavailable", "unknown"):

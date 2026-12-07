@@ -1422,6 +1422,23 @@ def test_ev_vehicle_status_ignores_stale_power_when_tesla_is_away_and_disconnect
     assert power_sync._get_external_tesla_ev_power_kw(hass, _Entry()) == 0.0
 
 
+def test_ev_vehicle_status_reads_location_tracker_without_car_name_prefix():
+    """Ticket 231: ``device_tracker.location`` must place the car away."""
+    power_sync = _power_sync_module()
+    hass = _tesla_hass([
+        _State("sensor.primary_ev_charger_power", "7.0", {"unit_of_measurement": "kW"}),
+        _State("sensor.primary_ev_charging", "charging"),
+        _State("binary_sensor.primary_ev_charge_cable", "on"),
+        _State("device_tracker.location", "not_home"),
+    ])
+
+    vehicles = power_sync._get_ev_vehicles_status(hass, _Entry())
+
+    assert vehicles[0]["site_presence"] == "away"
+    assert vehicles[0]["ev_power_kw"] == 0.0
+    assert power_sync._get_external_tesla_ev_power_kw(hass, _Entry()) == 0.0
+
+
 def test_ev_vehicle_status_excludes_named_zone_charging_from_home_site():
     """Ticket #284: a named HA zone is away, not a home EV load."""
     power_sync = _power_sync_module()

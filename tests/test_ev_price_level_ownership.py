@@ -5536,6 +5536,42 @@ def test_unspecified_ev_location_prefers_home_vehicle(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    ("tracker_id", "unique_id"),
+    [
+        ("device_tracker.location", None),
+        ("device_tracker.location_2", None),
+        ("device_tracker.betty", "LRWYHCEKXTC687964-location"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [("not_home", "not_home"), ("home", "home"), ("unknown", "unavailable")],
+)
+def test_location_tracker_without_car_name_prefix_is_read(
+    monkeypatch, tracker_id, unique_id, reported, expected
+):
+    """Ticket 231: an away car with ``device_tracker.location`` was stopped."""
+    vin = "LRWYHCEKXTC687964"
+    # A route tracker is the destination, never where the car is.
+    hass = _FakeHass(states={tracker_id: reported, "device_tracker.route": "home"})
+    hass.device_registry = SimpleNamespace(devices={
+        "device-1": SimpleNamespace(id="device-1", identifiers={("tesla_fleet", vin)}),
+    })
+    hass.entity_registry = SimpleNamespace(entities={
+        "device_tracker.route": SimpleNamespace(
+            entity_id="device_tracker.route", device_id="device-1",
+            unique_id=f"{vin}-route"),
+        tracker_id: SimpleNamespace(
+            entity_id=tracker_id, device_id="device-1", unique_id=unique_id),
+    })
+    monkeypatch.setattr(_ha_dr, "async_get", lambda _hass: _hass.device_registry)
+
+    assert asyncio.run(
+        ev_planner.get_ev_location(hass, _FakeConfigEntry(), vehicle_vin=vin)
+    ) == expected
+
+
 def test_specific_tesla_unavailable_location_is_not_permissive_unknown(monkeypatch):
     """A known tracker outage after reload must not authorize Tesla commands."""
     vehicle_vin = "LRWYTEST000000001"

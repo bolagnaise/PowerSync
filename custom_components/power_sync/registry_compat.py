@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 import inspect
+import re
 from typing import Any
 
 
@@ -17,6 +18,22 @@ def iter_device_entries(device_registry: Any) -> Iterable[Any]:
     if isinstance(devices, Mapping):
         return devices.values()
     return devices
+
+
+def is_vehicle_location_tracker(entity: Any) -> bool:
+    """Whether a vehicle's registry entity is its geographic location tracker.
+
+    Home Assistant names entities without a device prefix in some setups
+    (``device_tracker.location``), and users can rename them, so the provider's
+    own ``<vin>-location`` unique ID counts as well as the entity ID.
+    """
+    domain, _, object_id = str(entity.entity_id).lower().partition(".")
+    if domain != "device_tracker":
+        return False
+    if "_location" in object_id or re.fullmatch(r"location(?:_\d+)?", object_id):
+        return True
+    unique_id = str(getattr(entity, "unique_id", None) or "").lower()
+    return unique_id.endswith("-location")
 
 
 def device_parent_info(
