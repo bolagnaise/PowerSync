@@ -15,6 +15,8 @@ import asyncio
 import importlib.util
 import math
 import time
+
+import pytest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -595,3 +597,69 @@ def test_export_limit_method_still_curtails_during_force_charge():
 
     assert controller.calls == ["curtail"]
     assert entry_data["goodwe_curtailment_state"] == "curtailed"
+
+
+@pytest.mark.parametrize("state", ["curtailed", "pending"])
+def test_load_following_reapplies_after_battery_restore(state):
+    """#29: EMS Auto replaced BuyPower; export ran until the 15-minute refresh."""
+    controller = _EmsLoadFollowingController()
+    handler, entry_data, _logger, _dispatches = _build_goodwe_curtailment_handler(
+        controller,
+        feedin_price=6.0,
+        initial_state=state,
+        last_reapply=1000.0,
+        last_effect_retry=1000.0,
+        monotonic_values=(1060.0, 1120.0),
+    )
+    entry_data.update(
+        goodwe_curtail_export_uneconomic=True,
+        _goodwe_curtailment_effect_retry_used=True,
+        _goodwe_load_following_replaced=True,
+    )
+
+    asyncio.run(handler(6.0, 17.22))
+    assert controller.calls == ["curtail"]
+    assert entry_data["goodwe_curtailment_state"] == "curtailed"
+
+    asyncio.run(handler(6.0, 17.22))
+    assert controller.calls == ["curtail"]
+
+
+def test_battery_restore_does_not_rewrite_the_export_limit_method():
+    controller = _Controller()
+    handler, entry_data, _logger, _dispatches = _build_goodwe_curtailment_handler(
+        controller,
+        feedin_price=6.0,
+        initial_state="curtailed",
+        last_reapply=1000.0,
+        monotonic_values=(1060.0,),
+    )
+    entry_data["_goodwe_load_following_replaced"] = True
+    asyncio.run(handler(6.0, 17.22))
+    assert controller.calls == []
+
+
+@pytest.mark.parametrize("result", [True, False])
+def test_goodwe_restore_normal_marks_the_hold_replaced(result):
+    tree = ast.parse(COORDINATOR_PATH.read_text())
+    cls = next(
+        n for n in tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "GoodWeEnergyCoordinator"
+    )
+    method = next(n for n in cls.body if getattr(n, "name", "") == "restore_normal")
+    namespace = {"DOMAIN": "power_sync"}
+    exec(compile(ast.Module([method], []), "coordinator", "exec"), namespace)
+
+    async def set_mode(*_args, **_kwargs):
+        return result
+
+    runtime: dict[str, Any] = {}
+    coordinator = SimpleNamespace(
+        _native_control_allowed=lambda _name: True,
+        _ems_prefix="goodwe",
+        _ems_set_mode=set_mode,
+        _entry_id="entry",
+        hass=SimpleNamespace(data={"power_sync": {"entry": runtime}}),
+    )
+    assert asyncio.run(namespace["restore_normal"](coordinator)) is result
+    assert runtime == {"_goodwe_load_following_replaced": True}

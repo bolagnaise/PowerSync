@@ -690,6 +690,7 @@ def test_goodwe_full_charge_execution_releases_only_optimizer_charge(opt_module)
     coordinator._solar_export_hold = None
     coordinator._monitoring_mode_active = lambda: False
     coordinator._scheduled_ev_preserve_active = lambda: False
+    coordinator._scheduled_ev_no_discharge_active = False
     coordinator._grid_charge_blackout_active_now = lambda: False
     coordinator._amber_spike_protected_slots = lambda *_a: [False]
     coordinator._optimizer_force_state = {"active": True, "scope": "optimizer"}
@@ -711,6 +712,19 @@ def test_goodwe_full_charge_execution_releases_only_optimizer_charge(opt_module)
 
     asyncio.run(coordinator._execute_optimizer_action(action))
     assert calls == ["restore"]
+
+    # The plan leaves charge and returns to it while the hold is working.
+    coordinator._last_executed_planned_action = "self_consumption"
+    _runtime["goodwe_curtailment_state"] = "curtailed"
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert calls == ["restore"]
+    assert coordinator._last_executed_planned_action == "charge"
+
+    # A hold that is not in place still gets the normal restore.
+    coordinator._last_executed_planned_action = "self_consumption"
+    _runtime["goodwe_curtailment_state"] = "pending"
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert calls == ["restore", "restore"]
 
 
 @pytest.mark.parametrize("source", ["optimizer", "user", None])

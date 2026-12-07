@@ -425,11 +425,13 @@ def test_actual_coordinator_routes_all_native_commands_through_verified_shared_c
         ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
         ast.ClassDef(name="Coordinator", bases=[], keywords=[], body=methods, decorator_list=[]),
     ], type_ignores=[]))
-    namespace = {}
+    namespace = {"DOMAIN": "power_sync"}
     exec(compile(extracted, str(path), "exec"), namespace)
     coordinator = namespace["Coordinator"]()
     coordinator._controller = env.controller
     coordinator._ems_prefix = "goodwe"
+    coordinator._entry_id = "entry"
+    coordinator.hass = env.hass
     coordinator._connected = False
     coordinator.data = {"rated_power_w": 9999}
     coordinator._native_control_allowed = lambda operation: env.allowed[0]

@@ -33305,6 +33305,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         )
                     return
 
+                if entry_data.pop("_goodwe_load_following_replaced", False) and (
+                    getattr(controller, "uses_ems_load_following", False) is True
+                    and current_state in {"curtailed", "pending"}
+                ):
+                    # A PowerSync battery command took over the EMS mode, so
+                    # the hold is gone. Start again instead of waiting for the
+                    # periodic refresh while solar exports.
+                    _LOGGER.info(
+                        "GoodWe curtailment: a battery command replaced the "
+                        "load-following hold; applying it again"
+                    )
+                    current_state = "normal"
+                    entry_data["goodwe_curtailment_state"] = "normal"
+                    entry_data.pop("_last_goodwe_curtailment_reapply", None)
+                    entry_data.pop("_last_goodwe_curtailment_effect_retry", None)
+                    entry_data.pop("_goodwe_curtailment_effect_retry_used", None)
+
                 import time as _time_mod
                 _goodwe_reapply_interval = 900
                 # A register echo only proves that GoodWe accepted the write.  It

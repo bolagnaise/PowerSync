@@ -122,6 +122,8 @@ ESA/EHA-G20. Requirements and safeguards:
 - If the optimizer is charging but the battery is already full and solar is
   exporting at an uneconomic price, PowerSync ends that charge so curtailment
   can resume. A charge you start yourself is left running.
+- If PowerSync returns the battery to normal operation while curtailment is
+  active, the next curtailment check applies the hold again.
 - An interrupted release is persisted across restarts and retried with the
   saved EMS baseline, even if you have since switched methods.
 

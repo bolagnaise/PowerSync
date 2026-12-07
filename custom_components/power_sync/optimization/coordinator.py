@@ -13204,6 +13204,22 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._goodwe_full_charge_yield = True
         return min(soc_pct, 100.0) / 100.0
 
+    def _goodwe_load_following_hold_active(self) -> bool:
+        """True when a blocked full-battery charge has nothing to restore.
+
+        Restoring self-consumption writes EMS Auto over the curtailment hold
+        that the blocked charge was yielding to.
+        """
+        runtime = getattr(getattr(self, "hass", None), "data", {}).get(
+            DOMAIN, {}
+        ).get(getattr(self, "entry_id", None), {})
+        return (
+            getattr(self, "_goodwe_full_charge_yield", False) is True
+            and getattr(self, "_last_executed_action", None) == "self_consumption"
+            and runtime.get("goodwe_curtailment_state") == "curtailed"
+            and not runtime.get("_goodwe_load_following_replaced", False)
+        )
+
     async def _grid_charge_soc_cap_reached(
         self,
     ) -> tuple[bool, float | None, float]:
@@ -14792,6 +14808,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         == action.action
                         and self._last_executed_action == "self_consumption"
                     ):
+                        return
+                    if self._goodwe_load_following_hold_active():
+                        self._last_executed_planned_action = action.action
+                        publish_optimizer_action(self, action, "runtime_target", "self_consumption")
                         return
                     if charge_soc_now is None:
                         _LOGGER.warning(

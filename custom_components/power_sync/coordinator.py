@@ -11034,19 +11034,26 @@ class GoodWeEnergyCoordinator(
         """Restore GoodWe to normal operation."""
         if not self._native_control_allowed("GoodWe restore_normal"):
             return False
-        if self._ems_prefix:
-            return await self._ems_set_mode(
-                "auto",
-                0,
-                reset_power_limit=True,
-                restore_operation_mode=True,
-            )
-        if self._controller is None:
-            return False
-        if not self._connected:
-            await self._controller.connect()
-            self._connected = True
-        return await self._controller.restore_normal()
+        try:
+            if self._ems_prefix:
+                return await self._ems_set_mode(
+                    "auto",
+                    0,
+                    reset_power_limit=True,
+                    restore_operation_mode=True,
+                )
+            if self._controller is None:
+                return False
+            if not self._connected:
+                await self._controller.connect()
+                self._connected = True
+            return await self._controller.restore_normal()
+        finally:
+            # EMS Auto replaces a load-following curtailment hold, even when
+            # the command is not confirmed. Let curtailment apply it again.
+            runtime = self.hass.data.get(DOMAIN, {}).get(self._entry_id)
+            if isinstance(runtime, dict):
+                runtime["_goodwe_load_following_replaced"] = True
 
     async def set_backup_reserve(self, percent: int) -> bool:
         """Set minimum SOC (backup reserve) via DOD."""
