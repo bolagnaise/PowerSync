@@ -85,7 +85,7 @@ def test_all_supported_battery_systems_have_registered_profiles():
 
     registered = {profile.battery_system for profile in profiles.PROFILE_REGISTRY.values()}
 
-    assert len(systems) == 15
+    assert len(systems) == 16
     assert registered == systems
     assert all(profiles.profiles_for_system(system) for system in systems)
     assert "goodwe_ha_monitoring" in profiles.PROFILE_REGISTRY
@@ -262,6 +262,51 @@ def test_discovery_stays_inside_selected_config_entry_and_omits_controls():
         "solar_power": "sensor.fox_pv_power",
         "load_power": "sensor.fox_load_power",
     }
+
+
+@pytest.mark.parametrize("with_load", [False, True])
+def test_solplanet_monitoring_discovers_scoped_telemetry(with_load):
+    const, discovery = _load_discovery_module()
+    names = [
+        "battery_state_of_charge", "battery_power", "pv_power", "meter_power",
+        "battery_state_of_health",
+    ]
+    if with_load:
+        names.append("grid_load_power")
+    rows = [
+        _row(f"sensor.solplanet_{name}", f"solplanet_{name}", platform="solplanet")
+        for name in names
+    ]
+    rows.append(_row("sensor.other_meter_power", "other_meter_power",
+                     platform="solplanet", entry_id="other"))
+    hass = SimpleNamespace(
+        entity_registry=_Registry(rows),
+        states=_States({row.entity_id: "1" for row in rows}),
+    )
+    catalog = discovery.discover_battery_sensor_catalog(
+        hass, battery_system=const.BATTERY_SYSTEM_SOLPLANET,
+        profile_id="solplanet_ha", allowed_domains=("solplanet",),
+        config_entry_id="selected", display_mode=const.BATTERY_SENSOR_DISPLAY_ALL,
+    )
+    canonical, missing = discovery.discover_canonical_entities(
+        catalog, battery_system=const.BATTERY_SYSTEM_SOLPLANET,
+    )
+    assert missing == []
+    assert canonical["grid_power"] == "sensor.solplanet_meter_power"
+    assert canonical["battery_soh"] == "sensor.solplanet_battery_state_of_health"
+    assert ("load_power" in canonical) is with_load
+    assert "sensor.other_meter_power" not in catalog["entity_ids"]
+
+
+def test_solplanet_profile_is_read_only():
+    const, profiles = _load_profile_modules()
+    profile = profiles.resolve_connection_profile(
+        {const.CONF_BATTERY_SYSTEM: const.BATTERY_SYSTEM_SOLPLANET}, {}
+    )
+    assert profile.profile_id == "solplanet_ha"
+    assert profile.monitoring_only
+    assert profile.requires_upstream
+    assert profile.upstream_domains == ("solplanet",)
 
 
 def test_goodwe_entity_profile_accepts_standard_active_power_and_ppv_names():

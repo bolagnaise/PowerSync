@@ -104,6 +104,72 @@ def _custom_coordinator_class():
     return _custom_coordinator_namespace()["CustomEntityEnergyCoordinator"]
 
 
+def _solplanet_coordinator_class():
+    namespace = _custom_coordinator_namespace()
+    tree = ast.parse(COORDINATOR_PATH.read_text())
+    names = {
+        "NativeBatteryIntegrationReadinessMixin",
+        "DiscoveredEntityEnergyCoordinator",
+        "SolplanetTelemetryCoordinator",
+    }
+    nodes = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name in names]
+    module = ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[]))
+    exec(compile(module, str(COORDINATOR_PATH), "exec"), namespace)
+    return namespace["SolplanetTelemetryCoordinator"]
+
+
+@pytest.mark.parametrize("load,expected,estimated", [
+    (None, 2.5, True),
+    ("1800", 1.8, False),
+    ("unavailable", 2.5, True),
+])
+def test_solplanet_telemetry_load_and_read_only(load, expected, estimated):
+    states = {
+        "sensor.soc": _state("72", "%"),
+        "sensor.battery": _state("-2", "kW"),
+        "sensor.grid": _state("500", "W"),
+        "sensor.pv": _state("0.004", "MW"),
+        "sensor.soh": _state("96", "%"),
+    }
+    if load is not None:
+        states["sensor.load"] = _state(load, "W")
+    coordinator = _solplanet_coordinator_class()(
+        SimpleNamespace(states=SimpleNamespace(get=states.get)),
+        {"battery_level": "sensor.soc", "battery_power": "sensor.battery",
+         "grid_power": "sensor.grid", "solar_power": "sensor.pv",
+         "load_power": "sensor.load", "battery_soh": "sensor.soh"},
+        "entry", profile_id="solplanet_ha",
+    )
+    data = asyncio.run(coordinator._async_update_data())
+    assert data["solar_power"] == 4
+    assert data["grid_power"] == 0.5
+    assert data["battery_power"] == -2
+    assert data["battery_level"] == 72
+    assert data["battery_soh"] == 96
+    assert data["load_power"] == expected
+    assert data["load_power_estimated"] is estimated
+    assert data["control_available"] is False
+    assert not coordinator.startup_control_ready()
+    assert not asyncio.run(coordinator.force_discharge(30, 2000))
+
+
+def test_solplanet_missing_required_power_is_unavailable():
+    states = {
+        "sensor.soc": _state("72", "%"),
+        "sensor.battery": _state("unavailable", "W"),
+        "sensor.grid": _state("500", "W"),
+        "sensor.pv": _state("4000", "W"),
+    }
+    coordinator = _solplanet_coordinator_class()(
+        SimpleNamespace(states=SimpleNamespace(get=states.get)),
+        {"battery_level": "sensor.soc", "battery_power": "sensor.battery",
+         "grid_power": "sensor.grid", "solar_power": "sensor.pv"},
+        "entry", profile_id="solplanet_ha",
+    )
+    with pytest.raises(_UpdateFailed):
+        asyncio.run(coordinator._async_update_data())
+
+
 def _state(value: str, unit: str = "") -> SimpleNamespace:
     return SimpleNamespace(
         state=value,

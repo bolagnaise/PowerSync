@@ -152,6 +152,7 @@ from .const import (
     BATTERY_SYSTEM_SAJ_H2,
     BATTERY_SYSTEM_FRONIUS_RESERVA,
     BATTERY_SYSTEM_NEOVOLT,
+    BATTERY_SYSTEM_SOLPLANET,
     BATTERY_SYSTEM_SOLAREDGE,
     BATTERY_SYSTEM_ANKER_SOLIX,
     BATTERY_SYSTEM_CUSTOM,
@@ -3257,6 +3258,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
             BATTERY_SYSTEM_SAJ_H2: "SAJ H2",
             BATTERY_SYSTEM_FRONIUS_RESERVA: "Fronius GEN24 storage",
             BATTERY_SYSTEM_NEOVOLT: "Neovolt",
+            BATTERY_SYSTEM_SOLPLANET: "Solplanet",
             BATTERY_SYSTEM_SOLAREDGE: "SolarEdge",
             BATTERY_SYSTEM_ANKER_SOLIX: "Anker Solix",
             BATTERY_SYSTEM_CUSTOM: "Custom",
@@ -9412,6 +9414,8 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             return await self.async_step_fronius_reserva_connection()
         if battery_system == BATTERY_SYSTEM_NEOVOLT:
             return await self.async_step_neovolt_connection()
+        if battery_system == BATTERY_SYSTEM_SOLPLANET:
+            return await self.async_step_battery_connection_profile()
         if battery_system == BATTERY_SYSTEM_SOLAREDGE:
             return await self.async_step_solaredge_connection()
         if battery_system == BATTERY_SYSTEM_ANKER_SOLIX:

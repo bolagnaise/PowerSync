@@ -2120,6 +2120,11 @@ async def async_setup_entry(
         energy_coordinator = solaredge_coordinator
     elif is_anker_solix:
         energy_coordinator = anker_solix_coordinator
+    elif (
+        custom_energy_coordinator
+        and getattr(custom_energy_coordinator, "profile_id", None) == "solplanet_ha"
+    ):
+        energy_coordinator = custom_energy_coordinator
     elif is_custom_battery:
         energy_coordinator = custom_energy_coordinator
     else:
@@ -2127,7 +2132,7 @@ async def async_setup_entry(
     if energy_coordinator:
         for description in ENERGY_SENSORS:
             if (
-                is_custom_battery
+                (is_custom_battery or getattr(energy_coordinator, "profile_id", None) == "solplanet_ha")
                 and description.key == SENSOR_TYPE_GRID_STATUS
             ):
                 continue
