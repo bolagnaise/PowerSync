@@ -16,6 +16,16 @@ ROOT = Path(__file__).resolve().parent.parent
 COMPONENT_ROOT = ROOT / "custom_components" / "power_sync"
 
 
+@pytest.fixture(autouse=True)
+def _empty_entity_registry(monkeypatch):
+    """Keep discovery independent of registry stubs left by other test files."""
+    helpers_module = types.ModuleType("homeassistant.helpers")
+    helpers_module.entity_registry = types.SimpleNamespace(
+        async_get=lambda _hass: types.SimpleNamespace(async_get=lambda _id: None)
+    )
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers", helpers_module)
+
+
 def _load_goodwe_entity_module():
     saved = {
         name: sys.modules.get(name)

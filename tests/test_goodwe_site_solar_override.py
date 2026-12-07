@@ -31,6 +31,16 @@ COORDINATOR_PATH = COMPONENT / "coordinator.py"
 INIT_PATH = COMPONENT / "__init__.py"
 
 
+@pytest.fixture(autouse=True)
+def _empty_entity_registry(monkeypatch):
+    """Keep discovery independent of registry stubs left by other test files."""
+    helpers_module = types.ModuleType("homeassistant.helpers")
+    helpers_module.entity_registry = types.SimpleNamespace(
+        async_get=lambda _hass: types.SimpleNamespace(async_get=lambda _id: None)
+    )
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers", helpers_module)
+
+
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
