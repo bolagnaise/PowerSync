@@ -1454,9 +1454,11 @@ def test_charge_by_time_keeps_plan_when_command_modes_miss_deadline_without_disa
     assert actions[-1].battery_discharge_w > 0
 
 
+@pytest.mark.parametrize("converges", [True, False])
 def test_disable_idle_deadline_retry_keeps_projected_plan_when_base_slots_drift(
     battery_optimizer_module,
     monkeypatch,
+    converges,
 ):
     """Ticket #198: a converged reduced-deadline retry must not become a hold.
 
@@ -1464,6 +1466,9 @@ def test_disable_idle_deadline_retry_keeps_projected_plan_when_base_slots_drift(
     HiGHS accepts that reduced limit under the No Idle command modes, but the
     5-minute projection lands a fraction of a percent below the period-level
     limit. Discarding the plan for a hold dropped every grid-charge window.
+
+    Ticket #213: the same drift while the retry's command modes keep cycling
+    until the pass limit must keep the plan too, rather than hold.
     """
     module = battery_optimizer_module
     _select_backend(module, monkeypatch, "highs")
@@ -1497,6 +1502,12 @@ def test_disable_idle_deadline_retry_keeps_projected_plan_when_base_slots_drift(
         terminal_weight=0.0,
     )
     optimizer.allow_greedy_fallback = False
+    if not converges:
+        monkeypatch.setattr(
+            module.BatteryOptimizer,
+            "_mode_constraints_match",
+            staticmethod(lambda *_args: False),
+        )
     deadline = 213  # 17:00, with grid charging blocked from 15:00 to 21:00
     optimizer.pre_window_slot = deadline
     optimizer.pre_window_soc_target = 0.98
@@ -1539,6 +1550,8 @@ def test_disable_idle_deadline_retry_keeps_projected_plan_when_base_slots_drift(
     retry_socs = [soc for lim, solver, soc in passes if lim is not None]
     assert all(solver == "highs" for lim, solver, _ in passes if lim is not None)
     assert retry_socs[-1] < limit - module.MODE_PROJECTION_DEADLINE_TOLERANCE_SOC
+    assert len(passes) <= module.MODE_PROJECTION_MAX_ITERATIONS
+    assert (len(passes) == module.MODE_PROJECTION_MAX_ITERATIONS) is not converges
 
     assert result.solver_used == "highs"
     assert result.feasible and not result.degraded

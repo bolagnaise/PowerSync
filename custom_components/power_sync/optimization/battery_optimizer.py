@@ -3964,6 +3964,36 @@ class BatteryOptimizer:
                     charge_slots, _solve_modes,
                 )
 
+            def _retain_deadline_plan(
+                retry: OptimizerResult, iterations: int
+            ) -> OptimizerResult:
+                # HiGHS accepted the reduced deadline under these command
+                # modes, but the base-slot projection can land fractionally
+                # below the period-level limit. Re-anchoring would only chase
+                # that gap downward. Keep the physically projected plan that
+                # defined the limit (it meets it by construction) instead of a
+                # hold that abandons Charge By Time and exports entirely.
+                retained = deadline_limit_plan
+                retained.lp_stats = {
+                    **retained.lp_stats,
+                    "mode_iterations": iterations,
+                    "mode_converged": False,
+                    "fallback_reason": (
+                        "mode_projection_deadline_retry_projected_highs"
+                    ),
+                    "pre_window_requested_effective_target": (
+                        requested_deadline_target
+                    ),
+                    "pre_window_projected_deadline_soc_limit": (
+                        projected_deadline_soc_limit
+                    ),
+                    "deadline_retry_projected_soc": float(
+                        retry.schedule.actions[deadline_slot - 1].soc
+                    ),
+                    "deadline_unmet_after_mode_projection": True,
+                }
+                return retained
+
             for iteration in range(MODE_PROJECTION_MAX_ITERATIONS):
                 result = _solve_modes(
                     mode_slots, required_self_use_kw, projected_deadline_soc_limit
@@ -4076,33 +4106,7 @@ class BatteryOptimizer:
                         )
                     ):
                         if deadline_limit_plan is not None:
-                            # HiGHS accepted the reduced deadline under these
-                            # command modes, but the base-slot projection can
-                            # land fractionally below the period-level limit.
-                            # Re-anchoring would only chase that gap downward.
-                            # Keep the physically projected plan that defined
-                            # the limit (it meets it by construction) instead
-                            # of a hold that abandons Charge By Time entirely.
-                            retained = deadline_limit_plan
-                            retained.lp_stats = {
-                                **retained.lp_stats,
-                                "mode_iterations": iteration + 1,
-                                "mode_converged": False,
-                                "fallback_reason": (
-                                    "mode_projection_deadline_retry_projected_highs"
-                                ),
-                                "pre_window_requested_effective_target": (
-                                    requested_deadline_target
-                                ),
-                                "pre_window_projected_deadline_soc_limit": (
-                                    projected_deadline_soc_limit
-                                ),
-                                "deadline_retry_projected_soc": float(
-                                    result.schedule.actions[deadline_slot - 1].soc
-                                ),
-                                "deadline_unmet_after_mode_projection": True,
-                            }
-                            return retained
+                            return _retain_deadline_plan(result, iteration + 1)
                         result.feasible = False
                         result.reserve_recommendation = {}
                     return _finish_projection(result)
@@ -4158,6 +4162,10 @@ class BatteryOptimizer:
                 last_result.schedule,
                 last_result.lp_stats,
             ):
+                if deadline_limit_plan is not None:
+                    return _retain_deadline_plan(
+                        last_result, MODE_PROJECTION_MAX_ITERATIONS
+                    )
                 last_result.feasible = False
                 last_result.lp_stats.update(
                     {
