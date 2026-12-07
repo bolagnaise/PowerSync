@@ -374,6 +374,62 @@ def ble_stop_report(hass, entry, vin):
         return None
 
 
+def ble_charging_report(hass, entry, vin):
+    """Return a receipted charging reading from the exact VIN-mapped BLE bridge.
+
+    Needs a receipted Charging state of Charging or Starting and a receipted
+    positive current or power reading; the oldest of those receipts is returned.
+    """
+    config = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
+    if config.get(CONF_EV_PROVIDER) not in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
+        return None
+    try:
+        from .tesla_ble_mapping import configured_ble_prefixes, parse_tesla_ble_vehicle_mapping
+        prefix = parse_tesla_ble_vehicle_mapping(
+            config.get(CONF_TESLA_BLE_VEHICLE_MAPPING)
+        ).get(str(vin).upper())
+        if prefix is None or prefix not in configured_ble_prefixes(config):
+            return None
+        from .tesla_ble import (
+            get_tesla_ble_charge_current_state,
+            get_tesla_ble_charge_power_state,
+            get_tesla_ble_charging_state,
+            get_tesla_ble_companion_state,
+            get_tesla_ble_observed_at,
+        )
+
+        def receipted_at(state):
+            entity_id = getattr(state, "entity_id", None)
+            if not entity_id or not any(
+                    get_tesla_ble_companion_state(hass, entity_id, suffix) is not None
+                    for suffix in ("_sample", "_received")):
+                return None
+            observed = get_tesla_ble_observed_at(hass, state)
+            return observed.timestamp() if observed is not None else None
+
+        charging = get_tesla_ble_charging_state(hass, prefix)
+        state = str(getattr(charging, "state", "") or "").strip().lower()
+        at = receipted_at(charging)
+        if at is None or state not in {"charging", "starting"}:
+            return None
+        draw_at = None
+        for reading in (get_tesla_ble_charge_current_state(hass, prefix),
+                        get_tesla_ble_charge_power_state(hass, prefix)):
+            reading_at = receipted_at(reading)
+            if reading_at is None:
+                continue
+            value = float(reading.state)
+            if math.isfinite(value) and value > 0:
+                draw_at = reading_at if draw_at is None else max(draw_at, reading_at)
+        if draw_at is None:
+            return None
+        climate = hass.states.get(f"binary_sensor.{prefix}_climate")
+        return {"prefix": prefix, "timestamp": min(at, draw_at), "charging_state": state,
+                "preconditioning": str(getattr(climate, "state", "")).lower() == "on"}
+    except Exception:
+        return None
+
+
 def vehicle_report_for_entry(hass, entry, vin):
     """Return the newest cloud or exact local report for this VIN."""
     reports = vehicle_reports(hass, vin)

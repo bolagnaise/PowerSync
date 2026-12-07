@@ -1112,6 +1112,53 @@ def test_bridge_stop_reading_ends_the_stop_settling_hold(monkeypatch, bridge_aft
         assert reason == "Awaiting telemetry confirmation of PowerSync stop"
 
 
+@pytest.mark.parametrize("preconditioning", [True, False])
+def test_preconditioning_draw_settles_the_stop(monkeypatch, preconditioning):
+    hass = _Hass()
+    vehicle_id = "5YJTEST0000000001"
+    lease = _settling_lease(hass, vehicle_id)
+    stop_at = datetime.fromisoformat(lease["stop_command_at"]).timestamp()
+    import importlib
+
+    telemetry = importlib.import_module("power_sync.native_rate_telemetry")
+    monkeypatch.setattr(telemetry, "ble_stop_report", lambda *_args: None)
+    monkeypatch.setattr(telemetry, "ble_charging_report", lambda *_args: {
+        "prefix": "bridge", "charging_state": "charging", "timestamp": stop_at + 120,
+        "preconditioning": preconditioning})
+
+    can_claim, *_ = ev_ownership.can_claim_ev_ownership(
+        hass, _Entry(), vehicle_id, owner_mode="smart_schedule",
+    )
+
+    assert can_claim is True
+    last = ev_ownership.get_ev_last_commands(hass, _Entry())[vehicle_id]
+    assert last["command"] == ("stop_observed" if preconditioning else "external_policy_override")
+    assert bool(last.get("settled_at")) is preconditioning
+
+
+@pytest.mark.parametrize("offset,released", [(120, True), (30, False), (-5, False)])
+def test_bridge_charging_reading_ends_the_stop_settling_hold(monkeypatch, offset, released):
+    """A car that keeps charging never reports Stopped, so the hold paused control."""
+    hass = _Hass()
+    vehicle_id = "5YJTEST0000000001"
+    lease = _settling_lease(hass, vehicle_id)
+    stop_at = datetime.fromisoformat(lease["stop_command_at"]).timestamp()
+    import importlib
+
+    telemetry = importlib.import_module("power_sync.native_rate_telemetry")
+    monkeypatch.setattr(telemetry, "ble_stop_report", lambda *_args: None)
+    monkeypatch.setattr(telemetry, "ble_charging_report", lambda *_args: {
+        "prefix": "bridge", "charging_state": "charging", "timestamp": stop_at + offset})
+
+    can_claim, _lease_id, _lease, reason = ev_ownership.can_claim_ev_ownership(
+        hass, _Entry(), vehicle_id, owner_mode="smart_schedule",
+    )
+
+    assert can_claim is released
+    if not released:
+        assert reason == "Awaiting telemetry confirmation of PowerSync stop"
+
+
 def test_powersync_start_in_progress_is_not_latched_as_external():
     """Live 2026-12-03: Boost tore down the Solar session (a PowerSync stop),
     then the car started from Boost's own start before Boost claimed its lease.
