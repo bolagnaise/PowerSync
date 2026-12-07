@@ -803,7 +803,7 @@ Automatic requests explain the newest materially changed committed plan after th
 Each car's Smart Schedule is one list in **EV Charging → Smart Schedule**, with no Advanced section:
 
 - **Charge from** is one of:
-  - **Cheapest**: spare solar first, then grid at or below **Maximum grid price**.
+  - **Any source** (previously **Cheapest**): spare solar first, then grid at or below **Maximum grid price**. The home battery may also be used.
   - **Solar + home battery**: never uses the grid. Spare solar, then the home battery down to **Keep home battery above** (0% means its own backup reserve), then the car waits. Turn on **Use grid after the floor to be ready by departure** to let it use grid under the price limit once the battery reaches the floor.
   - **Solar only**: spare solar only. Never the grid or the home battery.
 - With every option, spare solar charges the car whenever it is available (at least 1.5 kW above home use and the export price is within the Solar Surplus limit), even outside the planned windows, so it is used instead of exported.

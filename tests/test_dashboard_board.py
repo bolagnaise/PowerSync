@@ -3357,7 +3357,7 @@ def test_ev_smart_schedule_editor_sends_only_canonical_fields_that_apply():
     assert result["sync"] == [
         {"battery": True, "grid": False, "help": battery_help},
         {"battery": True, "grid": True, "help": battery_help},
-        {"battery": False, "grid": True, "help": "Uses spare solar first and buys grid at or below your price limit."},
+        {"battery": False, "grid": True, "help": "Spare solar first, then grid at or below your price limit. Your home battery may also be used."},
         {"battery": False, "grid": False, "help": "Spare solar only. Never uses the grid or the home battery."},
     ]
 
@@ -3715,13 +3715,13 @@ def test_smart_schedule_card_is_one_section_and_shows_learning_once():
     assert positions == sorted(positions)
 
     assert "Target 70% | Next departure Tue 07:00 | Solar + home battery (above its backup reserve)" in battery_row
-    assert "Target 70% | No departure set | Cheapest | Grid up to 25 c/kWh" in cheap_row
-    for label in ("Cheapest", "Solar + home battery", "Solar only"):
+    assert "Target 70% | No departure set | Any source | Grid up to 25 c/kWh" in cheap_row
+    for label in ("Any source", "Solar + home battery", "Solar only"):
         assert f">{label}</option>" in battery_row
     assert '<option value="solar_battery" selected>Solar + home battery</option>' in battery_row
     assert "Never uses the grid. Uses spare solar, then the home battery down to your floor." in battery_row
     assert "0% keeps it above its backup reserve." in battery_row
-    assert "Uses spare solar first and buys grid at or below your price limit." in cheap_row
+    assert "Spare solar first, then grid at or below your price limit. Your home battery may also be used." in cheap_row
 
     # Solar + home battery without grid after the floor never uses the grid.
     assert 'data-smart-part="battery" >' in battery_row

@@ -5271,7 +5271,7 @@ const EV_WEEKDAYS = [['0', 'Mon', 'Monday'], ['1', 'Tue', 'Tuesday'], ['2', 'Wed
 
 // Smart Schedule "Charge from" choices (HA charge_from) with their help text.
 const EV_CHARGE_FROM = [
-  ['cheapest', 'Cheapest', 'Uses spare solar first and buys grid at or below your price limit.'],
+  ['cheapest', 'Any source', 'Spare solar first, then grid at or below your price limit. Your home battery may also be used.'],
   ['solar_battery', 'Solar + home battery', 'Never uses the grid. Uses spare solar, then the home battery down to your floor.'],
   ['solar_only', 'Solar only', 'Spare solar only. Never uses the grid or the home battery.'],
 ];
@@ -5289,7 +5289,7 @@ const EV_SMART_FIELDS = {
   auto_apply_suggestions: 'Learn from my trips',
 };
 
-// Grid may be used by Cheapest, or by Solar + home battery after the floor.
+// Grid may be used by Any source ('cheapest'), or by Solar + home battery after the floor.
 function evSmartUsesGrid(chargeFrom, gridAfterFloor) {
   return chargeFrom === 'cheapest' || (chargeFrom === 'solar_battery' && gridAfterFloor === true);
 }
