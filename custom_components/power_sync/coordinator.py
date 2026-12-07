@@ -69,7 +69,9 @@ from .demand_charge_config import (
     normalize_demand_charge_billing_day,
     normalize_demand_charge_days,
 )
+from .powerwall_control import ControlRequestStale
 from .tesla_grid_control import (
+    TESLA_GRID_WRITE_FENCED,
     TeslaGridWriteStatus,
     TeslaGridWriteOutcome,
     async_set_tesla_grid_charging_confirmed,
@@ -4540,6 +4542,13 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
                 # stale when another write lands during confirmation.
                 lambda: self._tesla_headers(self._get_current_token()),
                 enabled,
+            )
+        except ControlRequestStale as err:
+            # Refused at the final fence, before anything reached Tesla.
+            _LOGGER.warning("Grid charging write not sent: %s", err)
+            return TeslaGridWriteOutcome(
+                TeslaGridWriteStatus.TRANSPORT_ERROR,
+                detail=TESLA_GRID_WRITE_FENCED,
             )
         except Exception as err:
             _LOGGER.error("Error setting grid charging: %s", err)

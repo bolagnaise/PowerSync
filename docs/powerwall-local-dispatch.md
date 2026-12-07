@@ -22,7 +22,7 @@ Amber prices can change every five minutes, so Automatic now decides by window l
 - **Price flips re-plan straight away.** While an optimiser charge or export is running on Local V1R or Automatic, a live Amber price move of 10c/kWh or more against it (import price up during a charge, export value down during an export) starts a new plan immediately instead of waiting for the next five-minute boundary. Explicit Tariff keeps the previous behaviour.
 - **Home load does not come out of the export.** From v2.12.1981, when **Maximum discharge power** is too low to cover both the gateway's export limit and the current home load, Automatic exports through Tariff, as Tariff control did before. The gateway then holds export at its site limit while the battery also supplies the home. Automatic's Local V1R commands toward a grid-export target may also draw more than Maximum discharge power to cover home load, up to 10 kW or a lower learned gateway ceiling. A software-only export cap with no lower gateway limit still uses Local V1R, because Tariff cannot hold it. Local V1R keeps Maximum discharge power as a hard battery limit. A fixed battery-output target still keeps it as a limit in every mode.
 
-Tariff stays in use when gateway telemetry is stale, a tariff fallback is pending, export is at low SOC, or an export guard is active.
+Tariff stays in use when gateway telemetry is stale, a tariff fallback is pending, export is at low SOC, or the network export guard is turned on.
 
 During Tariff discharge, Tesla may accept the request to turn grid charging off but omit the setting from its response. PowerSync can verify that grid charging is off directly on the reachable paired gateway before continuing.
 

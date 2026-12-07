@@ -4151,7 +4151,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         if direction == "discharge":
             from ..powerwall_local.control_method import optimizer_low_soc_export
-            if optimizer_low_soc_export(runtime) or runtime.get("network_export_guard") is not None:
+            if optimizer_low_soc_export(runtime):
+                return False
+            # Every entry owns a guard object; only an enabled envelope (or an
+            # unreadable one) keeps the export on its existing route.
+            guard = runtime.get("network_export_guard")
+            if guard is not None and getattr(
+                    getattr(getattr(guard, "manager", None), "snapshot", None), "mode", None) != "off":
                 return False
         remaining = self._powerwall_remaining_block(direction)
         return remaining is not None and remaining <= POWERWALL_AUTO_FAST_WINDOW

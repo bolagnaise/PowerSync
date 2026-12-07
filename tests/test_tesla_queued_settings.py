@@ -280,6 +280,8 @@ async def test_demand_protection_flip_blocks_queued_initial_or_resend_and_conver
             sleep=sleep, monotonic=lambda: clock[0])
 
     ns = dict(async_set_tesla_grid_charging_confirmed=grid_write,
+              ControlRequestStale=controls.site.ControlRequestStale,
+              TESLA_GRID_WRITE_FENCED=controls.grid.TESLA_GRID_WRITE_FENCED,
               TeslaGridWriteOutcome=controls.grid.TeslaGridWriteOutcome,
               TeslaGridWriteStatus=controls.grid.TeslaGridWriteStatus,
               _LOGGER=logging.getLogger(__name__))
@@ -294,7 +296,7 @@ async def test_demand_protection_flip_blocks_queued_initial_or_resend_and_conver
               _demand_grid_charging_protection_active=lambda **kwargs: state["active"],
               DEMAND_GRID_CHARGING_MAX_RESTORE_ATTEMPTS=3,
               tesla_grid_charging_enabled_from_site_info=controls.grid.tesla_grid_charging_enabled_from_site_info,
-              _LOGGER=logging.getLogger(__name__))
+              asyncio=asyncio, _LOGGER=logging.getLogger(__name__))
     node = load_source_node(ROOT / "__init__.py", "_enforce_demand_grid_charging_protection")
     exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])),
                  "demand_enforcement", "exec", flags=__import__("__future__").annotations.compiler_flag), ns)
@@ -311,6 +313,64 @@ async def test_demand_protection_flip_blocks_queued_initial_or_resend_and_conver
     assert len(posts) == 1 + int(resend)
     assert posts[-1]["json"] == {"disallow_charge_from_grid_with_solar_installed": not initial_active}
     assert runtime["grid_charging_disabled_for_demand"] is (not initial_active)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resolves", [True, False])
+async def test_demand_disable_waits_for_inflight_signed_settings_write(controls, resolves):
+    """A signed local write must not cost the peak a whole minute of protection."""
+    obj, _, runtime, _, _ = energy_coordinator(controls)
+    lock, posts = asyncio.Lock(), []
+    await lock.acquire()
+    runtime["powerwall_settings_lock"] = lock
+    runtime["powerwall_settings_pending"] = {"id": "in-flight", "site_id": "site"}
+    sleeps = []
+
+    async def sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) == 2:  # The signed write ends; its record clears only if it resolved.
+            if resolves:
+                runtime["powerwall_settings_pending"] = None
+            lock.release()
+
+    obj.session = controls.http.controlled_session(obj.hass, NS(
+        post=lambda url, **kwargs: posts.append(kwargs) or Reply(),
+        get=lambda *args, **kwargs: Reply({"response": {"components": {
+            "disallow_charge_from_grid_with_solar_installed": True}}})))
+    obj._get_current_token = lambda: "token"
+    obj._tesla_headers = lambda *args: {}
+    obj.invalidate_site_info_cache = lambda: None
+
+    async def grid_write(*args, **kwargs):
+        return await controls.grid.async_set_tesla_grid_charging_confirmed(
+            *args, **kwargs, poll_offsets=(0,))
+
+    flags = __import__("__future__").annotations.compiler_flag
+    ns = dict(async_set_tesla_grid_charging_confirmed=grid_write,
+              ControlRequestStale=controls.site.ControlRequestStale,
+              TESLA_GRID_WRITE_FENCED=controls.grid.TESLA_GRID_WRITE_FENCED,
+              TeslaGridWriteOutcome=controls.grid.TeslaGridWriteOutcome,
+              TeslaGridWriteStatus=controls.grid.TeslaGridWriteStatus,
+              _LOGGER=logging.getLogger(__name__))
+    node = load_source_node(ROOT / "coordinator.py", "set_grid_charging_enabled_outcome", parent="TeslaEnergyCoordinator")
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])),
+                 "coordinator_grid", "exec", flags=flags), ns)
+    obj.set_grid_charging_enabled_outcome = ns["set_grid_charging_enabled_outcome"].__get__(obj)
+    ns = dict(__package__=controls.site.__package__, hass=obj.hass, time=time, asyncio=NS(sleep=sleep),
+              entry=obj.hass.config_entries.async_get_entry(obj._entry_id),
+              demand_grid_charging_control_lock=asyncio.Lock(),
+              _aemo_dispatch_entry_data=lambda: obj.hass.data["power_sync"].get("entry"),
+              _demand_grid_charging_protection_active=lambda **kwargs: True,
+              DEMAND_GRID_CHARGING_MAX_RESTORE_ATTEMPTS=3,
+              _LOGGER=logging.getLogger(__name__))
+    node = load_source_node(ROOT / "__init__.py", "_enforce_demand_grid_charging_protection")
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])),
+                 "demand_enforcement", "exec", flags=flags), ns)
+    result = await asyncio.wait_for(ns["_enforce_demand_grid_charging_protection"](obj), 5)
+    assert len(sleeps) == 2
+    # An unresolved signed write still fences every cloud write.
+    assert result == (resolves, True)
+    assert len(posts) == int(resolves)
 
 
 @pytest.mark.asyncio
