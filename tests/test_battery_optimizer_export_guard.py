@@ -301,6 +301,70 @@ def test_demand_import_protection_charges_before_demand_when_battery_is_at_reser
     assert retail_prices == [0.40, -0.15]
 
 
+@pytest.mark.parametrize("load_scale", [1.0, 1.6])
+@pytest.mark.parametrize("hardware_reserve", [0.0, 0.1])
+def test_no_idle_charges_enough_for_the_whole_demand_window(
+    battery_optimizer_module, load_scale, hardware_reserve,
+):
+    """No Idle spends energy the first solve held, so charging must grow."""
+    config = importlib.import_module("power_sync.demand_charge_config")
+    start = datetime(2026, 12, 7, 12, 55)
+    stamps = [start + timedelta(minutes=5 * slot) for slot in range(576)]
+
+    def curve(points):
+        values = []
+        for stamp in stamps:
+            hour = stamp.hour + stamp.minute / 60
+            (x0, y0), (x1, y1) = next(
+                pair for pair in zip(points, points[1:]) if pair[0][0] <= hour < pair[1][0]
+            )
+            values.append(y0 + (y1 - y0) * (hour - x0) / (x1 - x0))
+        return values
+
+    retail = curve([
+        (0, .168), (5, .158), (7, .17), (9, .155), (13, .152), (14, .149),
+        (16, .149), (17, .152), (18, .165), (20, .185), (22, .172), (24, .168),
+    ])
+    export = curve([
+        (0, .095), (5, .086), (9, .08), (15, .065), (16.99, .076),
+        (17, .117), (20, .149), (20.99, .147), (21, .107), (24, .095),
+    ])
+    load = [load_scale * value for value in curve([
+        (0, .8), (6, .8), (8, 1.2), (12, 2), (18, 2.5), (21, 2), (24, .9),
+    ])]
+    solar = [
+        (.14 if stamp.day == 7 else .4) * value
+        for stamp, value in zip(stamps, curve([
+            (0, 0), (6, 0), (8, 1.5), (12, 5), (14, 5), (16, 3), (19.5, 0), (24, 0),
+        ]))
+    ]
+    demand = [15 <= stamp.hour < 21 for stamp in stamps]
+    optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=54_000, max_charge_w=20_000, max_discharge_w=20_000,
+        max_grid_export_w=30_000, backup_reserve=.1,
+        hardware_reserve=hardware_reserve, efficiency=.803 ** .5,
+        interval_minutes=5, horizon_hours=48, allow_greedy_fallback=False,
+    )
+    prices = config.demand_import_objective_prices(
+        [price + (.04 if slot else 0) for price, slot in zip(retail, demand)],
+        export, demand, optimizer.economic_round_trip_efficiency,
+    )
+
+    result = optimizer.optimize(
+        import_prices=prices, export_prices=export, solar_forecast=solar,
+        load_forecast=load, current_soc=.14, acquisition_cost_kwh=.15,
+        allow_battery_export=True, allow_grid_charge=True,
+        grid_charge_allowed=[not slot for slot in demand],
+        schedule_timestamps=stamps, disable_idle=True,
+    )
+
+    assert result.feasible and result.solver_used == "highs"
+    assert all(action.action != "idle" for action in result.schedule.actions)
+    today = [i for i, slot in enumerate(demand) if slot and stamps[i].day == 7]
+    assert all(result.schedule.actions[i].action != "charge" for i in today)
+    assert sum(result.grid_import_w[i] for i in today) / 12_000 < .2
+
+
 def test_highs_result_retains_solved_solar_curtailment_in_watts(
     battery_optimizer_module,
 ):
