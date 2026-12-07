@@ -70,6 +70,10 @@ def _harness(method="auto", paired=True, low_soc=False):
     return obj, runtime
 
 
+def _guard(mode):
+    return SimpleNamespace(manager=SimpleNamespace(snapshot=SimpleNamespace(mode=mode)))
+
+
 def _plan(obj, actions):
     start = NOW.replace(minute=0)
     schedule = [SimpleNamespace(action=a, timestamp=start + timedelta(minutes=5 * i)) for i, a in enumerate(actions)]
@@ -91,7 +95,7 @@ def test_short_auto_block_uses_local_watts_and_sustained_block_keeps_tariff():
 
 
 @pytest.mark.parametrize("change", ["tariff_method", "local_method", "active_tariff", "stale",
-                                    "fallback", "low_soc", "export_guard", "no_power"])
+                                    "fallback", "low_soc", "export_guard", "unreadable_export_guard", "no_power"])
 def test_fast_window_keeps_existing_route_when_local_is_not_safe(change):
     obj, runtime = _harness(method={"tariff_method": "tariff", "local_method": "local"}.get(change, "auto"),
                             low_soc=change == "low_soc")
@@ -104,9 +108,21 @@ def test_fast_window_keeps_existing_route_when_local_is_not_safe(change):
     if change == "fallback":
         runtime["powerwall_dispatch_fallback_pending"] = True
     if change == "export_guard":
+        runtime["network_export_guard"] = _guard("active")
+    if change == "unreadable_export_guard":
         runtime["network_export_guard"] = object()
     assert obj._powerwall_auto_fast_window("discharge", power) is False
     assert obj._powerwall_service_power("discharge", power) == 0
+
+
+def test_disabled_export_guard_does_not_keep_short_exports_on_tariff():
+    # Setup creates a guard for every entry, so its presence alone means nothing.
+    obj, runtime = _harness()
+    runtime["network_export_guard"] = _guard("off")
+    _plan(obj, ["export", "self_consumption", "export"])
+    assert obj._powerwall_service_power("discharge", 10000) == 10000
+    _plan(obj, ["export"] * 6 + ["self_consumption"])
+    assert obj._powerwall_service_power("discharge", 10000) == 0
 
 
 def test_missing_schedule_keeps_tariff_route():

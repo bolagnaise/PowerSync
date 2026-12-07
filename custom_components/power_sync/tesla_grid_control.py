@@ -45,6 +45,10 @@ class TeslaGridWriteStatus(str, Enum):
     TRANSPORT_ERROR = "transport_error"
 
 
+# Detail for a write the local control fence refused before submission.
+TESLA_GRID_WRITE_FENCED = "control_request_stale"
+
+
 class TeslaGridWriteOutcome(NamedTuple):
     """Structured Tesla grid-charging result."""
 

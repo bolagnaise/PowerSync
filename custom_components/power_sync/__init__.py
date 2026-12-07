@@ -25673,6 +25673,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 latest_protection_active = _demand_grid_charging_protection_active(
                     entry_data=current_entry_data,
                 )
+                if (
+                    not success
+                    and protection_active
+                    and attempt < 2
+                    and getattr(write_outcome, "detail", None) == "control_request_stale"
+                ):
+                    # A signed local settings write fences cloud writes for a
+                    # moment. Nothing was sent, so wait for that write instead
+                    # of leaving the peak unprotected until the next minute.
+                    # An unresolved write keeps its fence and is not retried.
+                    for _ in range(24):
+                        settings_lock = attempt_runtime.get("powerwall_settings_lock")
+                        if (
+                            not attempt_runtime.get("powerwall_settings_pending")
+                            or settings_lock is None
+                            or not settings_lock.locked()
+                        ):
+                            break
+                        await asyncio.sleep(0.25)
+                    if _aemo_dispatch_entry_data() is not attempt_runtime:
+                        return False, latest_protection_active
+                    latest_protection_active = _demand_grid_charging_protection_active(
+                        entry_data=attempt_runtime,
+                    )
+                    if not (
+                        attempt_runtime.get("powerwall_settings_pending")
+                        or attempt_runtime.get("powerwall_settings_recovering")
+                    ):
+                        continue
                 if latest_protection_active == protection_active:
                     if success:
                         current_entry_data[
