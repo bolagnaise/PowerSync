@@ -337,6 +337,76 @@ def _as_ha_local_naive(value: datetime) -> datetime:
     return value.replace(tzinfo=None)
 
 
+_DEFAULT_BATTERY_SLOT = timedelta(minutes=5)
+
+
+class _HourlyBatteryCharge(float):
+    """An hour's average battery charge kW that keeps its slot profile.
+
+    The float value is the time-weighted average, for callers that only need
+    a figure. ``slots`` holds (start, end, kW) per planned slot so the EV
+    planner can apply the site and charger limits slot by slot: a battery
+    that owns the whole site limit until 1:15 leaves the car 1:15-2:00, not
+    an hour at the charger's rate.
+    """
+
+    slots: tuple[tuple[datetime, datetime, float], ...]
+
+    def __new__(cls, slots: Sequence[tuple[datetime, datetime, float]]):
+        total_h = sum((end - start).total_seconds() for start, end, _ in slots) / 3600
+        energy = sum((end - start).total_seconds() / 3600 * kw for start, end, kw in slots)
+        obj = super().__new__(cls, energy / total_h if total_h > 0 else 0.0)
+        obj.slots = tuple(sorted(slots, key=lambda slot: slot[0]))
+        return obj
+
+
+class _EVIntervalPower(float):
+    """EV power the planner may use from ``start`` to the interval's end."""
+
+    start: datetime
+
+    def __new__(cls, power_kw: float, start: datetime):
+        obj = super().__new__(cls, power_kw)
+        obj.start = start
+        return obj
+
+
+def _hourly_battery_charge_kw(
+    slots: Sequence[tuple[datetime, float]],
+) -> Dict[str, float]:
+    """Return the battery's charge power for each local hour, slot by slot.
+
+    ``slots`` are (local naive start, battery charge kW) pairs; each slot
+    lasts until the next one starts. The EV planner works in whole hours, so
+    an hour where the battery charges at 14.5 kW until it fills at 1:15 and
+    then takes nothing must not count as 14.5 kW for the whole hour: that
+    discarded the free 1:15-2:00 PM grid for the car. Each hour keeps its
+    covered slots, see ``_HourlyBatteryCharge``.
+    """
+    ordered = sorted(slots, key=lambda slot: slot[0])
+    pieces: Dict[datetime, list[tuple[datetime, datetime, float]]] = {}
+    for index, (start, power_kw) in enumerate(ordered):
+        if index + 1 < len(ordered):
+            end = ordered[index + 1][0]
+        elif index > 0:
+            end = start + (start - ordered[index - 1][0])
+        else:
+            end = start + _DEFAULT_BATTERY_SLOT
+        if end <= start:
+            continue
+        cursor = start
+        while cursor < end:
+            hour = cursor.replace(minute=0, second=0, microsecond=0)
+            piece_end = min(end, hour + timedelta(hours=1))
+            pieces.setdefault(hour, []).append((cursor, piece_end, power_kw))
+            cursor = piece_end
+    return {
+        hour.isoformat(): _HourlyBatteryCharge(profile)
+        for hour, profile in sorted(pieces.items())
+        if any(kw > 1e-9 for _, _, kw in profile)
+    }
+
+
 def _schedule_window_for_comparison(
     start_value: str,
     end_value: str,
@@ -3358,9 +3428,9 @@ class ChargingPlanner:
             if not schedule:
                 return {}
 
-            # Build hour -> power mapping
-            battery_power = {}
-
+            # Parse every slot, charge or not, so each slot's length comes
+            # from the next slot's start. Only charge slots carry power.
+            slots: list[tuple[datetime, float]] = []
             for action in schedule:
                 if isinstance(action, dict):
                     ts_str = action.get("timestamp")
@@ -3378,31 +3448,18 @@ class ChargingPlanner:
                     if hasattr(action, "battery_charge_w"):
                         power_w = action.battery_charge_w / 1000
 
-                if not ts_str or action_type != "charge":
+                if not ts_str:
                     continue
-
-                # Parse timestamp and round to hour
                 if isinstance(ts_str, str):
                     ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
                 else:
                     ts = ts_str
-
-                hour_key = _as_ha_local_naive(ts).replace(
-                    minute=0,
-                    second=0,
-                    microsecond=0,
-                ).isoformat()
                 power_kw = power_w / 1000 if power_w > 100 else power_w  # Handle W vs kW
-                if power_kw <= 0:
-                    continue
+                if action_type != "charge" or not math.isfinite(power_kw):
+                    power_kw = 0.0
+                slots.append((_as_ha_local_naive(ts), max(0.0, power_kw)))
 
-                # Take max power for each hour (conservative estimate)
-                if hour_key in battery_power:
-                    battery_power[hour_key] = max(battery_power[hour_key], power_kw)
-                else:
-                    battery_power[hour_key] = power_kw
-
-            return battery_power
+            return _hourly_battery_charge_kw(slots)
 
         except Exception as e:
             _LOGGER.debug(f"Error getting battery schedule: {e}")
@@ -3505,6 +3562,7 @@ class ChargingPlanner:
         charging_power_step_kw: Optional[float] = None,
         allow_grid_import: bool = True,
         interval_start: Optional[datetime] = None,
+        interval_end: Optional[datetime] = None,
     ) -> float:
         """Calculate available power for EV charging at a given hour.
 
@@ -3518,6 +3576,9 @@ class ChargingPlanner:
             solar_surplus_kw: Available solar surplus (can exceed grid capacity)
             allow_grid_import: Whether unused site grid capacity may supplement
                 the solar surplus for this strategy.
+            interval_start, interval_end: The window being planned. When the
+                battery owns part of it, the result is an ``_EVIntervalPower``
+                whose ``start`` is when the car's share begins.
 
         Returns:
             Available power for EV in kW
@@ -3531,32 +3592,71 @@ class ChargingPlanner:
             reserved_ev_power = (reserved_ev_power_schedule or {}).get(hour, 0)
         grid_capacity_kw = self._get_grid_capacity_kw()
 
-        if not allow_grid_import:
-            # Solar Only must not turn unused grid headroom into forecast solar.
-            # Keep the shared battery and other-EV reservations in the same
-            # budget, then let the common charger-limit/quantization path below
-            # enforce the physical minimum and current step.
-            total_available = max(
-                0,
-                solar_surplus_kw - max(0, battery_power) - reserved_ev_power,
-            )
-        elif solar_surplus_kw > 0:
-            # Solar surplus available - EV can use surplus + remaining grid
-            # Solar powers both battery and EV, only grid import is limited
-            grid_needed_by_battery = max(0, battery_power - solar_surplus_kw)
-            available_grid = (
-                grid_capacity_kw - grid_needed_by_battery - reserved_ev_power
-            )
-            available_solar = max(0, solar_surplus_kw - battery_power)
-            total_available = available_grid + available_solar
-        else:
-            # No solar - share grid capacity with battery
-            total_available = (
-                grid_capacity_kw - battery_power - reserved_ev_power
-            )
+        def slot_available(battery_power: float) -> float:
+            if not allow_grid_import:
+                # Solar Only must not turn unused grid headroom into forecast solar.
+                # Keep the shared battery and other-EV reservations in the same
+                # budget, then let the common charger-limit/quantization path below
+                # enforce the physical minimum and current step.
+                total_available = max(
+                    0,
+                    solar_surplus_kw - max(0, battery_power) - reserved_ev_power,
+                )
+            elif solar_surplus_kw > 0:
+                # Solar surplus available - EV can use surplus + remaining grid
+                # Solar powers both battery and EV, only grid import is limited
+                grid_needed_by_battery = max(0, battery_power - solar_surplus_kw)
+                available_grid = (
+                    grid_capacity_kw - grid_needed_by_battery - reserved_ev_power
+                )
+                available_solar = max(0, solar_surplus_kw - battery_power)
+                total_available = available_grid + available_solar
+            else:
+                # No solar - share grid capacity with battery
+                total_available = (
+                    grid_capacity_kw - battery_power - reserved_ev_power
+                )
+            # Clamp to the charger limit within each slot.
+            return min(charger_max_kw, max(0, total_available))
 
-        # Clamp to charger limits and minimum charging threshold
-        available = min(charger_max_kw, max(0, total_available))
+        # An hour the battery charges only part of is assessed slot by slot.
+        # The car gets the free tail of the interval at the lowest power that
+        # tail allows, so a window never claims minutes the battery owns and
+        # an energy-limited window ending early still delivers its energy.
+        slots = getattr(battery_power, "slots", None)
+        effective_start: Optional[datetime] = None
+        if slots:
+            hour_start = slots[0][0].replace(minute=0, second=0, microsecond=0)
+            lower = hour_start
+            if interval_start is not None:
+                lower = max(lower, _as_ha_local_naive(interval_start))
+            upper = hour_start + timedelta(hours=1)
+            if interval_end is not None:
+                upper = min(upper, _as_ha_local_naive(interval_end))
+            covered = [
+                (max(start, lower), min(end, upper), kw)
+                for start, end, kw in slots
+                if min(end, upper) > max(start, lower)
+            ]
+            # Minutes the schedule does not cover carry no battery charge.
+            cursor = lower
+            gaps = []
+            for start, end, _ in covered:
+                if start > cursor:
+                    gaps.append((cursor, start, 0.0))
+                cursor = max(cursor, end)
+            if cursor < upper:
+                gaps.append((cursor, upper, 0.0))
+            tail_power = None
+            for start, end, kw in sorted(covered + gaps, key=lambda slot: slot[0], reverse=True):
+                power = slot_available(kw)
+                if power + 1e-9 < minimum_charging_power_kw or power <= 0:
+                    break
+                tail_power = power if tail_power is None else min(tail_power, power)
+                effective_start = start
+            available = tail_power or 0.0
+        else:
+            available = slot_available(battery_power)
 
         # Runtime charge-current controls use whole amps. Quantize the plan to
         # the same physical step so a fractional residual is not published as
@@ -3572,6 +3672,16 @@ class ChargingPlanner:
         if available + 1e-9 < minimum_charging_power_kw:
             return 0
 
+        if effective_start is not None:
+            if interval_start is not None:
+                # Express the start the way the caller's interval is (it may be
+                # timezone-aware): an offset from the interval's own start.
+                local_start = _as_ha_local_naive(interval_start)
+                if effective_start <= local_start:
+                    effective_start = interval_start
+                else:
+                    effective_start = interval_start + (effective_start - local_start)
+            return _EVIntervalPower(available, effective_start)
         return available
 
     async def plan_charging(
@@ -3923,9 +4033,12 @@ class ChargingPlanner:
                 charging_power_step_kw=charging_power_step_kw,
                 allow_grid_import=False,
                 interval_start=start,
+                interval_end=end,
             )
             if power <= 0:
                 continue
+            start = getattr(power, "start", start)
+            available_hours = (end - start).total_seconds() / 3600
             energy = min(power * available_hours, energy_needed_kwh - energy_allocated)
             end = min(end, start + timedelta(hours=energy / power))
             display_start, display_end = _price_window_times(start, end, native or hour_key in repeated_hours)
@@ -4063,6 +4176,7 @@ class ChargingPlanner:
                     charger_power_kw,
                     battery_power_schedule,
                     interval_start=planned_start,
+                    interval_end=end_dt,
                     solar_surplus_kw=0,  # No solar during grid-only hours
                     reserved_ev_power_schedule=reserved_ev_power_schedule,
                     minimum_charging_power_kw=minimum_charging_power_kw,
@@ -4071,6 +4185,9 @@ class ChargingPlanner:
 
                 if available_power < minimum_charging_power_kw:
                     continue  # Not enough capacity, try next hour
+                if getattr(available_power, "start", planned_start) > planned_start:
+                    planned_start = available_power.start
+                    usable_fraction = (end_dt - planned_start).total_seconds() / 3600
 
                 energy_this_hour = min(
                     available_power * usable_fraction,
@@ -4231,11 +4348,28 @@ class ChargingPlanner:
                 local_hour, charger_power_kw, battery_power_schedule,
                 solar_surplus_kw=solar_available,
                 interval_start=bounded_start,
+                interval_end=hour_end,
                 reserved_ev_power_schedule=reserved_ev_power_schedule,
                 minimum_charging_power_kw=minimum_charging_power_kw,
                 charging_power_step_kw=charging_power_step_kw,
                 allow_grid_import=False,
             )
+
+            def option_span(power: float) -> dict[str, Any]:
+                # The battery may own the start of the interval: the option
+                # begins where the car's share does.
+                start = max(bounded_start, getattr(power, "start", bounded_start))
+                if start == bounded_start:
+                    shown_start, shown_end = display_start, display_end
+                else:
+                    shown_start, shown_end = _price_window_times(start, hour_end, keep_offset)
+                return {
+                    "hour": shown_start,
+                    "bounded_start": start,
+                    "end_time": shown_end,
+                    "usable_fraction": (hour_end - start).total_seconds() / 3600,
+                }
+
             solar_option = None
             if solar_power > 0 and solar_surplus_price_allows_charging(price.export_cents, solar_policy):
                 solar_option = {
@@ -4251,6 +4385,7 @@ class ChargingPlanner:
                     "actual_price": price.import_cents,  # Store actual price for reference
                     "confidence": surplus.confidence if surplus is not None else 0.5,
                     "usable_fraction": usable_fraction,
+                    **option_span(solar_power),
                 }
                 charging_options.append(solar_option)
 
@@ -4263,6 +4398,7 @@ class ChargingPlanner:
                 battery_power_schedule,
                 solar_surplus_kw=solar_available,
                 interval_start=bounded_start,
+                interval_end=hour_end,
                 reserved_ev_power_schedule=reserved_ev_power_schedule,
                 minimum_charging_power_kw=minimum_charging_power_kw,
                 charging_power_step_kw=charging_power_step_kw,
@@ -4310,6 +4446,7 @@ class ChargingPlanner:
                     "actual_price": price.import_cents,
                     "confidence": 0.95,
                     "usable_fraction": usable_fraction,
+                    **option_span(available_power),
                 })
 
         # Log available options

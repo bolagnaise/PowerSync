@@ -1197,3 +1197,133 @@ async def test_one_bridge_recovers_without_the_other_configured_bridge(inventory
     assert left
     assert not [ref for ref in stop._live_refs(c.runtime)
                 if stop._ref_prefix(ref) == c.declared[0]["prefix"]]
+
+
+async def _no_history(c, *, held=("bridge_a",)):
+    """Finish all history, then lose the bridges' saved recovery record."""
+    assert (await recover(c))["success"]
+    for prefix in held:
+        c.receipts[prefix].update(b="c" * 16, n="", o="", g=0, m="h", s=0, t=0)
+        for key in ("a", "w", "c"):
+            c.receipts[prefix].pop(key, None)
+    c.calls.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh_install", [True, False])
+async def test_held_bridge_without_history_releases_on_stopped_proof(inventory, fresh_install):
+    from power_sync.tesla_ble_recovery_status import ble_recovery_status
+    c = inventory
+    await _no_history(c)
+    if fresh_install:
+        c.runtime[recovery._SIDECAR_STATE_KEY]["incidents"].clear()
+    status = ble_recovery_status(c.hass, c.entry)["recovery"]
+    assert status["reason"] == "bridge_held_without_history"
+    assert status["candidate_service"] == "power_sync.recover_ble_command_history"
+    assert status["required"] is False
+    history = deepcopy(c.runtime[recovery._SIDECAR_STATE_KEY])
+    result = await recover(c)
+    assert result == {"success": True, "released_bridges": ["bridge_a"]}
+    # The unlocked bridge is neither restarted nor locked.
+    assert [(p, a) for p, a, _ in c.calls] == [("bridge_a", "prepare"), ("bridge_a", "commit")]
+    assert c.receipts["bridge_a"]["m"] == "r"
+    assert c.runtime[recovery._SIDECAR_STATE_KEY] == history
+    assert stop.ACTIVE_KEY not in c.runtime
+
+
+@pytest.mark.asyncio
+async def test_every_held_bridge_without_history_is_released(inventory):
+    c = inventory
+    await _no_history(c, held=("bridge_a", "bridge_b"))
+    assert (await recover(c))["released_bridges"] == ["bridge_a", "bridge_b"]
+    assert [a for _, a, _ in c.calls] == ["prepare", "commit"] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proof", ["none", "charging", "current", "power", "old_boot"])
+async def test_held_bridge_without_history_stays_held_without_stopped_proof(inventory, proof):
+    c = inventory
+    await _no_history(c)
+    change = {"charging": {"c": "?"}, "current": {"a": 1}, "power": {"w": 1}, "old_boot": {"b": "c" * 16}}.get(proof)
+    if change is None:
+        c.frozen.add("bridge_a")
+    else:
+        c.frozen.add("bridge_a")
+        def read(prefix, receipt):
+            if prefix == "bridge_a" and receipt["m"] in {"q", "v"}:
+                receipt.update(m="v", a=0, w=0, c="S", s=receipt["s"] + 1, t=receipt["t"] + 1500)
+                receipt.update(change)
+        c.hook["read"] = read
+    with pytest.raises(stop.StopRecoveryRefused, match="fresh_stopped_vehicle_proof_unavailable"):
+        await recover(c)
+    assert [a for _, a, _ in c.calls] == ["prepare"]
+    assert c.receipts["bridge_a"]["m"] != "r"
+    assert stop.ACTIVE_KEY not in c.runtime
+    # An interrupted release is repeated from a new generation.
+    c.hook["read"] = None
+    c.frozen.clear()
+    if c.receipts["bridge_a"]["m"] == "v":
+        c.receipts["bridge_a"].update(m="q", s=0, t=0)
+    assert (await recover(c))["success"]
+    assert [a for _, a, _ in c.calls] == ["prepare", "prepare", "commit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["command", "stop", "configuration", "bridge", "stopping"])
+async def test_change_during_held_bridge_release_never_unlocks(inventory, variant):
+    c = inventory
+    await _no_history(c)
+    async def change(prefix, action):
+        if action != "prepare":
+            return
+        if variant == "command":
+            entity = "switch.bridge_a_charger"
+            ticket = await recovery.async_begin_attempt(
+                c.hass, c.entry, c.aliases["bridge_a"],
+                {"kind": "ble", "prefix": "bridge_a", "entity_id": entity}, "start", entity)
+            assert ticket and await recovery.async_finish_attempt(ticket, "sent_unknown")
+        elif variant == "stop":
+            assert c.runtime[stop.ACTIVE_KEY]["vehicles"] == (VIN_A,)
+            c.runtime[stop.ACTIVE_KEY]["interrupted"] = True
+        elif variant == "configuration":
+            c.entry.data["tesla_ble_entity_prefix"] = "bridge_a"
+        elif variant == "bridge":
+            c.config_entries["bridge_a"].runtime_data = types.SimpleNamespace()
+        else:
+            c.runtime[recovery._RECOVERY_STOPPING_KEY] = True
+    c.hook["call"] = change
+    with pytest.raises(stop.StopRecoveryRefused, match="recovery_scope_changed"):
+        await recover(c)
+    assert [a for _, a, _ in c.calls] == ["prepare"]
+    assert c.receipts["bridge_a"]["m"] != "r"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["held_incident", "pending_unlock", "unlocked", "wrong_vin"])
+async def test_held_bridge_release_needs_a_hold_and_no_open_recovery(inventory, variant):
+    c = inventory
+    await _no_history(c, held=() if variant == "unlocked" else ("bridge_a",))
+    incident = next(iter(c.runtime[recovery._SIDECAR_STATE_KEY]["incidents"].values()))
+    if variant == "held_incident":
+        incident["phase"] = "held"
+    elif variant == "pending_unlock":
+        incident["activation_pending"] = True
+    elif variant == "wrong_vin":
+        c.receipts["bridge_a"]["i"] = VIN_B
+    if variant == "unlocked":
+        c.runtime[recovery._SIDECAR_STATE_KEY]["incidents"].clear()
+    with pytest.raises(stop.StopRecoveryRefused):
+        await recover(c)
+    assert c.calls == []
+
+
+@pytest.mark.asyncio
+async def test_held_bridge_release_waits_for_outstanding_submissions(inventory, monkeypatch):
+    c = inventory
+    await _no_history(c)
+    async def not_drained(*_args, **_kwargs):
+        return False
+    monkeypatch.setattr(recovery, "async_drain_submissions", not_drained)
+    with pytest.raises(stop.StopRecoveryRefused, match="submission_drain_or_scope_failed"):
+        await recover(c)
+    assert c.calls == []

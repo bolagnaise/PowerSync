@@ -15,7 +15,7 @@ def ble_recovery_status(hass: Any, entry: Any) -> dict[str, Any]:
     )
     from .tesla_ble_mapping import resolve_ble_prefixes
     from .tesla_ble_stop_recovery import (
-        StopRecoveryRefused, _live_refs, _retained_root, decode_proof,
+        HELD_PHASES, StopRecoveryRefused, _live_refs, _retained_root, decode_proof,
     )
 
     runtime = hass.data.get("power_sync", {}).get(entry.entry_id, {})
@@ -47,9 +47,11 @@ def ble_recovery_status(hass: Any, entry: Any) -> dict[str, Any]:
         entity_id = getattr(power, "entity_id", "")
         proof_state = hass.states.get(f"sensor.{prefix}_powersync_recovery_proof")
         protocol = None
+        bridge_held = None
         if proof_state is not None:
             try:
-                protocol = decode_proof(proof_state.state)["v"]
+                proof = decode_proof(proof_state.state)
+                protocol, bridge_held = proof["v"], proof["m"] in HELD_PHASES
             except StopRecoveryRefused:
                 pass
         bridges.append({
@@ -62,6 +64,7 @@ def ble_recovery_status(hass: Any, entry: Any) -> dict[str, Any]:
             "power_sample_age_seconds": round(age, 1) if age is not None else None,
             "power_sample_fresh": age is not None and 0 <= age <= 90,
             "stop_recovery_protocol": protocol,
+            "bridge_held": bridge_held,
         })
     sidecar = runtime.get("_tesla_ev_recovery_sidecar", {})
     pending = [item for item in sidecar.get("incidents", {}).values()
@@ -78,6 +81,8 @@ def ble_recovery_status(hass: Any, entry: Any) -> dict[str, Any]:
     ]
     charging_history = bool(rows) and all(row["operation"] in {"start", "stop", "rate", "limit"}
                                         and row["transport"] == "ble" for row in rows)
+    # ``required`` describes command history; a bridge can also hold without any.
+    held_only = not rows and any(b["bridge_held"] for b in bridges)
     return {
         "success": True, "controls_issued": False, "bridges": bridges,
         "retained_history": rows, "historical_unknown_attempts": historical,
@@ -86,13 +91,14 @@ def ble_recovery_status(hass: Any, entry: Any) -> dict[str, Any]:
             "pending_commit_incidents": [item["incident_id"] for item in pending],
             "candidate_service": (pending_service if pending else
                                   "power_sync.recover_ble_stop_history" if stop_only else
-                                  "power_sync.recover_ble_command_history" if charging_history else None),
+                                  "power_sync.recover_ble_command_history" if charging_history or held_only else None),
             "general_ble_recovery_available": bool(bridges)
                 and all(b["stop_recovery_protocol"] == 2 for b in bridges),
             "reason": (
                 "bridge_commit_pending" if pending else
                 "complete_inventory_and_native_stop_proof_required" if charging_history
-                else "unsupported_or_ambiguous_history" if rows else "no_retained_history"
+                else "unsupported_or_ambiguous_history" if rows
+                else "bridge_held_without_history" if held_only else "no_retained_history"
             ),
         },
     }
