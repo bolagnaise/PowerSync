@@ -110,8 +110,12 @@ def _fallback_ev_slot_policy(
     dt_hours: float,
     max_discharge_kw: float,
     natural_floor_soc: float = 0.0,
+    circuit_kw: float | None = None,
 ) -> dict[str, Any]:
     """Apply per-vehicle EV policy to one non-LP fallback slot.
+
+    ``circuit_kw`` is the shared charger circuit's power limit: the cars'
+    combined charging in the slot never exceeds it.
 
     The fallback cannot move demand optimally, but it must preserve the same
     start, source and floor safety rules as the MILP. Solar is allocated first,
@@ -132,9 +136,12 @@ def _fallback_ev_slot_policy(
     active_floor = 0.0
     preserve = False
     allocations: dict[str, dict[str, float]] = {}
+    circuit_left = None if circuit_kw is None else max(0.0, float(circuit_kw))
 
     for index, vehicle in enumerate(vehicles):
         requested = max(0.0, float(vehicle["load_kw"][slot] or 0.0))
+        if circuit_left is not None:
+            requested = min(requested, circuit_left)
         if requested <= 1e-9:
             running[index] = False
             continue
@@ -195,6 +202,8 @@ def _fallback_ev_slot_policy(
         running[index] = True
         solar_left -= solar_part
         battery_left -= battery_part
+        if circuit_left is not None:
+            circuit_left = max(0.0, circuit_left - supplied)
         total += supplied
         battery_allowed += battery_part
         active_floor = max(active_floor, floor)
@@ -1221,6 +1230,9 @@ class BatteryOptimizer:
         allow_greedy_fallback: bool = True,
     ):
         self.allow_greedy_fallback = allow_greedy_fallback
+        # Combined EV charging power allowed when every charger shares one
+        # supply circuit (Home Power shared circuit setting); None is no limit.
+        self.ev_shared_circuit_kw: float | None = None
         self.capacity_wh = capacity_wh
         self.max_charge_w = max_charge_w
         self.max_discharge_w = max_discharge_w
@@ -1328,6 +1340,19 @@ class BatteryOptimizer:
             parameters.economic_round_trip_efficiency
         )
         self.efficiency = parameters.charge_efficiency
+
+    def _ev_shared_circuit_limit_kw(self) -> float | None:
+        """Return the usable shared charger circuit power, or None for no limit."""
+        value = getattr(self, "ev_shared_circuit_kw", None)
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            limit = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(limit) or limit < 0:
+            return None
+        return limit
 
     def update_config(
         self,
@@ -6086,6 +6111,19 @@ class BatteryOptimizer:
             }
             A_ub_rows += len(ev_solar_periods)
             A_ub_rows += 4 * len(ev_battery_hold_vehicles)
+            ev_circuit_kw = self._ev_shared_circuit_limit_kw()
+            ev_circuit_periods = (
+                [
+                    t for t in range(p_n)
+                    if sum(
+                        p_ev_max_by_vehicle[vehicle][t]
+                        for vehicle in range(n_ev_vehicles)
+                    ) > ev_circuit_kw + 1e-9
+                ]
+                if ev_circuit_kw is not None
+                else []
+            )
+            A_ub_rows += len(ev_circuit_periods)
         if cost_neutral_active:
             # Six rows witness a retained executable export mode. Two more
             # rows make the initial grid-charge mode mutually exclusive with
@@ -6434,6 +6472,13 @@ class BatteryOptimizer:
                 A_ub[len(b_ub), battery_to_grid_var(t)] = 1.0
                 A_ub[len(b_ub), grid_export_var(t)] = -1.0
                 b_ub.append(0.0)
+
+            for t in ev_circuit_periods:
+                # Chargers on one shared circuit cannot all run at full rate:
+                # their combined power stays within the circuit's limit.
+                for vehicle in range(n_ev_vehicles):
+                    A_ub[len(b_ub), ev_charge_var(vehicle, t)] = 1.0
+                b_ub.append(ev_circuit_kw)
 
             for t, hold_vehicles in sorted(ev_battery_hold_vehicles.items()):
                 max_discharge = self.max_discharge_kw
@@ -8627,6 +8672,7 @@ class BatteryOptimizer:
                 dt_hours=dt,
                 max_discharge_kw=0.0 if self._grid_only_at(t) else self.max_discharge_kw,
                 natural_floor_soc=self_consumption_floor,
+                circuit_kw=self._ev_shared_circuit_limit_kw(),
             )
             ev_power_kw = float(ev_slot["load_kw"])
             for vehicle_id, allocation in ev_slot["vehicles"].items():
@@ -10176,6 +10222,7 @@ class BatteryOptimizer:
                 dt_hours=dt,
                 max_discharge_kw=0.0 if self._grid_only_at(t) else self.max_discharge_kw,
                 natural_floor_soc=self_consumption_floor,
+                circuit_kw=self._ev_shared_circuit_limit_kw(),
             )
             ev_power_kw = float(ev_slot["load_kw"])
             ev_floor = float(ev_slot["battery_floor_soc"])

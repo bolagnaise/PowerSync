@@ -12,6 +12,10 @@ PHASE_LOAD_MANAGEMENT_SCHEMA_VERSION = 1
 PHASE_CURRENT_FRESHNESS_SECONDS = 90
 DEFAULT_PHASE_CURRENT_SAFETY_MARGIN_AMPS = 2.0
 PHASES = ("l1", "l2", "l3")
+# Chargers on one shared supply circuit (see ev_shared_circuit.py).
+DEFAULT_SHARED_CIRCUIT_LIMIT_AMPS = 32
+MIN_SHARED_CIRCUIT_LIMIT_AMPS = 6
+MAX_SHARED_CIRCUIT_LIMIT_AMPS = 400
 
 HOME_POWER_DEFAULTS: dict[str, Any] = {
     "phase_type": "single",
@@ -24,6 +28,8 @@ HOME_POWER_DEFAULTS: dict[str, Any] = {
     "phase_current_entity_l2": "",
     "phase_current_entity_l3": "",
     "phase_current_safety_margin_amps": DEFAULT_PHASE_CURRENT_SAFETY_MARGIN_AMPS,
+    "shared_circuit_enabled": False,
+    "shared_circuit_limit_amps": DEFAULT_SHARED_CIRCUIT_LIMIT_AMPS,
 }
 
 _ENTITY_ID_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
@@ -53,7 +59,58 @@ def normalize_home_power_settings(
         normalized["phase_current_safety_margin_amps"] = (
             DEFAULT_PHASE_CURRENT_SAFETY_MARGIN_AMPS
         )
+    _normalize_shared_circuit(normalized)
     return normalized
+
+
+def _normalize_shared_circuit(settings: dict[str, Any]) -> None:
+    """Coerce the shared charger circuit keys in place."""
+    raw_enabled = settings.get("shared_circuit_enabled", False)
+    if isinstance(raw_enabled, str):
+        enabled = raw_enabled.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        enabled = bool(raw_enabled)
+    settings["shared_circuit_enabled"] = enabled
+    raw_limit = settings.get("shared_circuit_limit_amps")
+    if raw_limit is None or raw_limit == "":
+        settings["shared_circuit_limit_amps"] = DEFAULT_SHARED_CIRCUIT_LIMIT_AMPS
+        return
+    try:
+        limit = float(raw_limit)
+    except (TypeError, ValueError):
+        # Keep the bad value so validation rejects it rather than silently
+        # replacing a safety limit the user typed.
+        return
+    if math.isfinite(limit) and limit == int(limit):
+        settings["shared_circuit_limit_amps"] = int(limit)
+    else:
+        settings["shared_circuit_limit_amps"] = limit
+
+
+def validate_shared_circuit_settings(settings: Mapping[str, Any]) -> str | None:
+    """Return a user-facing error for the shared circuit keys, or ``None``."""
+    if not settings.get("shared_circuit_enabled"):
+        return None
+    raw_limit = settings.get("shared_circuit_limit_amps")
+    if isinstance(raw_limit, bool):
+        return "Shared circuit limit must be a number of amps"
+    try:
+        limit = float(raw_limit)
+    except (TypeError, ValueError):
+        return "Shared circuit limit must be a number of amps"
+    if not math.isfinite(limit):
+        return "Shared circuit limit must be a number of amps"
+    if limit < MIN_SHARED_CIRCUIT_LIMIT_AMPS:
+        return (
+            "Shared circuit limit must be at least "
+            f"{MIN_SHARED_CIRCUIT_LIMIT_AMPS} A"
+        )
+    if limit > MAX_SHARED_CIRCUIT_LIMIT_AMPS:
+        return (
+            "Shared circuit limit must be at most "
+            f"{MAX_SHARED_CIRCUIT_LIMIT_AMPS} A"
+        )
+    return None
 
 
 def required_phases(settings: Mapping[str, Any]) -> tuple[str, ...]:
@@ -66,6 +123,9 @@ def validate_home_power_settings(settings: Mapping[str, Any]) -> str | None:
     normalized = normalize_home_power_settings(settings)
     if normalized.get("phase_type") not in ("single", "three"):
         return "phase_type must be 'single' or 'three'"
+    shared_circuit_error = validate_shared_circuit_settings(normalized)
+    if shared_circuit_error:
+        return shared_circuit_error
     if not normalized["phase_load_management_enabled"]:
         return None
 

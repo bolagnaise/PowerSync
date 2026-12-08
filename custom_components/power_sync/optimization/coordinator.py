@@ -485,6 +485,7 @@ def _hhmm_to_minutes(value: Any, default: str = "17:15") -> int:
 
 
 @dataclass(frozen=True)
+
 class _TeslaGridChargeSample:
     source: str | None
     observed_at: datetime
@@ -4314,6 +4315,32 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             max_grid_import_w=import_limit_w,
             strict_grid_import_limit=import_limit_w == 0,
         )
+        self._optimizer.ev_shared_circuit_kw = self._ev_shared_circuit_kw()
+
+    def _ev_shared_circuit_kw(self) -> float | None:
+        """Return the shared charger circuit limit as power, or None when off."""
+        try:
+            entry_data = self.hass.data.get(DOMAIN, {}).get(
+                self._entry.entry_id, {}
+            ) if self._entry else {}
+            store = entry_data.get("automation_store")
+            settings = (getattr(store, "_data", {}) or {}).get(
+                "home_power_settings", {}
+            ) or {}
+            from ..automations.ev_shared_circuit import shared_circuit_limit_amps
+
+            limit_amps = shared_circuit_limit_amps(settings)
+            if limit_amps is None:
+                return None
+            kw_per_amp = getattr(self, "_ev_circuit_kw_per_amp", None)
+            if not kw_per_amp:
+                # No charger wiring known yet: plan as single-phase, the
+                # smaller (safe) conversion.
+                kw_per_amp = float(settings.get("default_voltage") or 240) / 1000.0
+            return limit_amps * kw_per_amp
+        except Exception as err:  # planning must not fail on a bad setting
+            _LOGGER.debug("Shared charger circuit limit unavailable: %s", err)
+            return None
 
     def _configured_startup_backup_reserve(self) -> tuple[int | None, str]:
         """Return the persisted user reserve target used after temporary IDLE holds."""
@@ -10964,6 +10991,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             plans = []
             policy_diagnostics: dict[str, dict[str, Any]] = {}
+            circuit_steps_kw: list[float] = []
             for vehicle_id, state in (getattr(executor, "_state", {}) or {}).items():
                 from .ev_return import select_home_demand_plan
 
@@ -11003,6 +11031,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 charger_power_kw, min_power_kw = smart_schedule_charger_limits_kw(
                     settings, charging_plan
                 )
+                try:
+                    # One amp per phase of this charger, in kW.
+                    circuit_steps_kw.append(
+                        float(getattr(settings, "voltage", 240) or 240)
+                        * (3 if int(getattr(settings, "phases", 1) or 1) == 3 else 1)
+                        / 1000.0
+                    )
+                except (TypeError, ValueError):
+                    circuit_steps_kw.append(0.24)
                 # ChargingPlan.energy_needed_kwh is already AC-side energy:
                 # plan_charging() grosses the pack delta up by its 0.90
                 # charging efficiency. Passing the default 0.90 here applied
@@ -11301,6 +11338,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # per-vehicle identity to publish.
             plans = [plan for plan in plans if plan is not None]
             self._last_ev_optimizer_policy = policy_diagnostics or None
+            # A shared circuit limit is in amps per phase. Convert it with the
+            # chargers' own wiring, not the home's phase count: two
+            # single-phase chargers on a three-phase home still share 32 A on
+            # one phase. Mixed wiring uses the smallest conversion.
+            self._ev_circuit_kw_per_amp = (
+                min(circuit_steps_kw) if circuit_steps_kw else None
+            )
+            circuit_kw_reader = getattr(self, "_ev_shared_circuit_kw", None)
+            if getattr(self, "_optimizer", None) is not None and callable(circuit_kw_reader):
+                self._optimizer.ev_shared_circuit_kw = circuit_kw_reader()
             # ``[]`` is an intentional sentinel: a valid Smart Schedule was
             # evaluated but every managed EV slot is currently blocked. The
             # caller must suppress the legacy fixed-load overlay in that case
