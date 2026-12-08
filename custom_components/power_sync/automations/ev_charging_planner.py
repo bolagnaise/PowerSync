@@ -3673,6 +3673,14 @@ class ChargingPlanner:
             return 0
 
         if effective_start is not None:
+            if interval_start is not None:
+                # Express the start the way the caller's interval is (it may be
+                # timezone-aware): an offset from the interval's own start.
+                local_start = _as_ha_local_naive(interval_start)
+                if effective_start <= local_start:
+                    effective_start = interval_start
+                else:
+                    effective_start = interval_start + (effective_start - local_start)
             return _EVIntervalPower(available, effective_start)
         return available
 

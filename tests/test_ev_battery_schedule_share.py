@@ -151,24 +151,27 @@ def _fill_at_quarter_past_one():
     ]
 
 
-def _free_until_two(now):
+def _free_until_two(now, aware=False):
     prices = []
     for hour in range(6):
         at = now.replace(minute=0) + timedelta(hours=hour)
+        stamp = at.replace(tzinfo=timezone(timedelta(hours=10))) if aware else at
         prices.append(ev_planner.PriceForecast(
-            hour=at.isoformat(), import_cents=0.0 if at.hour < 14 else 31.0, export_cents=0.0,
+            hour=stamp.isoformat(), import_cents=0.0 if at.hour < 14 else 31.0, export_cents=0.0,
             period="super_off_peak" if at.hour < 14 else "peak",
+            end_time=(stamp + timedelta(hours=1)).isoformat() if aware else None,
         ))
     return prices
 
 
+@pytest.mark.parametrize("aware", [False, True])
 @pytest.mark.parametrize("deadline", [None, datetime(2026, 12, 8, 13, 15)])
-def test_small_need_is_never_planned_into_minutes_the_battery_owns(monkeypatch, deadline):
+def test_small_need_is_never_planned_into_minutes_the_battery_owns(monkeypatch, deadline, aware):
     planner, _ = _planner_with_schedule(monkeypatch, _fill_at_quarter_past_one())
     now = datetime(2026, 12, 8, 13, 0)
     monkeypatch.setattr(ev_planner, "_ha_local_now_naive", lambda: now)
     battery = asyncio.run(planner._get_battery_power_schedule(24))
-    prices = _free_until_two(now)
+    prices = _free_until_two(now, aware)
     no_solar = [
         ev_planner.SurplusForecast(hour=p.hour, solar_kw=0, load_kw=0, surplus_kw=0, confidence=0.5)
         for p in prices
@@ -183,5 +186,28 @@ def test_small_need_is_never_planned_into_minutes_the_battery_owns(monkeypatch, 
     if deadline is not None:
         assert plan.windows == []
         return
-    assert [w.start_time for w in plan.windows] == ["2026-12-08T13:15:00"]
+    assert len(plan.windows) == 1
+    assert _as_local_naive(plan.windows[0].start_time) == datetime(2026, 12, 8, 13, 15)
     assert plan.windows[0].estimated_energy_kwh == pytest.approx(1.0)
+
+
+def _as_local_naive(value):
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        return parsed
+    return parsed.astimezone(timezone(timedelta(hours=10))).replace(tzinfo=None)
+
+
+def test_battery_adjusted_start_keeps_an_aware_interval_aware(monkeypatch):
+    planner, tz = _planner_with_schedule(monkeypatch, _fill_at_quarter_past_one())
+    battery = asyncio.run(planner._get_battery_power_schedule(24))
+    start = datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc)  # 13:00 local
+
+    power = planner._get_available_ev_power(
+        "2026-12-08T13:00:00", 7.36, battery,
+        interval_start=start, interval_end=start + timedelta(hours=1),
+    )
+
+    assert power == pytest.approx(7.36)
+    assert power.start == datetime(2026, 12, 8, 3, 15, tzinfo=timezone.utc)
+    assert power.start > start
