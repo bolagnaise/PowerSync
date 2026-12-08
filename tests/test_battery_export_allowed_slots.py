@@ -15174,6 +15174,8 @@ def _foxess_preserve_restore_handler(coordinator, energy, force_state, *, supers
         "force_charge_state": force_state,
         "force_discharge_state": {"active": False, "expires_at": None},
         "_restore_superseded": lambda _stage: superseded,
+        "_restore_completed": lambda: None,
+        "_restore_not_completed": lambda _reason: None,
         "suppress_notification": True,
         "async_dispatcher_send": lambda *_args: None,
         "persist_force_mode_state": lambda: asyncio.sleep(0),

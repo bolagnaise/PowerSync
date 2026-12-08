@@ -950,6 +950,7 @@ def test_solaredge_self_consumption_expiry_releases_only_matching_override(outco
         "_clear_hold_soc_state": Mock(),
         "suppress_notification": True,
         "_restore_superseded": lambda reason: generation[0] != restore_generation[0],
+        "_restore_not_completed": lambda _reason: None,
     }
 
     async def persist():

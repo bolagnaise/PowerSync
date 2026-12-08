@@ -43321,6 +43321,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         def _restore_not_completed(reason: str) -> dict[str, Any] | None:
             return {"success": False, "error": reason} if confirm_restore or response_requested else None
 
+        def _restore_completed() -> dict[str, Any] | None:
+            return {"success": True, "error": None} if confirm_restore or response_requested else None
+
         if source == "optimizer" and hold_soc_state.get("active"):
             _LOGGER.info("Optimizer restore skipped while manual Hold SoC owns battery control")
             return _restore_not_completed("manual Hold SoC is active")
@@ -43851,7 +43854,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         raise HomeAssistantError(
                             "Sigenergy restore failed: Modbus host not configured"
                         )
-                    return
+                    return _restore_not_completed("Sigenergy Modbus host not configured")
                 else:
                     modbus_port = entry.options.get(
                         CONF_SIGENERGY_MODBUS_PORT,
@@ -43905,10 +43908,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             raise HomeAssistantError(
                                 "Sigenergy hardware restore returned false"
                             )
-                        return
+                        return _restore_not_completed("battery did not confirm restore_normal")
 
                 if _restore_superseded("Sigenergy restore"):
-                    return
+                    return _restore_not_completed("restoration superseded")
 
                 # Clear state
                 force_discharge_state["active"] = False
@@ -43953,7 +43956,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 })
 
                 await persist_force_mode_state()
-                return
+                return _restore_completed()
             except HomeAssistantError:
                 raise
             except Exception as e:
@@ -43963,7 +43966,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     raise HomeAssistantError(
                         "Sigenergy restore_normal failed"
                     ) from e
-                return
+                return _restore_not_completed("battery did not confirm restore_normal")
 
         # Check if this is a FoxESS system
         is_foxess = bool(entry.data.get(CONF_BATTERY_SYSTEM) == BATTERY_SYSTEM_FOXESS or entry.data.get(CONF_FOXESS_HOST) or entry.data.get(CONF_FOXESS_SERIAL_PORT))
@@ -43979,7 +43982,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 entry_data.pop("_last_foxess_curtailment_reapply", None)
 
                 if _restore_superseded("FoxESS restore"):
-                    return
+                    return _restore_not_completed("restoration superseded")
 
                 # A successful restore has replaced any earlier EV Backup
                 # hold. Require a fresh acknowledgement on the next eligible
@@ -44014,12 +44017,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 })
 
                 await persist_force_mode_state()
-                return
+                return _restore_completed()
             except HomeAssistantError:
                 raise
             except Exception as e:
                 _LOGGER.error(f"Error in FoxESS restore normal: {e}", exc_info=True)
-                return
+                return _restore_not_completed("battery did not confirm restore_normal")
 
         # Check if this is a GoodWe system
         if is_goodwe:
@@ -44040,7 +44043,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     )
 
                 if _restore_superseded("GoodWe restore"):
-                    return
+                    return _restore_not_completed("restoration superseded")
 
                 if restore_was_hold_soc:
                     _clear_hold_soc_state()
@@ -44082,7 +44085,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 })
 
                 await persist_force_mode_state()
-                return
+                return _restore_completed()
             except HomeAssistantError:
                 raise
             except Exception as e:
@@ -44102,11 +44105,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             try:
                 entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
                 alphaess_coord = entry_data.get("alphaess_coordinator")
-                if alphaess_coord:
-                    await alphaess_coord.restore_normal()
+                alphaess_restored = bool(
+                    alphaess_coord and await alphaess_coord.restore_normal()
+                )
 
                 if _restore_superseded("AlphaESS restore"):
-                    return
+                    return _restore_not_completed("restoration superseded")
 
                 force_charge_state["active"] = False
                 force_discharge_state["active"] = False
@@ -44130,10 +44134,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 })
 
                 await persist_force_mode_state()
-                return
+                if not alphaess_restored:
+                    return _restore_not_completed("battery did not confirm restore_normal")
+                return _restore_completed()
             except Exception as e:
                 _LOGGER.error(f"Error in AlphaESS restore normal: {e}", exc_info=True)
-                return
+                return _restore_not_completed("battery did not confirm restore_normal")
 
         # Check if this is an ESY Sunhome system
         is_esy_sunhome = bool(entry.data.get(CONF_ESY_CONFIG_ENTRY_ID))
@@ -44147,7 +44153,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     )
 
                 if _restore_superseded("ESY Sunhome restore"):
-                    return
+                    return _restore_not_completed("restoration superseded")
 
                 force_charge_state["active"] = False
                 force_discharge_state["active"] = False
@@ -44171,12 +44177,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 })
 
                 await persist_force_mode_state()
-                return
+                return _restore_completed()
             except HomeAssistantError:
                 raise
             except Exception as e:
                 _LOGGER.error(f"Error in ESY Sunhome restore normal: {e}", exc_info=True)
-                return
+                return _restore_not_completed("battery did not confirm restore_normal")
 
         # Check if this is a Solax system
         is_solax_local = bool(
@@ -44193,7 +44199,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     )
 
                 if _restore_superseded("Solax restore"):
-                    return
+                    return _restore_not_completed("restoration superseded")
 
                 force_charge_state["active"] = False
                 force_discharge_state["active"] = False
@@ -44217,12 +44223,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 })
 
                 await persist_force_mode_state()
-                return
+                return _restore_completed()
             except HomeAssistantError:
                 raise
             except Exception as e:
                 _LOGGER.error(f"Error in Solax restore normal: {e}", exc_info=True)
-                return
+                return _restore_not_completed("battery did not confirm restore_normal")
 
         is_saj_h2_local = bool(entry.data.get(CONF_SAJ_CONFIG_ENTRY_ID))
         if is_saj_h2_local:
@@ -44241,7 +44247,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     )
 
                 if _restore_superseded("SAJ H2 restore"):
-                    return
+                    return _restore_not_completed("restoration superseded")
 
                 force_charge_state["active"] = False
                 force_discharge_state["active"] = False
@@ -44265,12 +44271,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 })
 
                 await persist_force_mode_state()
-                return
+                return _restore_completed()
             except HomeAssistantError:
                 raise
             except Exception as e:
                 _LOGGER.error(f"Error in SAJ H2 restore normal: {e}", exc_info=True)
-                return
+                return _restore_not_completed("battery did not confirm restore_normal")
 
         is_fronius_reserva_local = bool(entry.data.get(CONF_FRONIUS_RESERVA_CONFIG_ENTRY_ID))
         if is_fronius_reserva_local:
@@ -44283,7 +44289,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     )
 
                 if _restore_superseded("Fronius Reserva restore"):
-                    return
+                    return _restore_not_completed("restoration superseded")
 
                 force_charge_state["active"] = False
                 force_discharge_state["active"] = False
@@ -44307,12 +44313,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 })
 
                 await persist_force_mode_state()
-                return
+                return _restore_completed()
             except HomeAssistantError:
                 raise
             except Exception as e:
                 _LOGGER.error(f"Error in Fronius GEN24 storage restore normal: {e}", exc_info=True)
-                return
+                return _restore_not_completed("battery did not confirm restore_normal")
 
         is_neovolt_local = bool(_get_neovolt_entry_ids(entry.data, hass))
         if is_neovolt_local:
@@ -44325,7 +44331,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     )
 
                 if _restore_superseded("Neovolt restore"):
-                    return
+                    return _restore_not_completed("restoration superseded")
 
                 force_charge_state["active"] = False
                 force_discharge_state["active"] = False
@@ -44349,12 +44355,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 })
 
                 await persist_force_mode_state()
-                return
+                return _restore_completed()
             except HomeAssistantError:
                 raise
             except Exception as e:
                 _LOGGER.error(f"Error in Neovolt restore normal: {e}", exc_info=True)
-                return
+                return _restore_not_completed("battery did not confirm restore_normal")
 
         is_solaredge_local = bool(
             entry.data.get(CONF_BATTERY_SYSTEM) == BATTERY_SYSTEM_SOLAREDGE
@@ -44387,7 +44393,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     )
 
                 if _restore_superseded("SolarEdge restore"):
-                    return
+                    return _restore_not_completed("restoration superseded")
 
                 # The controller is now confirmed normal, so retire the prior
                 # local timer and state together. A rejected/uncertain result
@@ -44451,7 +44457,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     )
 
                 if _restore_superseded("Anker Solix restore"):
-                    return
+                    return _restore_not_completed("restoration superseded")
 
                 force_charge_state["active"] = False
                 force_discharge_state["active"] = False
@@ -44475,12 +44481,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 })
 
                 await persist_force_mode_state()
-                return
+                return _restore_completed()
             except HomeAssistantError:
                 raise
             except Exception as e:
                 _LOGGER.error(f"Error in Anker Solix restore normal: {e}", exc_info=True)
-                return
+                return _restore_not_completed("battery did not confirm restore_normal")
 
         # Check if this is a Sungrow system
         is_sungrow = bool(entry.data.get(CONF_SUNGROW_HOST))
@@ -44516,7 +44522,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     )
 
                 if _restore_superseded("Sungrow restore"):
-                    return
+                    return _restore_not_completed("restoration superseded")
 
                 force_charge_state["active"] = False
                 force_discharge_state["active"] = False
@@ -44540,7 +44546,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 })
 
                 await persist_force_mode_state()
-                return
+                return _restore_completed()
             except HomeAssistantError:
                 raise
             except Exception as e:

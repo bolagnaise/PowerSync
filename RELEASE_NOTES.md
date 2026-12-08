@@ -1,4 +1,4 @@
-<!-- release: v2.12.2025 -->
+<!-- release: v2.12.2026 -->
 
 ## FoxESS Cloud stays within its daily API limit
 
