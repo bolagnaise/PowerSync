@@ -7243,9 +7243,15 @@ class SungrowEnergyCoordinator(DataUpdateCoordinator):
         after a failed or partial restore so the optimizer can retry the captured
         baseline and normal mode on a later self-consumption cycle, including
         Sungrow models that do not expose readable export-limit registers.
+
+        A limit held by solar curtailment is not outstanding optimizer work:
+        restore_normal deliberately keeps it until curtailment ends.
         """
         return bool(
-            getattr(self, "_pre_control_export_limit_captured", False)
+            (
+                getattr(self, "_pre_control_export_limit_captured", False)
+                and not self.curtailment_export_limit_owned
+            )
             or getattr(self, "_optimizer_restore_retry_pending", False)
         )
 

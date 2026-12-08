@@ -869,6 +869,32 @@ def test_sungrow_pending_optimizer_export_restore_is_ownership_only():
         restore()
 
 
+def test_sungrow_curtailment_limit_is_not_a_pending_optimizer_restore():
+    """Ticket 191: every optimizer cycle rewrote EMS registers while curtailed."""
+    SungrowEnergyCoordinator, restore = _load_sungrow_energy_coordinator()
+
+    async def run():
+        controller = _FakeSungrowController()
+        coordinator = _new_sungrow_coordinator(SungrowEnergyCoordinator, controller)
+        coordinator.data = dict(controller.battery_data)
+        assert await coordinator.set_curtailment_export_limit(0)
+        curtailed = coordinator.pending_optimizer_export_restore
+        owned = coordinator.curtailment_export_limit_owned
+        # A failed optimizer restore must still be retried.
+        coordinator._optimizer_restore_retry_pending = True
+        retry = coordinator.pending_optimizer_export_restore
+        coordinator._optimizer_restore_retry_pending = False
+        # An export overlapping curtailment takes the limit over.
+        assert await coordinator.force_grid_export(export_limit_w=4400)
+        overlap = coordinator.pending_optimizer_export_restore
+        return owned, curtailed, retry, overlap
+
+    try:
+        assert asyncio.run(run()) == (True, False, True, True)
+    finally:
+        restore()
+
+
 def test_dual_sungrow_aggregates_pending_optimizer_export_restore():
     DualSungrowCoordinator, restore = _load_dual_sungrow_coordinator()
 
