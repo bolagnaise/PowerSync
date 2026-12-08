@@ -3010,6 +3010,8 @@ class AmberPriceSensor(PowerSyncCurrencyMixin, CoordinatorEntity, RestoredNumeri
         if self.entity_description.value_fn:
             value = self.entity_description.value_fn(self.coordinator.data)
             _LOGGER.debug("AmberPriceSensor %s native_value: %s", self.entity_description.key, value)
+            if isinstance(self.coordinator, LocalvoltsPriceCoordinator):
+                return value
             return value if value is not None else self._restored_numeric_value(self.entity_description.key)
         return None
 

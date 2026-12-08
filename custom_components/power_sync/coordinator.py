@@ -2399,6 +2399,33 @@ def _localvolts_interval_start(interval_end: str, duration_minutes: int = 5) -> 
         return interval_end
 
 
+def _localvolts_interval_is_current(interval_end: Any, now: datetime) -> bool:
+    """Check whether an interval end covers the current five-minute period."""
+    if not isinstance(interval_end, str):
+        return False
+    try:
+        end = datetime.fromisoformat(interval_end.replace("Z", "+00:00"))
+        if end.utcoffset() is None or now.utcoffset() is None:
+            return False
+        return end - timedelta(minutes=5) <= now < end
+    except (ValueError, OverflowError):
+        return False
+
+
+def _localvolts_has_current_prices(data: Any, now: datetime) -> bool:
+    """Require both valid actual/expected prices for the current interval."""
+    if not isinstance(data, dict):
+        return False
+    channels = {
+        row.get("channelType")
+        for row in data.get("current", [])
+        if isinstance(row, dict)
+        and row.get("price_available") is True
+        and _localvolts_interval_is_current(row.get("nemTime"), now)
+    }
+    return {"general", "feedIn"} <= channels
+
+
 class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
     """Coordinator to fetch Localvolts electricity price data.
 
@@ -2420,13 +2447,102 @@ class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
             async_get_clientsession(hass), api_key, partner_id
         )
         self.nmi = nmi
+        self._boundary_poll_lock = asyncio.Lock()
+        self._last_boundary_poll: datetime | None = None
+        self._boundary_poll_task: asyncio.Task | None = None
+        self._boundary_poll_cancel = None
+        self._boundary_poll_stopped = False
 
         super().__init__(
             hass,
             _LOGGER,
             name=f"{DOMAIN}_localvolts_prices",
-            update_interval=timedelta(minutes=5),
+            update_interval=None,
         )
+
+    def async_start_boundary_polling(self):
+        """Poll from :10 through :180 of each five-minute interval."""
+        from homeassistant.helpers.event import async_track_utc_time_change
+
+        self._boundary_poll_stopped = False
+        self._boundary_poll_cancel = async_track_utc_time_change(
+            self.hass, self._async_boundary_poll, second=[0, 10, 20, 30, 40, 50],
+        )
+        return self.async_stop_boundary_polling
+
+    def async_stop_boundary_polling(self) -> None:
+        """Cancel the polling timer and any in-flight scheduled request."""
+        self._boundary_poll_stopped = True
+        if self._boundary_poll_cancel is not None:
+            self._boundary_poll_cancel()
+            self._boundary_poll_cancel = None
+        if self._boundary_poll_task is not None:
+            self._boundary_poll_task.cancel()
+
+    async def _async_boundary_poll(self, now: datetime) -> None:
+        """Refresh at each boundary and retry missing prices for three minutes."""
+        now = dt_util.utcnow()
+        if self._boundary_poll_stopped:
+            return
+        self._expire_current_prices(now)
+        boundary = now.replace(
+            minute=now.minute - now.minute % 5, second=0, microsecond=0,
+        )
+        elapsed = (now - boundary).total_seconds()
+        if (
+            elapsed < 10
+            or elapsed > 180
+            or self._boundary_poll_lock.locked()
+        ):
+            return
+        async with self._boundary_poll_lock:
+            if (
+                self._last_boundary_poll == boundary
+                and self.last_update_success
+                and _localvolts_has_current_prices(self.data, now)
+            ):
+                return
+            self._last_boundary_poll = boundary
+            self._boundary_poll_task = asyncio.current_task()
+            try:
+                await self.async_refresh()
+            finally:
+                self._boundary_poll_task = None
+
+    def _retained_current_prices(self, now: datetime) -> list[dict[str, Any]]:
+        """Retain a complete pair for at most a minute after its interval ends."""
+        data = self.data if isinstance(self.data, dict) else {}
+        prices = data.get("current", [])
+        if not isinstance(prices, list) or len(prices) != 2:
+            return []
+        if any(not isinstance(row, dict) or row.get("price_available") is not True
+               for row in prices):
+            return []
+        if {row.get("channelType") for row in prices} != {"general", "feedIn"}:
+            return []
+        ends = {row.get("nemTime") for row in prices}
+        if len(ends) != 1:
+            return []
+        end_value = next(iter(ends))
+        if not isinstance(end_value, str):
+            return []
+        try:
+            end = datetime.fromisoformat(end_value.replace("Z", "+00:00"))
+            if end.utcoffset() is None or now.utcoffset() is None:
+                return []
+            if end - timedelta(minutes=5) <= now < end + timedelta(seconds=60):
+                return prices
+        except (ValueError, OverflowError):
+            pass
+        return []
+
+    def _expire_current_prices(self, now: datetime) -> None:
+        """Notify listeners when a retained price pair passes its grace period."""
+        if (isinstance(self.data, dict) and self.data.get("current")
+                and not self._retained_current_prices(now)):
+            _LOGGER.warning("Localvolts current prices expired; prices are unavailable")
+            self.data = {**self.data, "current": []}
+            self.async_update_listeners()
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from Localvolts API and convert to Amber-compatible format."""
@@ -2476,6 +2592,44 @@ class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
                 else:
                     forecast_prices.extend([general_entry, feedin_entry])
 
+            now = dt_util.utcnow()
+            matching_prices = [
+                row for row in current_prices
+                if _localvolts_interval_is_current(row["nemTime"], now)
+            ]
+            active = {}
+            if matching_prices:
+                # Consumers use both first and last channel matches. Keep only
+                # the active pair in current; retain other intervals for planning.
+                for row in matching_prices:
+                    channel = row["channelType"]
+                    previous = active.get(channel)
+                    if previous is None or (
+                        not previous["price_available"] and row["price_available"]
+                    ):
+                        active[channel] = row
+            if all(
+                active.get(channel, {}).get("price_available") is True
+                for channel in ("general", "feedIn")
+            ):
+                forecast_prices = [
+                    row for row in forecast_prices
+                    if not (
+                        row["channelType"] in active
+                        and _localvolts_interval_is_current(row["nemTime"], now)
+                    )
+                ]
+                forecast_prices.extend(
+                    row for row in current_prices
+                    if not _localvolts_interval_is_current(row["nemTime"], now)
+                )
+                current_prices = list(active.values())
+            else:
+                forecast_prices.extend(current_prices)
+                current_prices = self._retained_current_prices(now)
+                if not current_prices and isinstance(self.data, dict) and self.data.get("current"):
+                    _LOGGER.warning("Localvolts current prices expired; prices are unavailable")
+            forecast_prices = [row for row in forecast_prices if row["price_available"]]
             _LOGGER.debug(
                 "Localvolts data: %d current entries, %d forecast entries",
                 len(current_prices),

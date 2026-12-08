@@ -30875,6 +30875,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             # Current price from Localvolts API data
             current_prices = localvolts_coordinator.data.get("current", [])
+            if not current_prices:
+                _LOGGER.warning("Localvolts current prices unavailable; skipping tariff sync")
+                return
             if current_prices:
                 current_actual_interval = {'general': None, 'feedIn': None}
                 for price in current_prices:
@@ -53133,6 +53136,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await _setup_diagnostics(hass, entry)
     except Exception:
         _LOGGER.warning("Ongoing diagnostics unavailable; energy control remains active")
+
+    if localvolts_coordinator:
+        entry.async_on_unload(localvolts_coordinator.async_start_boundary_polling())
 
     _LOGGER.info("PowerSync integration setup complete!")
     _LOGGER.info("Domain '%s' registered successfully", DOMAIN)
