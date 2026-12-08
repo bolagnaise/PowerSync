@@ -420,6 +420,68 @@ def test_no_idle_charges_enough_for_the_whole_demand_window(
     assert sum(result.grid_import_w[i] for i in today) / 12_000 < .2
 
 
+@pytest.mark.parametrize("start_hour", [9, 11])
+@pytest.mark.parametrize(
+    ("capacity_wh", "energy_kwh", "minimum_soc"),
+    [(56_000, (24.7,), .9), (70_000, (24.7, 9.6), .85), (90_000, (24.7, 9.6), .85)],
+)
+def test_no_idle_fills_battery_while_cars_charge_in_cheap_window(
+    battery_optimizer_module, start_hour, capacity_wh, energy_kwh, minimum_soc,
+):
+    """Cars must not drain the battery in the window meant to fill it."""
+    ev_load_plan = importlib.import_module("power_sync.optimization.ev_load_plan")
+    start = datetime(2026, 12, 8, start_hour, 5)
+    stamps = [start + timedelta(minutes=5 * slot) for slot in range(576)]
+    cheap = [
+        slot for slot, stamp in enumerate(stamps)
+        if stamp.day == 8 and 11 <= stamp.hour < 16
+    ]
+    plans = []
+    for index, energy in enumerate(energy_kwh):
+        power = [0.0] * 576
+        for slot in cheap[:int(energy / .9 / 11 * 12) + 3]:
+            power[slot] = 11.04
+        plans.append(ev_load_plan.EVChargePlan(
+            vehicle_id=f"car_{index}", max_power_kw=tuple(power),
+            energy_needed_kwh=energy, min_power_kw=3.45,
+            allow_grid=(True,) * 576, allow_solar=(True,) * 576,
+            allow_battery=(True,) * 576, window_source=("grid_offpeak",) * 576,
+            initially_charging=index == 0,
+        ))
+    optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=capacity_wh, max_charge_w=15_000, max_discharge_w=15_000,
+        max_grid_import_w=25_200, max_grid_export_w=15_000, backup_reserve=.2,
+        hardware_reserve=.1, efficiency=.92 ** .5, interval_minutes=5,
+        horizon_hours=48, allow_greedy_fallback=False,
+    )
+
+    result = optimizer.optimize(
+        import_prices=[
+            .066 if 11 <= s.hour < 16 else .4538 if 16 <= s.hour < 21 else .2402
+            for s in stamps
+        ],
+        export_prices=[.25 if 17 <= s.hour < 21 else .02 for s in stamps],
+        solar_forecast=[
+            max(0.0, 4.5 * (1 - ((s.hour + s.minute / 60 - 12) / 6.5) ** 2))
+            for s in stamps
+        ],
+        load_forecast=[
+            3.0 if 16 <= s.hour < 22 else 2.0 if 7 <= s.hour else 1.2
+            for s in stamps
+        ],
+        current_soc=.31, acquisition_cost_kwh=.05, allow_battery_export=True,
+        allow_grid_charge=True, schedule_timestamps=stamps, disable_idle=True,
+        ev_plan=plans,
+    )
+
+    assert result.feasible and result.solver_used == "highs"
+    assert all(action.action != "idle" for action in result.schedule.actions)
+    assert result.schedule.actions[cheap[-1]].soc >= minimum_soc
+    for plan in plans:
+        delivered = sum(result.ev_charge_by_vehicle_w[plan.vehicle_id]) / 12_000
+        assert delivered * .9 >= plan.energy_needed_kwh - .1
+
+
 def test_highs_result_retains_solved_solar_curtailment_in_watts(
     battery_optimizer_module,
 ):

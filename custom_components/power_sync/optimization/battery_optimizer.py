@@ -80,6 +80,8 @@ PRE_WINDOW_REACHABILITY_MARGIN_SOC = 1e-6
 # slots, so keep a small bounded allowance before using the projected plan.
 MODE_PROJECTION_MAX_ITERATIONS = 8
 NO_IDLE_CHARGE_EXPANSION_PASSES = 3
+# Far below any tariff step, so this only reorders charging at equal prices.
+NO_IDLE_EV_CHARGE_PREFERENCE_PER_KWH = 1e-3
 MODE_PROJECTION_DEADLINE_TOLERANCE_SOC = 0.0001
 MODE_PROJECTION_SELF_USE_REL_TOL = 1e-4
 # Coarse-period floor projection can move less than 20 Wh per contiguous
@@ -3999,6 +4001,65 @@ class BatteryOptimizer:
                 }
                 return retained
 
+            def _cheapest_projection() -> OptimizerResult:
+                # A cycle has no better answer in its last pass than in any
+                # other, and successive passes can keep dropping charge slots.
+                # Every pass is physically projected, so keep the cheapest one
+                # that gives up no car charging, final charge or deadline.
+                if (
+                    cost_neutral_earnings_cap is not None
+                    or cost_neutral_plan is not None
+                    or any(import_bonus_prices)
+                    or any(export_bonus_prices or [])
+                    or any(mode is not None for mode in fixed_modes)
+                    or projected_deadline_soc_limit is not None
+                    or price_valid_slots is not None
+                    and not all(price_valid_slots[:n])
+                ):
+                    return last_result
+
+                def cost(plan: OptimizerResult) -> float:
+                    return sum(
+                        plan.grid_import_w[slot] * import_prices[slot]
+                        - plan.grid_export_w[slot] * export_prices[slot]
+                        for slot in range(n)
+                    ) * self.dt_hours / 1000.0
+
+                def ev_kwh(plan: OptimizerResult) -> dict[str, float]:
+                    return {
+                        vehicle: math.fsum(series) * self.dt_hours / 1000.0
+                        for vehicle, series in plan.ev_charge_by_vehicle_w.items()
+                    }
+
+                last_ev = ev_kwh(last_result)
+                last_meets_deadline = self._schedule_meets_effective_deadline(
+                    last_result.schedule, last_result.lp_stats
+                )
+                best = last_result
+                best_cost = cost(last_result) - 0.005
+                for plan in projections:
+                    plan_ev = ev_kwh(plan)
+                    if (
+                        plan.feasible
+                        and plan.schedule.actions[-1].soc
+                        >= last_result.schedule.actions[-1].soc - 0.001
+                        and all(
+                            plan_ev.get(vehicle, 0.0) >= kwh - 0.05
+                            for vehicle, kwh in last_ev.items()
+                        )
+                        and (
+                            not last_meets_deadline
+                            or self._schedule_meets_effective_deadline(
+                                plan.schedule, plan.lp_stats
+                            )
+                        )
+                        and cost(plan) < best_cost
+                    ):
+                        best = plan
+                        best_cost = cost(plan)
+                return best
+
+            projections: list[OptimizerResult] = []
             for iteration in range(MODE_PROJECTION_MAX_ITERATIONS):
                 result = _solve_modes(
                     mode_slots, required_self_use_kw, projected_deadline_soc_limit
@@ -4119,15 +4180,16 @@ class BatteryOptimizer:
                 mode_slots = next_modes
                 required_self_use_kw = next_required
                 last_result = result
+                projections.append(result)
 
             # Every pass is rendered through _build_schedule(), which caps the
             # chronological trajectory to the physical and export floors. If
-            # the command projection cycles, retain that last feasible projected
+            # the command projection cycles, retain the best feasible projected
             # HiGHS plan instead of replacing a valuable 48-hour plan with the
             # much less capable emergency greedy heuristic.
             _LOGGER.warning(
                 "Optimizer command-mode projection did not converge after %d passes; "
-                "using the last physically projected HiGHS plan",
+                "using the best physically projected HiGHS plan",
                 MODE_PROJECTION_MAX_ITERATIONS,
             )
             if last_result is None:
@@ -4157,6 +4219,7 @@ class BatteryOptimizer:
                     manual_required_discharge_kw,
                     ev_plan,
                 )
+            last_result = _cheapest_projection()
             last_result.lp_stats = {
                 **last_result.lp_stats,
                 "mode_iterations": MODE_PROJECTION_MAX_ITERATIONS,
@@ -5562,6 +5625,23 @@ class BatteryOptimizer:
             # not a degradation-cost model.
             if not free_charge_tiebreak_slot:
                 c[charge_var(t)] += 1e-5 * p_dt[t]
+            if (
+                disable_idle
+                and ev_charge_active
+                and p_import[t] > NO_IDLE_EV_CHARGE_PREFERENCE_PER_KWH
+                and any(
+                    p_ev_max_by_vehicle[vehicle][t] > 1e-9
+                    and p_ev_allow_grid[vehicle][t]
+                    and p_ev_allow_battery[vehicle][t]
+                    and not p_ev_preserve_battery[vehicle][t]
+                    for vehicle in range(n_ev_vehicles)
+                )
+            ):
+                # With No Idle only charging stops the battery feeding the
+                # car, so at equal prices charge while the car can draw. The
+                # default later preference drained the battery first and left
+                # too few cheap slots to refill it.
+                c[charge_var(t)] -= NO_IDLE_EV_CHARGE_PREFERENCE_PER_KWH * p_dt[t]
             c[discharge_var(t)] += 1e-5 * p_dt[t]
             if economic_adjustment_active:
                 physical_rte = max(self.physical_round_trip_efficiency, 1e-9)
