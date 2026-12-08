@@ -24524,6 +24524,7 @@ class HomePowerSettingsView(HomeAssistantView):
                 "success": True,
                 "settings": settings,
                 "phase_load_management_supported": True,
+                "shared_circuit_supported": True,
                 "phase_load_management_schema_version": (
                     PHASE_LOAD_MANAGEMENT_SCHEMA_VERSION
                 ),
@@ -24565,6 +24566,8 @@ class HomePowerSettingsView(HomeAssistantView):
                 "phase_current_entity_l2",
                 "phase_current_entity_l3",
                 "phase_current_safety_margin_amps",
+                "shared_circuit_enabled",
+                "shared_circuit_limit_amps",
             ]:
                 if key in data:
                     settings[key] = data[key]
@@ -24595,6 +24598,7 @@ class HomePowerSettingsView(HomeAssistantView):
                 "success": True,
                 "settings": settings,
                 "phase_load_management_supported": True,
+                "shared_circuit_supported": True,
                 "phase_load_management_schema_version": (
                     PHASE_LOAD_MANAGEMENT_SCHEMA_VERSION
                 ),

@@ -3975,6 +3975,8 @@ def test_ev_phase_load_management_options_and_translations_are_complete():
             "phase_current_entity_l1",
             "phase_current_entity_l2",
             "phase_current_entity_l3",
+            "shared_circuit_enabled",
+            "shared_circuit_limit_amps",
         }
         assert set(step["data_description"]) == set(step["data"])
         assert "certified breaker protection" in step["description"]

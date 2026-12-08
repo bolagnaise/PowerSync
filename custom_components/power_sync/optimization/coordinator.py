@@ -4314,6 +4314,28 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             max_grid_import_w=import_limit_w,
             strict_grid_import_limit=import_limit_w == 0,
         )
+        self._optimizer.ev_shared_circuit_kw = self._ev_shared_circuit_kw()
+
+    def _ev_shared_circuit_kw(self) -> float | None:
+        """Return the shared charger circuit limit as power, or None when off."""
+        try:
+            entry_data = self.hass.data.get(DOMAIN, {}).get(
+                self._entry.entry_id, {}
+            ) if self._entry else {}
+            store = entry_data.get("automation_store")
+            settings = (getattr(store, "_data", {}) or {}).get(
+                "home_power_settings", {}
+            ) or {}
+            from ..automations.ev_shared_circuit import shared_circuit_limit_kw
+
+            return shared_circuit_limit_kw(
+                settings,
+                voltage=settings.get("default_voltage") or 240,
+                phases=3 if settings.get("phase_type") == "three" else 1,
+            )
+        except Exception as err:  # planning must not fail on a bad setting
+            _LOGGER.debug("Shared charger circuit limit unavailable: %s", err)
+            return None
 
     def _configured_startup_backup_reserve(self) -> tuple[int | None, str]:
         """Return the persisted user reserve target used after temporary IDLE holds."""

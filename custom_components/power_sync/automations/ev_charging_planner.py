@@ -3551,6 +3551,52 @@ class ChargingPlanner:
         energy_kwh = (soc - floor) / 100.0 * capacity_kwh if soc > floor else 0.0
         return energy_kwh, spec_kilo("max_discharge_w", CONF_OPTIMIZATION_MAX_DISCHARGE_W)
 
+    def _shared_circuit_charger_max_kw(
+        self,
+        charger_max_kw: float,
+        hour: str,
+        reserved_ev_power_schedule: Optional[Dict[str, float] | _EVPowerReservations],
+        charging_power_step_kw: Optional[float],
+        interval_start: Optional[datetime],
+    ) -> float:
+        """Cap one car's planned power by what the shared charger circuit leaves.
+
+        With the Home Power shared circuit setting on, every charger is on
+        one circuit. Power already reserved for other cars in this slot comes
+        out of the circuit's limit, so two cars are never both planned at
+        full rate.
+        """
+        try:
+            entry_data = self.hass.data.get(DOMAIN, {}).get(
+                self.config_entry.entry_id, {}
+            )
+            store = entry_data.get("automation_store")
+            settings = (getattr(store, "_data", {}) or {}).get(
+                "home_power_settings", {}
+            ) or {}
+        except (AttributeError, TypeError):
+            return charger_max_kw
+        from .ev_shared_circuit import shared_circuit_limit_amps
+
+        limit_amps = shared_circuit_limit_amps(settings)
+        if limit_amps is None:
+            return charger_max_kw
+        step_kw = charging_power_step_kw
+        if not step_kw or step_kw <= 0:
+            try:
+                voltage = float(settings.get("default_voltage") or 240)
+            except (TypeError, ValueError):
+                voltage = 240.0
+            step_kw = (voltage if math.isfinite(voltage) and voltage > 0 else 240.0) / 1000.0
+        if isinstance(reserved_ev_power_schedule, _EVPowerReservations):
+            reserved_kw = reserved_ev_power_schedule.power_at(
+                interval_start if interval_start is not None else datetime.fromisoformat(hour)
+            )
+        else:
+            reserved_kw = (reserved_ev_power_schedule or {}).get(hour, 0)
+        circuit_kw = limit_amps * step_kw
+        return max(0.0, min(charger_max_kw, circuit_kw - max(0.0, reserved_kw or 0.0)))
+
     def _get_available_ev_power(
         self,
         hour: str,
@@ -3583,6 +3629,13 @@ class ChargingPlanner:
         Returns:
             Available power for EV in kW
         """
+        charger_max_kw = self._shared_circuit_charger_max_kw(
+            charger_max_kw,
+            hour,
+            reserved_ev_power_schedule,
+            charging_power_step_kw,
+            interval_start,
+        )
         battery_power = battery_power_schedule.get(hour, 0)
         if isinstance(reserved_ev_power_schedule, _EVPowerReservations):
             reserved_ev_power = reserved_ev_power_schedule.power_at(

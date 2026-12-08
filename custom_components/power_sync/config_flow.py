@@ -17105,6 +17105,20 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 unit_of_measurement="A",
                 mode=NumberSelectorMode.BOX,
             )),
+            vol.Optional(
+                "shared_circuit_enabled",
+                default=bool(values.get("shared_circuit_enabled", False)),
+            ): BooleanSelector(),
+            vol.Optional(
+                "shared_circuit_limit_amps",
+                default=float(values.get("shared_circuit_limit_amps") or 32),
+            ): NumberSelector(NumberSelectorConfig(
+                min=6,
+                max=400,
+                step=1,
+                unit_of_measurement="A",
+                mode=NumberSelectorMode.BOX,
+            )),
         }
         for key in phase_entity_keys:
             entity_id = str(values.get(key) or "").strip()

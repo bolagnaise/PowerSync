@@ -1,0 +1,486 @@
+"""Chargers that share one supply circuit must stay within its limit together.
+
+Scenario: two 32 A chargers wired to one circuit whose load-sharing limit is
+32 A. Each car's own maximum (32 A) is allowed alone, but never both at once.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import random
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from test_ev_ocpp_actions import _Entry, _Hass, _State, actions
+from test_optimizer_ev_cooptimization import (  # noqa: F401  (fixture import)
+    _staged_kwargs,
+    _staged_optimizer,
+    optimizer_module,
+)
+
+circuit = importlib.import_module("power_sync.automations.ev_shared_circuit")
+allocator = importlib.import_module("power_sync.automations.ev_phase_allocator")
+CircuitLoad = circuit.CircuitLoad
+
+
+# ---------------------------------------------------------------------------
+# Settings
+
+
+def test_shared_circuit_defaults_off_at_32a_and_round_trips():
+    settings = allocator.normalize_home_power_settings()
+    assert settings["shared_circuit_enabled"] is False
+    assert settings["shared_circuit_limit_amps"] == 32
+    assert circuit.shared_circuit_limit_amps(settings) is None
+
+    settings = allocator.normalize_home_power_settings(
+        {"shared_circuit_enabled": "true", "shared_circuit_limit_amps": "40"}
+    )
+    assert settings["shared_circuit_enabled"] is True
+    assert settings["shared_circuit_limit_amps"] == 40
+    assert allocator.validate_home_power_settings(settings) is None
+    assert circuit.shared_circuit_limit_amps(settings) == 40
+    assert circuit.shared_circuit_limit_kw(settings) == pytest.approx(9.6)
+    assert circuit.shared_circuit_limit_kw(settings, phases=3) == pytest.approx(28.8)
+
+
+@pytest.mark.parametrize("bad", [0, 5, 401, "abc", float("nan"), True])
+def test_enabled_shared_circuit_rejects_unusable_limits(bad):
+    settings = allocator.normalize_home_power_settings(
+        {"shared_circuit_enabled": True, "shared_circuit_limit_amps": bad}
+    )
+    assert allocator.validate_home_power_settings(settings)
+    # A stored bad value still limits, at the smallest legal limit.
+    assert circuit.shared_circuit_limit_amps(settings) in (6.0, 400.0)
+
+
+def test_disabled_shared_circuit_ignores_its_limit_value():
+    settings = allocator.normalize_home_power_settings(
+        {"shared_circuit_enabled": False, "shared_circuit_limit_amps": 2}
+    )
+    assert allocator.validate_home_power_settings(settings) is None
+
+
+# ---------------------------------------------------------------------------
+# Pure allocation
+
+
+def _load(load_id, requested=32, committed=0.0, *, min_amps=5, max_amps=32, priority=1):
+    return CircuitLoad(
+        loadpoint_id=load_id,
+        requested_amps=requested,
+        min_amps=min_amps,
+        max_amps=max_amps,
+        committed_amps=committed,
+        charging=committed > 0.5,
+        priority=priority,
+    )
+
+
+def test_two_cars_split_32a_evenly():
+    assert circuit.fair_shares(32, [_load("a"), _load("b")]) == {"a": 16, "b": 16}
+
+
+def test_unused_share_goes_to_the_other_car():
+    shares = circuit.fair_shares(32, [_load("a", requested=10), _load("b")])
+    assert shares == {"a": 10, "b": 22}
+
+
+def test_a_charging_car_keeps_its_minimum_when_both_minimums_do_not_fit():
+    shares = circuit.fair_shares(
+        8, [_load("new", min_amps=6), _load("running", committed=10, min_amps=6)]
+    )
+    assert shares == {"running": 8, "new": 0}
+
+
+def test_a_car_above_its_share_must_yield_before_the_other_rises():
+    loads = [_load("a", committed=32), _load("b")]
+    decision = circuit.decide_shared_circuit_amps("b", 32, loads)
+    assert decision.fair_share_amps == 16
+    assert decision.amps == 0
+    assert decision.reason == "waiting_for_headroom"
+
+    loads = [_load("a", committed=16), _load("b")]
+    assert circuit.decide_shared_circuit_amps("b", 32, loads).amps == 16
+
+
+def test_one_car_alone_may_use_the_whole_circuit():
+    decision = circuit.decide_shared_circuit_amps("a", 32, [_load("a")])
+    assert decision.amps == 32
+
+
+def test_random_requests_never_exceed_the_limit():
+    rng = random.Random(7)
+    for _ in range(500):
+        limit = rng.choice([16, 24, 32, 40])
+        count = rng.randint(1, 4)
+        loads = [
+            _load(
+                f"car{i}",
+                requested=rng.randint(0, 40),
+                min_amps=rng.choice([5, 6, 8]),
+                max_amps=rng.choice([16, 32]),
+                committed=rng.choice([0, 6, 16]),
+            )
+            for i in range(count)
+        ]
+        shares = circuit.fair_shares(limit, loads)
+        assert sum(shares.values()) <= limit
+        for load in loads:
+            amps = shares[load.loadpoint_id]
+            assert amps == 0 or amps >= load.min_amps
+            assert amps <= min(load.requested_amps, load.max_amps)
+            decision = circuit.decide_shared_circuit_amps(
+                load.loadpoint_id, limit, loads
+            )
+            others = sum(
+                other.committed_amps for other in loads if other is not load
+            )
+            assert decision.amps <= max(0, limit - others)
+            assert decision.amps <= shares[load.loadpoint_id]
+
+
+# ---------------------------------------------------------------------------
+# Live command path
+
+
+@pytest.fixture(autouse=True)
+def _reset_shared_circuit_state():
+    mutable_state = (
+        actions._dynamic_ev_state,
+        actions._phase_load_management_locks,
+        actions._phase_load_management_targets,
+        actions._shared_circuit_locks,
+        actions._shared_circuit_commands,
+        actions._shared_circuit_demands,
+    )
+    for state in mutable_state:
+        state.clear()
+    yield
+    for state in mutable_state:
+        state.clear()
+
+
+def _circuit_hass(states=(), **settings):
+    hass = _Hass(list(states))
+    hass.data["power_sync"]["entry-1"]["automation_store"] = SimpleNamespace(
+        _data={
+            "home_power_settings": {
+                "shared_circuit_enabled": True,
+                "shared_circuit_limit_amps": 32,
+                **settings,
+            }
+        },
+        async_save=AsyncMock(return_value=None),
+    )
+    return hass
+
+
+def _params(**extra):
+    return {
+        "owner_mode": "smart_schedule",
+        "charger_type": "generic",
+        "phases": 1,
+        "min_charge_amps": 5,
+        "max_charge_amps": 32,
+        **extra,
+    }
+
+
+class _Chargers:
+    """Fake chargers that record every command and the circuit's total."""
+
+    def __init__(self):
+        self.amps: dict[str, int] = {}
+        self.commands: list[tuple[str, int]] = []
+        self.peak_total = 0
+
+    async def __call__(self, hass, entry, vehicle_id, amps, params):
+        self.commands.append((vehicle_id, amps))
+        self.amps[vehicle_id] = amps
+        self.peak_total = max(self.peak_total, sum(self.amps.values()))
+        return True
+
+
+def _active(vehicle_id, amps, params):
+    actions._dynamic_ev_state.setdefault("entry-1", {})[vehicle_id] = {
+        "active": True,
+        "current_amps": amps,
+        "target_amps": amps,
+        "params": params,
+    }
+
+
+def test_second_car_makes_the_first_yield_then_both_share(monkeypatch):
+    hass = _circuit_hass()
+    chargers = _Chargers()
+    chargers.amps["car-a"] = 32
+    monkeypatch.setattr(actions, "_set_vehicle_amps_unchecked", chargers)
+    params_a = _params()
+    _active("car-a", 32, params_a)
+
+    params_b = _params()
+    assert asyncio.run(
+        actions._set_vehicle_amps(hass, _Entry(), "car-b", 32, params_b)
+    ) is True
+
+    # Car A is lowered first, so the circuit never carries more than 32 A.
+    assert chargers.commands == [("car-a", 16), ("car-b", 16)]
+    assert chargers.peak_total <= 32
+    assert actions._dynamic_ev_state["entry-1"]["car-a"]["current_amps"] == 16
+    assert actions._phase_applied_amps(params_b, 32) == 16
+    status = hass.data["power_sync"]["entry-1"]["shared_circuit_status"]
+    assert status["limit_amps"] == 32
+    assert status["allocated_amps"] == 16
+
+    # Car A's own controller asking for 32 A again is held at its share.
+    ceiling = asyncio.run(actions._shared_circuit_ceiling_amps(
+        hass, _Entry(), "car-a", 32, params_a
+    ))
+    assert ceiling == 16
+
+
+def test_disabled_setting_leaves_commands_untouched(monkeypatch):
+    hass = _circuit_hass(shared_circuit_enabled=False)
+    chargers = _Chargers()
+    monkeypatch.setattr(actions, "_set_vehicle_amps_unchecked", chargers)
+    _active("car-a", 32, _params())
+
+    assert asyncio.run(
+        actions._set_vehicle_amps(hass, _Entry(), "car-b", 32, _params())
+    ) is True
+    assert chargers.commands == [("car-b", 32)]
+
+
+def test_start_is_refused_when_another_charger_cannot_be_lowered(monkeypatch):
+    now = datetime.now(timezone.utc)
+    hass = _circuit_hass([
+        _State(
+            "sensor.car_a_current",
+            "30",
+            {"unit_of_measurement": "A"},
+            last_updated=now - timedelta(seconds=5),
+        )
+    ])
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+    chargers = _Chargers()
+    monkeypatch.setattr(actions, "_set_vehicle_amps_unchecked", chargers)
+    # Car A charges at 30 A outside PowerSync's control: only a demand from
+    # an earlier request and a live current reading are known.
+    actions._shared_circuit_demands["entry-1"] = {
+        "car-a": {
+            "requested": 30,
+            "params": _params(charger_current_entity="sensor.car_a_current"),
+            "at": __import__("time").time(),
+        }
+    }
+
+    params_b = _params()
+    assert asyncio.run(
+        actions._set_vehicle_amps(hass, _Entry(), "car-b", 16, params_b)
+    ) is False
+    assert chargers.commands == []
+    assert "shared charger circuit" in params_b["_rate_refusal_reason"]
+
+
+def test_a_running_car_stops_rather_than_overload_the_circuit(monkeypatch):
+    now = datetime.now(timezone.utc)
+    hass = _circuit_hass([
+        _State(
+            "sensor.car_a_current",
+            "30",
+            {"unit_of_measurement": "A"},
+            last_updated=now - timedelta(seconds=5),
+        )
+    ], shared_circuit_limit_amps=32)
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+    chargers = _Chargers()
+    monkeypatch.setattr(actions, "_set_vehicle_amps_unchecked", chargers)
+    actions._shared_circuit_demands["entry-1"] = {
+        "car-a": {
+            "requested": 30,
+            "params": _params(charger_current_entity="sensor.car_a_current"),
+            "at": __import__("time").time(),
+        }
+    }
+    params_b = _params()
+    _active("car-b", 10, params_b)
+
+    assert asyncio.run(
+        actions._set_vehicle_amps(hass, _Entry(), "car-b", 10, params_b)
+    ) is True
+    assert chargers.commands == [("car-b", 0)]
+    assert params_b["_amps_zero_reason"] == "shared charger circuit limit reached"
+
+
+def test_stop_command_frees_the_circuit_for_the_other_car(monkeypatch):
+    hass = _circuit_hass()
+    chargers = _Chargers()
+    monkeypatch.setattr(actions, "_set_vehicle_amps_unchecked", chargers)
+
+    params_a = _params()
+    params_b = _params()
+    assert asyncio.run(actions._set_vehicle_amps(hass, _Entry(), "car-a", 32, params_a))
+    assert chargers.commands[-1] == ("car-a", 32)
+    assert asyncio.run(actions._set_vehicle_amps(hass, _Entry(), "car-a", 0, params_a))
+    assert asyncio.run(actions._set_vehicle_amps(hass, _Entry(), "car-b", 32, params_b))
+    assert chargers.commands[-1] == ("car-b", 32)
+    assert chargers.peak_total <= 32
+
+
+def test_random_command_sequences_keep_the_circuit_within_its_limit(monkeypatch):
+    rng = random.Random(11)
+    for limit in (16, 24, 32):
+        actions._dynamic_ev_state.clear()
+        actions._shared_circuit_commands.clear()
+        actions._shared_circuit_demands.clear()
+        hass = _circuit_hass(shared_circuit_limit_amps=limit)
+        chargers = _Chargers()
+        monkeypatch.setattr(actions, "_set_vehicle_amps_unchecked", chargers)
+        cars = {name: _params() for name in ("car-a", "car-b", "car-c")}
+        for name, params in cars.items():
+            _active(name, 0, params)
+        for _ in range(120):
+            name = rng.choice(list(cars))
+            amps = rng.choice([0, 5, 8, 16, 24, 32])
+            ok = asyncio.run(
+                actions._set_vehicle_amps(hass, _Entry(), name, amps, cars[name])
+            )
+            if ok:
+                # The controller records what the charger actually took.
+                actions._dynamic_ev_state["entry-1"][name]["current_amps"] = (
+                    chargers.amps.get(name, 0)
+                )
+            assert sum(chargers.amps.values()) <= limit, chargers.commands[-6:]
+        assert chargers.peak_total <= limit
+
+
+def test_group_planner_targets_are_split_within_the_circuit(monkeypatch):
+    hass = _circuit_hass()
+    params_a = _params()
+    params_b = _params()
+    _active("car-a", 0, params_a)
+    _active("car-b", 0, params_b)
+    sessions = sorted(actions._dynamic_ev_state["entry-1"].items())
+
+    targets = asyncio.run(actions._shared_circuit_group_targets(
+        hass, _Entry(), sessions, {"car-a": 32, "car-b": 32}
+    ))
+    assert targets == {"car-a": 16, "car-b": 16}
+
+
+def test_automation_amps_action_is_capped(monkeypatch):
+    hass = _circuit_hass()
+    _active("car-a", 24, _params())
+    capped = asyncio.run(actions._shared_circuit_clamp_action_amps(
+        hass, _Entry(), {"vehicle_vin": "car-b", "amps": 32, "charger_type": "generic"}
+    ))
+    assert capped["amps"] == 8
+
+
+def test_shared_circuit_applies_before_phase_management(monkeypatch):
+    now = datetime(2026, 8, 17, 12, 0, tzinfo=timezone.utc)
+    hass = _circuit_hass(
+        [
+            _State(
+                "sensor.grid_l1_current",
+                "10",
+                {"unit_of_measurement": "A"},
+                last_updated=now - timedelta(seconds=1),
+            )
+        ],
+        phase_type="single",
+        max_grid_import_amps=63,
+        phase_load_management_enabled=True,
+        phase_current_entity_l1="sensor.grid_l1_current",
+        phase_current_safety_margin_amps=2,
+    )
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+    chargers = _Chargers()
+    monkeypatch.setattr(actions, "_set_vehicle_amps_unchecked", chargers)
+    _active("car-a", 20, _params())
+    chargers.amps["car-a"] = 20
+
+    params_b = _params()
+    assert asyncio.run(
+        actions._set_vehicle_amps(hass, _Entry(), "car-b", 32, params_b)
+    ) is True
+    # Phase room (61 A) is ample; the 32 A circuit is the binding limit.
+    assert chargers.commands == [("car-a", 16), ("car-b", 16)]
+
+
+# ---------------------------------------------------------------------------
+# Planning
+
+
+def test_optimizer_never_plans_both_cars_above_the_circuit(optimizer_module):
+    n = 24
+    module = optimizer_module
+    kwargs = _staged_kwargs(n)
+    plans = [
+        module.EVChargePlan(
+            vehicle_id="CAR_A",
+            max_power_kw=(7.68,) * n,
+            energy_needed_kwh=30.0,
+            charge_efficiency=0.9,
+        ),
+        module.EVChargePlan(
+            vehicle_id="CAR_B",
+            max_power_kw=(7.68,) * n,
+            energy_needed_kwh=30.0,
+            charge_efficiency=0.9,
+        ),
+    ]
+
+    unlimited = _staged_optimizer(module, n).optimize(**kwargs, ev_plan=plans)
+    assert unlimited.feasible
+    unlimited_peak = max(
+        sum(series[i] for series in unlimited.ev_charge_by_vehicle_w.values())
+        for i in range(n)
+    )
+    # Without the setting both cars are planned at full rate together.
+    assert unlimited_peak > 7.68 * 1000 + 1
+
+    limited_optimizer = _staged_optimizer(module, n)
+    limited_optimizer.ev_shared_circuit_kw = 7.68
+    limited = limited_optimizer.optimize(**kwargs, ev_plan=plans)
+    assert limited.feasible
+    by_vehicle = limited.ev_charge_by_vehicle_w
+    for i in range(n):
+        assert sum(series[i] for series in by_vehicle.values()) <= 7.68 * 1000 + 1
+    delivered = sum(sum(series) for series in by_vehicle.values()) / 1000.0 * 0.9
+    assert delivered == pytest.approx(60.0, abs=0.2)
+
+
+def test_charging_planner_takes_other_cars_reservations_out_of_the_circuit(monkeypatch):
+    import sys
+    import types
+
+    # Import the planner without running optimization/__init__.py (it pulls
+    # in Home Assistant coordinator modules this harness does not stub).
+    optimization = types.ModuleType("power_sync.optimization")
+    optimization.__path__ = [
+        str(Path(actions.__file__).resolve().parents[1] / "optimization")
+    ]
+    monkeypatch.setitem(sys.modules, "power_sync.optimization", optimization)
+    planner_module = importlib.import_module(
+        "power_sync.automations.ev_charging_planner"
+    )
+    hass = _circuit_hass()
+    planner = SimpleNamespace(hass=hass, config_entry=_Entry())
+    cap = planner_module.ChargingPlanner._shared_circuit_charger_max_kw
+    hour = "2026-12-08T01:00:00"
+
+    assert cap(planner, 7.68, hour, {hour: 3.84}, 0.24, None) == pytest.approx(3.84)
+    assert cap(planner, 7.68, hour, {}, 0.24, None) == pytest.approx(7.68)
+    assert cap(planner, 7.68, hour, {hour: 7.68}, 0.24, None) == 0.0
+
+    hass.data["power_sync"]["entry-1"]["automation_store"]._data[
+        "home_power_settings"
+    ]["shared_circuit_enabled"] = False
+    assert cap(planner, 7.68, hour, {hour: 7.68}, 0.24, None) == 7.68
