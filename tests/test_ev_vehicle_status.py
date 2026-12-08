@@ -486,6 +486,33 @@ def test_awake_charging_car_still_reports_live_charging():
     assert loadpoint["observed_at"] == now.isoformat()
 
 
+@pytest.mark.parametrize("status,charging,telemetry", [
+    ("on", True, "live"), ("off", False, "asleep"), ("unknown", False, "offline"),
+])
+def test_vehicle_status_reads_entities_without_car_prefix(status, charging, telemetry):
+    """Ticket 231: sensor.battery_level was skipped, so the cards had no car SOC."""
+    power_sync = _power_sync_module()
+    from power_sync.automations.loadpoint_status import build_loadpoint_status
+
+    now = datetime.now(timezone.utc)
+    states = _restored_charging_w3rt1e(status, restored_at=now, asleep_at=now)
+    for state in states:
+        state.entity_id = state.entity_id.replace(".primary_ev_", ".")
+    hass = _tesla_hass([
+        *states,
+        _State("sensor.battery_range", "90", last_updated=now),
+    ])
+
+    vehicle = power_sync._get_ev_vehicles_status(
+        hass, _Entry(), include_control_evidence=True,
+    )[0]
+    assert vehicle["ev_soc"] == 64
+    assert vehicle["is_charging"] is charging
+    assert vehicle["telemetry_state"] == telemetry
+    assert vehicle["_boost_charging_state_evidence"]["charging"] is (True if charging else None)
+    assert build_loadpoint_status({}, [vehicle])[0]["soc"] == 64
+
+
 def test_disabled_native_status_does_not_hide_live_charging_power():
     power_sync = _power_sync_module()
     from power_sync.automations.loadpoint_status import build_loadpoint_status

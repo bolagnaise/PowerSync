@@ -1772,8 +1772,8 @@ def _tesla_native_connectivity(entity: Any, state: Any) -> tuple[str, datetime |
         return None
     eid = str(getattr(entity, "entity_id", "")).lower()
     if (not eid.startswith("binary_sensor.")
-            or not re.search(r"_status(?:_\d+)?$", eid)
-            or re.search(r"_ble_status(?:_\d+)?$", eid)):
+            or not re.search(r"[._]status(?:_\d+)?$", eid)
+            or re.search(r"[._]ble_status(?:_\d+)?$", eid)):
         return None
     attributes = getattr(state, "attributes", None) or {}
     device_class = (
@@ -2701,7 +2701,7 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
             eid = entity.entity_id.lower()
             state = hass.states.get(entity.entity_id)
             domain = getattr(entity, "domain", entity.entity_id.split(".", 1)[0])
-            if (domain == "binary_sensor" and re.search(r"_status(?:_\d+)?$", eid)
+            if (domain == "binary_sensor" and re.search(r"[._]status(?:_\d+)?$", eid)
                     and getattr(entity, "disabled_by", None) is None):
                 native_status_unavailable |= (
                     state is None or state.state in ("unknown", "unavailable")
@@ -2713,7 +2713,7 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
                 cable_unavailable |= state is None or state.state in ("unknown", "unavailable")
                 cable_known |= state is not None and state.state in ("on", "off")
             if (include_control_evidence and state is not None and domain == "sensor"
-                    and re.search(r"_(?:charging_state|charging)(?:_\d+)?$", eid)
+                    and re.search(r"[._](?:charging_state|charging)(?:_\d+)?$", eid)
                     and not any(word in eid for word in ("limit", "rate", "power"))):
                 state_at = _ev_observed_at(getattr(state, "last_updated", None))
                 if (charging_state_evidence is None or state_at is not None and (
@@ -2777,7 +2777,7 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
             # Check charging_state sensor for connected status
             if (
                 domain == "sensor"
-                and re.search(r"_(?:charging_state|charging)(?:_\d+)?$", eid)
+                and re.search(r"[._](?:charging_state|charging)(?:_\d+)?$", eid)
                 and "limit" not in eid
                 and "rate" not in eid
                 and "power" not in eid
@@ -2853,8 +2853,9 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
                 ):
                     measured_power_kw = max(measured_power_kw, val)
 
+            # Entity IDs may have no car name, e.g. sensor.battery_level.
             if domain == "sensor" and re.search(
-                r"_battery(?:_level|_soc|_percentage|_percent|_state_of_charge)?(?:_\d+)?$", eid,
+                r"[._]battery(?:_level|_soc|_percentage|_percent|_state_of_charge)?(?:_\d+)?$", eid,
             ):
                 try:
                     val = float(state.state)
