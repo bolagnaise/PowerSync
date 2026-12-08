@@ -10344,6 +10344,8 @@ async def _send_expo_push(
     when the notification or one of its buttons is tapped.
     """
     from ..const import DOMAIN
+    from uuid import uuid4
+
     import aiohttp
 
     _LOGGER.info(f"📱 PUSH DEBUG: Attempting to send notification - Title: '{title}', Message: '{message}'")
@@ -10358,6 +10360,10 @@ async def _send_expo_push(
 
     if notification_type is not None:
         from ..notification_preferences import push_notification_enabled
+
+    # A reinstalled app can leave its old token registered for the same phone.
+    # Sharing one ID within this send makes the phone show a single notification.
+    collapse_id = uuid4().hex
 
     # Prepare messages for Expo Push API
     messages = []
@@ -10387,6 +10393,8 @@ async def _send_expo_push(
                 "sound": "default",
                 "priority": "high",
                 "channelId": "default",  # Android channel ID
+                "collapseId": collapse_id,
+                "tag": collapse_id,  # Android: replaces one already shown
                 **({"categoryId": category_id} if category_id else {}),
                 **({"data": data} if data else {}),
             })

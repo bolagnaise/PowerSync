@@ -98,6 +98,35 @@ async def test_device_preferences_filter_expo_after_restart(monkeypatch, notific
     assert destinations == [muted, active]
 
 
+@pytest.mark.asyncio
+async def test_one_phone_with_two_tokens_shows_each_push_once(monkeypatch, notifications):
+    """A reinstall leaves an old token on the same phone; separate pushes stay separate."""
+    old, new = "ExponentPushToken[old]", "ExponentPushToken[new]"
+    hass = SimpleNamespace(data={"power_sync": {"push_tokens": {
+        old: {"token": old, "platform": "ios", "device_name": "iPhone"},
+        new: {"token": new, "platform": "ios", "device_name": "iPhone"},
+    }}})
+    sends = []
+    response = MagicContext(SimpleNamespace(status=200, text=AsyncMock(return_value="{}"), json=AsyncMock(return_value={})))
+
+    def post(_url, *, json, **_kwargs):
+        sends.append(json)
+        return response
+
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda: MagicContext(SimpleNamespace(post=post)))
+    sender = _sender()
+    await sender(hass, "EV", "Bluey stopped")
+    await sender(hass, "EV", "Bluey stopped")
+
+    for messages in sends:
+        # Every token still gets the push: two real phones can share a name.
+        assert [message["to"] for message in messages] == [old, new]
+        assert len({message["collapseId"] for message in messages}) == 1
+        assert all(message["tag"] == message["collapseId"] for message in messages)
+        assert 0 < len(messages[0]["collapseId"].encode()) <= 64  # APNs limit
+    assert sends[0][0]["collapseId"] != sends[1][0]["collapseId"]
+
+
 class MagicContext:
     def __init__(self, value):
         self.value = value
