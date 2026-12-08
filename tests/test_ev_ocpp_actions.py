@@ -790,6 +790,39 @@ def _tesla_capability_hass(
     return _Hass(states, registry_entities, registry_devices), vin_a, vin_b
 
 
+def test_tesla_active_charger_capability_reads_entities_without_car_prefix():
+    """Unprefixed entities must not drop a plugged-in car to 5 A (ticket 231)."""
+    hass, vin_a, vin_b = _tesla_capability_hass(first_max=16)
+    for entity_id in [eid for eid in hass.states._states if ".car_a_" in eid]:
+        renamed = entity_id.replace("car_a_", "")
+        state = hass.states._states.pop(entity_id)
+        state.entity_id = renamed
+        hass.states._states[renamed] = state
+        registered = hass.entity_registry.entities.pop(entity_id)
+        registered.entity_id = renamed
+        hass.entity_registry.entities[renamed] = registered
+
+    def resolve(vin):
+        return asyncio.run(
+            actions._resolve_tesla_active_charger_capability(
+                hass, _Entry(), vin, configured_max_amps=32
+            )
+        )
+
+    capability = resolve(vin_a)
+    assert capability["max_charge_amps_source"] == "active_charger"
+    assert capability["max_charge_amps"] == 16
+    assert capability["voltage"] == 240
+    assert capability["phases"] == 3
+    # The other car keeps its own limit.
+    assert resolve(vin_b)["max_charge_amps"] == 10
+
+    # An unplugged car still gets the safe limit.
+    hass.states.get("binary_sensor.charge_cable").state = "off"
+    assert resolve(vin_a)["max_charge_amps_source"] == "safe_unplugged"
+    assert resolve(vin_a)["max_charge_amps"] == 5
+
+
 def test_tesla_active_charger_capability_is_vin_scoped_and_follows_swap():
     hass, vin_a, vin_b = _tesla_capability_hass()
 
