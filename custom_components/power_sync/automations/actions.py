@@ -13905,6 +13905,39 @@ def _site_sample_predates_ev_rate_change(live_status: Optional[dict], state: dic
     return measured_at < changed_at + timedelta(seconds=_EV_RATE_SETTLE_SECONDS)
 
 
+def _ev_rate_cut_missing_from_site_sample_kw(
+    live_status: Optional[dict], state: dict, voltage: float, phases: int
+) -> float:
+    """Return the EV power already shed that a stale site reading still shows.
+
+    A site reading measured before the last rate *cut* still counts the car at
+    its old, higher draw. Without this the controller saw the same overshoot
+    again on every tick and cut again: one 0.8 kW excess took a car from 18 A
+    to 5 A (owner site, 2026-12-08). Increases are left to
+    ``_site_sample_predates_ev_rate_change``, and any overload the reading
+    shows beyond the cut is still shed at once.
+    """
+    previous_amps = state.get("_ev_rate_previous_amps")
+    current_amps = state.get("current_amps")
+    changed_at = state.get("_ev_rate_changed_at")
+    measured_at = (live_status or {}).get("site_measured_at") or (live_status or {}).get(
+        "site_observed_at"
+    )
+    if not isinstance(changed_at, datetime) or not isinstance(measured_at, datetime):
+        return 0.0
+    if changed_at.tzinfo is None or measured_at.tzinfo is None:
+        return 0.0
+    if measured_at >= changed_at:
+        return 0.0
+    try:
+        shed_amps = float(previous_amps) - float(current_amps)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(shed_amps) or shed_amps <= 0:
+        return 0.0
+    return shed_amps * float(voltage) * int(phases) / 1000
+
+
 def _ev_power_drift_since_site_sample_kw(live_status: dict) -> float:
     """Return how far the EV draw has moved since the site aggregate was measured.
 
@@ -20743,6 +20776,19 @@ async def _dynamic_ev_update(
     # battery_power: Positive = discharging, Negative = charging
     battery_power_kw = (live_status.get("battery_power", 0) or 0) / 1000
     grid_power_kw = (live_status.get("grid_power", 0) or 0) / 1000
+    # A readback that moved the rate means the car, not this controller,
+    # changed it last: the recorded cut no longer describes the reading.
+    stale_cut_kw = 0.0 if readback_adopted else _ev_rate_cut_missing_from_site_sample_kw(
+        live_status, state, voltage, phases
+    )
+    if stale_cut_kw > 0:
+        _LOGGER.debug(
+            "Dynamic EV: site reading predates the last cut; discounting %.2fkW "
+            "already shed from grid %.2fkW",
+            stale_cut_kw,
+            grid_power_kw,
+        )
+        grid_power_kw -= stale_cut_kw
     observed_ev_power_kw = _live_status_power_kw(live_status, "ev_power")
     current_ev_power_kw = (
         observed_ev_power_kw
@@ -21002,6 +21048,7 @@ async def _dynamic_ev_update(
                 return
             success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, params)
             if success:
+                state["_ev_rate_previous_amps"] = current_amps
                 state["current_amps"] = _phase_applied_amps(params, new_amps)
                 state["_ev_rate_changed_at"] = datetime.now(dt_timezone.utc)
             return
@@ -21083,6 +21130,7 @@ async def _dynamic_ev_update(
                 )
         if success:
             if applied_amps != current_amps:
+                state["_ev_rate_previous_amps"] = current_amps
                 state["_ev_rate_changed_at"] = datetime.now(dt_timezone.utc)
             state["current_amps"] = applied_amps
             state["target_amps"] = applied_amps

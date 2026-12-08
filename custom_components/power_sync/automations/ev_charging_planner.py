@@ -337,6 +337,54 @@ def _as_ha_local_naive(value: datetime) -> datetime:
     return value.replace(tzinfo=None)
 
 
+_DEFAULT_BATTERY_SLOT = timedelta(minutes=5)
+
+
+def _hourly_battery_charge_kw(
+    slots: Sequence[tuple[datetime, float]],
+    grid_capacity_kw: float,
+) -> Dict[str, float]:
+    """Return the battery's time-weighted charge power for each local hour.
+
+    ``slots`` are (local naive start, battery charge kW) pairs; each slot
+    lasts until the next one starts. The EV planner works in whole hours, so
+    an hour where the battery charges at 14.5 kW until it fills at 1:15 and
+    then takes nothing must not count as 14.5 kW for the whole hour: that
+    discarded the free 1:15-2:00 PM grid for the car. Averaging over the
+    covered part of the hour leaves the car the energy the site limit
+    actually has free. A slot above the site limit only blocks the limit, so
+    it is capped there first; the live controller still keeps the car out of
+    those minutes.
+    """
+    ordered = sorted(slots, key=lambda slot: slot[0])
+    energy_kwh: Dict[datetime, float] = {}
+    covered_h: Dict[datetime, float] = {}
+    for index, (start, power_kw) in enumerate(ordered):
+        if index + 1 < len(ordered):
+            end = ordered[index + 1][0]
+        elif index > 0:
+            end = start + (start - ordered[index - 1][0])
+        else:
+            end = start + _DEFAULT_BATTERY_SLOT
+        if end <= start:
+            continue
+        if grid_capacity_kw > 0:
+            power_kw = min(power_kw, grid_capacity_kw)
+        cursor = start
+        while cursor < end:
+            hour = cursor.replace(minute=0, second=0, microsecond=0)
+            piece_end = min(end, hour + timedelta(hours=1))
+            hours = (piece_end - cursor).total_seconds() / 3600
+            energy_kwh[hour] = energy_kwh.get(hour, 0.0) + power_kw * hours
+            covered_h[hour] = covered_h.get(hour, 0.0) + hours
+            cursor = piece_end
+    return {
+        hour.isoformat(): energy_kwh[hour] / covered_h[hour]
+        for hour in sorted(energy_kwh)
+        if covered_h[hour] > 0 and energy_kwh[hour] > 1e-9
+    }
+
+
 def _schedule_window_for_comparison(
     start_value: str,
     end_value: str,
@@ -3358,9 +3406,9 @@ class ChargingPlanner:
             if not schedule:
                 return {}
 
-            # Build hour -> power mapping
-            battery_power = {}
-
+            # Parse every slot, charge or not, so each slot's length comes
+            # from the next slot's start. Only charge slots carry power.
+            slots: list[tuple[datetime, float]] = []
             for action in schedule:
                 if isinstance(action, dict):
                     ts_str = action.get("timestamp")
@@ -3378,31 +3426,18 @@ class ChargingPlanner:
                     if hasattr(action, "battery_charge_w"):
                         power_w = action.battery_charge_w / 1000
 
-                if not ts_str or action_type != "charge":
+                if not ts_str:
                     continue
-
-                # Parse timestamp and round to hour
                 if isinstance(ts_str, str):
                     ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
                 else:
                     ts = ts_str
-
-                hour_key = _as_ha_local_naive(ts).replace(
-                    minute=0,
-                    second=0,
-                    microsecond=0,
-                ).isoformat()
                 power_kw = power_w / 1000 if power_w > 100 else power_w  # Handle W vs kW
-                if power_kw <= 0:
-                    continue
+                if action_type != "charge" or not math.isfinite(power_kw):
+                    power_kw = 0.0
+                slots.append((_as_ha_local_naive(ts), max(0.0, power_kw)))
 
-                # Take max power for each hour (conservative estimate)
-                if hour_key in battery_power:
-                    battery_power[hour_key] = max(battery_power[hour_key], power_kw)
-                else:
-                    battery_power[hour_key] = power_kw
-
-            return battery_power
+            return _hourly_battery_charge_kw(slots, self._get_grid_capacity_kw())
 
         except Exception as e:
             _LOGGER.debug(f"Error getting battery schedule: {e}")

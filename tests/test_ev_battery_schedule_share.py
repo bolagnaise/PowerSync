@@ -4,9 +4,14 @@ The optimizer's 10:00-14:00 free-grid "charge" block carries its 15.7 kW command
 power on every row, but the battery is full by 11:35 and takes nothing after.
 The EV planner read the command power, saw the 12 kW site limit as used for the
 whole block and planned no charging in the free window.
+
+The hour the battery fills in is averaged over time (owner site, 2026-12-08):
+counting its peak for the whole hour hid the free 1:15-2:00 PM grid.
 """
 
 import asyncio
+
+import pytest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -41,7 +46,8 @@ def test_full_battery_inside_charge_block_leaves_free_grid_to_the_car(monkeypatc
     }
 
     battery = asyncio.run(planner._get_battery_power_schedule(24))
-    assert battery == {"2026-12-01T10:00:00": 15.7, "2026-12-01T11:00:00": 15.7}
+    # 15.7 kW is capped at the 12 kW site limit; the battery fills at 11:35.
+    assert battery == pytest.approx({"2026-12-01T10:00:00": 12.0, "2026-12-01T11:00:00": 7.0})
 
     base = datetime(2026, 11, 30, 21, 0)
     prices = []
@@ -63,7 +69,63 @@ def test_full_battery_inside_charge_block_leaves_free_grid_to_the_car(monkeypatc
     ))
 
     assert [(w.start_time, w.end_time) for w in plan.windows] == [
+        ("2026-12-01T11:00:00", "2026-12-01T12:00:00"),
         ("2026-12-01T12:00:00", "2026-12-01T13:00:00"),
         ("2026-12-01T13:00:00", "2026-12-01T14:00:00"),
     ]
     assert all(w.price_cents_kwh == 0 for w in plan.windows)
+    assert plan.windows[0].estimated_energy_kwh == pytest.approx(5.0)
+
+
+def _planner_with_schedule(monkeypatch, actions):
+    tz = timezone(timedelta(hours=10))
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: datetime(2026, 12, 8, 12, 30, tzinfo=tz))
+    monkeypatch.setattr(ev_planner.dt_util, "as_local", lambda v: v.astimezone(tz), raising=False)
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    planner._get_battery_schedule = lambda: actions
+    monkeypatch.setattr(planner, "_get_grid_capacity_kw", lambda: 12.0)
+    return planner, tz
+
+
+def test_battery_filling_mid_hour_counts_only_its_charging_minutes(monkeypatch):
+    """Battery at 15.7 kW to 1 PM, 14.5 kW to 1:15, full after, home use from 2 PM."""
+    tz = timezone(timedelta(hours=10))
+    start = datetime(2026, 12, 8, 12, 30, tzinfo=tz)
+    actions = []
+    for step in range(30):
+        at = start + timedelta(minutes=5 * step)
+        charge_w = 15700 if at.hour < 13 else 14500 if at.minute < 15 and at.hour == 13 else 0.0
+        actions.append({
+            "timestamp": at.isoformat(),
+            "action": "charge" if at.hour < 14 else "self_consumption",
+            "power_w": 15700,
+            "battery_charge_w": charge_w,
+        })
+    planner, _ = _planner_with_schedule(monkeypatch, actions)
+
+    battery = asyncio.run(planner._get_battery_power_schedule(24))
+
+    # The current hour is averaged over the planned part only (12:30-1 PM).
+    # 1 PM: 15 minutes at the 12 kW limit, then nothing, so 3 kW on average.
+    assert battery == pytest.approx({"2026-12-08T12:00:00": 12.0, "2026-12-08T13:00:00": 3.0})
+    assert planner._get_available_ev_power(
+        "2026-12-08T13:00:00", 7.36, battery,
+    ) == pytest.approx(7.36)
+
+
+def test_battery_charge_below_site_limit_keeps_its_average(monkeypatch):
+    tz = timezone(timedelta(hours=10))
+    start = datetime(2026, 12, 8, 10, 0, tzinfo=tz)
+    actions = [
+        {"timestamp": (start + timedelta(minutes=30 * step)).isoformat(),
+         "action": "charge" if step == 0 else "idle",
+         "power_w": 6000, "battery_charge_w": 6000}
+        for step in range(4)
+    ]
+    planner, _ = _planner_with_schedule(monkeypatch, actions)
+
+    battery = asyncio.run(planner._get_battery_power_schedule(24))
+
+    assert battery == pytest.approx({"2026-12-08T10:00:00": 3.0})
