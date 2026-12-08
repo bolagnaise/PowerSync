@@ -760,3 +760,47 @@ def test_home_battery_windows_count_against_the_circuit_only(monkeypatch):
     assert cap(planner, 7.68, "2026-12-08T01:30:00", reservations, 0.24, instant) == 0.0
     later = datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc)
     assert cap(planner, 7.68, "2026-12-08T03:00:00", reservations, 0.24, later) == 7.68
+
+
+def test_a_rejected_lower_limit_frees_no_room(monkeypatch):
+    """A HA-native charger can start while keeping its old limit."""
+    hass = _circuit_hass()
+    chargers = _Chargers()
+    chargers.amps["car-a"] = 32
+
+    async def native(hass_, entry, vehicle_id, amps, params):
+        if vehicle_id == "car-a":
+            # The start succeeded but the limit write did not.
+            params["_charger_rate_unconfirmed"] = True
+            chargers.commands.append((vehicle_id, amps))
+            return True
+        return await chargers(hass_, entry, vehicle_id, amps, params)
+
+    monkeypatch.setattr(actions, "_set_vehicle_amps_unchecked", native)
+    params_a = _params(charger_type="wallbox")
+    _active("car-a", 32, params_a)
+    actions._dynamic_ev_state["entry-1"]["car-a"]["rate_command_at"] = (
+        __import__("time").time()
+    )
+
+    params_b = _params()
+    assert asyncio.run(
+        actions._set_vehicle_amps(hass, _Entry(), "car-b", 32, params_b)
+    ) is False
+    assert ("car-b", 16) not in chargers.commands
+    assert actions._dynamic_ev_state["entry-1"]["car-a"]["current_amps"] == 32
+
+    # Its own command keeps counting the higher limit it may still draw.
+    assert asyncio.run(
+        actions._set_vehicle_amps(hass, _Entry(), "car-a", 16, params_a)
+    ) is True
+    assert actions._shared_circuit_commands["entry-1"]["car-a"]["amps"] == 32
+
+
+def test_ha_native_chargers_without_a_vehicle_are_accounted_separately():
+    ids = {
+        actions._shared_circuit_action_vehicle_id({"charger_entity_id": "wallbox.a"}),
+        actions._shared_circuit_action_vehicle_id({"charger_entity_id": "wallbox.b"}),
+        actions._shared_circuit_action_vehicle_id({"entity_id": "easee.c"}),
+    }
+    assert len(ids) == 3 and actions.DEFAULT_VEHICLE_ID not in ids

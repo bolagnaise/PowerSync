@@ -15109,6 +15109,7 @@ async def _shared_circuit_lower_others(
         if load.committed_amps <= share + 1e-9:
             continue
         token = _shared_circuit_rebalancing.set(True)
+        other_params.pop("_charger_rate_unconfirmed", None)
         try:
             if share <= 0:
                 other_params["_amps_zero_reason"] = (
@@ -15125,6 +15126,14 @@ async def _shared_circuit_lower_others(
             success = False
         finally:
             _shared_circuit_rebalancing.reset(token)
+        if success and other_params.pop("_charger_rate_unconfirmed", False):
+            # Started, but the lower limit was not accepted: it still draws
+            # what it did, so this frees no room.
+            _LOGGER.warning(
+                "Shared circuit: %s did not accept the lower %dA limit",
+                load.loadpoint_id, share,
+            )
+            success = False
         if success:
             applied = min(share, _phase_applied_amps(other_params, share))
             previous = _shared_circuit_commands.get(entry_id, {}).get(load.loadpoint_id)
@@ -15282,6 +15291,8 @@ def _shared_circuit_action_vehicle_id(params: Mapping[str, Any]) -> str:
         "charger_switch_entity",
         "zaptec_charger_entity",
         "charger_entity",
+        "charger_entity_id",
+        "entity_id",
     ):
         if params.get(key):
             return f"{key}:{params[key]}"
@@ -15492,6 +15503,8 @@ async def _set_vehicle_amps_on_shared_circuit(
                 params, "shared charger circuit limit left no headroom for this start"
             )
         params["_amps_zero_reason"] = "shared charger circuit limit reached"
+    params.pop("_charger_rate_unconfirmed", None)
+    previous = _shared_circuit_commands.get(entry_id, {}).get(vehicle_id) or {}
     success = await _set_vehicle_amps_phase_checked(
         hass, config_entry, vehicle_id, target, params
     )
@@ -15499,6 +15512,17 @@ async def _set_vehicle_amps_on_shared_circuit(
         if "_phase_load_management_applied_amps" not in params:
             params["_phase_load_management_applied_amps"] = target
         applied = min(target, _phase_applied_amps(params, target))
+        if params.pop("_charger_rate_unconfirmed", False):
+            # The charger runs but kept its previous limit, which may be
+            # higher than asked. Keep counting what it could draw.
+            applied = max(
+                applied,
+                _shared_circuit_int(previous.get("amps")),
+                current_amps,
+                _effective_max_charge_amps(dict(params), hass)
+                if current_amps <= 0 and not previous
+                else 0,
+            )
         _shared_circuit_remember_command(entry_id, vehicle_id, applied, params)
     return success
 
@@ -15721,6 +15745,9 @@ async def _set_vehicle_amps_unchecked(
             return await _stop_ha_native_charger(hass, params)
 
         amps_ok = await _set_ha_native_charging_amps(hass, params, amps)
+        # The start can succeed while the charger keeps its old limit: the
+        # shared circuit must not count that as a lower rate.
+        params["_charger_rate_unconfirmed"] = not amps_ok
         if not await _run_pre_charge_wake_sequence(hass, params, str(charger_type)):
             return False
         start_ok = await _start_ha_native_charger(hass, params)
