@@ -318,3 +318,45 @@ def test_owned_export_cap_remains_tracked_through_force_dispatch():
     entry_data["foxess_curtailment_state"] = "normal"
     asyncio.run(handler(feedin_price=POSITIVE_EARNINGS_FEEDIN_PRICE, import_price=30.0))
     assert coordinator.restore_calls == 1
+
+
+def _curtailed_cloud_entry(*, seconds_since_apply: float, grid_power_kw: float):
+    import time
+
+    entry_data, coordinator = _entry_data(current_state="curtailed", battery_level=50)
+    coordinator.curtailment_expires = False
+    coordinator.data["grid_power"] = grid_power_kw
+    entry_data["_last_foxess_curtailment_reapply"] = time.monotonic() - seconds_since_apply
+    return entry_data, coordinator
+
+
+def test_cloud_curtailment_is_not_reapplied_on_a_timer():
+    """FoxESS Cloud curtailment does not expire; re-applying spends API calls."""
+    entry_data, coordinator = _curtailed_cloud_entry(seconds_since_apply=3600, grid_power_kw=0.0)
+    handler, _hass = _load_handler(entry_data)
+    asyncio.run(handler(feedin_price=TICKET_69_FEEDIN_PRICE, import_price=TICKET_69_IMPORT_PRICE))
+    assert coordinator.curtail_calls == 0
+
+
+def test_cloud_curtailment_reapplies_on_live_export_at_most_every_15_minutes():
+    entry_data, coordinator = _curtailed_cloud_entry(seconds_since_apply=300, grid_power_kw=-2.0)
+    handler, _hass = _load_handler(entry_data)
+    asyncio.run(handler(feedin_price=TICKET_69_FEEDIN_PRICE, import_price=TICKET_69_IMPORT_PRICE))
+    assert coordinator.curtail_calls == 0
+
+    entry_data, coordinator = _curtailed_cloud_entry(seconds_since_apply=901, grid_power_kw=-2.0)
+    handler, _hass = _load_handler(entry_data)
+    asyncio.run(handler(feedin_price=TICKET_69_FEEDIN_PRICE, import_price=TICKET_69_IMPORT_PRICE))
+    assert coordinator.curtail_calls == 1
+
+
+def test_modbus_curtailment_still_reapplies_before_the_remote_control_timeout():
+    """Without the cloud marker the 240s re-apply that beats the 600s timeout stays."""
+    entry_data, coordinator = _entry_data(current_state="curtailed", battery_level=50)
+    coordinator.data["grid_power"] = 0.0
+    import time
+
+    entry_data["_last_foxess_curtailment_reapply"] = time.monotonic() - 300
+    handler, _hass = _load_handler(entry_data)
+    asyncio.run(handler(feedin_price=TICKET_69_FEEDIN_PRICE, import_price=TICKET_69_IMPORT_PRICE))
+    assert coordinator.curtail_calls == 1

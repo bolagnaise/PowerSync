@@ -32540,6 +32540,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 # remote-control timeout. At 480s the first eligible check was
                 # the one at 600s, i.e. racing the expiry it was meant to beat.
                 _foxess_reapply_interval = 240
+                _FOXESS_CLOUD_LIVE_REAPPLY_INTERVAL = 900
                 _last_reapply = entry_data.get("_last_foxess_curtailment_reapply", 0)
                 _now = _time_mod.monotonic()
                 _elapsed_since_reapply = _now - _last_reapply
@@ -32556,8 +32557,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         )
                 except (TypeError, ValueError, OverflowError):
                     pass
+                # FoxESS Cloud curtailment does not time out, and every
+                # re-apply spends calls from its daily API allowance. Only
+                # re-apply there when the site is still exporting, and then
+                # at most every 15 minutes.
+                _curtailment_expires = getattr(fc, "curtailment_expires", True) is not False
+                if not _curtailment_expires:
+                    _live_export_reapply = (
+                        _live_export_reapply
+                        and _elapsed_since_reapply >= _FOXESS_CLOUD_LIVE_REAPPLY_INTERVAL
+                    )
                 _needs_reapply = (
-                    current_state == "curtailed"
+                    _curtailment_expires
+                    and current_state == "curtailed"
                     and _elapsed_since_reapply >= _foxess_reapply_interval
                 ) or _live_export_reapply
 

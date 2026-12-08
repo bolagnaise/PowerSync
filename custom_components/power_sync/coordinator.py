@@ -10243,6 +10243,13 @@ class FoxESSEntityEnergyCoordinator(
 class FoxESSCloudEnergyCoordinator(DataUpdateCoordinator):
     """Coordinator to fetch and control FoxESS systems through FoxESS Cloud."""
 
+    # FoxESS allows about 1,440 Open API calls a day per inverter. Polling
+    # every minute would spend all of them, leaving none for control writes.
+    POLL_INTERVAL = timedelta(seconds=120)
+    # Cloud curtailment is a saved schedule and export limit, not a Modbus
+    # remote-control command with a 600s timeout, so it needs no timed re-apply.
+    curtailment_expires = False
+
     def __init__(
         self,
         hass: HomeAssistant,
@@ -10272,7 +10279,7 @@ class FoxESSCloudEnergyCoordinator(DataUpdateCoordinator):
             hass,
             _LOGGER,
             name="FoxESS Cloud Energy",
-            update_interval=timedelta(seconds=60),
+            update_interval=self.POLL_INTERVAL,
         )
 
     @staticmethod

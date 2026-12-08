@@ -19974,7 +19974,7 @@ def _tesla_source_connection_observation(
                 )
             continue
         if entity_id.startswith("sensor.") and re.search(
-            r"_(?:charging|charging_state|charge_state)(?:_\d+)?$",
+            r"[._](?:charging|charging_state|charge_state)(?:_\d+)?$",
             entity_id_lower,
         ):
             if state_value in ("charging", "complete", "stopped", "full_charge"):
@@ -20005,7 +20005,11 @@ def _tesla_source_capability(
     hass: HomeAssistant,
     entity_ids: list[str],
 ) -> dict[str, Any]:
-    """Read current, voltage, and phase capability from one Tesla source."""
+    """Read current, voltage, and phase capability from one Tesla source.
+
+    Home Assistant can name a vehicle's entities without a device prefix
+    (``number.charge_current``), so a field may follow the domain dot directly.
+    """
     caps: list[int] = []
     voltages: list[int] = []
     phases: list[int] = []
@@ -20021,7 +20025,7 @@ def _tesla_source_capability(
             continue
         entity_id_lower = entity_id.lower()
         if entity_id.startswith("number.") and re.search(
-            r"_(?:charging_amps|charge_current)(?:_\d+)?$",
+            r"[._](?:charging_amps|charge_current)(?:_\d+)?$",
             entity_id_lower,
         ):
             cap = _coerce_positive_int(state.attributes.get("max"))
@@ -20035,7 +20039,7 @@ def _tesla_source_capability(
                     )
             continue
         if entity_id.startswith("sensor.") and re.search(
-            r"_charge_current_request_max(?:_\d+)?$",
+            r"[._]charge_current_request_max(?:_\d+)?$",
             entity_id_lower,
         ):
             cap = _coerce_positive_int(state.state)
@@ -20049,7 +20053,7 @@ def _tesla_source_capability(
                     )
             continue
         if entity_id.startswith("sensor.") and re.search(
-            r"_(?:charger_voltage|charge_voltage)(?:_\d+)?$",
+            r"[._](?:charger_voltage|charge_voltage)(?:_\d+)?$",
             entity_id_lower,
         ):
             voltage = _coerce_positive_int(state.state)
@@ -20057,7 +20061,7 @@ def _tesla_source_capability(
                 voltages.append(voltage)
             continue
         if entity_id.startswith("sensor.") and re.search(
-            r"_(?:charger_phases|charge_phases)(?:_\d+)?$",
+            r"[._](?:charger_phases|charge_phases)(?:_\d+)?$",
             entity_id_lower,
         ):
             phase_count = _coerce_positive_int(state.state)
@@ -20065,7 +20069,7 @@ def _tesla_source_capability(
                 phases.append(phase_count)
             continue
         if entity_id.startswith("sensor.") and re.search(
-            r"_(?:charger_current|charge_current)(?:_\d+)?$",
+            r"[._](?:charger_current|charge_current)(?:_\d+)?$",
             entity_id_lower,
         ):
             measured_current = _coerce_positive_float(state.state)
@@ -20077,7 +20081,7 @@ def _tesla_source_capability(
                 )
             continue
         if entity_id.startswith("sensor.") and re.search(
-            r"_(?:charger_power|charge_power|charging_power)(?:_\d+)?$",
+            r"[._](?:charger_power|charge_power|charging_power)(?:_\d+)?$",
             entity_id_lower,
         ):
             measured_power_kw = _coerce_positive_float(state.state)

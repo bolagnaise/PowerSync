@@ -331,9 +331,10 @@ def test_set_device_setting_optional_swallows_unsupported_key(foxess_api_module,
     async def other_error(key, value, sn=""):
         raise foxess_api_module.FoxESSApiError("FoxESS API error 40256", 40256)
 
-    monkeypatch.setattr(client, "set_device_setting", other_error)
+    fresh = foxess_api_module.FoxESSCloudClient("api-key", "INV123")
+    monkeypatch.setattr(fresh, "set_device_setting", other_error)
     with pytest.raises(foxess_api_module.FoxESSApiError):
-        asyncio.run(client.set_device_setting_optional("ActivePowerLimit", 5000))
+        asyncio.run(fresh.set_device_setting_optional("ActivePowerLimit", 5000))
 
 
 def test_scheduler_flag_uses_v1_enable_payload(foxess_api_module, monkeypatch):
@@ -406,3 +407,74 @@ def test_price_conversion_emits_scheduler_v3_extra_params(foxess_api_module):
     assert groups[0]["extraParam"]["fdSoc"] == 85.0
     assert groups[1]["extraParam"]["fdSoc"] == 25.0
     assert "fdPwr" not in groups[0]
+
+
+def test_unsupported_optional_setting_is_not_sent_again(foxess_api_module, monkeypatch):
+    client = foxess_api_module.FoxESSCloudClient("api-key", "INV123")
+    sent = []
+
+    async def fake_set(key, value, sn=""):
+        sent.append(key)
+        if key == "ActivePowerLimit":
+            raise foxess_api_module.FoxESSApiError("FoxESS API error 40257: nope", 40257)
+        return {}
+
+    monkeypatch.setattr(client, "set_device_setting", fake_set)
+
+    async def curtail_twice():
+        results = []
+        for _ in range(2):
+            results.append(await client.set_device_setting_optional("ActivePowerLimit", 0))
+            results.append(await client.set_device_setting_optional("ExportLimitPower", 0))
+        return results
+
+    assert asyncio.run(curtail_twice()) == [False, True, False, True]
+    assert sent == ["ActivePowerLimit", "ExportLimitPower", "ExportLimitPower"]
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "code"),
+    [
+        (200, {"errno": 40404, "msg": "Too many attempts"}, 40404),
+        (429, {"msg": "slow down"}, "http_429"),
+    ],
+)
+def test_rate_limit_pauses_every_client_sharing_the_key(
+    foxess_api_module, monkeypatch, status, payload, code
+):
+    clock = [1_000_000.0]
+    monkeypatch.setattr(foxess_api_module.time, "time", lambda: clock[0])
+    first = foxess_api_module.FoxESSCloudClient("api-key", "INV123")
+    first._session = _FakeSession(status, payload)
+
+    with pytest.raises(foxess_api_module.FoxESSRateLimitedError) as excinfo:
+        asyncio.run(first._request("POST", "/op/test", {}))
+    assert excinfo.value.code == code
+
+    # A second client for the same key (e.g. the tariff sync) makes no call.
+    second = foxess_api_module.FoxESSCloudClient("api-key", "INV123")
+    second._session = _FakeSession(200, {"errno": 0, "result": {}})
+    clock[0] += foxess_api_module.RATE_LIMIT_BACKOFF_SECONDS - 1
+    with pytest.raises(foxess_api_module.FoxESSRateLimitedError) as excinfo:
+        asyncio.run(second._request("POST", "/op/test", {}))
+    assert excinfo.value.code == "rate_limited"
+    assert second._session.requests == []
+
+    # Another API key is unaffected, and the pause ends on time.
+    other = foxess_api_module.FoxESSCloudClient("other-key", "INV999")
+    other._session = _FakeSession(200, {"errno": 0, "result": {"ok": 1}})
+    assert asyncio.run(other._request("POST", "/op/test", {})) == {"ok": 1}
+
+    clock[0] += 2
+    assert second.rate_limited_until() == 0.0
+    assert asyncio.run(second._request("POST", "/op/test", {})) == {}
+    assert len(second._session.requests) == 1
+
+
+def test_ordinary_api_error_does_not_pause_calls(foxess_api_module):
+    client = foxess_api_module.FoxESSCloudClient("api-key", "INV123")
+    client._session = _FakeSession(200, {"errno": 44096, "msg": "unsupported function code"})
+    with pytest.raises(foxess_api_module.FoxESSApiError) as excinfo:
+        asyncio.run(client._request("POST", "/op/test", {}))
+    assert not isinstance(excinfo.value, foxess_api_module.FoxESSRateLimitedError)
+    assert client.rate_limited_until() == 0.0
