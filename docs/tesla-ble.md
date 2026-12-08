@@ -332,10 +332,10 @@ update alone cannot add firmware recovery capability.
 Install this only when PowerSync is holding an uncertain charging command that
 you need to recover. **The bridge blocks charging commands from its first boot
 with this adapter** until that recovery completes, and again if its storage is
-erased. The recovery action refuses when there is no held command, so it cannot
-release a bridge that was updated without one. The same applies if you update a
-bridge from the previously documented revision `1a807b0` and never ran a recovery
-on it. Pair the bridge before adding the adapter.
+erased. The same applies if you update a bridge from the previously documented
+revision `1a807b0` and never ran a recovery on it. Use a PowerSync release that
+includes [PR281](https://github.com/bolagnaise/PowerSync/pull/281); earlier releases
+cannot release a bridge that has no held command. Pair the bridge before adding the adapter.
 
 Preserve the existing board, VIN, BLE address, device name, entity IDs and keys.
 Set your yoziru packages to v2026.10.6, then replace the component source and
