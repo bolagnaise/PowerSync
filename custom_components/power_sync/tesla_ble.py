@@ -443,6 +443,60 @@ def get_tesla_ble_charge_current_state(hass: Any, prefix: str) -> Any | None:
     )
 
 
+# Tesla reports ``charger_power`` in whole kilowatts, rounded down: 8 A at
+# 240 V reads 1 kW and 4 A reads 0 kW. Solar following needs the measured
+# current instead, which the car reports to the amp from the same sample.
+_MIN_PLAUSIBLE_AC_VOLTAGE = 90.0
+_MAX_PLAUSIBLE_AC_VOLTAGE = 500.0
+
+
+def get_tesla_ble_measured_charge_power(
+    hass: Any, prefix: str, *, default_voltage: float, phases: int
+) -> tuple[float, datetime] | None:
+    """Return (kW, observed_at) from the bridge's measured current, or None.
+
+    Power is measured current x voltage x phases. The car's own charger
+    voltage is used while it reports a plausible mains value, otherwise the
+    configured voltage. Returns None without a finite current in amps and a
+    receipt time, so callers keep their existing power source.
+    """
+    if not prefix:
+        return None
+    current = get_tesla_ble_charge_current_state(hass, prefix)
+    if current is None:
+        return None
+    unit = str(getattr(current, "attributes", {}).get("unit_of_measurement", "") or "")
+    if unit and unit.lower() != "a":
+        return None
+    try:
+        amps = float(current.state)
+        voltage = float(default_voltage)
+        phase_count = max(1, int(phases))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(amps) or amps < 0 or not math.isfinite(voltage) or voltage <= 0:
+        return None
+    observed_at = get_tesla_ble_observed_at(hass, current)
+    if observed_at is None:
+        return None
+    reported = hass.states.get(f"sensor.{prefix}_charger_voltage") or hass.states.get(
+        f"sensor.{prefix}_charge_voltage"
+    )
+    if reported is not None:
+        try:
+            reported_voltage = float(reported.state)
+        except (TypeError, ValueError):
+            reported_voltage = None
+        if (
+            reported_voltage is not None
+            and math.isfinite(reported_voltage)
+            and _MIN_PLAUSIBLE_AC_VOLTAGE <= reported_voltage <= _MAX_PLAUSIBLE_AC_VOLTAGE
+            and amps > 0
+        ):
+            voltage = reported_voltage
+    return amps * voltage * phase_count / 1000, observed_at
+
+
 def get_tesla_ble_plug_state(hass: Any, prefix: str) -> Any | None:
     """Resolve a physical plug-state entity without treating a control as state."""
     return _first_available_state(

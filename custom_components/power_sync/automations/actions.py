@@ -2615,6 +2615,47 @@ async def _dynamic_ev_full_soc_reason(
     return None
 
 
+def _tesla_ble_measured_power_reading(
+    hass: HomeAssistant, prefix: Optional[str], params: dict
+) -> Optional[tuple[float, datetime]]:
+    """Return a fresh (kW, observed_at) from the car's BLE measured current.
+
+    Preferred over the whole-kilowatt ``charger_power`` reading, which hides
+    up to 1 kW (about 4 A at 240 V) and made solar following swing.
+    """
+    if not prefix:
+        return None
+    from ..tesla_ble import get_tesla_ble_measured_charge_power
+
+    measured = get_tesla_ble_measured_charge_power(
+        hass,
+        prefix,
+        default_voltage=params.get("voltage", 240) or 240,
+        phases=params.get("phases", 1) or 1,
+    )
+    if measured is None or not is_current_ev_power_observation(measured[1]):
+        return None
+    from ..ev_load import EXPLICIT_NON_CHARGING_STATES
+    from ..tesla_ble import get_tesla_ble_charging_state, get_tesla_ble_observed_at
+
+    if measured[0] <= 0:
+        # Zero draw keeps its existing proof rules (fresh Stopped + 0 A).
+        return None
+    charging = get_tesla_ble_charging_state(hass, prefix)
+    if charging is not None:
+        state_text = str(getattr(charging, "state", "") or "").strip().lower()
+        stated_at = get_tesla_ble_observed_at(hass, charging)
+        if (
+            state_text in EXPLICIT_NON_CHARGING_STATES
+            and stated_at is not None
+            and stated_at >= measured[1]
+        ):
+            # A newer explicit stop disproves a replayed current (Discord #409);
+            # the existing sources decide what the stopped car draws.
+            return None
+    return measured
+
+
 async def _get_observed_ev_power_reading_kw(
     hass: HomeAssistant,
     vehicle_id: str,
@@ -2622,8 +2663,13 @@ async def _get_observed_ev_power_reading_kw(
     *,
     allow_wall_connector_fallback: bool = False,
     charger_meter_power_kw: Optional[float] = None,
+    ble_prefix: Optional[str] = None,
 ) -> tuple[float, bool]:
-    """Return measured EV power and whether a numeric source was available."""
+    """Return measured EV power and whether a numeric source was available.
+
+    ``ble_prefix`` names this car's own Tesla BLE bridge, when the caller has
+    resolved one for a Fleet VIN.
+    """
     power_entity_keys = (
         "charger_power_entity",
         "charger_power_sensor",
@@ -2646,6 +2692,15 @@ async def _get_observed_ev_power_reading_kw(
                 return power_kw, True
 
     charger_type = params.get("charger_type", "tesla")
+
+    if charger_type == "tesla":
+        measured = _tesla_ble_measured_power_reading(
+            hass,
+            vehicle_id[4:] if vehicle_id.startswith("ble_") else ble_prefix,
+            params,
+        )
+        if measured is not None:
+            return measured[0], True
 
     # The BLE-only Solar Surplus fallback deliberately uses a synthetic
     # ``ble_<prefix>`` loadpoint ID.  It has no Fleet VIN to resolve, but it
@@ -3475,6 +3530,106 @@ def _tesla_ble_radio_scope_current(
             )
         return False
     return _tesla_ble_radio_binding(hass, ble_prefix) == expected_binding
+
+
+# Rate-control cadence. A local BLE/Bluetooth command costs no API credit, so
+# the controller follows solar every 10 s. Cloud (Fleet/Teslemetry) commands
+# stay at 30 s.
+_DYNAMIC_EV_LOCAL_INTERVAL_SECONDS = 10
+_DYNAMIC_EV_CLOUD_INTERVAL_SECONDS = 30
+
+
+def _dynamic_ev_interval_seconds(local_transport: bool) -> int:
+    """Return the rate-control interval for a local or cloud command route."""
+    return (
+        _DYNAMIC_EV_LOCAL_INTERVAL_SECONDS
+        if local_transport
+        else _DYNAMIC_EV_CLOUD_INTERVAL_SECONDS
+    )
+
+
+def _dynamic_ev_tick_due(last_update_at: Optional[float], now: float, interval: float) -> bool:
+    """Return True when a controller tick should run at ``interval`` seconds.
+
+    One second of slack keeps timer jitter from skipping a whole slot.
+    """
+    return last_update_at is None or now - last_update_at >= interval - 1
+
+
+def _dynamic_ev_ble_prefix(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    vehicle_id: str,
+    params: dict,
+    state: Optional[dict] = None,
+) -> str:
+    """Return this car's own Tesla BLE bridge prefix, or "" when it has none.
+
+    The configured prefix setting can list several bridges
+    (``teslable,tesla_ble_second_car``), so it is never an entity prefix by
+    itself: the car's VIN is resolved through the bridge mapping. The result
+    is cached on the session state, as the mapping only changes on reload.
+    """
+    if state is not None and isinstance(state.get("_ble_prefix_resolved"), str):
+        return state["_ble_prefix_resolved"]
+    prefix = ""
+    if params.get("charger_type", "tesla") == "tesla":
+        if vehicle_id.startswith("ble_"):
+            prefix = vehicle_id[4:]
+        else:
+            vin = params.get("vehicle_vin") or (
+                vehicle_id if vehicle_id != DEFAULT_VEHICLE_ID else None
+            )
+            if vin:
+                try:
+                    prefix = _resolve_ble_prefix_for_vehicle(hass, config_entry, vin) or ""
+                except Exception as err:  # noqa: BLE001 - measurement is optional
+                    _LOGGER.debug("Could not resolve BLE bridge for %s: %s", vin, err)
+                    prefix = ""
+    if state is not None:
+        state["_ble_prefix_resolved"] = prefix
+    return prefix
+
+
+def _dynamic_ev_uses_local_transport(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    vehicle_id: str,
+    params: dict,
+    ble_prefix: str,
+) -> bool:
+    """Return True when this car's rate commands go over a local radio now.
+
+    Checked on every tick, so a bridge that was down at session start (for
+    example during an HA restart) speeds the car up once it is back, and a
+    car that falls back to Fleet slows down again.
+    """
+    ev_provider = _get_ev_config(config_entry)["ev_provider"]
+    if params.get("charger_type", "tesla") != "tesla":
+        # Not a Tesla: keep the earlier site-wide behaviour unchanged.
+        legacy_prefix = _get_ev_config(config_entry).get("ble_prefix", "")
+        legacy_prefix = legacy_prefix.split(",")[0].strip() if legacy_prefix else ""
+        return bool(
+            (legacy_prefix and _is_ble_available(hass, legacy_prefix))
+            or _is_teslemetry_bt_available(hass, _resolve_teslemetry_bt_prefix(hass))
+        )
+    if ev_provider == EV_PROVIDER_FLEET_API:
+        return False
+    if (
+        ev_provider in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH)
+        and ble_prefix
+        and _is_ble_available(hass, ble_prefix)
+    ):
+        return True
+    if ev_provider in (EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):
+        vin = params.get("vehicle_vin") or (
+            vehicle_id if vehicle_id != DEFAULT_VEHICLE_ID else None
+        )
+        if vin and not str(vin).startswith("ble_"):
+            tbt_prefix = _resolve_teslemetry_bt_prefix_for_vehicle(hass, config_entry, vin)
+            if _is_teslemetry_bt_available(hass, tbt_prefix):
+                return True
+    return False
 
 
 def _is_ble_available(hass: HomeAssistant, ble_prefix: str) -> bool:
@@ -13906,6 +14061,37 @@ def _curtailed_full_battery_idle_ev_probe_kw(
 
 
 _EV_RATE_SETTLE_SECONDS = 15.0
+# A Tesla reaches a new rate within a few seconds; a BLE sample taken after
+# that includes the change. Without one, stop waiting after the hold limit.
+_BLE_RATE_SETTLE_SECONDS = 5.0
+_BLE_RATE_HOLD_MAX_SECONDS = 45.0
+
+
+def _ble_reading_predates_ev_rate_change(
+    hass: HomeAssistant, state: dict, ble_prefix: str, params: dict
+) -> bool:
+    """Return True while the car's BLE reading cannot include the last change.
+
+    Only applies to a car with its own fresh BLE meter. Without one this
+    returns False and the controller behaves as before.
+    """
+    changed_at = state.get("_ev_rate_changed_at")
+    if not ble_prefix or not isinstance(changed_at, datetime) or changed_at.tzinfo is None:
+        return False
+    now = datetime.now(dt_timezone.utc)
+    if (now - changed_at).total_seconds() >= _BLE_RATE_HOLD_MAX_SECONDS:
+        return False
+    from ..tesla_ble import get_tesla_ble_measured_charge_power
+
+    measured = get_tesla_ble_measured_charge_power(
+        hass,
+        ble_prefix,
+        default_voltage=params.get("voltage", 240) or 240,
+        phases=params.get("phases", 1) or 1,
+    )
+    if measured is None:
+        return False
+    return measured[1] < changed_at + timedelta(seconds=_BLE_RATE_SETTLE_SECONDS)
 
 
 def _site_sample_predates_ev_rate_change(live_status: Optional[dict], state: dict) -> bool:
@@ -18102,6 +18288,7 @@ async def _dynamic_ev_update_surplus(
             v_params,
             allow_wall_connector_fallback=len(active_vehicles) == 1,
             charger_meter_power_kw=sigenergy_charger_power_kw,
+            ble_prefix=_dynamic_ev_ble_prefix(hass, config_entry, vid, v_params, v_state),
         )
         if _session_was_replaced("charger-power lookup"):
             return
@@ -19357,6 +19544,25 @@ async def _dynamic_ev_update_surplus(
         )
         new_amps = circuit_ceiling_amps
 
+    surplus_ble_prefix = _dynamic_ev_ble_prefix(hass, config_entry, vehicle_id, params, state)
+    if (
+        new_amps > effective_current_amps > 0
+        and load_probe_amps is None
+        and _ble_reading_predates_ev_rate_change(hass, state, surplus_ble_prefix, params)
+    ):
+        # The grid meter already shows the car's new draw while the car's own
+        # reading still shows the old one, so the surplus looks too large.
+        # Raising again now overshot into battery discharge (owner site
+        # 2026-12-08: 15 A -> 24 A -> 26 A with the battery at 2.3 kW out).
+        # Cuts are never held.
+        _LOGGER.debug(
+            "Solar surplus EV: holding %sA (wanted %sA) until the car reports "
+            "the last rate change",
+            effective_current_amps,
+            new_amps,
+        )
+        new_amps = effective_current_amps
+
     # Only update if change is significant (>= 1 amp)
     if abs(new_amps - effective_current_amps) >= 1 or load_probe_amps == 0:
         if new_amps > 0 and headroom is not None and headroom.lease:
@@ -19403,6 +19609,8 @@ async def _dynamic_ev_update_surplus(
             max_after_set = _coerce_positive_int(params.get("max_charge_amps"))
             if max_after_set is not None and applied_amps > 0:
                 applied_amps = min(applied_amps, max_after_set)
+            if applied_amps != effective_current_amps:
+                state["_ev_rate_changed_at"] = datetime.now(dt_timezone.utc)
             state["current_amps"] = applied_amps
             state["target_amps"] = applied_amps
             from .ev_ownership import update_ev_ownership_details
@@ -23868,24 +24076,36 @@ async def _action_start_ev_charging_dynamic_locked(
         )
         return False
 
-    # Create the periodic update callback for this vehicle
+    # Tick at the local cadence and decide per tick whether this car's rate
+    # commands are local (BLE/Bluetooth, no API credit: every 10 s) or cloud
+    # (Fleet/Teslemetry: every 30 s). The car's own bridge is resolved from
+    # its VIN, because the prefix setting can list several bridges.
+    cadence_ble_prefix = _dynamic_ev_ble_prefix(hass, config_entry, vehicle_id, params)
+    last_update_at: list[float] = []
+
     async def periodic_update(now) -> None:
+        local = _dynamic_ev_uses_local_transport(
+            hass, config_entry, vehicle_id, params, cadence_ble_prefix
+        )
+        interval = _dynamic_ev_interval_seconds(local)
+        tick_at = time.monotonic()
+        if not _dynamic_ev_tick_due(last_update_at[0] if last_update_at else None, tick_at, interval):
+            return
+        last_update_at[:] = [tick_at]
         await _dynamic_ev_update(hass, config_entry, entry_id, vehicle_id)
 
-    # Use faster update interval for BLE (no API rate limits) vs Fleet API
-    ev_config = _get_ev_config(config_entry)
-    ble_prefix = ev_config.get("ble_prefix", "")
-    use_ble = _is_ble_available(hass, ble_prefix) if ble_prefix else False
-    tbt_prefix = _resolve_teslemetry_bt_prefix(hass)
-    use_tbt = _is_teslemetry_bt_available(hass, tbt_prefix)
-    use_bt = use_ble or use_tbt
-    update_interval = 10 if use_bt else 30
-    _LOGGER.debug(f"Dynamic EV update interval: {update_interval}s (BLE={use_ble}, teslemetry_bt={use_tbt})")
+    _LOGGER.debug(
+        "Dynamic EV update cadence for %s: %ss local / %ss cloud (BLE bridge=%s)",
+        vehicle_id,
+        _DYNAMIC_EV_LOCAL_INTERVAL_SECONDS,
+        _DYNAMIC_EV_CLOUD_INTERVAL_SECONDS,
+        cadence_ble_prefix or "none",
+    )
 
     cancel_timer = async_track_time_interval(
         hass,
         periodic_update,
-        timedelta(seconds=update_interval),
+        timedelta(seconds=_DYNAMIC_EV_LOCAL_INTERVAL_SECONDS),
     )
 
     # Build full params dict
