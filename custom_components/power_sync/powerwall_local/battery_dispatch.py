@@ -83,6 +83,23 @@ def _reading(value: Any, label: str) -> float:
         raise
 
 
+def _connection_state_absent(snapshot: Any) -> bool:
+    """True only when this sample says nothing about the grid connection.
+
+    grid_status is also None for an unhealthy grid or microgrid, which is
+    evidence against discharging rather than a gap in the reading.
+    """
+    if snapshot.grid_status is not None:
+        return False
+    dcq = (getattr(snapshot, "raw", None) or {}).get("dcq")
+    control = dcq.get("control") if isinstance(dcq, dict) else None
+    islanding = control.get("islanding") if isinstance(control, dict) else None
+    if not isinstance(islanding, dict):
+        return True
+    return all(islanding.get(key) in (None, True)
+               for key in ("contactorClosed", "gridOK", "microGridOK"))
+
+
 def _discharge_floor(snapshot: Any, config: dict) -> float:
     """SOC floor for any local discharge: hardware, gateway and optimiser reserve."""
     reserve = _percent(config.get("hardware_backup_reserve", 0), "backup reserve")
@@ -593,7 +610,15 @@ class LocalBatteryDispatch:
             self.pending = True
             try:
                 await self.persist()
-                watts = await self._write_with_limit_retry()
+                try:
+                    watts = await self._write_with_limit_retry()
+                except _MissingTelemetryReading:
+                    if mode != "discharge" or target_basis == "battery_output":
+                        raise
+                    # An incomplete sample requested nothing. Read once more
+                    # before failing; every admission check runs again.
+                    await asyncio.sleep(TELEMETRY_WAIT_MIN_PAUSE_SECONDS)
+                    watts = await self._write_with_limit_retry()
             except BaseException:
                 await self._release()
                 raise
@@ -1023,8 +1048,9 @@ class LocalBatteryDispatch:
 
         Nothing was requested from the incomplete sample, and the previously
         accepted command still covers the site. Every refusal the sample can
-        still prove releases as before. The next renewal applies every normal
-        check to fresh telemetry; a second gap releases.
+        still prove releases as before. A sample with no SOC or connection
+        state proves nothing, like a read that never connected. The next renewal
+        applies every normal check to fresh telemetry; a second gap releases.
         """
         sample = self._renewal_sample
         if (self._telemetry_wait_used or self._mode != "discharge"
@@ -1034,14 +1060,15 @@ class LocalBatteryDispatch:
             return False
         snapshot, observed_at = sample
         try:
-            if snapshot.grid_status != "SystemGridConnected":
+            if snapshot.grid_status != "SystemGridConnected" and not _connection_state_absent(snapshot):
                 return False
             soc = snapshot.soc
-            if (type(soc) not in (int, float) or not math.isfinite(soc) or not 0 <= soc <= 100
-                    or soc <= _discharge_floor(snapshot, self.config())):
-                return False
-            if self._snapshot_check is not None:
-                self._snapshot_check(snapshot, observed_at)
+            if soc is not None:
+                if (type(soc) not in (int, float) or not math.isfinite(soc) or not 0 <= soc <= 100
+                        or soc <= _discharge_floor(snapshot, self.config())):
+                    return False
+                if self._snapshot_check is not None:
+                    self._snapshot_check(snapshot, observed_at)
             if self.guarded_write is not None:
                 async def no_command(_approved_export):
                     return True

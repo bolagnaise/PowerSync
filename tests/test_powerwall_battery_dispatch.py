@@ -898,12 +898,58 @@ def test_discharge_renewal_waits_one_tick_for_incomplete_gateway_telemetry(monke
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('dcq', [{}, {'control': None}, {'control': {'islanding': {}}}])
+def test_discharge_renewal_waits_when_the_whole_gateway_sample_is_empty(monkeypatch, caplog, dcq):
+    """Ticket 21 revision 110: the slow gateway omitted SOC and connection state
+    as well as its meters, so the single wait never applied and export stopped."""
+    monkeypatch.setattr(module, 'RENEW_SECONDS', .01)
+    async def run():
+        c, client, events = controller()
+        complete = snapshot(battery_w=3000, grid_w=-2000)
+        empty = snapshot(battery_w=None, grid_w=None, load_w=None, solar_w=None, soc=None,
+                         grid_status=None, raw={'dcq': dcq, 'config': {}})
+        _gateway_reads(client, complete, empty, then=complete)
+        async def guard(write, controlled_export=0): return await write(2000)
+        def optimizer_check(sample, observed_at):
+            if sample.soc is None:
+                raise ValueError('Optimizer local export needs valid usable SOC')
+        try:
+            await c.start('discharge', 2000, 120, guarded_write=guard, snapshot_check=optimizer_check)
+            await _wait_until(lambda: client.dispatch_battery_power.await_count >= 3 or not c.pending)
+            assert c.pending and c.completion_reason is None
+            client.resume_battery_operation.assert_not_awaited()
+            assert client.dispatch_battery_power.await_count == client.get_snapshot.await_count - 1
+        finally:
+            await c.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('gaps,accepted', [(1, True), (2, False)])
+def test_discharge_start_reads_once_more_after_an_incomplete_sample(monkeypatch, gaps, accepted):
+    monkeypatch.setattr(module, 'TELEMETRY_WAIT_MIN_PAUSE_SECONDS', 0)
+    async def run():
+        c, client, events = controller()
+        complete = snapshot(battery_w=3000, grid_w=-2000)
+        _gateway_reads(client, *[snapshot(battery_w=None)] * gaps, then=complete)
+        async def guard(write, controlled_export=0): return await write(2000)
+        if accepted:
+            await c.start('discharge', 2000, 120, guarded_write=guard)
+            assert client.dispatch_battery_power.await_count == 1
+            await c.stop()
+        else:
+            with pytest.raises(ValueError, match='battery power'):
+                await c.start('discharge', 2000, 120, guarded_write=guard)
+            assert client.dispatch_battery_power.await_count == 0 and not c.pending
+    asyncio.run(run())
+
+
 _INCOMPLETE_RELEASE_CASES = {
     # The wait is single, discharge-only and inside the accepted lease.
     'second_incomplete': {}, 'charge': {}, 'lease_lapsed': {},
     # Refusals the incomplete sample can still prove are not skipped.
     'off_grid': {'grid_status': 'SystemIslandedActive'},
-    'soc_missing': {'soc': None},
+    'grid_unhealthy': {'grid_status': None, 'raw': {'dcq': {'control': {'islanding': {
+        'contactorClosed': True, 'gridOK': False, 'microGridOK': True}}}, 'config': {}}},
     'soc_floor': {'soc': 20},
     'optimizer_soc_check': {'soc': 18},
     'export_refused': {},

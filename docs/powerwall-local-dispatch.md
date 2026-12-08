@@ -257,6 +257,12 @@ Automatic refreshes DCQ after slow config work and rechecks admission at the fin
 submission boundary. Missing or stale SOC still blocks control; the five-second
 freshness limit and configured site limits remain in force.
 
+A discharge renewal may also wait once when the sample has no SOC or grid
+connection reading at all, because the accepted command still runs until its
+lease ends. It sends nothing from that sample. A reading that shows low SOC or
+an unhealthy or disconnected grid still releases. A discharge start reads the
+gateway once more after an incomplete sample.
+
 If telemetry goes stale during a local renewal, PowerSync can read the gateway
 once more before requesting power. This includes fixed-output renewals that age
 out during final submission checks. The new read must pass all safety checks
