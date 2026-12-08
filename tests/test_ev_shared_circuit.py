@@ -245,6 +245,31 @@ def test_second_car_makes_the_first_yield_then_both_share(monkeypatch):
     assert ceiling == 16
 
 
+def test_a_car_held_at_zero_by_its_controller_still_gets_a_share(monkeypatch):
+    """Car B's controller is capped to 0 A, so it never sends a command.
+
+    Its request must still make car A yield on A's next cycle, after which
+    B's ceiling opens to its share.
+    """
+    hass = _circuit_hass()
+    params_a = _params()
+    params_b = _params()
+    _active("car-a", 32, params_a)
+    _active("car-b", 0, params_b)
+
+    assert asyncio.run(actions._shared_circuit_ceiling_amps(
+        hass, _Entry(), "car-b", 32, params_b
+    )) == 0
+    # Car A's next cycle sees B's request and drops to its share.
+    assert asyncio.run(actions._shared_circuit_ceiling_amps(
+        hass, _Entry(), "car-a", 32, params_a
+    )) == 16
+    actions._dynamic_ev_state["entry-1"]["car-a"]["current_amps"] = 16
+    assert asyncio.run(actions._shared_circuit_ceiling_amps(
+        hass, _Entry(), "car-b", 32, params_b
+    )) == 16
+
+
 def test_disabled_setting_leaves_commands_untouched(monkeypatch):
     hass = _circuit_hass(shared_circuit_enabled=False)
     chargers = _Chargers()
@@ -484,3 +509,44 @@ def test_charging_planner_takes_other_cars_reservations_out_of_the_circuit(monke
         "home_power_settings"
     ]["shared_circuit_enabled"] = False
     assert cap(planner, 7.68, hour, {hour: 7.68}, 0.24, None) == 7.68
+
+
+def test_an_idle_session_claims_no_share(monkeypatch):
+    hass = _circuit_hass()
+    chargers = _Chargers()
+    monkeypatch.setattr(actions, "_set_vehicle_amps_unchecked", chargers)
+    _active("car-a", 0, _params())
+
+    assert asyncio.run(
+        actions._set_vehicle_amps(hass, _Entry(), "car-b", 32, _params())
+    ) is True
+    assert chargers.commands == [("car-b", 32)]
+
+
+def test_a_finished_car_stops_counting_once_its_command_is_old(monkeypatch):
+    now = datetime.now(timezone.utc)
+    hass = _circuit_hass([
+        _State(
+            "sensor.car_a_current",
+            "0",
+            {"unit_of_measurement": "A"},
+            last_updated=now - timedelta(seconds=5),
+        )
+    ])
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+    chargers = _Chargers()
+    monkeypatch.setattr(actions, "_set_vehicle_amps_unchecked", chargers)
+    params_a = _params(charger_current_entity="sensor.car_a_current")
+    _active("car-a", 32, params_a)
+    state_a = actions._dynamic_ev_state["entry-1"]["car-a"]
+
+    # Commanded 10 s ago: the 0 A reading may just be the ramp, so it counts.
+    state_a["rate_command_at"] = __import__("time").time() - 10
+    assert asyncio.run(actions._shared_circuit_ceiling_amps(
+        hass, _Entry(), "car-b", 32, _params()
+    )) == 0
+    # Commanded 10 minutes ago and drawing nothing: the car is done.
+    state_a["rate_command_at"] = __import__("time").time() - 600
+    assert asyncio.run(actions._shared_circuit_ceiling_amps(
+        hass, _Entry(), "car-b", 32, _params()
+    )) == 32

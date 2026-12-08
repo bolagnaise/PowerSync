@@ -14906,12 +14906,12 @@ async def _shared_circuit_loads(
             continue
         other_params = state.get("params") or {}
         commanded = _shared_circuit_int(state.get("current_amps"))
+        # What a charger wants comes from its fresh demand; otherwise from
+        # what it draws now (below), so an idle session claims no share.
         candidates[other_id] = {
             "params": other_params,
             "commanded": commanded,
-            "requested": _shared_circuit_int(
-                state.get("target_amps", commanded), commanded
-            ),
+            "requested": 0,
             "command_at": float(state.get("rate_command_at") or 0),
             "priority": state.get("priority", other_params.get("priority", 1)),
         }
@@ -14930,7 +14930,7 @@ async def _shared_circuit_loads(
         candidates[other_id] = {
             "params": record_params,
             "commanded": commanded,
-            "requested": commanded,
+            "requested": 0,
             "command_at": float(record.get("at") or 0),
             "priority": record_params.get("priority", 1),
         }
@@ -15138,12 +15138,22 @@ async def _shared_circuit_ceiling_amps(
 ) -> Optional[int]:
     """Return the most this charger may ask for on the shared circuit now.
 
-    Read-only: controllers use it to plan within the circuit, so a capped
-    rate is not re-sent every cycle. The command wrapper enforces it again.
+    Controllers use it to plan within the circuit, so a capped rate is not
+    re-sent every cycle; the command wrapper enforces it again. It sends no
+    command, but it records the request: a charger held at 0 A by a busy
+    circuit never reaches the command wrapper, and its recorded demand is
+    what makes the charger above its share yield on that one's next cycle.
     """
     limit = _shared_circuit_limit(hass, config_entry)
     if limit is None or requested_amps <= 0:
         return None
+    stored_params = dict(params)
+    stored_params.pop("_user_initiated", None)
+    _shared_circuit_demands.setdefault(config_entry.entry_id, {})[vehicle_id] = {
+        "requested": max(0, int(requested_amps)),
+        "params": stored_params,
+        "at": time.time(),
+    }
     loads, _ = await _shared_circuit_loads(
         hass, config_entry, vehicle_id, requested_amps, params
     )
