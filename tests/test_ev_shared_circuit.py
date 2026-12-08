@@ -420,14 +420,15 @@ def test_automation_amps_actions_are_admitted_against_each_other(monkeypatch):
     assert results == [True, False]
     assert sent == [("car-a", 32)]
     assert actions._shared_circuit_commands["entry-1"]["car-a"]["amps"] == 32
-    # Stopping car A frees the circuit for car B.
+    # A 0 A action is not proof the charger stopped (Tesla raises 0 A to its
+    # minimum), so car A keeps its 32 A reservation and car B still waits.
     assert asyncio.run(actions._shared_circuit_set_ev_charging_amps_action(
-        hass, _Entry(), {"vehicle_vin": "car-a", "amps": 0, "charger_type": "generic"},
+        hass, _Entry(), {"vehicle_vin": "car-a", "amps": 0, "charger_type": "tesla"},
     ))
+    assert actions._shared_circuit_commands["entry-1"]["car-a"]["amps"] == 32
     assert asyncio.run(actions._shared_circuit_set_ev_charging_amps_action(
         hass, _Entry(), {"vehicle_vin": "car-b", "amps": 32, "charger_type": "generic"},
-    ))
-    assert sent[-1] == ("car-b", 32)
+    )) is False
 
 
 def test_generic_chargers_without_a_vehicle_are_accounted_separately(monkeypatch):
@@ -448,6 +449,22 @@ def test_generic_chargers_without_a_vehicle_are_accounted_separately(monkeypatch
     ]
     assert results == [True, False]
     assert sent == [("number.a", 32)]
+
+
+def test_sigenergy_evdc_without_a_power_limit_is_full_rate_only(monkeypatch):
+    hass = _circuit_hass()
+    monkeypatch.setattr(
+        actions, "_resolve_sigenergy_evdc_power_limit_entity",
+        lambda *args, **kwargs: None,
+    )
+    evdc = {"charger_type": "sigenergy", "sigenergy_charger_type": "evdc"}
+    assert actions._shared_circuit_full_rate_only(hass, _Entry(), evdc)
+    monkeypatch.setattr(
+        actions, "_resolve_sigenergy_evdc_power_limit_entity",
+        lambda *args, **kwargs: "number.evdc_charge_limit",
+    )
+    assert not actions._shared_circuit_full_rate_only(hass, _Entry(), evdc)
+    assert not actions._shared_circuit_full_rate_only(hass, _Entry(), _params())
 
 
 def test_switch_only_charger_counts_at_full_rate_and_is_not_turned_down(monkeypatch):

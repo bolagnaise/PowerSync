@@ -14869,13 +14869,36 @@ def _shared_circuit_limit(
     return shared_circuit_limit_amps(settings)
 
 
-def _shared_circuit_switch_only(params: Mapping[str, Any]) -> bool:
-    """Return whether this charger can only be on at full rate or off."""
-    return (
+def _shared_circuit_full_rate_only(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry | None,
+    params: Mapping[str, Any],
+) -> bool:
+    """Return whether PowerSync can only turn this charger on or off.
+
+    A rate write to such a charger "succeeds" without lowering its draw: a
+    generic charger with only a switch, or a Sigenergy EVDC charger with no
+    charge power limit entity.
+    """
+    if (
         params.get("charger_type") == "generic"
         and bool(params.get("charger_switch_entity"))
         and not params.get("charger_amps_entity")
-    )
+    ):
+        return True
+    try:
+        if str(params.get("charger_type") or "").lower() != "sigenergy":
+            return False
+        resolved = _with_sigenergy_charger_capabilities(
+            config_entry, dict(params), hass
+        )
+        return _is_sigenergy_evdc(resolved) and not (
+            _resolve_sigenergy_evdc_power_limit_entity(
+                hass, config_entry, resolved, limit_type="charge"
+            )
+        )
+    except Exception:  # unknown capability: treat it as unable to turn down
+        return True
 
 
 def _shared_circuit_int(value: Any, default: int = 0) -> int:
@@ -14992,7 +15015,9 @@ async def _shared_circuit_loads(
                 committed = observed
         min_amps = _effective_min_charge_amps(dict(other_params), hass)
         max_amps = _effective_max_charge_amps(dict(other_params), hass)
-        switch_only = _shared_circuit_switch_only(other_params)
+        switch_only = _shared_circuit_full_rate_only(
+            hass, config_entry, other_params
+        )
         if switch_only:
             # A switch cannot run below its full rate: when on it draws all
             # of it, and it can only be turned off, never turned down.
@@ -15020,7 +15045,7 @@ async def _shared_circuit_loads(
         loadpoint_id=vehicle_id,
         requested_amps=max(0, int(requested_amps)),
         min_amps=(
-            own_max if _shared_circuit_switch_only(params)
+            own_max if _shared_circuit_full_rate_only(hass, config_entry, params)
             else _effective_min_charge_amps(dict(params), hass)
         ),
         max_amps=own_max,
@@ -15291,14 +15316,17 @@ async def _shared_circuit_set_ev_charging_amps_action(
                 command.pop("charging_amps", None)
                 amps = ceiling
         success = await _action_set_ev_charging_amps(hass, config_entry, command)
-        if success:
+        if success and amps > 0:
             _shared_circuit_remember_command(
                 config_entry.entry_id, vehicle_id, amps, params
             )
-            if amps <= 0:
-                _shared_circuit_demands.get(config_entry.entry_id, {}).pop(
-                    vehicle_id, None
-                )
+        elif success:
+            # 0 A is not a stop for every charger (Tesla raises it to its
+            # minimum), so the charger keeps its recorded rate until a fresh
+            # reading shows it idle; only its request is dropped.
+            _shared_circuit_demands.get(config_entry.entry_id, {}).pop(
+                vehicle_id, None
+            )
         return success
 
 
@@ -19061,6 +19089,18 @@ async def _dynamic_ev_update_surplus(
                 ) and not _tesla_dynamic_restart_due(state):
                     # Restarts stay bounded after an uncertain Start is settled.
                     return
+                # A start switches the charger on at its retained rate, so
+                # it must fit the shared circuit before it is sent.
+                start_ceiling_amps = await _shared_circuit_ceiling_amps(
+                    hass, config_entry, vehicle_id, new_amps, params
+                )
+                if start_ceiling_amps is not None and start_ceiling_amps < new_amps:
+                    if start_ceiling_amps <= 0:
+                        state["reason"] = (
+                            "Waiting for room on the shared charger circuit"
+                        )
+                        return
+                    new_amps = start_ceiling_amps
                 start_params = dict(params)
                 if start_params.get("charger_type") in {"sigenergy", "tesla"}:
                     start_params["amps"] = new_amps
