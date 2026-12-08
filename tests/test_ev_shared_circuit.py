@@ -744,7 +744,8 @@ def test_home_battery_windows_count_against_the_circuit_only(monkeypatch):
         hass=_circuit_hass(),
         config_entry=_Entry(),
         _state={"car-a": SimpleNamespace(
-            last_decision=None, current_plan=SimpleNamespace(windows=[window]),
+            last_decision=None,
+            current_plan=SimpleNamespace(windows=[window], charging_power_step_kw=0.24),
         )},
         _settings={"car-a": SimpleNamespace(enabled=True)},
     )
@@ -754,10 +755,16 @@ def test_home_battery_windows_count_against_the_circuit_only(monkeypatch):
 
     # Battery draw does not use the site's import budget ...
     assert reservations.power_at(instant) == 0.0
-    # ... but it does flow through the shared charger circuit.
-    assert reservations.circuit.power_at(instant) == pytest.approx(7.68)
+    # ... but it does flow through the shared charger circuit, as 32 A.
+    assert reservations.circuit.power_at(instant) == pytest.approx(32)
     cap = planner_module.ChargingPlanner._shared_circuit_charger_max_kw
     assert cap(planner, 7.68, "2026-12-08T01:30:00", reservations, 0.24, instant) == 0.0
+    # A three-phase charger on the same circuit is held by amps, not kW.
+    assert cap(planner, 22.0, "2026-12-08T01:30:00", reservations, 0.72, instant) == 0.0
+    half = planner_module._EVPowerReservations(
+        (), (), circuit=planner_module._EVPowerReservations((instant,), (16.0,)),
+    )
+    assert cap(planner, 22.0, "2026-12-08T01:30:00", half, 0.72, instant) == pytest.approx(11.52)
     later = datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc)
     assert cap(planner, 7.68, "2026-12-08T03:00:00", reservations, 0.24, later) == 7.68
 
@@ -804,3 +811,17 @@ def test_ha_native_chargers_without_a_vehicle_are_accounted_separately():
         actions._shared_circuit_action_vehicle_id({"entity_id": "easee.c"}),
     }
     assert len(ids) == 3 and actions.DEFAULT_VEHICLE_ID not in ids
+
+
+def test_ha_native_start_is_refused_when_its_limit_write_fails(monkeypatch):
+    hass = _circuit_hass()
+    start = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_set_ha_native_charging_amps", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_run_pre_charge_wake_sequence", AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, "_start_ha_native_charger", start)
+    params = _params(charger_type="wallbox", charger_entity_id="wallbox.b")
+    assert asyncio.run(
+        actions._set_vehicle_amps(hass, _Entry(), "wallbox.b", 16, params)
+    ) is False
+    start.assert_not_awaited()
+    assert "wallbox.b" not in actions._shared_circuit_commands.get("entry-1", {})

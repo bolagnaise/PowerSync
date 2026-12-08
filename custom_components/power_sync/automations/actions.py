@@ -15745,6 +15745,15 @@ async def _set_vehicle_amps_unchecked(
             return await _stop_ha_native_charger(hass, params)
 
         amps_ok = await _set_ha_native_charging_amps(hass, params, amps)
+        if not amps_ok and _shared_circuit_limit(hass, config_entry) is not None:
+            # On a shared circuit the charger's retained limit may not fit:
+            # do not start (or keep) it on a limit it did not accept.
+            _LOGGER.warning(
+                "HA-native charger did not accept the %dA limit; not starting "
+                "it on the shared charger circuit",
+                amps,
+            )
+            return False
         # The start can succeed while the charger keeps its old limit: the
         # shared circuit must not count that as a lower rate.
         params["_charger_rate_unconfirmed"] = not amps_ok

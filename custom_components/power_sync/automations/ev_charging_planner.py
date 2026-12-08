@@ -892,13 +892,17 @@ class PriceForecast:
     end_time: str | None = None
 
 
+_SHARED_CIRCUIT_FALLBACK_KW_PER_AMP = 0.23
+
+
 @dataclass(frozen=True)
 class _EVPowerReservations:
     """Piecewise-constant simultaneous EV draw indexed by UTC instants."""
     times: tuple[datetime, ...]
     powers_kw: tuple[float, ...]
-    # With a shared charger circuit: every other car's planned draw from any
-    # source, home battery included, since all of it flows through the circuit.
+    # With a shared charger circuit: every other car's planned current in
+    # amps, from any source (home battery included), converted with that
+    # car's own charger wiring so mixed single and three phase chargers add.
     circuit: Optional["_EVPowerReservations"] = None
 
     def __bool__(self) -> bool:
@@ -3593,13 +3597,22 @@ class ChargingPlanner:
             except (TypeError, ValueError):
                 voltage = 240.0
             step_kw = (voltage if math.isfinite(voltage) and voltage > 0 else 240.0) / 1000.0
-        if isinstance(reserved_ev_power_schedule, _EVPowerReservations):
-            circuit_reservations = (
-                reserved_ev_power_schedule.circuit
-                if reserved_ev_power_schedule.circuit is not None
-                else reserved_ev_power_schedule
+        if (
+            isinstance(reserved_ev_power_schedule, _EVPowerReservations)
+            and reserved_ev_power_schedule.circuit is not None
+        ):
+            # Amps are what the circuit shares: take the other cars' current
+            # out of the limit, then convert what is left with this charger's
+            # own wiring.
+            reserved_amps = reserved_ev_power_schedule.circuit.power_at(
+                interval_start if interval_start is not None else datetime.fromisoformat(hour)
             )
-            reserved_kw = circuit_reservations.power_at(
+            return max(
+                0.0,
+                min(charger_max_kw, (limit_amps - max(0.0, reserved_amps or 0.0)) * step_kw),
+            )
+        if isinstance(reserved_ev_power_schedule, _EVPowerReservations):
+            reserved_kw = reserved_ev_power_schedule.power_at(
                 interval_start if interval_start is not None else datetime.fromisoformat(hour)
             )
         else:
@@ -8452,7 +8465,9 @@ class AutoScheduleExecutor:
         shared charger circuit limit.
         """
         grid = self._sum_other_ev_windows(vehicle_id, include_home_battery=False)
-        circuit = self._sum_other_ev_windows(vehicle_id, include_home_battery=True)
+        circuit = self._sum_other_ev_windows(
+            vehicle_id, include_home_battery=True, in_amps=True,
+        )
         return _EVPowerReservations(grid.times, grid.powers_kw, circuit=circuit)
 
     def _sum_other_ev_windows(
@@ -8460,6 +8475,7 @@ class AutoScheduleExecutor:
         vehicle_id: str,
         *,
         include_home_battery: bool,
+        in_amps: bool = False,
     ) -> _EVPowerReservations:
         events: dict[datetime, list[tuple[str, float, int]]] = {}
         for other_id, other_state in self._state.items():
@@ -8478,6 +8494,14 @@ class AutoScheduleExecutor:
             other_plan = other_state.current_plan
             if other_plan is None:
                 continue
+            # kW per amp of that car's charger. Unknown wiring assumes 230 V
+            # single phase, which counts the most amps for its power.
+            try:
+                kw_per_amp = float(getattr(other_plan, "charging_power_step_kw", None) or 0)
+            except (TypeError, ValueError):
+                kw_per_amp = 0.0
+            if not math.isfinite(kw_per_amp) or kw_per_amp <= 0:
+                kw_per_amp = _SHARED_CIRCUIT_FALLBACK_KW_PER_AMP
 
             for window in other_plan.windows:
                 # Home battery draw uses neither the site import nor the
@@ -8494,6 +8518,8 @@ class AutoScheduleExecutor:
                     continue
                 if end <= start:
                     continue
+                if in_amps:
+                    power_kw = power_kw / kw_per_amp
                 # A Cheapest interval can pair a solar window with its grid
                 # top-up; those draws add. Same-family overlaps stay one draw.
                 family = (
