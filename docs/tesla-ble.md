@@ -223,16 +223,15 @@ recovery by itself; the general command-history action also needs the complete p
 
 #### yoziru
 
-Use the native-power receipt implementation from
-[upstream PR287](https://github.com/yoziru/esphome-tesla-ble/pull/287), refreshed
-against upstream main. Its tested immutable component revision is
-`ebb8aa7c9f50391a4e1f85010ca19220e0fbc6a5` in
-`bolagnaise/esphome-tesla-ble`. Keep that family's package/API configuration;
-it is incompatible with the Pedro recovery component.
+Use [yoziru/esphome-tesla-ble v2026.10.6](https://github.com/yoziru/esphome-tesla-ble/releases/tag/v2026.10.6)
+or later, the first release with native power receipts. Set every yoziru package
+and component source to that release; a `bolagnaise/esphome-tesla-ble` pin is no
+longer needed for freshness. Its packages select TeslaBLE v6.7.0. Keep that
+family's package/API configuration; it is incompatible with the Pedro recovery
+component.
 
-Pin your existing external component source to that revision, preserving its
-component list, then include PowerSync's package after yoziru's `common.yml`
-and `client.yml`:
+Include PowerSync's package after yoziru's `common.yml` and `client.yml`. Do not
+also include yoziru's own `charging-freshness.yml`, which defines the same IDs:
 
 ```yaml
 packages:
@@ -246,12 +245,11 @@ packages:
 This family uses `charger_power`, preserves `tesla_charger_power_sensor`, and
 adds Charger Power Received and Charger Power Sample. It opts into repeated
 native power reports; estimated power is excluded. Freshness alone does not add recovery. The optional yoziru recovery adapter
-below supplies its own producer hold and correlated native samples. The upstream
-PRs remain separate merge dependencies; the immutable owner-fork revisions can
-be built without waiting for those merges.
+below supplies its own producer hold and correlated native samples.
 
-Both combined packages were compile checked for ESP32 and ESP32-S3 with
-ESPHome 2026.10.2. Compilation is not installation or hardware verification.
+The Pedro package was compile checked for ESP32 and ESP32-S3 with ESPHome
+2026.10.2. The yoziru package builds for ESP32 in the recovery adapter's upstream checks
+with ESPHome 2026.11.1. Compilation is not installation or hardware verification.
 
 ### Command confirmation
 
@@ -331,23 +329,32 @@ update alone cannot add firmware recovery capability.
 
 #### Yoziru recovery adapter
 
+Install this only when PowerSync is holding an uncertain charging command that
+you need to recover. **The bridge blocks charging commands from its first boot
+with this adapter** until that recovery completes, and again if its storage is
+erased. The recovery action refuses when there is no held command, so it cannot
+release a bridge that was updated without one. The same applies if you update a
+bridge from the previously documented revision `1a807b0` and never ran a recovery
+on it. Pair the bridge before adding the adapter.
+
 Preserve the existing board, VIN, BLE address, device name, entity IDs and keys.
-Replace the component source with the matching immutable revision:
+Set your yoziru packages to v2026.10.6, then replace the component source and
+library with these revisions:
 
 ```yaml
 external_components:
   - source:
       type: git
       url: https://github.com/bolagnaise/esphome-tesla-ble
-      ref: 1a807b0b8abe55452ebbbece3e7c68d28155ace6
+      ref: ad15b203fe20aec5309272e19b453e2aaa90cfc3
     components: [tesla_ble_vehicle, tesla_ble_listener]
 
 esp32:
   framework:
     components:
       - name: tesla-ble
-        source: https://github.com/bolagnaise/tesla-ble-yoziru.git
-        ref: 544a8fb2a35ea141946a640117b605fe17141cf3
+        source: https://github.com/yoziru/tesla-ble.git
+        ref: v6.7.0
 
 packages:
   powersync_recovery: !include /config/esphome/stop-recovery-yoziru.yaml
@@ -360,14 +367,17 @@ the client package. The companion creates the same HA proof/request entity names
 and uses the same complete-inventory action as Pedro.
 
 The component refuses recovery builds with an incompatible TeslaBLE library.
-Its optional callback accepts only an active matching native request UUID;
-unsolicited notifications and completed-request replay cannot renew recovery.
+Recovery accepts only the car's authenticated answer to a request the bridge
+just sent; unsolicited, replayed and unencrypted reports cannot renew it.
 The original producers are frozen before reboot, the read-only hold survives
-NVS, and firmware commit failure remains held. See
-[component PR287](https://github.com/yoziru/esphome-tesla-ble/pull/287) and
-[library PR126](https://github.com/yoziru/tesla-ble/pull/126).
+reboots, and firmware commit failure remains held. Recovery reads can wake the
+car, so they stop after five minutes if recovery does not complete; the hold
+stays until you run recovery again. Library support is released in
+[TeslaBLE PR126](https://github.com/yoziru/tesla-ble/pull/126); the adapter is
+under review upstream in [component PR306](https://github.com/yoziru/esphome-tesla-ble/pull/306).
 
-ESP32 and ESP32-S3 builds with ESPHome 2026.10.2 pass. The source/build fixtures
+ESP32 builds with ESPHome 2026.11.1 pass. Recovery against a physical vehicle and
+power loss during recovery have not been tested. The source/build fixtures
 use dummy identities and must not be uploaded to a real bridge. Build each
 bridge from its own preserved configuration. No firmware upload or live recovery
 is implied by those checks.
