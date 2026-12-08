@@ -16514,6 +16514,41 @@ def test_dynamic_stop_notification_requires_physical_confirmation(
         assert alerts[0][1]["physical_confirmation"] is False
 
 
+@pytest.mark.parametrize(("overrides", "stop_params", "announced"), [
+    ({}, {}, False),
+    ({"last_start_command_at": datetime(2026, 12, 8, 9, 0)}, {}, False),
+    ({}, {"manual_stop": True}, True),
+    ({"charging_started": True, "current_amps": 11, "target_amps": 11}, {}, True),
+    ({"transport_recovery_pending": True}, {}, True),
+    ({"stop_outcome": "unknown"}, {}, True),
+    ({"external_manual_override": True}, {}, True),
+], ids=["waiting", "paused", "manual", "charging", "uncertain-start",
+        "uncertain-stop", "external"])
+def test_dynamic_stop_is_not_announced_for_a_car_that_was_not_charging(
+    monkeypatch, overrides, stop_params, announced
+):
+    """Ticket 231: Bluey and Ghaleth waited at 0 A while Betty charged."""
+    vehicle_id = "5YJTEST00000000A1"
+    state = _solar_surplus_state(current_amps=0)
+    state.update({"charging_started": False, "cancel_timer": lambda: None, **overrides})
+    state["params"].update(
+        owner_mode="smart_schedule_solar_surplus",
+        vehicle_vin=vehicle_id, vehicle_name="Bluey",
+    )
+    stop = AsyncMock(return_value=True)
+    push = AsyncMock()
+    monkeypatch.setattr(actions, "_action_stop_ev_charging", stop)
+    monkeypatch.setattr(actions, "_send_expo_push", push)
+    monkeypatch.setitem(actions._dynamic_ev_state, "entry-1", {vehicle_id: state})
+
+    assert asyncio.run(actions._action_stop_ev_charging_dynamic(
+        _Hass([]), _Entry(), {"vehicle_id": vehicle_id, "stop_charging": True, **stop_params},
+    )) is True
+
+    stop.assert_awaited_once()
+    assert push.await_count == int(announced)
+
+
 def test_dynamic_time_window_stop_failure_does_not_announce_success(monkeypatch):
     """The periodic time-window callback must honor a failed dynamic stop."""
     vehicle_id = "5YJTEST00000000A1"

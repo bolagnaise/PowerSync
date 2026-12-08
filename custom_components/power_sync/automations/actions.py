@@ -24317,6 +24317,18 @@ async def _action_start_ev_charging_dynamic_locked(
     return True
 
 
+def _dynamic_session_holds_no_charge(state: Mapping[str, Any]) -> bool:
+    """Return whether a session is at 0 A with no charging to announce as stopped."""
+    return (
+        state.get("charging_started") is False
+        and state.get("current_amps") == 0
+        and state.get("target_amps") == 0
+        and not any(state.get(key) for key in (
+            "transport_recovery_pending", "stop_outcome", "external_manual_override",
+        ))
+    )
+
+
 def _solar_controller_waited_without_start(state: dict) -> bool:
     """Distinguish a waiting session from a submitted or interrupted Start."""
     return (
@@ -24775,7 +24787,10 @@ async def _action_stop_ev_charging_dynamic(
             # A dynamic session is controller state, not physical stop
             # confirmation. Delay the user-facing stopped notification until
             # the downstream charger command has returned success.
-            notify_after_physical_stop[vid] = state.get("params", {})
+            # A car held at 0 A was not charging, so do not announce that it
+            # stopped, even though Stop is still sent.
+            if params.get("manual_stop") or not _dynamic_session_holds_no_charge(state):
+                notify_after_physical_stop[vid] = state.get("params", {})
 
             if (
                 stop_charging and vid not in passive_vehicle_ids and state_owner == "solar_surplus"
@@ -24949,10 +24964,10 @@ async def _action_stop_ev_charging_dynamic(
                     vid_to_stop,
                     expected_token=quick_obligation_token,
                 )
-            if stop_success and (
-                notify_after_physical_stop.get(vid_to_stop, {}).get(
-                    "notify_on_complete", True
-                )
+            if (
+                stop_success
+                and vid_to_stop in notify_after_physical_stop
+                and notify_after_physical_stop[vid_to_stop].get("notify_on_complete", True)
             ):
                 try:
                     # Look up vehicle name from VIN, fallback to param or truncated VIN
