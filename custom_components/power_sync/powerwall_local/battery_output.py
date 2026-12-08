@@ -125,6 +125,10 @@ class BatteryOutputControl:
 
     async def dispatch(self, data, context=None):
         request = validate_output_request(data)
+        # The caller's window starts when the request arrives, not when the
+        # lock frees: time spent queued behind another request is spent from
+        # the requested duration, never added on top of it.
+        received_at = self.clock()
         async with self.lock:
             state = await self.load() or {}
             requests = state.get("requests", {})
@@ -157,9 +161,10 @@ class BatteryOutputControl:
                 raise BatteryOutputError("previous_control_recovery_required")
             if current.get("any_active") and request.get("takeover") is not True:
                 raise BatteryOutputError("explicit_takeover_required")
+            admitted_at = self.clock()
             operation = {**request, "operation_id": uuid4().hex, "payload_hash": payload_hash,
-                         "phase": "prepared", "started_at": self.clock(),
-                         "expires_at": self.clock() + request["duration_seconds"],
+                         "phase": "prepared", "received_at": received_at, "started_at": admitted_at,
+                         "expires_at": received_at + request["duration_seconds"],
                          "power_target_basis": "battery_output"}
             # Keep bounded request history; never evict an unresolved request.
             requests = dict(requests)
@@ -171,6 +176,13 @@ class BatteryOutputControl:
             if len(requests) >= 32:
                 raise BatteryOutputError("request_history_reconciliation_required")
             requests[request["request_id"]] = operation
+            if operation["expires_at"] <= admitted_at:
+                # The whole window elapsed in the queue. Journal the refusal so
+                # a retry with the same ID replays it instead of reopening it.
+                operation.update(phase="rejected", completion_reason="expired_while_queued")
+                requests[request["request_id"]] = operation
+                await self.save(deepcopy({"requests": requests, "operation": old}))
+                raise BatteryOutputError("battery_output_expired_while_queued")
             state = {"requests": requests, "operation": operation}
             await self.save(deepcopy(state))
             try:
