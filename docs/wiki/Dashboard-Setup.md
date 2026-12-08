@@ -22,7 +22,7 @@ To add a location label to the weather summary, open **Settings → Devices & se
 
 PowerSync bundles the dashboard strategy, price charts, and animated energy-flow card. Install these via HACS > Frontend only where noted:
 
-- `button-card` — Needed only by the Solar curtailment, AC inverter and Amber battery control cards. Every other card is built into PowerSync.
+- `button-card` — Not needed by the current dashboard. Only the older fallback layout uses it.
 - `power-flow-card-plus` — Optional fallback/additional power-flow card for custom dashboards
 
 ### Optional: Tesla-Style Energy Flow (v2.6.5+)

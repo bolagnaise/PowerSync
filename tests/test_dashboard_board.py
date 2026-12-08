@@ -229,7 +229,7 @@ def _board_script(body: str) -> str:
         + r"""
   vm.createContext(context);
   const src = fs.readFileSync(process.argv[1], 'utf8').replace(/^export \{[^}]*\};?\s*$/m, '');
-  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, PsSettingsCard, PsTodayCard, PsNowCard, PsTariffCard, psExportOffer, PsPlanCard, PsControlsCard, PsInverterControlsCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsSolarLoadCard, PsBatteryPlanCard, psApiCache, psPlannedRunEnd, psBatteryControl, PsOptimizerCard, psOptimizerStatus, psOptimizerAccess, psCommandFailureChip, psForecastSeries, psShownCars, PsDetailDialog, psRollingRange, psShiftDate, psCalibrationReserveNote };', context);
+  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, PsSettingsCard, PsTodayCard, PsNowCard, PsTariffCard, psExportOffer, PsPlanCard, PsControlsCard, PsInverterControlsCard, PsCurtailmentCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsSolarLoadCard, PsBatteryPlanCard, psApiCache, psPlannedRunEnd, psBatteryControl, PsOptimizerCard, psOptimizerStatus, psOptimizerAccess, psCommandFailureChip, psForecastSeries, psShownCars, PsDetailDialog, psRollingRange, psShiftDate, psCalibrationReserveNote };', context);
   const T = context.__t;
 """
         + body
@@ -2213,6 +2213,66 @@ def test_strategy_uses_native_inverter_controls():
     out = json.loads(result.stdout.strip().splitlines()[-1])
     assert out['inverter']['native'] == 'ps-inverter-controls-card'
     assert out['inverter']['config']['entities']['inverter'] == 'sensor.power_sync_inverter_status'
+
+
+@pytest.mark.parametrize(
+    ("dc", "inverter"), [(True, True), (True, False), (False, True)]
+)
+def test_solar_curtailment_card_needs_no_button_card(dc, inverter):
+    """Ticket 486: without HACS button-card the card read "Configuration error"."""
+    extra = ("'sensor.power_sync_solar_curtailment': s('Normal')," if dc else "") + (
+        "'sensor.power_sync_inverter_status': s('Curtailment Pending')," if inverter else ""
+    )
+    script = _strategy_script(board_missing=False).replace(
+        "'sensor.power_sync_battery_level': s(69,", extra + "'sensor.power_sync_battery_level': s(69,"
+    ).replace(
+        "type: top.type,",
+        "curtail: cards.find(c => c.key === 'curtail'), everyCard: JSON.stringify(cards), type: top.type,",
+    )
+    result = subprocess.run(['node', '-e', script, str(STRATEGY_PATH)], check=True, capture_output=True, text=True)
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out['curtail']['native'] == 'ps-curtailment-card'
+    assert out['curtail']['config']['entities'] == {
+        'dc': 'sensor.power_sync_solar_curtailment' if dc else None,
+        'inverter': 'sensor.power_sync_inverter_status' if inverter else None,
+    }
+    assert "'ps-curtailment-card': PsCurtailmentCard" in BOARD_PATH.read_text()
+    # Nothing on the board may depend on, or ask for, button-card.
+    assert 'button-card' not in out['everyCard']
+
+
+def test_solar_curtailment_card_separates_request_from_confirmed_effect():
+    out = _run_board(r"""
+      const show = (dc, attributes, ac, acAttributes = {}) => {
+        const card = new T.PsCurtailmentCard();
+        card._config = {entities: {dc: 'sensor.dc', inverter: 'sensor.ac'}};
+        card._hass = {states: {
+          ...(dc ? {'sensor.dc': {state: dc, attributes}} : {}),
+          ...(ac ? {'sensor.ac': {state: ac, attributes: acAttributes}} : {}),
+        }};
+        card._render();
+        return card.innerHTML;
+      };
+      console.log(JSON.stringify({
+        unconfirmed: show('Active', {effect_confirmed: false}),
+        confirmed: show('Active', {effect_confirmed: true}),
+        pending: show('Pending', {}),
+        unavailable: show('unavailable', {}),
+        both: show('Normal', {}, 'Curtailment Pending', {power_limit_percent: 12, ac_power_complete: false}),
+        noLimit: show(null, {}, 'Normal', {power_limit_percent: null}),
+        offline: show(null, {}, 'Offline', {power_limit_percent: 100}),
+        none: show(),
+      }));
+    """)
+    assert 'Curtailment requested' in out['unconfirmed'] and 'has not confirmed' in out['unconfirmed']
+    assert '>Curtailed<' in out['confirmed']
+    assert '>Pending<' in out['pending']
+    assert '>Unavailable<' in out['unavailable'] and 'Normal' not in out['unavailable']
+    assert '>Normal<' in out['both'] and '>Curtailment Pending<' in out['both']
+    assert '>12%<' in out['both'] and 'Telemetry incomplete' in out['both']
+    assert '%' not in out['noLimit'] and '>Normal<' in out['noLimit']
+    assert '>Offline<' in out['offline'] and '%' not in out['offline']
+    assert 'Waiting for data' in out['none']
 
 
 def test_native_inverter_controls_serialize_requests_and_report_failure():

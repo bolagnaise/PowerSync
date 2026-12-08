@@ -3110,6 +3110,53 @@ function psOpenDetail(root, hass, detail, cards) {
   return dialog;
 }
 
+// Curtailment status. Read only; drawn without any HACS frontend card.
+function psCurtailmentRows(hass, en) {
+  const rows = [];
+  const dc = psState(hass, en.dc);
+  if (dc) {
+    const unavailable = ['unknown', 'unavailable'].includes(dc.state);
+    const active = dc.state === 'Active';
+    const confirmed = dc.attributes?.effect_confirmed === true;
+    rows.push({
+      name: 'Solar export',
+      text: active ? (confirmed ? 'Curtailed' : 'Curtailment requested')
+        : dc.state === 'Pending' ? 'Pending' : unavailable ? 'Unavailable' : 'Normal',
+      hint: active
+        ? (confirmed ? 'Measured export is below the threshold.' : 'The command was accepted. Measured export has not confirmed it yet.')
+        : dc.state === 'Pending' ? 'Export is not confirmed as stopped yet.' : '',
+      cls: active || dc.state === 'Pending' ? 'warn' : unavailable ? '' : 'ok',
+    });
+  }
+  const ac = psState(hass, en.inverter);
+  if (ac) {
+    const raw = String(ac.state);
+    const a = ac.attributes || {};
+    const limit = Number(a.power_limit_percent ?? NaN);
+    const bad = ['unknown', 'unavailable', 'offline', 'error', 'disabled', 'not configured'].includes(raw.toLowerCase());
+    rows.push({
+      name: 'AC inverter',
+      text: ['unknown', 'unavailable'].includes(raw) ? 'Unavailable' : raw,
+      hint: a.ac_power_complete === false ? 'Telemetry incomplete.' : '',
+      cls: bad ? '' : raw === 'Normal' ? 'ok' : 'warn',
+    });
+    if (!bad && Number.isFinite(limit)) rows.push({ name: 'AC inverter power limit', text: `${limit}%`, hint: '', cls: '' });
+  }
+  return rows;
+}
+
+class PsCurtailmentCard extends PsCardBase {
+  _render() {
+    const rows = psCurtailmentRows(this._hass, this.ents);
+    if (!rows.length) {
+      this.innerHTML = '<p class="empty">Waiting for data.</p>';
+      return;
+    }
+    this.innerHTML = `<dl class="kv">${rows.map(r => `<dt>${psEsc(r.name)}</dt><dd class="txt ${r.cls}">${psEsc(r.text)}</dd>`).join('')}</dl>${
+      rows.filter(r => r.hint).map(r => `<p class="hint">${psEsc(r.name)}: ${psEsc(r.hint)}</p>`).join('')}`;
+  }
+}
+
 // Manual AC inverter controls use the same services as the classic dashboard.
 // Keep them native so they remain available without a HACS button-card.
 class PsInverterControlsCard extends PsCardBase {
@@ -4671,6 +4718,7 @@ const PS_ELEMENTS = {
   'ps-detail-dialog': PsDetailDialog,
   'ps-controls-card': PsControlsCard,
   'ps-inverter-controls-card': PsInverterControlsCard,
+  'ps-curtailment-card': PsCurtailmentCard,
   'ps-plan-card': PsPlanCard,
   'ps-tariff-card': PsTariffCard,
   'ps-prices-card': PsPricesCard,

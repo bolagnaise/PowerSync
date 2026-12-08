@@ -17,13 +17,7 @@ The design it implements is kept in `preview/power-sync-ha-dashboard.html`, a st
 
 ## Requirements
 
-### Required HACS Integrations
-
-Install these from HACS (Frontend) before setting up the dashboard:
-
-1. **[button-card](https://github.com/custom-cards/button-card)** - Only for the Solar curtailment, AC inverter and Amber battery control cards
-
-Everything else, including charts and the energy flow scene, is built into PowerSync.
+Every card on the current dashboard is built into PowerSync. **[button-card](https://github.com/custom-cards/button-card)** from HACS is used only by the older fallback layout.
 
 ## Installation
 
@@ -73,7 +67,7 @@ The strategy auto-detects whether your entities use the `power_sync_` prefix (mo
 
 ### Cards showing "Custom element doesn't exist"
 
-A card that needs `button-card` is showing before it is installed. Install **button-card** from HACS Frontend, then refresh your browser. The dashboard's **Missing frontend cards** card lists anything still missing.
+The older fallback layout needs `button-card`. Update PowerSync and refresh your browser first. If the older layout still appears, install **button-card** from HACS Frontend. The dashboard's **Missing frontend cards** card lists anything still missing.
 
 ### Dashboard is blank
 
