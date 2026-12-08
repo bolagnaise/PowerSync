@@ -180,6 +180,15 @@ unknown command outcomes remain unknown in history. Recovery does not replay a
 saved Start or claim that an earlier Stop succeeded. Normal automation can issue
 new commands after successful recovery; resume paused automations deliberately.
 
+### Release a held bridge with no uncertain command
+
+Companion firmware can start held when PowerSync has no uncertain command, for
+example on its first boot or after its storage is erased. `get_ble_recovery_status`
+then shows `bridge_held: true` and `bridge_held_without_history`. Run the same
+action with that bridge and vehicle. PowerSync restarts each held bridge, waits
+for repeated fresh stopped, zero-current and zero-power reports from the car, and
+then releases it. Bridges that are not held are left alone.
+
 ### If recovery is interrupted or refused
 
 Leave the records, pairing and bindings intact. The action returns

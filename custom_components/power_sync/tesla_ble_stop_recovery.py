@@ -18,6 +18,8 @@ DOMAIN = "power_sync"
 TIMEOUT = 300.0
 POLL_SECONDS = 0.2
 ACTIVE_KEY = "_ble_stop_recovery_active"
+# Firmware phases that refuse charging commands; "i" and "r" are unlocked.
+HELD_PHASES = frozenset({"p", "h", "q", "v"})
 
 
 class StopRecoveryRefused(ValueError):
@@ -463,6 +465,11 @@ async def async_recover_ble_stops(hass, entry, inventory, *, confirm_complete_hi
             bridge = next(iter(bridges.values()))
             continuity = bridge.continuity = resolve_continuity(bridge, live_refs)
         if not live_refs:
+            if continuity is None:
+                await _settle_unsent_inventory_holds(hass, entry, runtime)
+                held = _held_without_history(runtime, bridges)
+                if held:
+                    return await _release_held_bridges(hass, entry, runtime, bridges, held)
             return await _resume_released(hass, entry, runtime, bridges, inventory)
         bridges, refs, affected = _resolve_inventory(hass, entry, inventory, bridges, allow_positive=_allow_positive)
         config = deepcopy(_configuration(entry))
@@ -828,6 +835,75 @@ async def _run_inventory(hass, entry, runtime, bridges, refs, affected, config, 
                     and incident.get("generation") == generations
                     and all(manager.current_vehicle_generation(hass, entry, vid) == gen for vid, gen in generations.items())):
                 await manager._mark_recovery_failure(hass, entry, runtime, incident_id, "ble_stop_inventory_incomplete")
+        if runtime.get(ACTIVE_KEY, {}).get("token") == token:
+            runtime.pop(ACTIVE_KEY, None)
+
+
+def _held_without_history(runtime, bridges):
+    """Held bridges with no command history or unfinished recovery behind them.
+
+    Companion firmware starts held when its saved record is missing: on the
+    first boot with the adapter, or after its storage was erased.
+    """
+    from . import tesla_ev_recovery as manager
+
+    proofs = {prefix: bridge.proof() for prefix, bridge in bridges.items()}
+    held = {prefix: bridges[prefix] for prefix, proof in proofs.items() if proof["m"] in HELD_PHASES}
+    incidents = runtime[manager._SIDECAR_STATE_KEY]["incidents"].values()
+    if any(item.get("phase") != "released" or item.get("activation_pending") for item in incidents):
+        return {}  # an open incident owns these bridges
+    # A hold from a completed recovery's own generation resumes that recovery.
+    completed = {(proof.get("n"), proof.get("g"))
+                 for item in incidents
+                 for evidence in (item.get("reconciliation_evidence") or {}).values()
+                 for proof in [evidence.get("second", {}) if isinstance(evidence, Mapping) else {}]}
+    if any((proofs[prefix]["n"], proofs[prefix]["g"]) in completed for prefix in held):
+        return {}
+    return held
+
+
+async def _release_held_bridges(hass, entry, runtime, bridges, held):
+    """Release bridges that hold no uncertain command, after fresh stopped proof.
+
+    There is no record to retire, so nothing is written to the journal. Until
+    the commit the firmware refuses commands, and one attempted meanwhile is
+    journaled and stops this release.
+    """
+    from . import tesla_ev_recovery as manager
+
+    config, configured = deepcopy(_configuration(entry)), _configured_prefixes(hass, entry)
+    vins = tuple(bridge.vin for bridge in held.values())
+    token = uuid4().hex
+    runtime[ACTIVE_KEY] = {"token": token, "vehicles": vins}
+
+    def current():
+        try:
+            _check_other_entries(hass, runtime, bridges)
+            return bool(
+                manager._runtime(hass, entry) is runtime and manager._sidecar_ready(runtime)
+                and not runtime.get(manager._RECOVERY_STOPPING_KEY)
+                and runtime.get(ACTIVE_KEY, {}).get("token") == token
+                and not runtime.get(ACTIVE_KEY, {}).get("interrupted")
+                and _configuration(entry) == config
+                and not _scoped_refs(_live_refs(runtime), bridges, configured)
+                and all(item.get("phase") == "released" and not item.get("activation_pending")
+                        for item in runtime[manager._SIDECAR_STATE_KEY]["incidents"].values())
+                and all(bridge.current() for bridge in held.values())
+            )
+        except (KeyError, TypeError, StopRecoveryRefused):
+            return False
+
+    try:
+        # Whole-entry drain: a legacy alias may submit to the same bridge.
+        if (not current() or not await manager.async_drain_submissions(hass, entry)
+                or not current()):
+            raise StopRecoveryRefused("submission_drain_or_scope_failed")
+        # No history spans these bridges, so each stands on its own proof.
+        for bridge in held.values():
+            await bridge.prepare(current)
+            await bridge.unlock(await bridge.wait_verified(current), current)
+        return {"success": True, "released_bridges": sorted(held)}
+    finally:
         if runtime.get(ACTIVE_KEY, {}).get("token") == token:
             runtime.pop(ACTIVE_KEY, None)
 
