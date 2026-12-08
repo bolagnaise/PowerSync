@@ -13906,7 +13906,11 @@ def _site_sample_predates_ev_rate_change(live_status: Optional[dict], state: dic
 
 
 def _ev_rate_cut_missing_from_site_sample_kw(
-    live_status: Optional[dict], state: dict, voltage: float, phases: int
+    live_status: Optional[dict],
+    state: dict,
+    voltage: float,
+    phases: int,
+    observed_ev_kw: Optional[float],
 ) -> float:
     """Return the EV power already shed that a stale site reading still shows.
 
@@ -13916,8 +13920,13 @@ def _ev_rate_cut_missing_from_site_sample_kw(
     to 5 A (owner site, 2026-12-08). Increases are left to
     ``_site_sample_predates_ev_rate_change``, and any overload the reading
     shows beyond the cut is still shed at once.
+
+    Lowering a limit the car is not using sheds nothing, so the discount is the
+    measured fall in EV draw since the cut, bounded by the commanded cut.
+    Without a measured draw at both times there is no discount.
     """
     previous_amps = state.get("_ev_rate_previous_amps")
+    previous_draw_kw = state.get("_ev_rate_previous_draw_kw")
     current_amps = state.get("current_amps")
     changed_at = state.get("_ev_rate_changed_at")
     measured_at = (live_status or {}).get("site_measured_at") or (live_status or {}).get(
@@ -13930,12 +13939,18 @@ def _ev_rate_cut_missing_from_site_sample_kw(
     if measured_at >= changed_at:
         return 0.0
     try:
-        shed_amps = float(previous_amps) - float(current_amps)
+        shed_kw = (float(previous_amps) - float(current_amps)) * float(voltage) * int(phases) / 1000
+        fall_kw = float(previous_draw_kw) - float(observed_ev_kw)
     except (TypeError, ValueError):
         return 0.0
-    if not math.isfinite(shed_amps) or shed_amps <= 0:
+    if not math.isfinite(shed_kw) or not math.isfinite(fall_kw):
         return 0.0
-    return shed_amps * float(voltage) * int(phases) / 1000
+    return max(0.0, min(shed_kw, fall_kw))
+
+
+def _measured_ev_kw(observed_ev_power_kw: float) -> Optional[float]:
+    """Return a measured EV draw, or None when the car reports none."""
+    return observed_ev_power_kw if observed_ev_power_kw > 0.05 else None
 
 
 def _ev_power_drift_since_site_sample_kw(live_status: dict) -> float:
@@ -20776,10 +20791,11 @@ async def _dynamic_ev_update(
     # battery_power: Positive = discharging, Negative = charging
     battery_power_kw = (live_status.get("battery_power", 0) or 0) / 1000
     grid_power_kw = (live_status.get("grid_power", 0) or 0) / 1000
+    observed_ev_power_kw = _live_status_power_kw(live_status, "ev_power")
     # A readback that moved the rate means the car, not this controller,
     # changed it last: the recorded cut no longer describes the reading.
     stale_cut_kw = 0.0 if readback_adopted else _ev_rate_cut_missing_from_site_sample_kw(
-        live_status, state, voltage, phases
+        live_status, state, voltage, phases, _measured_ev_kw(observed_ev_power_kw)
     )
     if stale_cut_kw > 0:
         _LOGGER.debug(
@@ -20789,7 +20805,6 @@ async def _dynamic_ev_update(
             grid_power_kw,
         )
         grid_power_kw -= stale_cut_kw
-    observed_ev_power_kw = _live_status_power_kw(live_status, "ev_power")
     current_ev_power_kw = (
         observed_ev_power_kw
         if observed_ev_power_kw > 0.05
@@ -21049,6 +21064,7 @@ async def _dynamic_ev_update(
             success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, params)
             if success:
                 state["_ev_rate_previous_amps"] = current_amps
+                state["_ev_rate_previous_draw_kw"] = _measured_ev_kw(observed_ev_power_kw)
                 state["current_amps"] = _phase_applied_amps(params, new_amps)
                 state["_ev_rate_changed_at"] = datetime.now(dt_timezone.utc)
             return
@@ -21131,6 +21147,7 @@ async def _dynamic_ev_update(
         if success:
             if applied_amps != current_amps:
                 state["_ev_rate_previous_amps"] = current_amps
+                state["_ev_rate_previous_draw_kw"] = _measured_ev_kw(observed_ev_power_kw)
                 state["_ev_rate_changed_at"] = datetime.now(dt_timezone.utc)
             state["current_amps"] = applied_amps
             state["target_amps"] = applied_amps

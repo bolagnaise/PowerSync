@@ -23935,15 +23935,18 @@ def test_dynamic_ev_does_not_reapply_headroom_from_cached_site_sample(monkeypatc
     assert set_calls[-1] == 13
 
 
-def test_dynamic_ev_does_not_repeat_a_cut_for_a_cached_site_sample(monkeypatch):
+@pytest.mark.parametrize("car_uses_limit", [True, False])
+def test_dynamic_ev_does_not_repeat_a_cut_for_a_cached_site_sample(monkeypatch, car_uses_limit):
     """One overshoot must cause one cut (owner site, 2026-12-08).
 
     A cached site reading measured before the cut still shows the car at its
     old rate. Re-reading that same overshoot every tick cut 18 A to 5 A.
+    A car drawing less than its limit sheds nothing when the limit drops, so
+    then the cached overshoot must still be acted on.
     """
     loadpoint = "generic_ev"
     measured_at = datetime.now(timezone.utc) - timedelta(seconds=40)
-    sample = {"grid_power": 9600, "measured_at": measured_at}
+    sample = {"grid_power": 9600, "measured_at": measured_at, "ev_power": 4140 if car_uses_limit else 2300}
     set_calls: list[int] = []
 
     async def keep_session(*args, **kwargs):
@@ -23958,7 +23961,7 @@ def test_dynamic_ev_does_not_repeat_a_cut_for_a_cached_site_sample(monkeypatch):
             "grid_power": sample["grid_power"],
             "solar_power": 0,
             "load_power": 700,
-            "ev_power": 0,
+            "ev_power": sample["ev_power"],
             "battery_soc": 60,
             "site_observed_at": datetime.now(timezone.utc),
             "site_measured_at": sample["measured_at"],
@@ -24010,7 +24013,15 @@ def test_dynamic_ev_does_not_repeat_a_cut_for_a_cached_site_sample(monkeypatch):
     assert set_calls == [14]
     assert state["_ev_rate_previous_amps"] == 18
 
-    # The same reading, measured before the cut, on the next ticks: hold 14 A.
+    if not car_uses_limit:
+        # Still 10 A at the car: the lower limit shed nothing, so cut again.
+        asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", loadpoint))
+        assert set_calls[-1] < 14
+        return
+
+    # The car follows to 14 A; the same reading, measured before the cut,
+    # on the next ticks must not cut again.
+    sample["ev_power"] = 14 * 230
     for _ in range(3):
         asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", loadpoint))
     assert set_calls == [14]
@@ -24022,6 +24033,7 @@ def test_dynamic_ev_does_not_repeat_a_cut_for_a_cached_site_sample(monkeypatch):
 
     # A reading measured after the cut is taken as it stands.
     cut_to = set_calls[-1]
+    sample["ev_power"] = cut_to * 230
     state["_ev_rate_changed_at"] = datetime.now(timezone.utc) - timedelta(seconds=60)
     sample["measured_at"] = datetime.now(timezone.utc)
     sample["grid_power"] = 9600
@@ -24029,15 +24041,25 @@ def test_dynamic_ev_does_not_repeat_a_cut_for_a_cached_site_sample(monkeypatch):
     assert set_calls[-1] < cut_to
 
 
-def test_ev_rate_cut_discount_ignores_increases_and_fresh_readings():
+def test_ev_rate_cut_discount_is_bounded_by_the_measured_fall():
     changed = datetime.now(timezone.utc)
     before = {"site_measured_at": changed - timedelta(seconds=30)}
     after = {"site_measured_at": changed + timedelta(seconds=1)}
-    cut = {"_ev_rate_changed_at": changed, "_ev_rate_previous_amps": 18, "current_amps": 14}
-    rise = {"_ev_rate_changed_at": changed, "_ev_rate_previous_amps": 6, "current_amps": 14}
+    cut = {"_ev_rate_changed_at": changed, "_ev_rate_previous_amps": 18,
+           "_ev_rate_previous_draw_kw": 4.14, "current_amps": 14}
+    rise = {**cut, "_ev_rate_previous_amps": 6, "_ev_rate_previous_draw_kw": 1.38}
+    discount = actions._ev_rate_cut_missing_from_site_sample_kw
 
-    assert actions._ev_rate_cut_missing_from_site_sample_kw(before, cut, 230, 1) == pytest.approx(0.92)
-    assert actions._ev_rate_cut_missing_from_site_sample_kw(before, cut, 230, 3) == pytest.approx(2.76)
-    assert actions._ev_rate_cut_missing_from_site_sample_kw(after, cut, 230, 1) == 0
-    assert actions._ev_rate_cut_missing_from_site_sample_kw(before, rise, 230, 1) == 0
-    assert actions._ev_rate_cut_missing_from_site_sample_kw({}, cut, 230, 1) == 0
+    assert discount(before, cut, 230, 1, 3.22) == pytest.approx(0.92)
+    # The car has only partly followed the cut yet.
+    assert discount(before, cut, 230, 1, 3.8) == pytest.approx(0.34)
+    # Bounded by the commanded cut, even if the car dropped further itself.
+    assert discount(before, cut, 230, 1, 1.0) == pytest.approx(0.92)
+    # A limit above the car's draw sheds nothing.
+    assert discount(before, {**cut, "_ev_rate_previous_draw_kw": 2.3}, 230, 1, 2.3) == 0
+    # No measured draw at either time: no discount.
+    assert discount(before, cut, 230, 1, None) == 0
+    assert discount(before, {**cut, "_ev_rate_previous_draw_kw": None}, 230, 1, 3.22) == 0
+    assert discount(after, cut, 230, 1, 3.22) == 0
+    assert discount(before, rise, 230, 1, 3.22) == 0
+    assert discount({}, cut, 230, 1, 3.22) == 0

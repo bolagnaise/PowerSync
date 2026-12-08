@@ -340,25 +340,40 @@ def _as_ha_local_naive(value: datetime) -> datetime:
 _DEFAULT_BATTERY_SLOT = timedelta(minutes=5)
 
 
+class _HourlyBatteryCharge(float):
+    """An hour's average battery charge kW that keeps its slot profile.
+
+    The float value is the time-weighted average, for callers that only need
+    a figure. ``profile`` holds (share of the hour, kW) per planned slot so
+    the EV planner can apply the site and charger limits slot by slot: a
+    battery that owns the whole site limit until 1:15 leaves a 7.36 kW car
+    45 minutes, not an hour at 7.36 kW.
+    """
+
+    profile: tuple[tuple[float, float], ...]
+
+    def __new__(cls, profile: Sequence[tuple[float, float]]):
+        total = sum(share for share, _ in profile)
+        value = sum(share * kw for share, kw in profile) / total if total > 0 else 0.0
+        obj = super().__new__(cls, value)
+        obj.profile = tuple((share / total, kw) for share, kw in profile) if total > 0 else ()
+        return obj
+
+
 def _hourly_battery_charge_kw(
     slots: Sequence[tuple[datetime, float]],
-    grid_capacity_kw: float,
 ) -> Dict[str, float]:
-    """Return the battery's time-weighted charge power for each local hour.
+    """Return the battery's charge power for each local hour, slot by slot.
 
     ``slots`` are (local naive start, battery charge kW) pairs; each slot
     lasts until the next one starts. The EV planner works in whole hours, so
     an hour where the battery charges at 14.5 kW until it fills at 1:15 and
     then takes nothing must not count as 14.5 kW for the whole hour: that
-    discarded the free 1:15-2:00 PM grid for the car. Averaging over the
-    covered part of the hour leaves the car the energy the site limit
-    actually has free. A slot above the site limit only blocks the limit, so
-    it is capped there first; the live controller still keeps the car out of
-    those minutes.
+    discarded the free 1:15-2:00 PM grid for the car. Each hour keeps the
+    covered part of its slot profile, see ``_HourlyBatteryCharge``.
     """
     ordered = sorted(slots, key=lambda slot: slot[0])
-    energy_kwh: Dict[datetime, float] = {}
-    covered_h: Dict[datetime, float] = {}
+    pieces: Dict[datetime, list[tuple[float, float]]] = {}
     for index, (start, power_kw) in enumerate(ordered):
         if index + 1 < len(ordered):
             end = ordered[index + 1][0]
@@ -368,20 +383,18 @@ def _hourly_battery_charge_kw(
             end = start + _DEFAULT_BATTERY_SLOT
         if end <= start:
             continue
-        if grid_capacity_kw > 0:
-            power_kw = min(power_kw, grid_capacity_kw)
         cursor = start
         while cursor < end:
             hour = cursor.replace(minute=0, second=0, microsecond=0)
             piece_end = min(end, hour + timedelta(hours=1))
-            hours = (piece_end - cursor).total_seconds() / 3600
-            energy_kwh[hour] = energy_kwh.get(hour, 0.0) + power_kw * hours
-            covered_h[hour] = covered_h.get(hour, 0.0) + hours
+            pieces.setdefault(hour, []).append(
+                ((piece_end - cursor).total_seconds() / 3600, power_kw)
+            )
             cursor = piece_end
     return {
-        hour.isoformat(): energy_kwh[hour] / covered_h[hour]
-        for hour in sorted(energy_kwh)
-        if covered_h[hour] > 0 and energy_kwh[hour] > 1e-9
+        hour.isoformat(): _HourlyBatteryCharge(profile)
+        for hour, profile in sorted(pieces.items())
+        if any(kw > 1e-9 for _, kw in profile)
     }
 
 
@@ -3437,7 +3450,7 @@ class ChargingPlanner:
                     power_kw = 0.0
                 slots.append((_as_ha_local_naive(ts), max(0.0, power_kw)))
 
-            return _hourly_battery_charge_kw(slots, self._get_grid_capacity_kw())
+            return _hourly_battery_charge_kw(slots)
 
         except Exception as e:
             _LOGGER.debug(f"Error getting battery schedule: {e}")
@@ -3566,32 +3579,40 @@ class ChargingPlanner:
             reserved_ev_power = (reserved_ev_power_schedule or {}).get(hour, 0)
         grid_capacity_kw = self._get_grid_capacity_kw()
 
-        if not allow_grid_import:
-            # Solar Only must not turn unused grid headroom into forecast solar.
-            # Keep the shared battery and other-EV reservations in the same
-            # budget, then let the common charger-limit/quantization path below
-            # enforce the physical minimum and current step.
-            total_available = max(
-                0,
-                solar_surplus_kw - max(0, battery_power) - reserved_ev_power,
-            )
-        elif solar_surplus_kw > 0:
-            # Solar surplus available - EV can use surplus + remaining grid
-            # Solar powers both battery and EV, only grid import is limited
-            grid_needed_by_battery = max(0, battery_power - solar_surplus_kw)
-            available_grid = (
-                grid_capacity_kw - grid_needed_by_battery - reserved_ev_power
-            )
-            available_solar = max(0, solar_surplus_kw - battery_power)
-            total_available = available_grid + available_solar
-        else:
-            # No solar - share grid capacity with battery
-            total_available = (
-                grid_capacity_kw - battery_power - reserved_ev_power
-            )
+        def slot_available(battery_power: float) -> float:
+            if not allow_grid_import:
+                # Solar Only must not turn unused grid headroom into forecast solar.
+                # Keep the shared battery and other-EV reservations in the same
+                # budget, then let the common charger-limit/quantization path below
+                # enforce the physical minimum and current step.
+                total_available = max(
+                    0,
+                    solar_surplus_kw - max(0, battery_power) - reserved_ev_power,
+                )
+            elif solar_surplus_kw > 0:
+                # Solar surplus available - EV can use surplus + remaining grid
+                # Solar powers both battery and EV, only grid import is limited
+                grid_needed_by_battery = max(0, battery_power - solar_surplus_kw)
+                available_grid = (
+                    grid_capacity_kw - grid_needed_by_battery - reserved_ev_power
+                )
+                available_solar = max(0, solar_surplus_kw - battery_power)
+                total_available = available_grid + available_solar
+            else:
+                # No solar - share grid capacity with battery
+                total_available = (
+                    grid_capacity_kw - battery_power - reserved_ev_power
+                )
+            # Clamp to the charger limit within each slot.
+            return min(charger_max_kw, max(0, total_available))
 
-        # Clamp to charger limits and minimum charging threshold
-        available = min(charger_max_kw, max(0, total_available))
+        # An hour the battery charges only part of is assessed slot by slot,
+        # so blocked minutes are not credited at the charger's full rate.
+        profile = getattr(battery_power, "profile", None)
+        if profile:
+            available = sum(share * slot_available(kw) for share, kw in profile)
+        else:
+            available = slot_available(battery_power)
 
         # Runtime charge-current controls use whole amps. Quantize the plan to
         # the same physical step so a fractional residual is not published as

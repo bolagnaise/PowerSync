@@ -46,8 +46,8 @@ def test_full_battery_inside_charge_block_leaves_free_grid_to_the_car(monkeypatc
     }
 
     battery = asyncio.run(planner._get_battery_power_schedule(24))
-    # 15.7 kW is capped at the 12 kW site limit; the battery fills at 11:35.
-    assert battery == pytest.approx({"2026-12-01T10:00:00": 12.0, "2026-12-01T11:00:00": 7.0})
+    # The battery fills at 11:35: 35 of the 11 o'clock hour's 60 minutes.
+    assert battery == pytest.approx({"2026-12-01T10:00:00": 15.7, "2026-12-01T11:00:00": 15.7 * 35 / 60})
 
     base = datetime(2026, 11, 30, 21, 0)
     prices = []
@@ -74,7 +74,8 @@ def test_full_battery_inside_charge_block_leaves_free_grid_to_the_car(monkeypatc
         ("2026-12-01T13:00:00", "2026-12-01T14:00:00"),
     ]
     assert all(w.price_cents_kwh == 0 for w in plan.windows)
-    assert plan.windows[0].estimated_energy_kwh == pytest.approx(5.0)
+    # Only the 25 free minutes count, at the charger's rate.
+    assert plan.windows[0].estimated_energy_kwh == pytest.approx(7.36 * 25 / 60)
 
 
 def _planner_with_schedule(monkeypatch, actions):
@@ -108,11 +109,15 @@ def test_battery_filling_mid_hour_counts_only_its_charging_minutes(monkeypatch):
     battery = asyncio.run(planner._get_battery_power_schedule(24))
 
     # The current hour is averaged over the planned part only (12:30-1 PM).
-    # 1 PM: 15 minutes at the 12 kW limit, then nothing, so 3 kW on average.
-    assert battery == pytest.approx({"2026-12-08T12:00:00": 12.0, "2026-12-08T13:00:00": 3.0})
+    # 1 PM: 15 minutes at 14.5 kW, then nothing.
+    assert battery == pytest.approx({"2026-12-08T12:00:00": 15.7, "2026-12-08T13:00:00": 14.5 / 4})
+    # The battery owns the 12 kW limit until 1:15, so the car gets 45 minutes.
     assert planner._get_available_ev_power(
         "2026-12-08T13:00:00", 7.36, battery,
-    ) == pytest.approx(7.36)
+    ) == pytest.approx(7.36 * 0.75)
+    assert planner._get_available_ev_power(
+        "2026-12-08T12:00:00", 7.36, battery,
+    ) == 0
 
 
 def test_battery_charge_below_site_limit_keeps_its_average(monkeypatch):
