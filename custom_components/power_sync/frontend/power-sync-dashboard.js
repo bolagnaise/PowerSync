@@ -2795,6 +2795,27 @@ function psIntegratePower(rows, s0, s1, stop, scale = 1) {
   return { points, upKwh, downKwh };
 }
 
+// A solar string's power in kW. Powerwall string sensors report it as an
+// attribute from a periodic scan, ignored once the scan is old.
+const PS_STRING_SCAN_MAX_MS = 15 * 60_000;
+function psStringKw(hass, id) {
+  if (!psAvailable(hass, id)) return NaN;
+  const attrs = psState(hass, id).attributes || {};
+  if (psIsPowerSensor(hass, id)) return psKw(hass, id);
+  const scanned = Date.parse(attrs.last_scan);
+  if (attrs.power_w == null || Date.now() - scanned > PS_STRING_SCAN_MAX_MS) return NaN;
+  return Number(attrs.power_w) / 1000;
+}
+function psIsPowerSensor(hass, id) {
+  return ['w', 'kw', 'mw'].includes(String(psState(hass, id)?.attributes?.unit_of_measurement || '').toLowerCase());
+}
+function psStringLabel(hass, id) {
+  const attrs = psState(hass, id)?.attributes || {};
+  if (attrs.string_label) return `String ${attrs.string_label}`;
+  const pv = /pv_?(?:power_)?(\d)(?!\d)/i.exec(id);
+  return pv ? `PV${pv[1]}` : attrs.friendly_name || id;
+}
+
 class PsDetailDialog extends PsCardBase {
   open({ hass, metric, entities, opener, cards }) {
     this._metric = metric;
@@ -2938,7 +2959,23 @@ class PsDetailDialog extends PsCardBase {
         }
       }
     }
-    return `<div class="stat-grid">${stats.join('')}</div>`;
+    return `<div class="stat-grid">${stats.join('')}</div>${this._stringsHtml()}`;
+  }
+
+  // Power from each solar string. Inverters list inputs with nothing connected,
+  // so a string shows once it has generated (now, or in the loaded day).
+  _stringsHtml() {
+    if (this._metric !== 'solar') return '';
+    const hass = this._hass, day = this._hist?.strings || {};
+    this._stringsSeen ||= new Set();
+    for (const id of this.ents.strings || []) {
+      if (psStringKw(hass, id) > 0.025 || day[id] > 0.05) this._stringsSeen.add(id);
+    }
+    const rows = (this.ents.strings || []).filter(id => this._stringsSeen.has(id)).map(id => {
+      const kw = psStringKw(hass, id);
+      return `<dt>${psEsc(psStringLabel(hass, id))}</dt><dd>${Number.isFinite(kw) ? `${kw.toFixed(2)} kW` : '—'}</dd>`;
+    });
+    return rows.length ? `<section style="margin-top:14px"><h3><span>Solar strings</span><span class="meta">Now</span></h3><dl class="kv">${rows.join('')}</dl></section>` : '';
   }
 
   // A calendar date (YYYY-MM-DD) in the user's language.
@@ -2970,6 +3007,7 @@ class PsDetailDialog extends PsCardBase {
           : m === 'grid' ? [['Imported', k(t.gridImport)], ['Exported', k(t.gridExport), 'ok'], ['Net', k(t.gridImport - t.gridExport)]]
             : [['Charged', k(t.batteryCharge)], ['Discharged', k(t.batteryDischarge)]];
         if (period === 'day' && (m === 'solar' || m === 'home') && Number.isFinite(hist.peak)) rows.push(['Peak', `${psFix(hist.peak)} kW`]);
+        for (const [id, kwh] of Object.entries(hist.strings || {})) if (kwh > 0.05) rows.push([`${psStringLabel(this._hass, id)} generated`, k(kwh)]);
         totals = `<section><h3><span>Totals${hist.partial || hist.limited ? ' (incomplete)' : ''}</span><span class="meta">${psEsc(label)}</span></h3><dl class="kv">${rows.map(([a, b, c]) => `<dt>${psEsc(a)}</dt><dd${c ? ` class="${c}"` : ''}>${psEsc(b)}</dd>`).join('')}</dl></section>`;
       }
     }
@@ -3018,14 +3056,14 @@ class PsDetailDialog extends PsCardBase {
     const tz = this._tz;
     const ttl = date >= this._today() ? PS_HISTORY_TTL_MS : 3_600_000;
     if (period === 'day') {
-      const [power, day] = await Promise.all([this._dayPower(date, ttl, force), this._calendar('day', date, ttl, force)]);
+      const [power, day, strings] = await Promise.all([this._dayPower(date, ttl, force), this._calendar('day', date, ttl, force), this._dayStrings(date, ttl, force)]);
       // Limited calendar history may hold only part of the day; the recorder covers it all.
       const calendar = day && !(day.limited && power.totals) ? psSumBuckets(day.rows) : null;
       const totals = calendar || power.totals;
       if (!power.up.length && !totals) return { error: power.failed || !day ? 'History is unavailable right now.' : 'No history for this day.' };
       // Totals without the chart (or the reverse) still show; retry the missing half.
       const limited = calendar && day.limited ? (day.message || 'Home Assistant has no long-term statistics for this day.') : '';
-      return { ...power, totals, partial: !!power.failed, limited };
+      return { ...power, totals, partial: !!power.failed, limited, strings };
     }
     const { ends, from } = psRollingRange(date, period);
     const parts = await Promise.all(ends.map(end => this._calendar(period, end, ttl, force)));
@@ -3037,6 +3075,23 @@ class PsDetailDialog extends PsCardBase {
     const buckets = psGroupBuckets(rows, period, tz);
     if (!buckets.length) return failed ? { error: 'History is unavailable right now.' } : { error: limitedText || 'No history for this period.' };
     return { buckets, totals: psSumBuckets(buckets), partial: failed > 0, limited: limitedText };
+  }
+
+  // Each solar string's kWh for the day, by entity. Best effort: a failed read
+  // leaves the strings out and does not affect the rest of the day.
+  async _dayStrings(date, ttl, force) {
+    const ids = this._metric === 'solar' ? (this.ents.strings || []).filter(id => psIsPowerSensor(this._hass, id)) : [];
+    if (!ids.length) return {};
+    const tz = this._tz, s0 = psZoneMidnight(date, tz), s1 = psZoneMidnight(psShiftDate(date, 'day', 1), tz);
+    const raw = await psApi(this._hass, `history/period/${new Date(s0).toISOString()}?end_time=${new Date(s1).toISOString()}&filter_entity_id=${ids.join(',')}&minimal_response&no_attributes`, ttl, force);
+    const out = {};
+    for (const id of ids) {
+      const series = Array.isArray(raw) && raw.find(s => s?.[0]?.entity_id === id);
+      if (!series) continue;
+      const unit = String(psState(this._hass, id).attributes.unit_of_measurement).toLowerCase();
+      out[id] = psIntegratePower(series, s0, s1, Date.now(), unit === 'w' ? 0.001 : unit === 'mw' ? 1000 : 1).upKwh;
+    }
+    return out;
   }
 
   // A day of the metric's power in Home Assistant's day, as 5-minute points.

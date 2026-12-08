@@ -4144,3 +4144,67 @@ def test_plan_reserve_details_stay_open_across_refreshes():
         "initial": False, "refreshed": True, "again": True,
         "loading": None, "afterLoading": True, "closed": False,
     }
+
+
+def test_solar_detail_lists_each_string_that_generates():
+    """Ticket #394: string production in the Solar popup, without unused inputs."""
+    out = _run_board(r"""
+  vm.runInContext(`Date.now = () => ${Date.parse('2026-12-02T12:00:00Z')}`, context);
+  const p = (state, unit) => ({ state: String(state), attributes: { unit_of_measurement: unit } });
+  const pw = (label, power, scan) => ({ state: '400', attributes: { unit_of_measurement: 'V', string_label: label, power_w: power, last_scan: scan } });
+  const make = (states, rows, metric = 'solar') => {
+    const d = new T.PsDetailDialog();
+    d._metric = metric; d._period = 'day'; d._date = '2026-12-02';
+    d._config = { entities: { solar: 'sensor.solar', strings: Object.keys(states) } };
+    d._hass = { config: { time_zone: 'UTC' }, states: { 'sensor.solar': p(0, 'kW'), ...states }, callApi: async (m, path) => (path.startsWith('history/') && path.includes('pv1') ? rows : path.startsWith('history/') ? [[row('sensor.solar', '2026-12-02T08:00:00Z', 2)]] : { success: true, time_series: [] }) };
+    return d;
+  };
+  const row = (id, t, v) => ({ entity_id: id, state: String(v), last_changed: t });
+  const fox = { 'sensor.power_sync_pv1_power': p(1.25, 'kW'), 'sensor.power_sync_pv2_power': p(0, 'kW'), 'sensor.power_sync_pv3_power': p(0, 'kW'), 'sensor.power_sync_pv5_power': p('unknown', 'kW') };
+  const rows = [
+    [row('sensor.power_sync_pv2_power', '2026-12-02T08:00:00Z', 2), { state: '0', last_changed: '2026-12-02T10:00:00Z' }],
+    [row('sensor.power_sync_pv3_power', '2026-12-02T00:00:00Z', 0)],
+  ];
+  (async () => {
+    const d = make(fox, rows);
+    const live = d._stringsHtml();
+    d._hist = await d._fetch('day', '2026-12-02');
+    const withDay = d._stringsHtml();
+    T.psApiCache.clear();
+    const broken = await make(fox, null)._fetch('day', '2026-12-02');
+    const power = make({ 'sensor.a': pw('A', 900, '2026-12-02T11:59:00Z'), 'sensor.b': pw('B', 800, '2026-12-02T09:00:00Z') }, []);
+    console.log(JSON.stringify({ live, withDay, kwh: d._hist.strings, hist: d._histHtml({ ...d._hist, totals: { solar: 4 } }), broken: broken.strings,
+      powerwall: power._stringsHtml(), none: make({}, [])._stringsHtml(), home: make(fox, rows, 'home')._stringsHtml() }));
+  })();
+""")
+    assert "<dt>PV1</dt><dd>1.25 kW</dd>" in out["live"] and "PV2" not in out["live"]
+    # PV2 stopped for the day but did generate; PV3 and PV5 have nothing connected.
+    assert "<dt>PV2</dt><dd>0.00 kW</dd>" in out["withDay"]
+    assert "PV3" not in out["withDay"] and "PV5" not in out["withDay"]
+    assert abs(out["kwh"]["sensor.power_sync_pv2_power"] - 4) < 1e-9
+    assert "PV2 generated" in out["hist"] and "PV3 generated" not in out["hist"]
+    assert out["broken"] == {}
+    assert "<dt>String A</dt><dd>0.90 kW</dd>" in out["powerwall"] and "String B" not in out["powerwall"]
+    assert out["none"] == "" and out["home"] == ""
+
+
+def test_strategy_passes_solar_strings_to_right_now():
+    assert _run_strategy(False)["nowEntities"]["strings"] == []
+    out = _run_strategy(False, extra_setup="".join(
+        f"states['sensor.power_sync_pv{i}_power'] = s({i});" for i in (2, 1)))
+    assert out["nowEntities"]["strings"] == [
+        "sensor.power_sync_pv1_power", "sensor.power_sync_pv2_power"]
+
+
+def test_powerwall_solar_strings_come_from_the_paired_site():
+    source = STRATEGY_PATH.read_text()
+    start = source.index("function _solarStringEntities(")
+    fn = source[start:source.index("\nfunction ", start)]
+    out = _run(fn + r"""
+  const row = (id, entry, uid) => ({ entity_id: id, platform: 'power_sync', config_entry_id: entry, unique_id: uid });
+  const rows = [row('binary_sensor.paired', 'x', 'x_paired'), row('sensor.b', 'x', 'x_solar_string_b_voltage'),
+    row('sensor.a', 'x', 'x_solar_string_a_voltage'), row('sensor.ac', 'x', 'x_solar_string_a_current'), row('sensor.o', 'y', 'y_solar_string_a_voltage')];
+  const states = Object.fromEntries(rows.map(r => [r.entity_id, {}]));
+  console.log(JSON.stringify(_solarStringEntities(n => `sensor.power_sync_${n}`, states, () => null, () => 'binary_sensor.paired', rows)));
+""")
+    assert out == ["sensor.a", "sensor.b"]

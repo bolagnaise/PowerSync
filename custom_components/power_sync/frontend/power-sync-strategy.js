@@ -9469,6 +9469,7 @@ function _boardCards(ctx) {
         backup: se('backup_time_remaining'), energyLeft: se('energy_left'), capacity: se('total_pack_energy'),
         mode: se('battery_mode'), monitoring: reg('switch', 'monitoring_mode'),
         optimizer: reg('switch', 'optimization_enabled'), dailySolar: se('daily_solar_energy'),
+        strings: _solarStringEntities(e, states, findSensor, findEntity, registryRows),
       } },
     });
   }
@@ -11339,6 +11340,25 @@ function _acInverterControls(e) {
       ],
     },
   };
+}
+
+// One entity per solar string: PVn power sensors, or Powerwall string voltage
+// sensors, which carry the string's power as an attribute.
+function _solarStringEntities(e, states, findSensor, findEntity, registryRows) {
+  const ids = [];
+  for (let idx = 1; idx <= 6; idx += 1) {
+    const id = findSensor([`pv${idx}_power`, `pv_${idx}_power`, `pv_power_${idx}`, `ppv${idx}`]) || e(`pv${idx}_power`);
+    if (states[id] && !ids.includes(id)) ids.push(id);
+  }
+  if (ids.length) return ids;
+  const rows = registryRows || [];
+  const paired = findEntity('binary_sensor', 'powerwall_local_paired');
+  const entryId = rows.find(row => row.entity_id === paired)?.config_entry_id;
+  if (!entryId) return ids;
+  return rows.filter(row => row.platform === 'power_sync' && row.config_entry_id === entryId && states[row.entity_id]
+    && row.unique_id?.startsWith(`${entryId}_solar_string_`) && row.unique_id.endsWith('_voltage'))
+    .sort((a, b) => a.unique_id.localeCompare(b.unique_id))
+    .map(row => row.entity_id);
 }
 
 function _pvStringSensors(e, hass, findSensor) {
