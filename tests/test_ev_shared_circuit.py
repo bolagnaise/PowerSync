@@ -399,13 +399,47 @@ def test_group_planner_targets_are_split_within_the_circuit(monkeypatch):
     assert targets == {"car-a": 16, "car-b": 16}
 
 
-def test_automation_amps_action_is_capped(monkeypatch):
+def test_automation_amps_actions_are_admitted_against_each_other(monkeypatch):
+    """Two direct automation actions in a row must not both get 32 A."""
     hass = _circuit_hass()
-    _active("car-a", 24, _params())
-    capped = asyncio.run(actions._shared_circuit_clamp_action_amps(
-        hass, _Entry(), {"vehicle_vin": "car-b", "amps": 32, "charger_type": "generic"}
+    sent: list[tuple[str, int]] = []
+
+    async def direct_action(hass, entry, params):
+        sent.append((params["vehicle_vin"], params["amps"]))
+        return True
+
+    monkeypatch.setattr(actions, "_action_set_ev_charging_amps", direct_action)
+    for vin in ("car-a", "car-b"):
+        assert asyncio.run(actions._shared_circuit_set_ev_charging_amps_action(
+            hass, _Entry(),
+            {"vehicle_vin": vin, "amps": 32, "charger_type": "generic"},
+        )) is True
+    assert sent == [("car-a", 32), ("car-b", 0)]
+    assert actions._shared_circuit_commands["entry-1"]["car-a"]["amps"] == 32
+    # Stopping car A frees the circuit for car B.
+    assert asyncio.run(actions._shared_circuit_set_ev_charging_amps_action(
+        hass, _Entry(), {"vehicle_vin": "car-a", "amps": 0, "charger_type": "generic"},
     ))
-    assert capped["amps"] == 8
+    assert asyncio.run(actions._shared_circuit_set_ev_charging_amps_action(
+        hass, _Entry(), {"vehicle_vin": "car-b", "amps": 32, "charger_type": "generic"},
+    ))
+    assert sent[-1] == ("car-b", 32)
+
+
+def test_switch_only_charger_counts_at_full_rate_and_is_not_turned_down(monkeypatch):
+    hass = _circuit_hass()
+    chargers = _Chargers()
+    monkeypatch.setattr(actions, "_set_vehicle_amps_unchecked", chargers)
+    switch_params = _params(charger_switch_entity="switch.charger_a")
+    _active("car-a", 16, switch_params)
+    chargers.amps["car-a"] = 32  # a switch draws its full rate when on
+
+    params_b = _params()
+    assert asyncio.run(
+        actions._set_vehicle_amps(hass, _Entry(), "car-b", 32, params_b)
+    ) is False
+    assert chargers.commands == []
+    assert chargers.peak_total <= 32
 
 
 def test_shared_circuit_applies_before_phase_management(monkeypatch):

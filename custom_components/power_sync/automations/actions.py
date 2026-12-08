@@ -9930,8 +9930,9 @@ async def _execute_single_action(
     elif action_type == "set_ev_charge_limit":
         return await _action_set_ev_charge_limit(hass, config_entry, params)
     elif action_type == "set_ev_charging_amps":
-        params = await _shared_circuit_clamp_action_amps(hass, config_entry, params)
-        return await _action_set_ev_charging_amps(hass, config_entry, params)
+        return await _shared_circuit_set_ev_charging_amps_action(
+            hass, config_entry, params
+        )
     elif action_type == "start_ev_charging_dynamic":
         return await _action_start_ev_charging_dynamic(hass, config_entry, params, context)
     elif action_type == "stop_ev_charging_dynamic":
@@ -14868,6 +14869,15 @@ def _shared_circuit_limit(
     return shared_circuit_limit_amps(settings)
 
 
+def _shared_circuit_switch_only(params: Mapping[str, Any]) -> bool:
+    """Return whether this charger can only be on at full rate or off."""
+    return (
+        params.get("charger_type") == "generic"
+        and bool(params.get("charger_switch_entity"))
+        and not params.get("charger_amps_entity")
+    )
+
+
 def _shared_circuit_int(value: Any, default: int = 0) -> int:
     try:
         number = float(value)
@@ -14982,6 +14992,13 @@ async def _shared_circuit_loads(
                 committed = observed
         min_amps = _effective_min_charge_amps(dict(other_params), hass)
         max_amps = _effective_max_charge_amps(dict(other_params), hass)
+        switch_only = _shared_circuit_switch_only(other_params)
+        if switch_only:
+            # A switch cannot run below its full rate: when on it draws all
+            # of it, and it can only be turned off, never turned down.
+            min_amps = max_amps
+            if committed > 0.5 or candidate["commanded"] > 0:
+                committed = float(max_amps)
         loads.append(CircuitLoad(
             loadpoint_id=other_id,
             requested_amps=max(candidate["requested"], committed),
@@ -14991,18 +15008,22 @@ async def _shared_circuit_loads(
             charging=committed > 0.5,
             priority=_shared_circuit_int(candidate["priority"], 1) or 1,
         ))
-        if candidate["commanded"] > 0:
+        if candidate["commanded"] > 0 and not switch_only:
             lowerable[other_id] = other_params
 
     active_state = _dynamic_ev_state.get(entry_id, {}).get(vehicle_id) or {}
     current_amps = _shared_circuit_int(
         active_state.get("current_amps", params.get("current_charge_amps", 0))
     )
+    own_max = _effective_max_charge_amps(dict(params), hass)
     loads.append(CircuitLoad(
         loadpoint_id=vehicle_id,
         requested_amps=max(0, int(requested_amps)),
-        min_amps=_effective_min_charge_amps(dict(params), hass),
-        max_amps=_effective_max_charge_amps(dict(params), hass),
+        min_amps=(
+            own_max if _shared_circuit_switch_only(params)
+            else _effective_min_charge_amps(dict(params), hass)
+        ),
+        max_amps=own_max,
         committed_amps=float(current_amps),
         charging=current_amps > 0,
         priority=_shared_circuit_int(
@@ -15201,42 +15222,61 @@ async def _shared_circuit_group_targets(
     }
 
 
-async def _shared_circuit_clamp_action_amps(
-    hass: HomeAssistant,
-    config_entry: ConfigEntry,
-    params: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Cap an automation's direct amps action at the shared circuit's room.
-
-    This action writes the charger directly rather than through the managed
-    rate path, so it gets the read-only circuit ceiling here instead.
-    """
-    raw_amps = params.get("amps", params.get("charging_amps"))
-    try:
-        amps = int(float(raw_amps))
-    except (TypeError, ValueError):
-        return params
-    if amps <= 0 or _shared_circuit_limit(hass, config_entry) is None:
-        return params
-    vehicle_id = str(
+def _shared_circuit_action_vehicle_id(params: Mapping[str, Any]) -> str:
+    return str(
         params.get("vehicle_vin")
         or params.get("vehicle_id")
         or params.get("ocpp_charger_id")
         or DEFAULT_VEHICLE_ID
     )
-    ceiling = await _shared_circuit_ceiling_amps(
-        hass, config_entry, vehicle_id, amps, params
-    )
-    if ceiling is None or ceiling >= amps:
-        return params
-    _LOGGER.info(
-        "Shared circuit: automation amps for %s capped from %dA to %dA",
-        vehicle_id, amps, ceiling,
-    )
-    capped = dict(params)
-    capped["amps"] = ceiling
-    capped.pop("charging_amps", None)
-    return capped
+
+
+async def _shared_circuit_set_ev_charging_amps_action(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    params: Dict[str, Any],
+) -> bool:
+    """Run an automation's direct amps action inside the shared circuit.
+
+    This action writes the charger directly rather than through the managed
+    rate path. With the setting on it is serialized with every other circuit
+    command, capped at this charger's room, and its applied rate is
+    remembered so the next charger is admitted against it.
+    """
+    if _shared_circuit_limit(hass, config_entry) is None:
+        return await _action_set_ev_charging_amps(hass, config_entry, params)
+    raw_amps = params.get("amps", params.get("charging_amps"))
+    try:
+        amps = max(0, int(float(raw_amps)))
+    except (TypeError, ValueError):
+        return await _action_set_ev_charging_amps(hass, config_entry, params)
+    vehicle_id = _shared_circuit_action_vehicle_id(params)
+    lock = _shared_circuit_locks.setdefault(config_entry.entry_id, asyncio.Lock())
+    async with lock:
+        command = params
+        if amps > 0:
+            ceiling = await _shared_circuit_ceiling_amps(
+                hass, config_entry, vehicle_id, amps, params
+            )
+            if ceiling is not None and ceiling < amps:
+                _LOGGER.info(
+                    "Shared circuit: automation amps for %s capped from %dA to %dA",
+                    vehicle_id, amps, ceiling,
+                )
+                command = dict(params)
+                command["amps"] = ceiling
+                command.pop("charging_amps", None)
+                amps = ceiling
+        success = await _action_set_ev_charging_amps(hass, config_entry, command)
+        if success:
+            _shared_circuit_remember_command(
+                config_entry.entry_id, vehicle_id, amps, params
+            )
+            if amps <= 0:
+                _shared_circuit_demands.get(config_entry.entry_id, {}).pop(
+                    vehicle_id, None
+                )
+        return success
 
 
 async def _set_vehicle_amps_on_shared_circuit(
@@ -21245,6 +21285,13 @@ async def _dynamic_ev_update(
 
     if fixed_charge_amps:
         fixed_amps = max(min_amps, min(max_amps, fixed_charge_amps))
+        # A fixed rate still lives inside a shared circuit: re-checked every
+        # cycle, so a limit turned on or lowered mid-session takes effect.
+        circuit_ceiling_amps = await _shared_circuit_ceiling_amps(
+            hass, config_entry, vehicle_id, fixed_amps, params
+        )
+        if circuit_ceiling_amps is not None and circuit_ceiling_amps < fixed_amps:
+            fixed_amps = circuit_ceiling_amps
         state["target_amps"] = fixed_amps
         if abs(fixed_amps - current_amps) >= 1 or recovering:
             if (
