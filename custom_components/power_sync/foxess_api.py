@@ -33,6 +33,11 @@ _MIN_WRITE_INTERVAL = 2.0
 # FoxESS marks success with errno or code; values vary by endpoint/region.
 _FOXESS_SUCCESS_CODES = (0, 200, "0", "200")
 
+# After FoxESS reports a rate-limit lockout, further calls only extend it.
+# Pause every client that shares the API key for this long instead.
+RATE_LIMIT_BACKOFF_SECONDS = 30 * 60
+_RATE_LIMITED_UNTIL: dict[str, float] = {}
+
 
 class FoxESSApiError(Exception):
     """FoxESS Open API error carrying the numeric/string error code."""
@@ -48,6 +53,15 @@ def _is_scheduler_blocks_work_mode(error: Exception) -> bool:
         return True
     message = str(error).lower()
     return "44096" in message or "unsupported function code" in message
+
+
+class FoxESSRateLimitedError(FoxESSApiError):
+    """FoxESS rejected the call for exceeding its rate limit, or we are backing off."""
+
+
+def _is_rate_limit_error(errno: object, message: str = "") -> bool:
+    """Detect FoxESS 40404 ("Too many attempts") and similar lockouts."""
+    return str(errno) in ("40404", "http_429") or "too many attempts" in message.lower()
 
 
 def _is_setting_unsupported(error: Exception) -> bool:
@@ -132,6 +146,21 @@ class FoxESSCloudClient:
         self._session = session
         self._own_session = False
         self._last_request_time = 0.0
+        # Setting keys FoxESS has rejected as unsupported on this device.
+        self._unsupported_settings: set[str] = set()
+
+    def rate_limited_until(self) -> float:
+        """Epoch seconds until which calls are paused, or 0 when not backing off."""
+        until = _RATE_LIMITED_UNTIL.get(self.api_key, 0.0)
+        return until if until > time.time() else 0.0
+
+    def _start_rate_limit_backoff(self, reason: str) -> None:
+        _RATE_LIMITED_UNTIL[self.api_key] = time.time() + RATE_LIMIT_BACKOFF_SECONDS
+        _LOGGER.warning(
+            "FoxESS Cloud rate limit hit (%s); pausing API calls for %d minutes",
+            reason,
+            RATE_LIMIT_BACKOFF_SECONDS // 60,
+        )
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """Get or create an aiohttp session."""
@@ -192,6 +221,13 @@ class FoxESSCloudClient:
         Raises:
             Exception on HTTP or API errors
         """
+        paused_until = self.rate_limited_until()
+        if paused_until:
+            raise FoxESSRateLimitedError(
+                f"FoxESS API paused after rate limit for {int(paused_until - time.time())}s more",
+                "rate_limited",
+            )
+
         # Rate limiting — wait if needed
         now = time.time()
         elapsed = now - self._last_request_time
@@ -219,6 +255,9 @@ class FoxESSCloudClient:
         async with session.request(request_method, url, **kwargs) as response:
             if response.status != 200:
                 text = await response.text()
+                if response.status == 429:
+                    self._start_rate_limit_backoff("HTTP 429")
+                    raise FoxESSRateLimitedError(f"FoxESS API HTTP 429: {text}", "http_429")
                 raise FoxESSApiError(
                     f"FoxESS API HTTP {response.status}: {text}",
                     f"http_{response.status}",
@@ -230,6 +269,9 @@ class FoxESSCloudClient:
             errno = data.get("errno", data.get("code", 0))
             if errno not in _FOXESS_SUCCESS_CODES:
                 msg = data.get("msg", data.get("message", "Unknown error"))
+                if _is_rate_limit_error(errno, str(msg)):
+                    self._start_rate_limit_backoff(f"error {errno}: {msg}")
+                    raise FoxESSRateLimitedError(f"FoxESS API error {errno}: {msg}", errno)
                 raise FoxESSApiError(f"FoxESS API error {errno}: {msg}", errno)
 
             for key in ("result", "data"):
@@ -359,13 +401,16 @@ class FoxESSCloudClient:
         """Set a setting, tolerating models that don't support the key.
 
         Returns True if applied, False if FoxESS rejected the key as unsupported.
-        Other errors propagate.
+        A rejected key is not sent again by this client. Other errors propagate.
         """
+        if key in self._unsupported_settings:
+            return False
         try:
             await self.set_device_setting(key, value, sn)
             return True
         except FoxESSApiError as err:
             if _is_setting_unsupported(err):
+                self._unsupported_settings.add(key)
                 _LOGGER.debug("FoxESS setting %s unsupported on this device: %s", key, err)
                 return False
             raise
