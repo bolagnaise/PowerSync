@@ -1236,8 +1236,9 @@ set_teslemetry_charge_on_solar:
 set_solar_surplus_charging:
   name: Set Solar Surplus EV charging
   description: >-
-    Enable or disable Solar Surplus using its saved PowerSync settings. Does not
-    force charging or bypass ownership, monitoring, price or battery safeguards.
+    Enable or disable Solar Surplus, or change its saved PowerSync settings. Anything
+    left out keeps its saved value. Does not force charging or bypass ownership,
+    monitoring, price or battery safeguards.
     Changes take effect through the normal charging evaluation cycle.
   fields:
     entry_id:
@@ -1248,9 +1249,63 @@ set_solar_surplus_charging:
           integration: power_sync
     enabled:
       name: Enabled
-      required: true
+      required: false
       selector:
         boolean:
+    household_buffer_kw:
+      name: Household buffer
+      description: Solar kept for the home before the car gets the rest.
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 5
+          step: 0.1
+          mode: box
+          unit_of_measurement: 'kW'
+    max_export_price_cents:
+      name: Skip when export credit is above
+      description: Minor currency units per kWh, such as cents or pence.
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 200
+          step: 0.1
+          mode: box
+    home_battery_minimum:
+      name: Home battery at least
+      description: Home battery charge needed for Solar Surplus.
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          mode: box
+          unit_of_measurement: '%'
+    sustained_surplus_minutes:
+      name: Start after surplus lasts
+      description: How long spare solar must last before charging starts.
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 30
+          step: 1
+          mode: box
+          unit_of_measurement: 'min'
+    stop_delay_minutes:
+      name: Stop after surplus ends for
+      description: How long to wait before stopping.
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 30
+          step: 1
+          mode: box
+          unit_of_measurement: 'min'
 
 set_scheduled_charging:
   name: Set Scheduled EV charging
@@ -1274,8 +1329,9 @@ set_scheduled_charging:
 set_price_level_charging:
   name: Set Price Level EV charging
   description: >-
-    Enable or disable Price Level using its saved PowerSync settings. Does not
-    force charging or bypass ownership, monitoring, price or battery safeguards.
+    Enable or disable Price Level, or change its saved PowerSync settings. Anything
+    left out keeps its saved value. Does not force charging or bypass ownership,
+    monitoring, price or battery safeguards.
     Changes take effect through the normal charging evaluation cycle.
   fields:
     entry_id:
@@ -1286,7 +1342,61 @@ set_price_level_charging:
           integration: power_sync
     enabled:
       name: Enabled
-      required: true
+      required: false
+      selector:
+        boolean:
+    recovery_soc:
+      name: Recovery car charge level
+      description: Below this car charge level the recovery price applies.
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          mode: box
+          unit_of_measurement: '%'
+    recovery_price_cents:
+      name: Recovery price
+      description: Minor currency units per kWh, such as cents or pence.
+      required: false
+      selector:
+        number:
+          min: -1000
+          max: 10000
+          step: any
+          mode: box
+    opportunity_price_cents:
+      name: Opportunity price
+      description: Minor currency units per kWh, such as cents or pence. Applies at any car charge level.
+      required: false
+      selector:
+        number:
+          min: -1000
+          max: 10000
+          step: any
+          mode: box
+    home_battery_minimum:
+      name: Home battery at least
+      description: Home battery charge needed for Price Level.
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          mode: box
+          unit_of_measurement: '%'
+    preserve_home_battery:
+      name: Keep home battery for the house
+      description: Turns off Limit grid import when on.
+      required: false
+      selector:
+        boolean:
+    no_grid_import:
+      name: Limit grid import
+      description: Car runs on solar and home battery. Turns off Keep home battery when on.
+      required: false
       selector:
         boolean:
 

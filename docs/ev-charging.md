@@ -15,12 +15,19 @@ Use these PowerSync actions in Home Assistant automations or Developer Tools →
 
 | Action | Setting controlled |
 | --- | --- |
-| `power_sync.set_solar_surplus_charging` | Solar Surplus enabled |
+| `power_sync.set_solar_surplus_charging` | Solar Surplus enabled and thresholds |
 | `power_sync.set_scheduled_charging` | Scheduled Charging enabled |
-| `power_sync.set_price_level_charging` | Price Level enabled |
+| `power_sync.set_price_level_charging` | Price Level enabled, recovery and opportunity thresholds |
 | `power_sync.set_smart_schedule_charging` | Smart Schedule enabled for one configured vehicle |
 
 Select your PowerSync integration and set **Enabled** to true or false. Smart Schedule also requires the exact configured vehicle ID. These actions set a desired state rather than toggling it, so retrying an automation does not reverse the setting. They preserve the other charging options shown in the PowerSync app.
+
+The Solar Surplus and Price Level actions can also change that mode's thresholds. Include only what you want to change; **Enabled** is optional there, and anything left out keeps its saved value. Prices are in minor currency units per kWh, such as cents or pence. The same values appear in the PowerSync app and dashboard.
+
+| Action | Optional settings |
+| --- | --- |
+| `power_sync.set_price_level_charging` | `recovery_soc`, `recovery_price_cents`, `opportunity_price_cents`, `home_battery_minimum`, `preserve_home_battery`, `no_grid_import` |
+| `power_sync.set_solar_surplus_charging` | `household_buffer_kw`, `max_export_price_cents`, `home_battery_minimum`, `sustained_surplus_minutes`, `stop_delay_minutes` |
 
 New setups use actions rather than adding EV mode switches to the integration screen. Existing Solar Surplus EV Charging switches retain their entity IDs and visibility, so current automations keep working, including device- or area-targeted switch actions. They are not automatically hidden or removed. You can migrate switch-based automations to `power_sync.set_solar_surplus_charging` at your convenience. Only hide an old entity after updating indirect automation targets too. Saved charging settings and the app's charging controls are preserved.
 

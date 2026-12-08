@@ -194,6 +194,85 @@ def test_registered_actions_validate_entry_and_route_each_mode(actions):
         asyncio.run(handler(SimpleNamespace(data={"entry_id": "other", "vehicle_id": "VIN1", "mode": "auto"})))
 
 
+def _registered(actions, hass, entry):
+    registered = {}
+    hass.services = SimpleNamespace(
+        has_service=lambda domain, name: name in registered,
+        async_register=lambda domain, name, handler, **kw: registered.update(
+            {name: (handler, kw["schema"])}),
+    )
+    hass.config_entries = SimpleNamespace(async_get_entry=lambda eid: entry)
+    actions.register_services(hass)
+
+    def call(name, **data):
+        handler, schema = registered[f"set_{name}_charging"]
+        return asyncio.run(handler(SimpleNamespace(data=schema({"entry_id": "one", **data}))))
+
+    return call
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_price_level_action_changes_thresholds_without_toggling_the_mode(actions, enabled):
+    hass, entry, store, _ = runtime()
+    store._data["price_level_charging"] = {
+        "enabled": enabled, "recovery_soc": 35, "recovery_price_cents": 22,
+        "opportunity_price_cents": 8, "preserve_home_battery": True,
+    }
+    call = _registered(actions, hass, entry)
+    call("price_level", recovery_soc=55, recovery_price_cents=18.5, opportunity_price_cents=-2)
+    saved = store._data["price_level_charging"]
+    assert saved["enabled"] is enabled
+    assert (saved["recovery_soc"], saved["recovery_price_cents"], saved["opportunity_price_cents"]) == (55, 18.5, -2)
+    assert saved["preserve_home_battery"] is True
+    call("price_level", enabled=not enabled, opportunity_price_cents=0)
+    saved = store._data["price_level_charging"]
+    assert saved["enabled"] is not enabled and saved["opportunity_price_cents"] == 0
+    assert saved["recovery_soc"] == 55
+
+
+def test_solar_surplus_action_passes_only_supplied_settings(actions):
+    hass, entry, store, _ = runtime()
+    call = _registered(actions, hass, entry)
+    call("solar_surplus", household_buffer_kw=1.5, home_battery_minimum=60)
+    actions.async_update_solar_surplus_config.assert_awaited_once_with(
+        hass, entry, store, {"household_buffer_kw": 1.5, "home_battery_minimum": 60})
+
+
+@pytest.mark.parametrize("mode,field,bad", [
+    ("price_level", "recovery_soc", 101), ("price_level", "opportunity_price_cents", "cheap"),
+    ("solar_surplus", "household_buffer_kw", 6), ("solar_surplus", "stop_delay_minutes", 0),
+    ("solar_surplus", "household_buffer_kw", float("nan")),
+    ("solar_surplus", "recovery_soc", 40), ("scheduled", "max_price_cents", 5),
+])
+def test_action_rejects_out_of_range_or_unrelated_settings(actions, mode, field, bad):
+    hass, entry, store, _ = runtime()
+    call = _registered(actions, hass, entry)
+    with pytest.raises(vol.Invalid):
+        call(mode, enabled=True, **{field: bad})
+    assert store._data == {}
+
+
+def test_action_rejects_empty_and_non_finite_changes(actions):
+    hass, entry, store, _ = runtime()
+    call = _registered(actions, hass, entry)
+    for mode in ("price_level", "solar_surplus"):
+        with pytest.raises(RuntimeError, match="at least one"):
+            call(mode)
+    with pytest.raises(RuntimeError, match="recovery_price_cents"):
+        call("price_level", recovery_price_cents=float("nan"))
+    assert store._data == {}
+    actions.async_update_solar_surplus_config.assert_not_awaited()
+
+
+def test_service_descriptions_match_accepted_settings(actions):
+    yaml = pytest.importorskip("yaml")
+    described = yaml.safe_load((ROOT / "services.yaml").read_text())
+    for mode, rules in actions.ACTION_SETTINGS.items():
+        fields = described[f"set_{mode}_charging"]["fields"]
+        assert set(fields) == {"entry_id", "enabled", *rules}
+        assert all(not fields[key]["required"] for key in ("enabled", *rules))
+
+
 @pytest.mark.parametrize("existing,hidden_by", [(False, None), (True, None), (True, "user")])
 def test_legacy_solar_switch_keeps_identity_and_visibility_but_new_setups_use_actions(existing, hidden_by):
     tree = ast.parse((ROOT / "switch.py").read_text())
