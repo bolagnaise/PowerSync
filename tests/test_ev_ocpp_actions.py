@@ -24323,3 +24323,35 @@ def test_ble_measured_power_uses_the_cars_phases_not_the_homes():
     three = _Hass(states + [_State("sensor.teslable_charger_phases", "3", last_updated=now)])
     kw, _ = get_tesla_ble_measured_charge_power(three, "teslable", default_voltage=230, phases=3)
     assert kw == pytest.approx(11.04)
+
+
+def test_direct_surplus_never_turns_a_cars_stand_in_draw_into_solar():
+    # Owner site 2026-12-08 9:23 PM: no solar, 1.1 kW home load, and a 1.9 kW
+    # commanded stand-in for a car that was not drawing. The household load
+    # went negative and read as 0.5 kW of "solar" after the 0.3 kW buffer.
+    live = {"solar_power": 0, "grid_power": 0, "battery_power": 1100, "load_power": 1100}
+    config = {"surplus_calculation": "direct", "household_buffer_kw": 0.3}
+    assert actions._calculate_solar_surplus(live, 1.92, config) == 0
+    # A car really drawing inside the load still has its share added back.
+    sunny = {"solar_power": 5000, "grid_power": 0, "battery_power": 0, "load_power": 4000}
+    assert actions._calculate_solar_surplus(sunny, 1.92, config) == pytest.approx(2.62)
+
+
+@pytest.mark.parametrize("amps,skew,expected", [
+    (2, 0, None),     # a few amps against a whole-kW reading
+    (16, 120, None),  # readings from different moments
+    (16, 0, 1),
+])
+def test_phase_guess_needs_comparable_current_and_power(amps, skew, expected):
+    now = datetime.now(timezone.utc)
+    kw = amps * 240 / 1000 if expected == 1 else 1.1
+    hass = _Hass([
+        _State("sensor.tessy_charger_current", str(amps), {"unit_of_measurement": "A"},
+               last_updated=now - timedelta(seconds=skew)),
+        _State("sensor.tessy_charger_power", str(kw), {"unit_of_measurement": "kW"}, last_updated=now),
+        _State("sensor.tessy_charger_voltage", "240", {"unit_of_measurement": "V"}, last_updated=now),
+    ])
+    result = actions._tesla_source_capability(hass, [
+        "sensor.tessy_charger_current", "sensor.tessy_charger_power", "sensor.tessy_charger_voltage",
+    ])
+    assert result["phases"] == expected

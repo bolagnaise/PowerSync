@@ -14369,11 +14369,16 @@ def _calculate_solar_surplus(
         # IMPORTANT: If load sensor includes EV power (e.g., mobile connector), we need to
         # subtract it to get the "real" household load, then calculate true surplus
         battery_charge_kw = max(0, -battery_kw)
-        real_household_load_kw = (
+        # The EV add-back can only remove the car's share of the measured
+        # load. A stand-in EV figure larger than the whole load (commanded amps
+        # for a car that is not drawing) made the household load negative and
+        # turned it into "solar": 0 kW solar, 1.1 kW load, 1.9 kW stand-in
+        # gave 0.5 kW after the buffer and started a car at night.
+        real_household_load_kw = max(0.0, (
             load_kw
             if live_status.get("home_load_basis") == "excludes_ev"
             else load_kw - current_ev_power_kw
-        )
+        ))
         surplus = solar_kw - real_household_load_kw - battery_charge_kw
         if calibration_drain and grid_kw <= config.get("grid_import_tolerance_kw", 0.1):
             # Calibration discharge is otherwise exported; offer it to the EV.
@@ -20389,6 +20394,10 @@ def _tesla_source_connection_state(
     return connection_state
 
 
+_PHASE_INFERENCE_MIN_AMPS = 6.0
+_PHASE_INFERENCE_MAX_SKEW_SECONDS = 30.0
+
+
 def _tesla_source_capability(
     hass: HomeAssistant,
     entity_ids: list[str],
@@ -20483,7 +20492,17 @@ def _tesla_source_capability(
                     observed_at,
                 )
 
-    if not phases and measured_current and measured_power_kw and voltages:
+    if (
+        not phases and measured_current and measured_power_kw and voltages
+        # A few amps against a whole-kW power reading, or two readings taken
+        # at different moments, can look three-phase: 1.1 kW over 2 A read as
+        # 3 phases on a single-phase home (owner site 2026-12-08).
+        and measured_current >= _PHASE_INFERENCE_MIN_AMPS
+        and measured_current_observed_at is not None
+        and measured_power_observed_at is not None
+        and abs(measured_current_observed_at - measured_power_observed_at)
+        <= _PHASE_INFERENCE_MAX_SKEW_SECONDS
+    ):
         inferred = measured_power_kw * 1000.0 / (measured_current * voltages[0])
         if 0.6 <= inferred <= 1.4:
             phases.append(1)
