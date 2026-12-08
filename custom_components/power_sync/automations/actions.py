@@ -15127,10 +15127,15 @@ async def _shared_circuit_lower_others(
             _shared_circuit_rebalancing.reset(token)
         if success:
             applied = min(share, _phase_applied_amps(other_params, share))
+            previous = _shared_circuit_commands.get(entry_id, {}).get(load.loadpoint_id)
             _shared_circuit_remember_command(
                 entry_id, load.loadpoint_id, applied, other_params,
                 update_session=True,
             )
+            current = _shared_circuit_commands.get(entry_id, {}).get(load.loadpoint_id)
+            if isinstance(previous, dict) and previous.get("admission") and current:
+                # Still a start in flight: its own start decides whether it stays.
+                current["admission"] = True
             lowered[load.loadpoint_id] = applied
             _LOGGER.info(
                 "Shared circuit: lowered %s from %.0fA to %dA to share the circuit",
@@ -15217,6 +15222,22 @@ async def _shared_circuit_group_targets(
     if limit is None or not sessions:
         return targets
     group_ids = {vehicle_id for vehicle_id, _ in sessions}
+    # Record the group's uncapped requests first: a member held at 0 A here
+    # sends no command, and its recorded demand is what makes a charger
+    # outside the group yield its share on that charger's next update.
+    entry_demands = _shared_circuit_demands.setdefault(config_entry.entry_id, {})
+    now = time.time()
+    for vehicle_id, state in sessions:
+        requested = _shared_circuit_int(targets.get(vehicle_id, 0))
+        if requested <= 0:
+            continue
+        stored_params = dict(state.get("params") or {})
+        stored_params.pop("_user_initiated", None)
+        entry_demands[vehicle_id] = {
+            "requested": requested,
+            "params": stored_params,
+            "at": now,
+        }
     first_id, first_state = sessions[0]
     loads, _ = await _shared_circuit_loads(
         hass,
@@ -15330,30 +15351,20 @@ async def _shared_circuit_set_ev_charging_amps_action(
         return success
 
 
-async def _set_vehicle_amps_on_shared_circuit(
+async def _shared_circuit_allocate(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
     vehicle_id: str,
-    amps: int,
-    params: dict,
+    requested: int,
+    params: Mapping[str, Any],
     limit_amps: float,
-) -> bool:
-    """Keep the chargers' combined commanded current within the shared circuit.
+) -> CircuitDecision:
+    """Record this charger's request and decide its rate on the circuit.
 
-    Runs under the circuit lock. A charger above its fair share is lowered
-    before this one rises, so the combined command never exceeds the limit.
+    Runs under the circuit lock. Chargers drawing above their fair share are
+    lowered first so this one can have its share.
     """
     entry_id = config_entry.entry_id
-    requested = max(0, int(amps))
-    if requested <= 0:
-        _shared_circuit_demands.get(entry_id, {}).pop(vehicle_id, None)
-        success = await _set_vehicle_amps_phase_checked(
-            hass, config_entry, vehicle_id, 0, params
-        )
-        if success:
-            _shared_circuit_commands.get(entry_id, {}).pop(vehicle_id, None)
-        return success
-
     stored_params = dict(params)
     stored_params.pop("_user_initiated", None)
     _shared_circuit_demands.setdefault(entry_id, {})[vehicle_id] = {
@@ -15380,6 +15391,89 @@ async def _set_vehicle_amps_on_shared_circuit(
 
     _publish_shared_circuit_status(
         hass, config_entry, vehicle_id, limit_amps, requested, decision, loads
+    )
+    return decision
+
+
+async def _shared_circuit_admit_start(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry | None,
+    vehicle_id: str,
+    requested_amps: int,
+    params: Mapping[str, Any],
+) -> Optional[int]:
+    """Admit a new charge onto the shared circuit before its physical Start.
+
+    Returns None when no shared circuit is configured, else the most the
+    charger may start at (0 when there is no room even after chargers above
+    their share are lowered). An admitted rate is reserved at once, so a
+    second start cannot spend the same room while this Start is in flight.
+    """
+    limit = _shared_circuit_limit(hass, config_entry)
+    if limit is None or requested_amps <= 0:
+        return None
+    lock = _shared_circuit_locks.setdefault(config_entry.entry_id, asyncio.Lock())
+    async with lock:
+        decision = await _shared_circuit_allocate(
+            hass, config_entry, vehicle_id, int(requested_amps), params, limit
+        )
+        if decision.amps > 0:
+            _shared_circuit_remember_command(
+                config_entry.entry_id, vehicle_id, decision.amps, params
+            )
+            _shared_circuit_commands[config_entry.entry_id][vehicle_id][
+                "admission"
+            ] = True
+    return decision.amps
+
+
+def _shared_circuit_release_admission(
+    config_entry: ConfigEntry | None, vehicle_id: str
+) -> None:
+    """Free the room a start reserved when the start did not go ahead.
+
+    Only an admission that no rate command has since replaced is freed, and
+    only while no session holds the charger.
+    """
+    if config_entry is None:
+        return
+    entry_id = config_entry.entry_id
+    state = _dynamic_ev_state.get(entry_id, {}).get(vehicle_id)
+    if isinstance(state, dict) and state.get("active"):
+        return
+    commands = _shared_circuit_commands.get(entry_id, {})
+    record = commands.get(vehicle_id)
+    if isinstance(record, dict) and record.get("admission"):
+        commands.pop(vehicle_id, None)
+        _shared_circuit_demands.get(entry_id, {}).pop(vehicle_id, None)
+
+
+async def _set_vehicle_amps_on_shared_circuit(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    vehicle_id: str,
+    amps: int,
+    params: dict,
+    limit_amps: float,
+) -> bool:
+    """Keep the chargers' combined commanded current within the shared circuit.
+
+    Runs under the circuit lock. A charger above its fair share is lowered
+    before this one rises, so the combined command never exceeds the limit.
+    """
+    entry_id = config_entry.entry_id
+    requested = max(0, int(amps))
+    if requested <= 0:
+        _shared_circuit_demands.get(entry_id, {}).pop(vehicle_id, None)
+        success = await _set_vehicle_amps_phase_checked(
+            hass, config_entry, vehicle_id, 0, params
+        )
+        if success:
+            _shared_circuit_commands.get(entry_id, {}).pop(vehicle_id, None)
+        return success
+
+    decision = await _shared_circuit_allocate(
+        hass, config_entry, vehicle_id, requested, params, limit_amps
     )
     target = decision.amps
     if target < requested:
@@ -21940,6 +22034,8 @@ async def _action_start_ev_charging_dynamic(
                 starting.pop(vehicle_id, None)
             else:
                 starting[vehicle_id] -= 1
+        if not result:
+            _shared_circuit_release_admission(config_entry, vehicle_id)
         if not result and ev_refusal_sequence(hass, config_entry) == refusal_seq:
             # Guard paths that only log still leave a queryable reason.
             record_ev_refusal(
@@ -23288,6 +23384,40 @@ async def _action_start_ev_charging_dynamic_locked(
     initial_amps_pre_set = adopted_at_running_rate
     deferred_observed_amps: Optional[int] = None
     transport_pending = False
+
+    # A shared charger circuit admits the charge before any physical Start:
+    # once a Start is sent, a later rate refusal cannot take it back. A car
+    # that is already charging is on the circuit already and is only capped
+    # by its next rate command.
+    if (
+        dynamic_mode == "battery_target"
+        and not defer_battery_target_start
+        and handoff_observation is None
+        and boost_adoption_state is None
+        and start_amps > 0
+    ):
+        circuit_request = (
+            max_charge_amps
+            if _shared_circuit_full_rate_only(hass, config_entry, params)
+            else start_amps
+        )
+        admitted_amps = await _shared_circuit_admit_start(
+            hass, config_entry, vehicle_id, circuit_request, params
+        )
+        if admitted_amps is not None:
+            if admitted_amps <= 0:
+                reason = "shared charger circuit limit left no headroom for this start"
+                _LOGGER.info("Dynamic EV: start waiting because %s", reason)
+                record_ev_command(
+                    hass,
+                    config_entry,
+                    vehicle_id,
+                    command=f"start_{owner_mode}",
+                    success=False,
+                    reason=reason,
+                )
+                return False
+            start_amps = min(start_amps, admitted_amps)
 
     # The first physical command must respect the same measured site budget
     # as periodic dynamic updates.  Tesla needs a separate rate write before

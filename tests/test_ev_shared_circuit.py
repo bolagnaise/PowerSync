@@ -625,3 +625,138 @@ def test_a_finished_car_stops_counting_once_its_command_is_old(monkeypatch):
     assert asyncio.run(actions._shared_circuit_ceiling_amps(
         hass, _Entry(), "car-b", 32, _params()
     )) == 32
+
+
+def test_group_members_held_at_zero_make_an_outside_charger_yield(monkeypatch):
+    hass = _circuit_hass()
+    params_c = _params(owner_mode="scheduled", fixed_charge_amps=32)
+    _active("car-c", 32, params_c)
+    actions._dynamic_ev_state["entry-1"]["car-c"]["rate_command_at"] = (
+        __import__("time").time()
+    )
+    _active("car-a", 0, _params())
+    _active("car-b", 0, _params())
+    sessions = [
+        (vid, state)
+        for vid, state in sorted(actions._dynamic_ev_state["entry-1"].items())
+        if vid != "car-c"
+    ]
+
+    targets = asyncio.run(actions._shared_circuit_group_targets(
+        hass, _Entry(), sessions, {"car-a": 32, "car-b": 32}
+    ))
+    assert targets == {"car-a": 0, "car-b": 0}
+    demands = actions._shared_circuit_demands["entry-1"]
+    assert demands["car-a"]["requested"] == 32
+    assert demands["car-b"]["requested"] == 32
+    # The outside charger's next cycle sees both requests and drops to its share.
+    assert asyncio.run(actions._shared_circuit_ceiling_amps(
+        hass, _Entry(), "car-c", 32, params_c
+    )) == 10
+
+
+def test_a_start_is_admitted_and_reserved_before_its_physical_start(monkeypatch):
+    hass = _circuit_hass()
+    chargers = _Chargers()
+    chargers.amps["car-a"] = 32
+    monkeypatch.setattr(actions, "_set_vehicle_amps_unchecked", chargers)
+    _active("car-a", 32, _params())
+
+    admitted = asyncio.run(actions._shared_circuit_admit_start(
+        hass, _Entry(), "car-b", 32, _params()
+    ))
+    # Car A yields first; car B's room is reserved before any Start is sent.
+    assert admitted == 16
+    assert chargers.commands == [("car-a", 16)]
+    reservation = actions._shared_circuit_commands["entry-1"]["car-b"]
+    assert reservation["amps"] == 16 and reservation["admission"] is True
+
+    # A second start in flight cannot spend the same room.
+    admitted_c = asyncio.run(actions._shared_circuit_admit_start(
+        hass, _Entry(), "car-c", 32, _params()
+    ))
+    reserved_b = actions._shared_circuit_commands["entry-1"]["car-b"]["amps"]
+    assert 0 < admitted_c <= 11
+    assert chargers.amps["car-a"] + reserved_b + admitted_c <= 32
+
+    # A start that did not go ahead frees its reservation and request.
+    actions._shared_circuit_release_admission(_Entry(), "car-b")
+    assert "car-b" not in actions._shared_circuit_commands["entry-1"]
+    assert "car-b" not in actions._shared_circuit_demands["entry-1"]
+    # A rate command since then is a real command and is kept.
+    asyncio.run(actions._set_vehicle_amps(hass, _Entry(), "car-c", 10, _params()))
+    actions._shared_circuit_release_admission(_Entry(), "car-c")
+    assert "car-c" in actions._shared_circuit_commands["entry-1"]
+
+
+def test_a_start_gets_no_admission_when_the_circuit_is_held(monkeypatch):
+    now = datetime.now(timezone.utc)
+    hass = _circuit_hass([
+        _State(
+            "sensor.car_a_current",
+            "32",
+            {"unit_of_measurement": "A"},
+            last_updated=now - timedelta(seconds=5),
+        )
+    ])
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+    actions._shared_circuit_demands["entry-1"] = {
+        "car-a": {
+            "requested": 32,
+            "params": _params(charger_current_entity="sensor.car_a_current"),
+            "at": __import__("time").time(),
+        }
+    }
+    assert asyncio.run(actions._shared_circuit_admit_start(
+        hass, _Entry(), "car-b", 16, _params()
+    )) == 0
+    assert "car-b" not in actions._shared_circuit_commands.get("entry-1", {})
+    # With the setting off there is nothing to admit.
+    hass = _circuit_hass(shared_circuit_enabled=False)
+    assert asyncio.run(actions._shared_circuit_admit_start(
+        hass, _Entry(), "car-b", 16, _params()
+    )) is None
+
+
+def test_home_battery_windows_count_against_the_circuit_only(monkeypatch):
+    import sys
+    import types
+
+    optimization = types.ModuleType("power_sync.optimization")
+    optimization.__path__ = [
+        str(Path(actions.__file__).resolve().parents[1] / "optimization")
+    ]
+    monkeypatch.setitem(sys.modules, "power_sync.optimization", optimization)
+    planner_module = importlib.import_module(
+        "power_sync.automations.ev_charging_planner"
+    )
+    cls = planner_module.AutoScheduleExecutor
+    window = planner_module.PlannedChargingWindow(
+        start_time="2026-12-08T01:00:00+00:00",
+        end_time="2026-12-08T02:00:00+00:00",
+        source="home_battery",
+        estimated_power_kw=7.68,
+        estimated_energy_kwh=7.68,
+        price_cents_kwh=0.0,
+        reason="home_battery",
+    )
+    planner = SimpleNamespace(
+        hass=_circuit_hass(),
+        config_entry=_Entry(),
+        _state={"car-a": SimpleNamespace(
+            last_decision=None, current_plan=SimpleNamespace(windows=[window]),
+        )},
+        _settings={"car-a": SimpleNamespace(enabled=True)},
+    )
+    planner._sum_other_ev_windows = types.MethodType(cls._sum_other_ev_windows, planner)
+    reservations = cls._other_planned_ev_power_schedule(planner, "car-b")
+    instant = datetime(2026, 12, 8, 1, 30, tzinfo=timezone.utc)
+
+    # Battery draw does not use the site's import budget ...
+    assert reservations.power_at(instant) == 0.0
+    # ... but it does flow through the shared charger circuit.
+    assert reservations.circuit.power_at(instant) == pytest.approx(7.68)
+    cap = planner_module.ChargingPlanner._shared_circuit_charger_max_kw
+    assert cap(planner, 7.68, "2026-12-08T01:30:00", reservations, 0.24, instant) == 0.0
+    later = datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc)
+    assert cap(planner, 7.68, "2026-12-08T03:00:00", reservations, 0.24, later) == 7.68

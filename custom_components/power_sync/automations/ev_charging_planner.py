@@ -897,9 +897,12 @@ class _EVPowerReservations:
     """Piecewise-constant simultaneous EV draw indexed by UTC instants."""
     times: tuple[datetime, ...]
     powers_kw: tuple[float, ...]
+    # With a shared charger circuit: every other car's planned draw from any
+    # source, home battery included, since all of it flows through the circuit.
+    circuit: Optional["_EVPowerReservations"] = None
 
     def __bool__(self) -> bool:
-        return bool(self.times)
+        return bool(self.times) or bool(self.circuit)
 
     def power_at(self, instant: datetime) -> float:
         if instant.tzinfo is None:
@@ -3350,6 +3353,8 @@ class ChargingPlanner:
                     continue
 
         cuts = set(reservations.times if isinstance(reservations, _EVPowerReservations) else ())
+        if isinstance(reservations, _EVPowerReservations) and reservations.circuit:
+            cuts.update(reservations.circuit.times)
         days = set()
         source_intervals = []
         for index, price in enumerate(prices):
@@ -3589,7 +3594,12 @@ class ChargingPlanner:
                 voltage = 240.0
             step_kw = (voltage if math.isfinite(voltage) and voltage > 0 else 240.0) / 1000.0
         if isinstance(reserved_ev_power_schedule, _EVPowerReservations):
-            reserved_kw = reserved_ev_power_schedule.power_at(
+            circuit_reservations = (
+                reserved_ev_power_schedule.circuit
+                if reserved_ev_power_schedule.circuit is not None
+                else reserved_ev_power_schedule
+            )
+            reserved_kw = circuit_reservations.power_at(
                 interval_start if interval_start is not None else datetime.fromisoformat(hour)
             )
         else:
@@ -3899,6 +3909,14 @@ class ChargingPlanner:
             solar_windows = windows
             solar_remaining = remaining
             solar_battery_left = battery_left
+            # Battery-supplied charging still flows through a shared charger
+            # circuit, so each battery window leaves room for other cars.
+            circuit_reservations = (
+                _EVPowerReservations((), (), circuit=reserved_ev_power_schedule.circuit)
+                if isinstance(reserved_ev_power_schedule, _EVPowerReservations)
+                and reserved_ev_power_schedule.circuit
+                else None
+            )
 
             async def battery_then_grid(latest_first, battery_deadline):
                 """Battery windows (latest or earliest first), then grid after the floor."""
@@ -3921,11 +3939,23 @@ class ChargingPlanner:
                     end_utc = _forecast_instant(end.isoformat())
                     if any(start_utc < s_end and s_start < end_utc for s_start, s_end in solar_spans):
                         continue
-                    energy = min(battery_power * hours, remaining, battery_left)
+                    window_power = battery_power
+                    if circuit_reservations is not None:
+                        window_power = self._get_available_ev_power(
+                            price.hour, charger_power_kw, {}, solar_surplus_kw=battery_kw,
+                            reserved_ev_power_schedule=circuit_reservations,
+                            minimum_charging_power_kw=minimum_charging_power_kw,
+                            charging_power_step_kw=charging_power_step_kw,
+                            allow_grid_import=False,
+                            interval_start=start_utc,
+                        )
+                        if window_power <= 0:
+                            continue
+                    energy = min(window_power * hours, remaining, battery_left)
                     if latest_first:
-                        start = end - timedelta(hours=energy / battery_power)
+                        start = end - timedelta(hours=energy / window_power)
                     else:
-                        end = start + timedelta(hours=energy / battery_power)
+                        end = start + timedelta(hours=energy / window_power)
                     local_hour = _parse_forecast_hour_local_naive(price.hour).replace(
                         minute=0, second=0, microsecond=0,
                     ).isoformat()
@@ -3934,7 +3964,7 @@ class ChargingPlanner:
                     )
                     windows.append(PlannedChargingWindow(
                         start_time=display_start, end_time=window_end, source="home_battery",
-                        estimated_power_kw=battery_power, estimated_energy_kwh=energy,
+                        estimated_power_kw=window_power, estimated_energy_kwh=energy,
                         price_cents_kwh=0.0, reason="home_battery",
                     ))
                     if floor_at is None or _forecast_instant(window_end) > _forecast_instant(floor_at):
@@ -8415,7 +8445,22 @@ class AutoScheduleExecutor:
         self,
         vehicle_id: str,
     ) -> _EVPowerReservations:
-        """Sum other cars' simultaneous reservations over their actual windows."""
+        """Sum other cars' simultaneous reservations over their actual windows.
+
+        The result shares the site's import and solar budget, so it leaves out
+        home battery windows. Its ``circuit`` counts every source, for the
+        shared charger circuit limit.
+        """
+        grid = self._sum_other_ev_windows(vehicle_id, include_home_battery=False)
+        circuit = self._sum_other_ev_windows(vehicle_id, include_home_battery=True)
+        return _EVPowerReservations(grid.times, grid.powers_kw, circuit=circuit)
+
+    def _sum_other_ev_windows(
+        self,
+        vehicle_id: str,
+        *,
+        include_home_battery: bool,
+    ) -> _EVPowerReservations:
         events: dict[datetime, list[tuple[str, float, int]]] = {}
         for other_id, other_state in self._state.items():
             if vehicle_ids_match(vehicle_id, other_id):
@@ -8437,7 +8482,7 @@ class AutoScheduleExecutor:
             for window in other_plan.windows:
                 # Home battery draw uses neither the site import nor the
                 # solar surplus this budget shares between cars.
-                if window.source == "home_battery":
+                if window.source == "home_battery" and not include_home_battery:
                     continue
                 try:
                     start = _forecast_instant(window.start_time)
@@ -8451,7 +8496,10 @@ class AutoScheduleExecutor:
                     continue
                 # A Cheapest interval can pair a solar window with its grid
                 # top-up; those draws add. Same-family overlaps stay one draw.
-                family = "solar" if "solar" in str(window.source) else "grid"
+                family = (
+                    "home_battery" if window.source == "home_battery"
+                    else "solar" if "solar" in str(window.source) else "grid"
+                )
                 key = (other_id, family)
                 events.setdefault(start, []).append((key, power_kw, 1))
                 events.setdefault(end, []).append((key, power_kw, -1))
