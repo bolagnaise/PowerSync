@@ -9,13 +9,13 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "51fe5a01a832dd16243e3b4e10ca4e047fc9900617c2c373354f1bd0309e2e98",
+      "config_flow.py": "fed8da891f2ac074bc231a60e75ceacde5fe6b95e23fab6181052976129fd163",
       "const.py": "5f1477564ef39e310370582feeab5b2293f0da5ee092a39c1cc46d88df86d1c5",
       "battery_backend/profiles.py": "d308ecc78740d8dfc9cd895e4b9750a02859d46e5f0863dd5c098b8aaab2bcc2",
       "battery_backend/discovery.py": "3a8c88c00d6c57f6101d55056968524d7971d1ac3b8e16365923bca978f9489b",
       "settings_metadata.py": "a87911595289a146af2c38c8f8bc1f7c289ec6b0ce37e58e6620d9910a6a7aa7",
-      "strings.json": "312d15d33d17a4719377738aca49536bedb3d83d55057faafa8a327fffb3ec97",
-      "translations/en.json": "312d15d33d17a4719377738aca49536bedb3d83d55057faafa8a327fffb3ec97",
+      "strings.json": "3fa5c7bf3e3813f2306cebba2b431d2be67b8796ee4060d8bd027159bd2de036",
+      "translations/en.json": "3fa5c7bf3e3813f2306cebba2b431d2be67b8796ee4060d8bd027159bd2de036",
       "services.yaml": "3a1e95af42f1a39a050a64bc5b7534ded955e1d4abb1c44ed2f2479b857e00b3",
       "switch.py": "dd6651ab5bb1b3558b468b6bd9422142deb5ff833bb79ed5b4e9d4191499fbe5",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
@@ -23,7 +23,7 @@
       "sensor.py": "fe35ac413dcd061db7a9b8617c90a0667d1f70f2e4846474a2cb15d018cce4c9",
       "binary_sensor.py": "2a35b3dadb1a63f97f5ec8a1094c470d563717b87cceeb844b252894ccb049ae",
       "button.py": "69368d0dc0f8a1a9e336fed0da117103676670003db81d3360fc24bc0e6123b0",
-      "automations/actions.py": "0f966b77e5ad09ef748db6e382677a84b0e4ddff8bd032af0b7591b9b3a2278d",
+      "automations/actions.py": "571764b0e0097e7aa55b97a16c8edb66f15049bc10e252c825448ec3e7a33847",
       "licensing/presentation.py": "08d0d4fa48c5360b7d72c69bb92a790f8afad5cf7a4b3e455d598cfad6a22c44",
       "amber_smartshift/__init__.py": "979f85cb66d8ca1e88394cb74ecc275645f2c7598aac3e65f43e4180293ee032",
       "amber_smartshift/client.py": "c713ecb9e1f3ea26ddea2d0b058dc69e779192cdd3a747ee8cf30277358620ec",
@@ -707,6 +707,8 @@
       "options.ev_load_management.phase_current_safety_margin_amps": "Safety margin per phase",
       "options.ev_load_management.phase_load_management_enabled": "Enable phase-aware EV load management",
       "options.ev_load_management.phase_type": "Home electrical phases",
+      "options.ev_load_management.shared_circuit_enabled": "Chargers share one circuit",
+      "options.ev_load_management.shared_circuit_limit_amps": "Shared circuit limit",
       "options.flow_power_amber_token.amber_api_token": "API token",
       "options.flow_power_api_key_options.flowpower_api_key": "API key",
       "options.flow_power_custom_export.effective_from": "Effective from",
@@ -7101,6 +7103,26 @@
     },
     {
       "scope": "options",
+      "form": "ev_load_management",
+      "field": "shared_circuit_enabled",
+      "label": "Chargers share one circuit",
+      "page": "EV-Load-Management.md",
+      "source_line": 16136,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "ev_load_management",
+      "field": "shared_circuit_limit_amps",
+      "label": "Shared circuit limit",
+      "page": "EV-Load-Management.md",
+      "source_line": 16136,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
       "form": "zaptec_cloud_options",
       "field": "zaptec_username",
       "label": "Zaptec email",
@@ -11736,6 +11758,14 @@
       "status": "documented"
     },
     "options.ev_load_management.phase_type": {
+      "page": "EV-Load-Management",
+      "status": "documented"
+    },
+    "options.ev_load_management.shared_circuit_enabled": {
+      "page": "EV-Load-Management",
+      "status": "documented"
+    },
+    "options.ev_load_management.shared_circuit_limit_amps": {
       "page": "EV-Load-Management",
       "status": "documented"
     },
