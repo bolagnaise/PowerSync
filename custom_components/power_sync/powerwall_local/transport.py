@@ -42,6 +42,7 @@ from .energy_device import (
 )
 
 from .exceptions import (
+    PowerwallCommandExpired,
     PowerwallLocalError,
     PowerwallSignatureError,
     PowerwallUnreachableError,
@@ -393,7 +394,7 @@ class TEDAPIv1rTransport:
 
         def check_submission(*, include_before_send=True):
             if time.time() >= expires_at:
-                raise PowerwallLocalError("Signed command expired before submission")
+                raise PowerwallCommandExpired("Signed command expired before submission")
             current = getattr(self, "_control_current", None)
             if label is not None and current is not None and current() is not True:
                 raise PowerwallLocalError("Powerwall pairing or setup generation changed")

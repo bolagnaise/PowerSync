@@ -792,3 +792,30 @@ async def test_preparation_reservation_fences_queued_foreign_writer_without_revo
         assert len(raw.posts) == 1
         assert core.foreign_site_owner(hass, "entry-a", 123) is None
     assert site.route_entry_id is None
+
+
+@pytest.mark.asyncio
+async def test_tariff_readback_does_not_hold_the_site_write_lock(monkeypatch):
+    """Ticket 206: a 25 s tariff readback expired the queued local command's signature."""
+    from test_tesla_tariff_rate_limit import upload_harness
+    upload, hass, raw, _clock = upload_harness.__wrapped__(monkeypatch)
+    raw.responses = [200]
+    site = core.coordinator_for(hass, site_id=123)
+    upload.__globals__["async_get_clientsession"] = lambda _hass: http.controlled_session(hass, raw)
+    reading, confirm = asyncio.Event(), asyncio.Event()
+
+    async def readback(*_args, **_kwargs):
+        reading.set()
+        await confirm.wait()
+        return True
+
+    upload.__globals__["_confirm_tesla_tariff_uploaded"] = readback
+    pending = asyncio.create_task(upload(hass, "123", {"name": "prices"}, "token", max_retries=1))
+    await reading.wait()
+    async with asyncio.timeout(1):
+        assert await site.run_write("local_dispatch", lambda: asyncio.sleep(0, "sent")) == "sent"
+    # The shared upload slot still refuses a competing tariff until readback ends.
+    assert await upload(hass, "123", {"name": "competing"}, "token", max_retries=1) is False
+    confirm.set()
+    assert await pending is True
+    assert len(raw.posts) == 1

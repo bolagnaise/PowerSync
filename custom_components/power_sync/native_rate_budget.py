@@ -18,6 +18,8 @@ _LOGGER = logging.getLogger(__name__)
 RUNTIME_KEY = "power_sync_native_rate_budget"
 # An away reading must hold this long before an away car's reservation goes.
 AWAY_SETTLE_SECONDS = 120
+# Longest gap between the two BLE receipts that prove a car stopped.
+LOCAL_STOP_PAIR_SECONDS = 15 * 60
 
 
 def vin_label(vin):
@@ -631,18 +633,25 @@ class SharedRateBudget:
             at = sample.get("vehicle_at")
             if (sample.get("identity") != record["identity"]
                     or not isinstance(at, (int, float)) or isinstance(at, bool)
-                    or not math.isfinite(at) or not 0 <= now-at <= 15
+                    or not math.isfinite(at) or at > now
                     or at <= record.get("submitted_at", 0)
                     or sample.get("amps") != 0 or sample.get("charging") is not False
                     or sample.get("owner_active") is not False):
                 self.managed_local_settle.pop(vin, None)
+                return False
+            if now-at > 15:
+                # Only a fresh receipt counts, but ageing does not undo it. A
+                # bridge polls an idle car minutes apart, so the first receipt
+                # must survive until the second arrives.
                 return False
             # A stopped or unplugged car draws nothing, so no meter alignment
             # is needed. Two distinct receipts of the same stop guard against
             # a single transient report.
             key = (sample.get("source"), sample.get("state"))
             first = self.managed_local_settle.get(vin)
-            if first is None or first[1] != key or at < first[0]:
+            if (first is None or first[1] != key
+                    or not 0 <= at-first[0] <= LOCAL_STOP_PAIR_SECONDS
+                    or first[0] <= record.get("submitted_at", 0)):
                 self.managed_local_settle[vin] = (at, key)
                 return False
             if at-first[0] < 3:

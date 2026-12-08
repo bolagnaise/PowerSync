@@ -21,5 +21,9 @@ class PowerwallSignatureError(PowerwallLocalError):
     """Gateway rejected an RSA signature (unknown key, expired, etc)."""
 
 
+class PowerwallCommandExpired(PowerwallLocalError):
+    """A signed command expired locally, before any network submission."""
+
+
 class PowerwallWriteRejected(PowerwallLocalError):
     """A negative signed response proves the update was rejected."""

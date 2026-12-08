@@ -7405,25 +7405,10 @@ async def _send_tariff_to_tesla(
                     _LOGGER.debug("Tesla API response: %s", result)
                     if not confirm_readback:
                         return True
-                    if await _confirm_tesla_tariff_uploaded(
-                        session,
-                        api_base,
-                        site_id,
-                        headers,
-                        tariff_data,
-                        readback_status=readback_status,
-                    ):
-                        return True
-                    if readback_status is not None:
-                        readback_status["status"] = "unconfirmed"
-                    _LOGGER.error(
-                        "TOU upload to Tesla was accepted but site_info did not confirm the tariff for site %s",
-                        site_id,
-                    )
-                    return False
-
-                # Log error and potentially retry
-                error_text = await response.text()
+                    error_text = ""
+                else:
+                    # Log error and potentially retry
+                    error_text = await response.text()
 
                 if response.status == 429:
                     if accepted_status is not None and max_retries == 1:
@@ -7482,18 +7467,39 @@ async def _send_tariff_to_tesla(
                         return False
                     continue  # Retry on 5xx errors
 
-                # Other 4xx client errors — don't retry
-                _LOGGER.error(
-                    "Failed to sync TOU schedule: %s - %s (client error, not retrying)",
-                    response.status,
-                    error_text
-                )
-                _LOGGER.error(
-                    "Rejected Tesla tariff structure for site %s: %s",
-                    site_id,
-                    _summarize_tesla_tariff_structure(tariff_data),
-                )
-                return False
+                if response.status != 200:
+                    # Other 4xx client errors — don't retry
+                    _LOGGER.error(
+                        "Failed to sync TOU schedule: %s - %s (client error, not retrying)",
+                        response.status,
+                        error_text
+                    )
+                    _LOGGER.error(
+                        "Rejected Tesla tariff structure for site %s: %s",
+                        site_id,
+                        _summarize_tesla_tariff_structure(tariff_data),
+                    )
+                    return False
+
+            # The POST holds the site's write lock until its response closes.
+            # Readback is read-only and can poll for 25 seconds, so it must run
+            # afterwards: a queued local command's signature lasts 12 seconds.
+            if await _confirm_tesla_tariff_uploaded(
+                session,
+                api_base,
+                site_id,
+                headers,
+                tariff_data,
+                readback_status=readback_status,
+            ):
+                return True
+            if readback_status is not None:
+                readback_status["status"] = "unconfirmed"
+            _LOGGER.error(
+                "TOU upload to Tesla was accepted but site_info did not confirm the tariff for site %s",
+                site_id,
+            )
+            return False
 
         except aiohttp.ClientError as err:
             _LOGGER.warning(
@@ -38602,7 +38608,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # retrying local with a plan that assumed a different actuator.
             fallback_generation = _command_generation[0]
             controller = await _get_local_powerwall_dispatch()
-            await controller.check_tariff_fallback(mode)
+            try:
+                await controller.check_tariff_fallback(mode)
+            except ValueError:
+                # Tariff cannot replace local control here, so keeping the
+                # fallback would leave no working route. This request still
+                # fails; the next solve plans for local control again.
+                if _local_powerwall_generation_current() and _command_generation[0] == fallback_generation:
+                    _local_powerwall_runtime["powerwall_dispatch_fallback_pending"] = False
+                raise
             if (not _local_powerwall_generation_current()
                     or _local_powerwall_runtime.get("powerwall_local_dispatch_stopping")
                     or _command_generation[0] != fallback_generation
@@ -38759,6 +38773,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         from .licensing.guard import service_allowed
                         if not service_allowed(hass, call.data, f"handle_force_{mode}"):
                             raise HomeAssistantError("Tesla fallback optimiser access changed during cleanup") from err
+                    from .powerwall_local.exceptions import PowerwallCommandExpired
+                    if source == "optimizer" and isinstance(err.__cause__, PowerwallCommandExpired):
+                        # Never sent: it expired behind another site write, so
+                        # this says nothing about the local route's health.
+                        raise HomeAssistantError(
+                            "Local Powerwall command expired before it was sent; the next optimizer cycle retries"
+                        ) from err
                     _local_powerwall_runtime["powerwall_dispatch_fallback_pending"] = True
                     if source == "optimizer":
                         optimization = _local_powerwall_runtime.get("optimization_coordinator")

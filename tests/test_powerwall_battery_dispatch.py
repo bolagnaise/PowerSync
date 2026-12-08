@@ -18,6 +18,7 @@ prefers_native_tariff = _hybrid.prefers_native_tariff
 routing_site_info = _hybrid.routing_site_info
 native_capacity_w = _hybrid.native_capacity_w
 module = load_power_sync_submodule("powerwall_local.battery_dispatch", package="_pw_dispatch_test")
+local_errors = load_power_sync_submodule("powerwall_local.exceptions", package="_pw_dispatch_test")
 
 
 def snapshot(**kw):
@@ -514,7 +515,7 @@ def load_routing(monitored=False, paired=True, **options):
               resolve_manual_force_duration=durations.resolve_manual_force_duration,
               validate_native_charge_duration=durations.validate_native_charge_duration,
               selected_discharge_duration=durations.selected_discharge_duration, validate_native_discharge_duration=durations.validate_native_discharge_duration,
-              DOMAIN='power_sync', hass=hass, entry=entry, _local_powerwall_runtime=runtime, DispatchCommandFailed=module.DispatchCommandFailed, GridChargingPermissionError=module.GridChargingPermissionError, validate_dispatch_config=module.validate_dispatch_config, _LOGGER=logging.getLogger(__name__),
+              DOMAIN='power_sync', hass=hass, entry=entry, _local_powerwall_runtime=runtime, PowerwallCommandExpired=local_errors.PowerwallCommandExpired, DispatchCommandFailed=module.DispatchCommandFailed, GridChargingPermissionError=module.GridChargingPermissionError, validate_dispatch_config=module.validate_dispatch_config, _LOGGER=logging.getLogger(__name__),
               force_charge_state=charge, force_discharge_state=discharge,
               hold_soc_state={'active':False}, self_consumption_state={'active':False},
               _local_powerwall_route_lock=lock_module.BatteryRouteLock(), _command_generation=[0],
@@ -2710,4 +2711,37 @@ def test_manual_local_request_publishes_pending_before_hardware_acknowledgement(
             proceed.set()
             await asyncio.gather(task, return_exceptions=True)
             await c.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('mode', ['charge', 'discharge'])
+def test_blocked_tariff_fallback_returns_the_optimizer_to_local_control(mode):
+    """Ticket 206: a site limit refused tariff, yet the fallback kept local off all day."""
+    async def run():
+        ns, c, client, saved = load_routing()
+        ns['_local_powerwall_runtime']['powerwall_dispatch_fallback_pending'] = True
+        client.get_snapshot.return_value = site_snapshot(import_kw=4, export_kw=-1)
+        with pytest.raises(ValueError, match='fallback blocked by gateway site limits'):
+            await ns['_try_local_powerwall_force'](mode, call(source='optimizer'), 15, 500)
+        client.dispatch_battery_power.assert_not_awaited()
+        assert not ns['_local_powerwall_runtime']['powerwall_dispatch_fallback_pending']
+        try:
+            await ns['_try_local_powerwall_force'](mode, call(source='optimizer'), 15, 500)
+            client.dispatch_battery_power.assert_awaited_once()
+        finally:
+            await c.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('expired', [True, False])
+def test_unsent_expired_command_does_not_switch_to_tariff_fallback(expired):
+    async def run():
+        ns, c, client, saved = load_routing()
+        client.dispatch_battery_power.side_effect = (
+            local_errors.PowerwallCommandExpired if expired else local_errors.PowerwallLocalError)('failed')
+        with pytest.raises(RuntimeError, match='expired before it was sent' if expired else 'targetless'):
+            await ns['_try_local_powerwall_force']('charge', call(source='optimizer'), 15, 500)
+        assert not c.pending
+        client.resume_battery_operation.assert_awaited_once()
+        assert bool(ns['_local_powerwall_runtime'].get('powerwall_dispatch_fallback_pending')) is not expired
     asyncio.run(run())

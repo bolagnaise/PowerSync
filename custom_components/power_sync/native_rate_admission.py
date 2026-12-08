@@ -665,10 +665,11 @@ async def _settle_from_local_ble(hass, budget, entry, runtime, registry, vin, re
         return False
     from .native_rate_telemetry import ble_stop_report
     from .tesla_ev_recovery import get_headroom_recovery_route
-    if not _managed_reconcile_allowed(hass, budget, vin, record):
-        return False
-    report = ble_stop_report(hass, entry, vin)
+    report = (ble_stop_report(hass, entry, vin)
+              if _managed_reconcile_allowed(hass, budget, vin, record) else None)
     if report is None:
+        # An owner, a draw or a missing receipt breaks the pair of receipts.
+        budget.managed_local_settle.pop(vin, None)
         return False
 
     def current_scope():
