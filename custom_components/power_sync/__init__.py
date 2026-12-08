@@ -29083,9 +29083,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Do not treat that controlled result as evidence that it is safe to
         # restore unrestricted generation while export remains uneconomic.
         # A real battery charge with headroom remains an intentional exception.
+        # The status poll also records "curtailed" when a Fronius throttles
+        # itself at full output. After a confirmed restore, a limiter reading
+        # back at 100% is not a PowerSync limit, so there is nothing to hold:
+        # holding here would curtail an inverter that is not exporting.
+        inverter_attributes = entry_data.get("inverter_attributes") or {}
+        fronius_self_throttled = (
+            entry.options.get("inverter_brand", entry.data.get("inverter_brand")) == "fronius"
+            and entry_data.get("inverter_control_mode") == "normal"
+            and not entry_data.get("inverter_restore_pending")
+            and not getattr(
+                entry_data.get("inverter_controller"), "native_export_control", False
+            )
+            and inverter_attributes.get("power_limit_enabled") is True
+            and (inverter_attributes.get("power_limit_percent") or 0) >= 100
+        )
         if (
             export_uneconomic
             and entry_data.get("inverter_last_state") == "curtailed"
+            and not fronius_self_throttled
         ):
             battery_has_room = battery_soc is not None and battery_soc < 90
             if battery_is_charging and battery_has_room:

@@ -135,3 +135,55 @@ def test_fronius_native_site_export_limit_is_not_a_solar_cap():
     controller = SimpleNamespace(last_curtail_mode="native_export")
     assert _decide(_capped_runtime(), _STARVED, brand="fronius",
                    controller=controller) is True
+
+
+# Ticket 232: after a restore, a Fronius at full output reports "throttled" with
+# its limiter at 100%, so the status poll records "curtailed" on its own.
+_ABSORBING = {"battery_soc": 91.8, "battery_power": -4500, "grid_power": -10,
+              "solar_power": 5020, "load_power": 530}
+
+
+def _self_throttled_runtime(**changes):
+    return {
+        "inverter_last_state": "curtailed",
+        "inverter_control_mode": "normal",
+        "inverter_attributes": {"running_state": "throttled",
+                                "power_limit_enabled": True,
+                                "power_limit_percent": 100.0},
+        **changes,
+    }
+
+
+def test_self_throttled_fronius_is_not_curtailed_while_battery_absorbs():
+    assert _decide(_self_throttled_runtime(), _ABSORBING, brand="fronius") is False
+
+
+@pytest.mark.parametrize("live", [
+    {**_ABSORBING, "grid_power": -300},
+    {**_ABSORBING, "battery_soc": 100, "battery_power": 0},
+])
+def test_self_throttled_fronius_still_curtails_export_and_full_battery(live):
+    assert _decide(_self_throttled_runtime(), live, brand="fronius") is True
+
+
+def test_self_throttled_fronius_keeps_negative_import_priority():
+    assert _decide(_self_throttled_runtime(), _ABSORBING, brand="fronius",
+                   import_c=-2.0) is True
+
+
+@pytest.mark.parametrize("changes", [
+    {"inverter_control_mode": "curtailed"},
+    {"inverter_control_mode": "load_following"},
+    {"inverter_restore_pending": True},
+    {"inverter_attributes": {}},
+    {"inverter_attributes": {"power_limit_enabled": False, "power_limit_percent": 100}},
+    {"inverter_attributes": {"power_limit_enabled": True, "power_limit_percent": 40}},
+    {"inverter_controller": SimpleNamespace(native_export_control=True)},
+])
+def test_possible_powersync_limit_is_still_held(changes):
+    assert _decide(_self_throttled_runtime(**changes), _ABSORBING,
+                   brand="fronius") is True
+
+
+def test_other_brands_keep_the_curtailed_hold():
+    assert _decide(_self_throttled_runtime(), _ABSORBING, brand="sungrow") is True
