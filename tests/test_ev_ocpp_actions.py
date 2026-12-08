@@ -24178,6 +24178,13 @@ def test_two_bridge_setting_resolves_each_cars_own_bridge(monkeypatch):
         hass, entry, "ble_teslable", {"charger_type": "tesla"}) == "teslable"
     assert actions._dynamic_ev_ble_prefix(
         hass, entry, "charger-1", {"charger_type": "ocpp"}) == ""
+    # Fleet-only: a leftover bridge is never lent to a Fleet VIN.
+    fleet_entry = SimpleNamespace(entry_id="entry-1", data={},
+                                  options={**_TWO_BRIDGE_OPTIONS, "ev_provider": "fleet_api"})
+    resolved.clear()
+    assert actions._dynamic_ev_ble_prefix(
+        hass, fleet_entry, "LRW3F7FS1NC484343", params) == ""
+    assert resolved == []
 
 
 @pytest.mark.parametrize("provider,ble_up,expected", [

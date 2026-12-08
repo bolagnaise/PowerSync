@@ -3600,7 +3600,11 @@ def _dynamic_ev_ble_prefix(
             vin = params.get("vehicle_vin") or (
                 vehicle_id if vehicle_id != DEFAULT_VEHICLE_ID else None
             )
-            if vin:
+            # Only BLE and Both resolve a VIN to its own bridge; outside them
+            # the first configured prefix would be lent to every Fleet car.
+            if vin and _get_ev_config(config_entry)["ev_provider"] in (
+                EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH
+            ):
                 try:
                     prefix = _resolve_ble_prefix_for_vehicle(hass, config_entry, vin) or ""
                 except Exception as err:  # noqa: BLE001 - measurement is optional
