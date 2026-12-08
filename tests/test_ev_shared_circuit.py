@@ -409,12 +409,16 @@ def test_automation_amps_actions_are_admitted_against_each_other(monkeypatch):
         return True
 
     monkeypatch.setattr(actions, "_action_set_ev_charging_amps", direct_action)
-    for vin in ("car-a", "car-b"):
-        assert asyncio.run(actions._shared_circuit_set_ev_charging_amps_action(
+    results = [
+        asyncio.run(actions._shared_circuit_set_ev_charging_amps_action(
             hass, _Entry(),
             {"vehicle_vin": vin, "amps": 32, "charger_type": "generic"},
-        )) is True
-    assert sent == [("car-a", 32), ("car-b", 0)]
+        ))
+        for vin in ("car-a", "car-b")
+    ]
+    # Car B is refused rather than sent 0 A (Tesla treats 0 A as its minimum).
+    assert results == [True, False]
+    assert sent == [("car-a", 32)]
     assert actions._shared_circuit_commands["entry-1"]["car-a"]["amps"] == 32
     # Stopping car A frees the circuit for car B.
     assert asyncio.run(actions._shared_circuit_set_ev_charging_amps_action(
@@ -424,6 +428,26 @@ def test_automation_amps_actions_are_admitted_against_each_other(monkeypatch):
         hass, _Entry(), {"vehicle_vin": "car-b", "amps": 32, "charger_type": "generic"},
     ))
     assert sent[-1] == ("car-b", 32)
+
+
+def test_generic_chargers_without_a_vehicle_are_accounted_separately(monkeypatch):
+    hass = _circuit_hass()
+    sent: list[tuple[str, int]] = []
+
+    async def direct_action(hass, entry, params):
+        sent.append((params["charger_amps_entity"], params["amps"]))
+        return True
+
+    monkeypatch.setattr(actions, "_action_set_ev_charging_amps", direct_action)
+    results = [
+        asyncio.run(actions._shared_circuit_set_ev_charging_amps_action(
+            hass, _Entry(),
+            {"charger_amps_entity": entity, "amps": 32, "charger_type": "generic"},
+        ))
+        for entity in ("number.a", "number.b")
+    ]
+    assert results == [True, False]
+    assert sent == [("number.a", 32)]
 
 
 def test_switch_only_charger_counts_at_full_rate_and_is_not_turned_down(monkeypatch):

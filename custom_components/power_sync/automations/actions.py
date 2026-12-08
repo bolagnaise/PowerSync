@@ -15223,14 +15223,26 @@ async def _shared_circuit_group_targets(
 
 
 def _shared_circuit_action_vehicle_id(params: Mapping[str, Any]) -> str:
-    return str(
-        params.get("vehicle_vin")
-        or params.get("vehicle_id")
-        or params.get("ocpp_charger_id")
-        or DEFAULT_VEHICLE_ID
-    )
+    """Return the physical loadpoint an amps action writes to.
+
+    Without a vehicle identity, the charger's own endpoint identifies it, so
+    two generic chargers are never accounted as one.
+    """
+    for key in ("vehicle_vin", "vehicle_id", "ocpp_charger_id"):
+        if params.get(key):
+            return str(params[key])
+    for key in (
+        "charger_amps_entity",
+        "charger_switch_entity",
+        "zaptec_charger_entity",
+        "charger_entity",
+    ):
+        if params.get(key):
+            return f"{key}:{params[key]}"
+    return DEFAULT_VEHICLE_ID
 
 
+@guard_ev_control
 async def _shared_circuit_set_ev_charging_amps_action(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -15252,12 +15264,23 @@ async def _shared_circuit_set_ev_charging_amps_action(
         return await _action_set_ev_charging_amps(hass, config_entry, params)
     vehicle_id = _shared_circuit_action_vehicle_id(params)
     lock = _shared_circuit_locks.setdefault(config_entry.entry_id, asyncio.Lock())
+    # Ownership guard first (this function is guarded), then the circuit
+    # lock: the same order as _set_vehicle_amps, so the two cannot deadlock.
     async with lock:
         command = params
         if amps > 0:
             ceiling = await _shared_circuit_ceiling_amps(
                 hass, config_entry, vehicle_id, amps, params
             )
+            if ceiling is not None and ceiling <= 0:
+                # A 0 A rate is not a stop for every charger (Tesla raises
+                # it to its minimum), so refuse rather than send it. Any rate
+                # this charger already runs at stays counted.
+                _LOGGER.info(
+                    "Shared circuit: automation amps for %s refused; "
+                    "the circuit has no room", vehicle_id,
+                )
+                return False
             if ceiling is not None and ceiling < amps:
                 _LOGGER.info(
                     "Shared circuit: automation amps for %s capped from %dA to %dA",
