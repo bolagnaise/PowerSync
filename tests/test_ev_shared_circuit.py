@@ -825,3 +825,33 @@ def test_ha_native_start_is_refused_when_its_limit_write_fails(monkeypatch):
     ) is False
     start.assert_not_awaited()
     assert "wallbox.b" not in actions._shared_circuit_commands.get("entry-1", {})
+
+
+def test_fallback_schedules_keep_both_cars_within_the_circuit(optimizer_module):
+    def vehicle(vehicle_id):
+        return {
+            "vehicle_id": vehicle_id,
+            "load_kw": [7.68],
+            "battery_floor_soc": [0.0],
+            "stop_at_battery_floor": [False],
+            "allow_min_start_solar_exception": [False],
+            "solar_battery_reserve_kw": [0.0],
+            "min_start_soc": [0.0],
+            "allow_solar": [True],
+            "allow_battery": [False],
+            "preserve_home_battery": [False],
+            "allow_grid": [True],
+            "limit_grid_import": [False],
+        }
+
+    common = dict(
+        soc=0.5, solar_kw=0.0, house_load_kw=0.0, capacity_kwh=13.5,
+        efficiency=0.95, dt_hours=0.5, max_discharge_kw=5.0,
+    )
+    policy = optimizer_module._fallback_ev_slot_policy
+    vehicles = [vehicle("CAR_A"), vehicle("CAR_B")]
+    unlimited = policy(vehicles, [False, False], 0, **common)
+    assert unlimited["load_kw"] == pytest.approx(15.36)
+    limited = policy(vehicles, [False, False], 0, circuit_kw=7.68, **common)
+    assert limited["load_kw"] == pytest.approx(7.68)
+    assert sum(v["load"] for v in limited["vehicles"].values()) <= 7.68 + 1e-9

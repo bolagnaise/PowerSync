@@ -110,8 +110,12 @@ def _fallback_ev_slot_policy(
     dt_hours: float,
     max_discharge_kw: float,
     natural_floor_soc: float = 0.0,
+    circuit_kw: float | None = None,
 ) -> dict[str, Any]:
     """Apply per-vehicle EV policy to one non-LP fallback slot.
+
+    ``circuit_kw`` is the shared charger circuit's power limit: the cars'
+    combined charging in the slot never exceeds it.
 
     The fallback cannot move demand optimally, but it must preserve the same
     start, source and floor safety rules as the MILP. Solar is allocated first,
@@ -132,9 +136,12 @@ def _fallback_ev_slot_policy(
     active_floor = 0.0
     preserve = False
     allocations: dict[str, dict[str, float]] = {}
+    circuit_left = None if circuit_kw is None else max(0.0, float(circuit_kw))
 
     for index, vehicle in enumerate(vehicles):
         requested = max(0.0, float(vehicle["load_kw"][slot] or 0.0))
+        if circuit_left is not None:
+            requested = min(requested, circuit_left)
         if requested <= 1e-9:
             running[index] = False
             continue
@@ -195,6 +202,8 @@ def _fallback_ev_slot_policy(
         running[index] = True
         solar_left -= solar_part
         battery_left -= battery_part
+        if circuit_left is not None:
+            circuit_left = max(0.0, circuit_left - supplied)
         total += supplied
         battery_allowed += battery_part
         active_floor = max(active_floor, floor)
@@ -8663,6 +8672,7 @@ class BatteryOptimizer:
                 dt_hours=dt,
                 max_discharge_kw=0.0 if self._grid_only_at(t) else self.max_discharge_kw,
                 natural_floor_soc=self_consumption_floor,
+                circuit_kw=self._ev_shared_circuit_limit_kw(),
             )
             ev_power_kw = float(ev_slot["load_kw"])
             for vehicle_id, allocation in ev_slot["vehicles"].items():
@@ -10212,6 +10222,7 @@ class BatteryOptimizer:
                 dt_hours=dt,
                 max_discharge_kw=0.0 if self._grid_only_at(t) else self.max_discharge_kw,
                 natural_floor_soc=self_consumption_floor,
+                circuit_kw=self._ev_shared_circuit_limit_kw(),
             )
             ev_power_kw = float(ev_slot["load_kw"])
             ev_floor = float(ev_slot["battery_floor_soc"])
