@@ -7370,8 +7370,14 @@ class BatteryOptimizer:
                         self.max_discharge_kw,
                         net_load_kw + ev_battery_capability,
                     )
+                # Self-use cannot discharge beyond the house's net load. Emitted
+                # actions round to 0.1 W, so the required discharge can sit a
+                # fraction of a watt above it. Cost Neutral leaves ``upper``
+                # open for an export, and that sliver of export cannot meet the
+                # minimum export command, making the projection infeasible.
                 lower = min(
                     upper,
+                    net_load_kw,
                     max(0.0, p_required_self_use[t]),
                 )
                 bounds.append((lower, upper))

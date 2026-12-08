@@ -3357,3 +3357,36 @@ def test_joint_ev_solar_budget_keeps_separate_solar_curtailment(optimizer_module
     assert result.feasible and result.solver_used == "highs"
     assert result.solar_curtailment_w == pytest.approx([2000, 0])
     assert result.ev_source_by_vehicle_w["solar_car"]["solar"] == pytest.approx([0, 3000])
+
+
+@pytest.mark.parametrize("load_kw", [1.3405836, 1.34056, 1.3405])
+def test_self_use_rounding_does_not_break_mode_projection(optimizer_module, load_kw):
+    """Ticket 410: 0.1 W action rounding must not demand an impossible export."""
+    module = optimizer_module
+    n = 24
+    day = "2026-12-08"
+    start = datetime(2026, 12, 8, 6, tzinfo=timezone.utc)
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=10_000, max_charge_w=5_000, max_discharge_w=5_000,
+        max_grid_export_w=5_000, backup_reserve=0.05, hardware_reserve=0.05,
+        interval_minutes=5, horizon_hours=2, allow_greedy_fallback=False,
+    )
+    result = optimizer.optimize(
+        import_prices=[0.3] * n, export_prices=[0.09] * n,
+        solar_forecast=[0.0] * n, load_forecast=[load_kw] * n,
+        current_soc=0.996, allow_battery_export=True,
+        schedule_timestamps=[start + timedelta(minutes=5 * i) for i in range(n)],
+        cost_neutral_plan=module.CostNeutralPlan(
+            day_ids=[day] * n, earnings_caps_by_day={day: 0.0},
+            forecast_import_costs_by_day={}, fixed_cost_allowances_by_day={},
+            current_day=day, settlement_import_prices=[0.3] * n,
+            settlement_export_prices=[0.09] * n,
+        ),
+    )
+
+    assert result.feasible and result.solver_used == "highs"
+    assert result.lp_stats["mode_converged"] is True
+    assert result.lp_stats.get("fallback_reason") is None
+    assert {a.action for a in result.schedule.actions} == {"self_consumption"}
+    # The displayed flow may still carry the 0.1 W rounding.
+    assert max(result.grid_export_w) < 0.1
