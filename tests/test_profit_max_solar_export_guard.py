@@ -895,3 +895,41 @@ def test_clipping_aware_holds_preserve_headroom_in_full_plan(
     assert chosen_mask == mask
     assert chosen.schedule.actions[0].action == "solar_export"
     assert chosen is held
+
+
+@pytest.mark.parametrize("site_cap_w,slot_caps", [
+    (4500, None),
+    (None, [4500] * 24),
+])
+def test_hold_never_wastes_its_own_solar_above_the_export_cap(
+    coordinator_methods, site_cap_w, slot_caps,
+):
+    """Ticket 233: flat 3c FiT, 4.5 kW cap, surplus already above the cap.
+
+    Each hold was funded by later solar above the cap, but blocked charging
+    from the same kind of solar now. The first slot was chosen on every
+    five-minute replan, so the battery never reached its charging slots.
+    """
+    n = 24
+    coordinator = _fake_coordinator(export_limit_kw=18.0)
+    coordinator._config.max_grid_export_w = site_cap_w
+    args = ([0.3212] * n, [0.03] * n)
+    tail = ([0.5] * n, 0.27, [False] * n, [False] * n, slot_caps)
+    select = coordinator_methods["_profit_max_solar_export_slots"]
+
+    assert select(coordinator, *args, [7.0] * n, *tail) == [False] * n
+    status = coordinator._solar_export_capability_status
+    assert status["current_slot"]["reason"] == "insufficient_cheaper_replenishment"
+
+    # Exporting a surplus the cap can carry, ahead of clipped solar, still pays.
+    below_cap_now = [4.0] + [9.0] * (n - 1)
+    assert select(coordinator, *args, below_cap_now, *tail) == [True] + [False] * (n - 1)
+
+    # So does a genuinely better price now, after counting the wasted part.
+    def first(price):
+        return select(
+            coordinator, args[0], [price] + [0.03] * (n - 1), [7.0] * n, *tail
+        )[0]
+
+    assert first(0.33) is True
+    assert first(0.04) is False  # 4.5 of 6.5 kW exported: worth 2.8c, below 3c

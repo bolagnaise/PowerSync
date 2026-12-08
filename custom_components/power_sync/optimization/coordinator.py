@@ -16820,6 +16820,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # from claiming the same later recharge opportunity.
         future_capacity_kwh = [0.0] * n
         future_clipped_capacity_kwh = [0.0] * n
+        own_clipped_kw = [0.0] * n
         clipped_funding_slots: set[int] = set()
         future_cost_per_input_kwh = [math.inf] * n
         for idx in range(n):
@@ -16878,6 +16879,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     solar_charge_kw,
                     max(0.0, solar_surplus_kw - min(known_limits_kw)),
                 )
+                own_clipped_kw[idx] = clipped_kw
                 future_clipped_capacity_kwh[idx] = (
                     clipped_kw * interval_hours * efficiency
                 )
@@ -17007,14 +17009,23 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # A source has two marginal costs: free otherwise-curtailed
             # solar, then its remaining priced capacity. Both debit the same
             # finite pool, so a small clipped peak cannot fund an entire day.
+            # A hold also wastes this slot's own solar above the cap, so it
+            # earns the FiT on only part of what it defers and cannot count
+            # later solar above the cap as a free swap.
+            own_clipped = own_clipped_kw[idx] > 0.1
+            hold_value = export_prices[idx] * (
+                max(0.0, 1.0 - own_clipped_kw[idx] / surplus_kw)
+                if own_clipped else 1.0
+            )
             candidates: list[tuple[float, int, bool]] = []
             for future_idx in range(idx + 1, repayment_end):
                 clipped = future_clipped_capacity_kwh[future_idx]
                 priced = max(0.0, future_capacity_kwh[future_idx] - clipped)
-                if clipped > 1e-9 and margin < export_prices[idx]:
-                    candidates.append((0.0, future_idx, True))
                 cost = future_cost_per_input_kwh[future_idx]
-                if priced > 1e-9 and cost + margin < export_prices[idx]:
+                clipped_cost = cost if own_clipped else 0.0
+                if clipped > 1e-9 and clipped_cost + margin < hold_value:
+                    candidates.append((clipped_cost, future_idx, True))
+                if priced > 1e-9 and cost + margin < hold_value:
                     candidates.append((cost, future_idx, False))
             candidates.sort()
 
