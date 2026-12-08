@@ -2643,6 +2643,27 @@ def _tesla_ble_measured_power_reading(
         return None
     charging = get_tesla_ble_charging_state(hass, prefix)
     if charging is not None:
+        from ..tesla_ble import get_tesla_ble_charge_current_state
+
+        current = get_tesla_ble_charge_current_state(hass, prefix)
+        # The same rules as the power-sensor path (Discord #409): a stop
+        # newer than the current's last value change, or a stop held past the
+        # attribution window, disproves a re-reported current. The existing
+        # sources then decide what the stopped car draws.
+        if is_ev_power_contradicted_by_state(
+            measured[0],
+            getattr(charging, "state", ""),
+            state_changed_at=(
+                getattr(charging, "last_changed", None)
+                or getattr(charging, "last_updated", None)
+            ),
+            state_reported_at=get_tesla_ble_observed_at(hass, charging),
+            power_value_updated_at=(
+                getattr(current, "last_changed", None)
+                or getattr(current, "last_updated", None)
+            ),
+        ):
+            return None
         state_text = str(getattr(charging, "state", "") or "").strip().lower()
         stated_at = get_tesla_ble_observed_at(hass, charging)
         if (
@@ -2650,8 +2671,6 @@ def _tesla_ble_measured_power_reading(
             and stated_at is not None
             and stated_at >= measured[1]
         ):
-            # A newer explicit stop disproves a replayed current (Discord #409);
-            # the existing sources decide what the stopped car draws.
             return None
     return measured
 
@@ -3537,6 +3556,7 @@ def _tesla_ble_radio_scope_current(
 # stay at 30 s.
 _DYNAMIC_EV_LOCAL_INTERVAL_SECONDS = 10
 _DYNAMIC_EV_CLOUD_INTERVAL_SECONDS = 30
+_LOCAL_TESLA_ROUTE_KINDS = frozenset({"ble", "teslemetry_bt", "teslemetry_bluetooth"})
 
 
 def _dynamic_ev_interval_seconds(local_transport: bool) -> int:
@@ -3615,6 +3635,21 @@ def _dynamic_ev_uses_local_transport(
         )
     if ev_provider == EV_PROVIDER_FLEET_API:
         return False
+    vin = params.get("vehicle_vin") or (
+        vehicle_id if vehicle_id != DEFAULT_VEHICLE_ID else None
+    )
+    try:
+        from ..tesla_ev_recovery import get_vehicle_route
+
+        route = get_vehicle_route(hass, config_entry, vin, include_in_flight=False)
+    except Exception as err:  # noqa: BLE001 - fall back to the slow cadence
+        _LOGGER.debug("Could not read the Tesla command route for %s: %s", vin, err)
+        return False
+    if route is not None and route.get("kind") not in _LOCAL_TESLA_ROUTE_KINDS:
+        # A session pinned to its native (Fleet/Teslemetry) producer keeps
+        # sending rates there even after the bridge returns, and a blocked
+        # route sends nothing: neither may run at the local cadence.
+        return False
     if (
         ev_provider in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH)
         and ble_prefix
@@ -3622,9 +3657,6 @@ def _dynamic_ev_uses_local_transport(
     ):
         return True
     if ev_provider in (EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):
-        vin = params.get("vehicle_vin") or (
-            vehicle_id if vehicle_id != DEFAULT_VEHICLE_ID else None
-        )
         if vin and not str(vin).startswith("ble_"):
             tbt_prefix = _resolve_teslemetry_bt_prefix_for_vehicle(hass, config_entry, vin)
             if _is_teslemetry_bt_available(hass, tbt_prefix):

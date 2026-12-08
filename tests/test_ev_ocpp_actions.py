@@ -24204,6 +24204,26 @@ def test_tesla_local_transport_follows_the_cars_bridge(monkeypatch, provider, bl
     assert all("," not in prefix for prefix in checked)
 
 
+@pytest.mark.parametrize("route,expected", [
+    (None, True),
+    ({"kind": "ble"}, True),
+    ({"kind": "ha"}, False),
+    ({"kind": "blocked"}, False),
+])
+def test_pinned_native_route_keeps_cloud_cadence(monkeypatch, route, expected):
+    import power_sync.tesla_ev_recovery as recovery
+
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options=dict(_TWO_BRIDGE_OPTIONS))
+    monkeypatch.setattr(actions, "_is_ble_available", lambda *_a: True)
+    monkeypatch.setattr(actions, "_resolve_teslemetry_bt_prefix_for_vehicle", lambda *_a: None)
+    monkeypatch.setattr(recovery, "get_vehicle_route", lambda *_a, **_k: route)
+    params = {"charger_type": "tesla", "vehicle_vin": "LRW3F7FS1NC484343"}
+    # A session whose Start was pinned to Fleet keeps sending rates there
+    # even once the bridge is back, so it must stay at 30 s.
+    assert actions._dynamic_ev_uses_local_transport(
+        _Hass([]), entry, "LRW3F7FS1NC484343", params, "tesla_ble_second_car") is expected
+
+
 def _ble_charging_states(prefix, amps, *, at, charger_power="0", voltage=None, state="Charging"):
     states = [
         _State(f"sensor.{prefix}_charging_state", state, last_updated=at),
@@ -24246,6 +24266,17 @@ def test_ble_measured_current_needs_fresh_positive_uncontradicted_sample():
     assert actions._tesla_ble_measured_power_reading(stopped, "teslable", params) is None
     zero = _Hass(_ble_charging_states("teslable", 0, at=now))
     assert actions._tesla_ble_measured_power_reading(zero, "teslable", params) is None
+    # A stop held for ten minutes disproves a re-reported current, even when
+    # the current's receipt is newer than the stop's (Discord #409).
+    held_stop = _Hass([
+        _State("sensor.teslable_charging_state", "Stopped",
+               last_changed=now - timedelta(minutes=10), last_updated=now - timedelta(seconds=20),
+               last_reported=now - timedelta(seconds=20)),
+        _State("sensor.teslable_charger_current", "30", {"unit_of_measurement": "A"},
+               last_changed=now - timedelta(minutes=12), last_updated=now - timedelta(minutes=12),
+               last_reported=now),
+    ])
+    assert actions._tesla_ble_measured_power_reading(held_stop, "teslable", params) is None
     wrong_unit = _Hass([_State("sensor.teslable_charger_current", "8",
                                {"unit_of_measurement": "W"}, last_updated=now)])
     assert get_tesla_ble_measured_charge_power(
@@ -24265,3 +24296,20 @@ def test_surplus_holds_a_raise_until_the_car_reports_the_last_change():
     assert not actions._ble_reading_predates_ev_rate_change(before, state, "", params)
     old = {"_ev_rate_changed_at": now - timedelta(seconds=50)}
     assert not actions._ble_reading_predates_ev_rate_change(before, old, "teslable", params)
+
+
+def test_ble_measured_power_uses_the_cars_phases_not_the_homes():
+    from power_sync.tesla_ble import get_tesla_ble_measured_charge_power
+
+    now = datetime.now(timezone.utc)
+    states = _ble_charging_states("teslable", 16, at=now, voltage=230)
+    # A three-phase home without the car's own phase count: keep the existing
+    # reading instead of tripling a single-phase car.
+    assert get_tesla_ble_measured_charge_power(
+        _Hass(states), "teslable", default_voltage=230, phases=3) is None
+    single = _Hass(states + [_State("sensor.teslable_charger_phases", "1", last_updated=now)])
+    kw, _ = get_tesla_ble_measured_charge_power(single, "teslable", default_voltage=230, phases=3)
+    assert kw == pytest.approx(3.68)
+    three = _Hass(states + [_State("sensor.teslable_charger_phases", "3", last_updated=now)])
+    kw, _ = get_tesla_ble_measured_charge_power(three, "teslable", default_voltage=230, phases=3)
+    assert kw == pytest.approx(11.04)

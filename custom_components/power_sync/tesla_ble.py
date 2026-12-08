@@ -450,6 +450,22 @@ _MIN_PLAUSIBLE_AC_VOLTAGE = 90.0
 _MAX_PLAUSIBLE_AC_VOLTAGE = 500.0
 
 
+def _reported_charger_phases(hass: Any, prefix: str) -> int | None:
+    """Return the car's own reported AC phase count (1 or 3), or None."""
+    state = hass.states.get(f"sensor.{prefix}_charger_phases")
+    if state is None:
+        return None
+    try:
+        value = float(state.state)
+    except (TypeError, ValueError):
+        return None
+    # Some cars report 2 on a split-phase single circuit, which is one
+    # current path at the full voltage: only 1 and 3 are taken as given.
+    if not math.isfinite(value) or value not in (1.0, 3.0):
+        return None
+    return int(value)
+
+
 def get_tesla_ble_measured_charge_power(
     hass: Any, prefix: str, *, default_voltage: float, phases: int
 ) -> tuple[float, datetime] | None:
@@ -471,9 +487,17 @@ def get_tesla_ble_measured_charge_power(
     try:
         amps = float(current.state)
         voltage = float(default_voltage)
-        phase_count = max(1, int(phases))
+        configured_phases = int(phases)
     except (TypeError, ValueError):
         return None
+    phase_count = _reported_charger_phases(hass, prefix)
+    if phase_count is None:
+        if configured_phases != 1:
+            # The configured value can be the home's phase count, not the
+            # car's. Without the car's own count, keep the existing reading
+            # rather than risk a threefold overestimate.
+            return None
+        phase_count = 1
     if not math.isfinite(amps) or amps < 0 or not math.isfinite(voltage) or voltage <= 0:
         return None
     observed_at = get_tesla_ble_observed_at(hass, current)
