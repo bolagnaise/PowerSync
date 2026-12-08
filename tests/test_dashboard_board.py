@@ -4043,3 +4043,44 @@ def test_controlled_calibration_row_shows_temporary_reserve():
 """)
     assert out["on"].startswith("Reserve temporarily 10% (normally 25%): draining to 10%, then refill ")
     assert out["off"] == "" and out["none"] == ""
+
+
+def test_plan_reserve_details_stay_open_across_refreshes():
+    """Ticket 484: every plan refresh rebuilt the card and closed the section."""
+    out = _run_board(r"""
+  const card = new T.PsPlanCard();
+  // Like the DOM, assigning innerHTML replaces the <details> element.
+  let html = '', details = null;
+  Object.defineProperty(card, 'innerHTML', { get: () => html, set: value => {
+    html = value;
+    const tag = value.match(/<details class="res"([^>]*)>/);
+    details = tag ? { open: /\bopen\b/.test(tag[1]) } : null;
+  }});
+  const svg = { addEventListener() {} };
+  card.querySelector = sel => sel === 'details.res' ? details : sel === 'svg.dayline' ? svg : null;
+  card._hass = {config: {currency: 'AUD', time_zone: 'UTC'}, states: {}};
+  card._config = {entities: {}};
+  card._loadHistory = () => {};
+  const t = Date.now();
+  let data = {enabled: true, schedule: {
+    timestamps: [0, 1, 2].map(i => new Date(t + i * 300000).toISOString()),
+  }, reserve_visibility: {manual_minimum_percent: 20}};
+  card._api = () => data;
+  const step = () => { card._render(); return details ? details.open : null; };
+  const seen = {initial: step()};
+  details.open = true;
+  seen.refreshed = step();
+  seen.again = step();
+  const saved = data;
+  data = null;
+  seen.loading = step();
+  data = saved;
+  seen.afterLoading = step();
+  details.open = false;
+  seen.closed = step();
+  console.log(JSON.stringify(seen));
+""")
+    assert out == {
+        "initial": False, "refreshed": True, "again": True,
+        "loading": None, "afterLoading": True, "closed": False,
+    }

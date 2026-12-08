@@ -3831,6 +3831,9 @@ class PsPlanCard extends PsCardBase {
 
   _render() {
     const hass = this._hass;
+    // Each refresh rebuilds this card; keep the reader's open section open.
+    const reserve = this.querySelector('details.res');
+    if (reserve) this._reserveOpen = reserve.open;
     const data = this._api('power_sync/optimization');
     this._loadHistory();
     if (!data) {
@@ -3958,7 +3961,7 @@ class PsPlanCard extends PsCardBase {
       ${efficiencySummary ? `<p class="hint">${psEsc(efficiencySummary)}</p>` : ''}
       <div class="plan-foot">
         <div class="windows">${winHtml}${hasBonusCap ? `<p class="hint">The daily cap limits premium-rate energy, not total export. ${zerohero.bonus_export_kwh_remaining != null && Number.isFinite(Number(zerohero.bonus_export_kwh_remaining)) ? `${psFix(zerohero.bonus_export_kwh_remaining)} kWh remaining today. ` : ''}Export earnings include the allowance shared with solar export.</p>` : ''}</div>
-        ${resRows.length ? `<details class="res"><summary>Reserve details</summary><dl class="kv">${resRows.map(([k, v]) => `<dt>${psEsc(k)}</dt><dd>${psEsc(v)}</dd>`).join('')}</dl></details>` : ''}
+        ${resRows.length ? `<details class="res"${this._reserveOpen ? ' open' : ''}><summary>Reserve details</summary><dl class="kv">${resRows.map(([k, v]) => `<dt>${psEsc(k)}</dt><dd>${psEsc(v)}</dd>`).join('')}</dl></details>` : ''}
       </div>`;
     const svg = this.querySelector('svg.dayline');
     svg.addEventListener('pointermove', e => {
