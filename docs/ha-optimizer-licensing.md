@@ -45,13 +45,16 @@ priority HA support, without a guaranteed response time.
 ## Refer friends
 
 Open **HA optimiser access** in the integration options to see your account's
-referral code and link. Administrators can also use the **Refer friends** card
+referral code and link. Administrators can also use the **Give a month, get a month** referral card
 on the PowerSync dashboard. The same code is available in **Referrals** on your
 PowerSync account, including from Cloud settings.
 
-Your friend can choose Home Assistant or Cloud and must add the code before
-their first subscription payment. Only you earn a free month, after that payment
-succeeds. Trial periods and free invoices do not earn rewards. If you already
+Give a month, get a month. Your friend can choose Home Assistant or Cloud.
+If they add your code before starting their first trial, they get one extra
+free month on top of the 7-day trial (once per person, across both products,
+and not with a card you have used). You earn a free month after their first
+subscription payment succeeds. Trial periods and free invoices, including your
+friend's free month, do not earn rewards. If you already
 subscribe through Stripe, your next full monthly renewal is free automatically.
 If you subscribe to both products when your friend pays, both receive a free
 renewal, including the current Cloud plan.
