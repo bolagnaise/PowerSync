@@ -233,3 +233,64 @@ async def test_service_stop_without_operation_id_stops_the_active_target():
     assert result["success"] and calls[-1] == ("stop", started["operation"]["operation_id"])
     with pytest.raises(m.BatteryOutputError, match="no active battery target"):
         await c.end_from_service({})
+
+
+def _queued_controller():
+    stored, starts, now = {}, [], [1000]
+    current = {"active": False, "any_active": False, "release_pending": False}
+
+    async def load():
+        return deepcopy(stored)
+
+    async def save(value):
+        stored.clear(); stored.update(deepcopy(value))
+
+    async def start(operation, context):
+        starts.append(deepcopy(operation))
+        current.update(active=True, any_active=True, operation_id=operation["operation_id"])
+        return {"success": True}
+
+    async def stop(operation, context):
+        current.update(active=False, any_active=False)
+
+    c = m.BatteryOutputControl(load=load, save=save, revision=lambda: "a" * 64, status=lambda: dict(current),
+                               start=start, stop=stop, allowed=lambda: True, clock=lambda: now[0])
+    request = {"power_w": 1000, "duration_seconds": 16, "target_soc": 41, "takeover": False,
+               "request_id": "queued-one", "expected_control_revision": "a" * 64}
+    return c, request, starts, now, load
+
+
+@pytest.mark.asyncio
+async def test_time_queued_behind_the_lock_is_spent_from_the_requested_window():
+    # Reported reproducer: the request waits 12 s for the fixed-output lock.
+    c, request, starts, now, _ = _queued_controller()
+    await c.lock.acquire()
+    task = asyncio.create_task(c.dispatch(request))
+    await asyncio.sleep(0)
+    assert starts == []  # Queued; nothing has been sent.
+    now[0] += 12
+    c.lock.release()
+    result = await task
+    assert starts[0]["received_at"] == 1000 and starts[0]["started_at"] == 1012
+    # The deadline stays where the caller put it, 16 s after submission.
+    assert starts[0]["expires_at"] == 1016
+    assert result["operation"]["expires_at"] == 1016
+
+
+@pytest.mark.asyncio
+async def test_request_whose_window_elapses_in_the_queue_is_refused_and_replays_refused():
+    c, request, starts, now, load = _queued_controller()
+    await c.lock.acquire()
+    task = asyncio.create_task(c.dispatch(request))
+    await asyncio.sleep(0)
+    now[0] += 16
+    c.lock.release()
+    with pytest.raises(m.BatteryOutputError, match="expired while queued"):
+        await task
+    assert starts == []
+    saved = await load()
+    assert saved["requests"]["queued-one"]["phase"] == "rejected"
+    assert saved["operation"] is None
+    replay = await c.dispatch(request)
+    assert replay["replayed"] and not replay["success"]
+    assert starts == []
