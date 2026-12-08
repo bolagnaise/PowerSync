@@ -77,7 +77,8 @@ def optimizer_access_description(status: dict, pairing_code: str | None = None) 
             f"Share: {referral['share_url']}\n\n"
             f"{referral['earned_this_year']} of {referral['annual_limit']} rewards earned in {referral['year']}. "
             f"Banked rewards: {referral['banked_rewards']}. "
-            "Your friend must make their first payment before you earn a free month. "
+            "Friends who use your code get a free month on top of their 7-day trial; "
+            "you earn a free month after their first payment. "
             "Manage rewards at https://powersync.cc/app/referrals."
         )
         if referral.get("enabled") is False:

@@ -26,7 +26,7 @@ class PowerSyncReferralsCard extends HTMLElement {
     this.shadowRoot.replaceChildren();
     if(!this._hass?.user?.is_admin)return;
     const style=this.node('style',`ha-card{padding:20px}h2{margin-top:0}p{overflow-wrap:anywhere}button{padding:8px 12px;margin:4px 8px 4px 0;cursor:pointer}a{color:var(--primary-color)}`,this.shadowRoot);
-    const card=this.node('ha-card',undefined,this.shadowRoot);this.node('h2','Refer friends',card);
+    const card=this.node('ha-card',undefined,this.shadowRoot);this.node('h2','Give a month, get a month',card);
     const summary=this._summary;
     if(summary?.code) {
       if(summary.enabled===false)this.node('p','New referral rewards are currently unavailable. Existing rewards remain on your account.',card);
@@ -38,7 +38,7 @@ class PowerSyncReferralsCard extends HTMLElement {
       }
       if(summary.stale)this.node('p',`Showing cached information from ${new Date(summary.fetched_at*1000).toLocaleString()}.`,card);
     } else this.node('p',summary?.paired===false?'Pair your PowerSync account through HA optimiser access to see your code.':'Referral information is temporarily unavailable.',card);
-    this.node('p','Your friend’s first successful payment earns you a free month. Existing subscribers get their next renewal free; free users can activate a banked month with a card and automatic renewal.',card);
+    this.node('p','Friends who sign up with your code get a free month on top of their 7-day trial. Their first successful payment earns you a free month: existing subscribers get their next renewal free; free users can activate a banked month with a card and automatic renewal.',card);
     const link=this.node('a','Manage referrals',card);link.href='https://powersync.cc/app/referrals';link.target='_blank';link.rel='noopener noreferrer';
     const button=this.node('button','Refresh',card);button.onclick=()=>this.load(true);button.disabled=this._busy;
     if(this._error)this.node('p','Could not refresh. Your optimiser access is unaffected.',card);
