@@ -1,7 +1,9 @@
-<!-- release: v2.12.2027 -->
+<!-- release: v2.12.2028 -->
 
-## Teslas no longer stuck at 5 A when their entities have no car name
+## FoxESS Cloud stays within its daily API limit
 
-If Home Assistant named your Tesla's entities without the car's name (for example `number.charge_current`), PowerSync couldn't read the charger's limit and held the car at 5 A, even with plenty of spare solar. It now reads the limit and uses the available power, up to your configured maximum.
+On FoxESS systems connected through FoxESS Cloud, PowerSync could use up the daily FoxESS API allowance, especially on days with long solar curtailment. FoxESS then rejects every call with "Too many attempts" and control stops. PowerSync now checks FoxESS Cloud every 2 minutes instead of every minute, stops re-sending curtailment that is already in place, and stops retrying settings your inverter doesn't support. If FoxESS still reports too many attempts, PowerSync waits 30 minutes before trying again.
+
+FoxESS systems connected over Modbus are unchanged.
 
 Update through HACS and restart Home Assistant.
