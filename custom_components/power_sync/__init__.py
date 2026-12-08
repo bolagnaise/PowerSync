@@ -48601,6 +48601,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _LOGGER.exception("Re-added ESPHome bridge recovery remains held")
             return {"success": False, "error": "recovery_failed"}
 
+    from .force_service_response import with_force_response
+    handle_force_charge = with_force_response(handle_force_charge, force_charge_state)
+    handle_force_discharge = with_force_response(handle_force_discharge, force_discharge_state)
+
     from .licensing.entry_routing import register_handlers, routed_handler
     if amber_smartshift_coordinator:
         from .amber_smartshift.controls import handlers as amber_handlers
