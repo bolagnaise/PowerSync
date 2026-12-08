@@ -366,6 +366,23 @@ def _identity(hass: Any, entity_id: str) -> dict[str, Any] | None:
     return values | {"disabled_by": None, "entity_id": entity_id}
 
 
+def _renamed_entity(hass: Any, pinned: Any) -> bool:
+    """Return whether only the entity ID of this exact pinned entity changed."""
+    if not isinstance(pinned, Mapping):
+        return False
+    old_id = str(pinned.get("entity_id") or "")
+    lookup = getattr(_registry(hass), "async_get_entity_id", None)
+    try:
+        new_id = lookup(old_id.split(".", 1)[0], pinned.get("platform"),
+                        pinned.get("unique_id")) if callable(lookup) else None
+    except Exception:
+        return False
+    if not isinstance(new_id, str) or not old_id or new_id == old_id:
+        return False
+    identity = _identity(hass, new_id)
+    return identity is not None and identity == {**pinned, "entity_id": new_id}
+
+
 def _pin(hass: Any, entry: Any, runtime: dict[str, Any], vid: str,
          route: Mapping[str, Any], entity_id: str) -> dict[str, Any] | None:
     kind = str(route.get("kind") or "")
@@ -3939,28 +3956,37 @@ async def async_release_stale_native_route(hass, entry, vehicle_id, *, authorize
     old pairing, so Start, Rate and the Stop's journal admission were all
     refused with no recovery left to run.
 
-    Release it only when the pairing actually changed, the exact producer
-    entity and the session's Start anchor are unchanged, and nothing about
-    the route is unresolved. A lease-only change keeps the existing resume
-    and ended-session rules. A Stop releases only a lease-scoped pin: Stop
+    Renaming the car's HA entities has the same dead end (ticket 231): the
+    pin keeps the old entity ID although the registry still holds that exact
+    entity under its new one.
+
+    Release it only when the pairing changed or the pinned entity was only
+    renamed, the producer entity and the session's Start anchor are otherwise
+    unchanged, and nothing about the route is unresolved. A lease-only change
+    keeps the existing resume and ended-session rules. A Stop releases only a lease-scoped pin: Stop
     admission already accepts the same producer from an unscoped pin.
     """
     def stale(runtime, vid, route):
         if operation == "stop" and not isinstance(route.get("session_scope"), Mapping):
             return False
+        pinned = route.get("entity_identity")
+        if route.get("kind") != "ha" or not isinstance(pinned, Mapping):
+            return False
         identity = _identity(hass, str(route.get("entity_id") or ""))
-        if (route.get("kind") != "ha" or identity is None
-                or not isinstance(route.get("entity_identity"), Mapping)
-                or identity != route.get("entity_identity")):
+        renamed = identity != pinned
+        if renamed and not _renamed_entity(hass, pinned):
             return False
         anchor = route.get("session_anchor")
-        if anchor is not None and (
-                not isinstance(anchor, Mapping)
-                or not isinstance(anchor.get("entity_identity"), Mapping)
-                or _identity(hass, str(anchor.get("entity_id") or ""))
-                != anchor.get("entity_identity")):
-            return False
-        return route.get("pairing_digest") != _pairing_digest(entry, route, identity=identity)
+        if anchor is not None:
+            saved = anchor.get("entity_identity") if isinstance(anchor, Mapping) else None
+            if not isinstance(saved, Mapping):
+                return False
+            if _identity(hass, str(anchor.get("entity_id") or "")) != saved:
+                if not _renamed_entity(hass, saved):
+                    return False
+                renamed = True
+        return renamed or route.get("pairing_digest") != _pairing_digest(
+            entry, route, identity=identity)
 
     return await _async_release_settled_route(
         hass, entry, vehicle_id, authorize=authorize, stale=stale, label="native")

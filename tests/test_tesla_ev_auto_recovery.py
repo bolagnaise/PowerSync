@@ -711,6 +711,81 @@ async def test_legacy_native_pin_without_digest_or_anchor_is_released(case):
     assert not c.hass.services.calls
 
 
+def _rename(c, monkeypatch, old, new):
+    """Rename one HA entity, keeping its unique ID, as the entity registry does."""
+    entity = c.registry.pop(old)
+    entity.entity_id = new
+    c.registry[new] = entity
+
+    def lookup(domain, platform, unique_id):
+        return next((eid for eid, item in c.registry.items()
+            if eid.split(".")[0] == domain and item.platform == platform
+            and item.unique_id == unique_id), None)
+
+    monkeypatch.setattr(c.hass.entity_registry, "async_get_entity_id", lookup, raising=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["start", "rate", "limit", "stop"])
+@pytest.mark.parametrize("variant", [
+    "renamed", "old_id_reused", "no_owner", "unscoped", "other_device", "other_unique_id",
+    "disabled", "unresolved", "obligation", "denied",
+])
+async def test_settled_native_pin_released_after_entity_rename(
+        case, variant, operation, monkeypatch):
+    """Ticket 231: renaming a car's HA entities refused every later command."""
+    c = case
+    if variant == "unscoped":
+        await worker(c).async_tick()
+        c.owners.pop(VIN_A, None)
+        ticket = await recovery.async_begin_attempt(c.hass, c.entry, VIN_A,
+            {"kind": "ha"}, "start", "switch.fallback")
+        assert ticket and await recovery.async_finish_attempt(ticket, "accepted_unconfirmed")
+    else:
+        await _pin_native_session_in_both_mode(c)
+    ledger = c.runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]
+    original = c.registry["switch.fallback"]
+    _rename(c, monkeypatch, "switch.fallback", "switch.ghaleth_charge")
+    if variant == "old_id_reused":
+        # The other car's switch takes over the old name.
+        other = deepcopy(original)
+        other.entity_id, other.device_id, other.unique_id = "switch.fallback", "car-b", "car-b-charge"
+        c.registry["switch.fallback"] = other
+    elif variant == "no_owner":
+        c.owners.pop(VIN_A)
+    elif variant == "other_device":
+        original.device_id = "car-b"
+    elif variant == "other_unique_id":
+        original.unique_id = "replacement"
+    elif variant == "disabled":
+        original.disabled_by = "user"
+    elif variant == "unresolved":
+        ledger["attempts"]["u"] = {"attempt_id": "u", "route": {"kind": "ha"}, "outcome": "sent_unknown"}
+    elif variant == "obligation":
+        c.runtime[recovery._SIDECAR_STATE_KEY].setdefault("obligations", {}).setdefault(
+            "ev_quick_control_obligations", {})[VIN_A] = {"phase": "held"}
+    assert recovery.get_vehicle_route(c.hass, c.entry, VIN_A)["kind"] == "blocked"
+    pinned = deepcopy(ledger["route"])
+    history = deepcopy((ledger["attempts"], ledger["hazards"]))
+    route = await _transport_route_probe(variant != "denied")(
+        c.hass, c.entry, {"vehicle_vin": VIN_A, "owner_mode": "solar_surplus"}, operation)
+    if variant in {"renamed", "old_id_reused", "no_owner"} or (
+            variant == "unscoped" and operation != "stop"):
+        assert route is None and ledger["route"] is None
+        assert c.store.value["recovery"]["vehicles"][VIN_A]["route"] is None
+    else:
+        assert route["kind"] == ("ha" if operation == "stop" else "blocked")
+        assert ledger["route"] == pinned
+    assert (ledger["attempts"], ledger["hazards"]) == history
+    if variant in {"renamed", "old_id_reused", "no_owner", "unscoped"}:
+        # The same car's renamed entity is admitted again.
+        ticket = await recovery.async_begin_attempt(c.hass, c.entry, VIN_A,
+            {"kind": "ha"}, operation, "switch.ghaleth_charge")
+        assert ticket is not None
+        await recovery.async_finish_attempt(ticket, "not_sent")
+    assert not c.hass.services.calls
+
+
 def _finite_release_probe(authorized):
     """Source-extract the pre-journal release with a fake authority."""
     import ast
