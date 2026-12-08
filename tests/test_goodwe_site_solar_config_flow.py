@@ -424,6 +424,11 @@ def test_switch_to_solplanet_opens_connection_profile(flow):
 def test_solplanet_setup_saves_source_and_monitoring_profile(flow):
     obj, _ = _setup_flow(flow)
     obj._selected_battery_system = "solplanet"
+    obj._ml_options = {
+        "optimization_battery_capacity_wh": 13500,
+        "optimization_max_charge_w": 3200,
+        "optimization_max_discharge_w": 4500,
+    }
     source = SimpleNamespace(entry_id="solplanet-entry", domain="solplanet", title="Solplanet")
     obj.hass.config_entries.async_entries = lambda domain: [source] if domain == "solplanet" else []
     obj.hass.config_entries.async_get_entry = lambda entry_id: source if entry_id == source.entry_id else None
@@ -439,6 +444,9 @@ def test_solplanet_setup_saves_source_and_monitoring_profile(flow):
     assert result["data"]["battery_integration_config_entry_id"] == source.entry_id
     assert result["data"]["battery_connection_profile"] == "solplanet_ha"
     assert result["data"]["monitoring_mode"] is True
+    assert result["data"]["optimization_battery_capacity_wh"] == 13500
+    assert result["data"]["optimization_max_charge_w"] == 3200
+    assert result["data"]["optimization_max_discharge_w"] == 4500
 
 
 def test_solplanet_setup_rejects_missing_required_telemetry(flow):

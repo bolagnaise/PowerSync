@@ -1258,6 +1258,27 @@ def _form_kw_to_w(value: Any, default_kw: float) -> int:
     return int(round(amount * 1000))
 
 
+def _solplanet_setup_battery_specs(user_input: dict[str, Any]) -> dict[str, int]:
+    """Validate explicitly supplied Solplanet ratings in kWh and kW."""
+    specs: dict[str, int] = {}
+    for key, minimum, maximum in (
+        (CONF_OPTIMIZATION_BATTERY_CAPACITY_WH, 1.0, 200.0),
+        (CONF_OPTIMIZATION_MAX_CHARGE_W, 0.1, 50.0),
+        (CONF_OPTIMIZATION_MAX_DISCHARGE_W, 0.1, 50.0),
+    ):
+        value = user_input.get(key)
+        if isinstance(value, bool):
+            raise ValueError(f"Invalid Solplanet battery specification: {key}")
+        try:
+            amount = float(value)
+        except (TypeError, ValueError, OverflowError) as err:
+            raise ValueError(f"Invalid Solplanet battery specification: {key}") from err
+        if not math.isfinite(amount) or not minimum <= amount <= maximum:
+            raise ValueError(f"Invalid Solplanet battery specification: {key}")
+        specs[key] = int(round(amount * 1000))
+    return specs
+
+
 def _form_optional_kw_to_w(value: Any) -> int | None:
     """Convert an optional config flow kW field to W, preserving explicit zero."""
     if value in (None, "", []):
@@ -3935,9 +3956,19 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
         default_capacity_kwh = default_capacity_wh / 1000
         default_charge_kw = default_charge_w / 1000
         default_discharge_kw = default_discharge_w / 1000
+        is_solplanet = battery_system == BATTERY_SYSTEM_SOLPLANET
+        errors: dict[str, str] = {}
+        solplanet_specs: dict[str, int] = {}
 
         if user_input is not None:
             user_input = _flatten_optimization_sections(user_input)
+            if is_solplanet:
+                try:
+                    solplanet_specs = _solplanet_setup_battery_specs(user_input)
+                except ValueError:
+                    errors["base"] = "solplanet_battery_specs_required"
+
+        if user_input is not None and not errors:
             optimization_provider = user_input.get(
                 CONF_OPTIMIZATION_PROVIDER,
                 OPT_PROVIDER_POWERSYNC,
@@ -4118,6 +4149,8 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                     self._ml_options[CONF_OPTIMIZATION_MAX_GRID_EXPORT_W] = (
                         max_grid_export_w
                     )
+            if is_solplanet:
+                self._ml_options.update(solplanet_specs)
             # Proceed to battery connection setup
             return await self.async_step_battery_connection_profile_setup()
 
@@ -4184,7 +4217,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
             ),
             vol.Required(
                 CONF_OPTIMIZATION_BATTERY_CAPACITY_WH,
-                default=default_capacity_kwh,
+                **({} if is_solplanet else {"default": default_capacity_kwh}),
             ): NumberSelector(
                 NumberSelectorConfig(
                     min=1,
@@ -4196,7 +4229,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
             ),
             vol.Required(
                 CONF_OPTIMIZATION_MAX_CHARGE_W,
-                default=default_charge_kw,
+                **({} if is_solplanet else {"default": default_charge_kw}),
             ): NumberSelector(
                 NumberSelectorConfig(
                     min=0.1,
@@ -4208,7 +4241,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
             ),
             vol.Required(
                 CONF_OPTIMIZATION_MAX_DISCHARGE_W,
-                default=default_discharge_kw,
+                **({} if is_solplanet else {"default": default_discharge_kw}),
             ): NumberSelector(
                 NumberSelectorConfig(
                     min=0.1,
@@ -4383,9 +4416,25 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
         if self._selected_electricity_provider == "amber":
             schema_fields[vol.Optional(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, default=False)] = BooleanSelector()
 
+        solplanet_spec_fields = {}
+        if is_solplanet:
+            spec_keys = {
+                CONF_OPTIMIZATION_BATTERY_CAPACITY_WH,
+                CONF_OPTIMIZATION_MAX_CHARGE_W,
+                CONF_OPTIMIZATION_MAX_DISCHARGE_W,
+            }
+            solplanet_spec_fields = {
+                marker: schema_fields.pop(marker)
+                for marker in list(schema_fields)
+                if marker.schema in spec_keys
+            }
         return self.async_show_form(
             step_id="ml_options",
-            data_schema=vol.Schema(_group_optimization_schema(schema_fields)),
+            data_schema=vol.Schema({
+                **solplanet_spec_fields,
+                **_group_optimization_schema(schema_fields),
+            }),
+            errors=errors,
             description_placeholders={},
         )
 
