@@ -1176,10 +1176,11 @@ def test_tesla_tou_upload_reports_accepted_before_readback_failure():
     assert "Tesla accepted TOU schedule; awaiting site_info readback" in function_source
     assert "readback_status: dict[str, str] | None = None" in function_source
     # A superseded upload may return False before any transport call. The
-    # unconfirmed-readback path must still stop before generic error handling.
+    # unconfirmed-readback path must still stop before generic error handling
+    # can retry the accepted upload.
     failed_readback = function_source.index("site_info did not confirm")
     assert "return False" in function_source[
-        failed_readback:function_source.index("error_text =", failed_readback)
+        failed_readback:function_source.index("except aiohttp.ClientError", failed_readback)
     ]
 
 

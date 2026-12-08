@@ -470,7 +470,8 @@ charging owner holds the loadpoint. With a VIN-mapped Tesla BLE bridge (EV
 provider **Tesla BLE** or **Both**) that publishes the
 [charging freshness](tesla-ble.md#tesla-ble-power-freshness) receipts, two
 fresh bridge receipts after the Stop showing the car Stopped, Complete or
-Disconnected at 0 A also release it. That proof needs no new Teslemetry or Fleet
+Disconnected at 0 A also release it. The two receipts can be up to 15 minutes
+apart, because a bridge polls an idle car slowly. That proof needs no new Teslemetry or Fleet
 API report and no Powerwall reading aligned with it, and logs `fresh Tesla BLE
 readings confirm the car stopped` (or `is unplugged`). Until then, cloud tariff
 force charge

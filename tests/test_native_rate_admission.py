@@ -1474,6 +1474,39 @@ async def test_paired_ble_unplug_releases_without_any_draw_receipt(admission, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('between,released', [
+    ('quiet', True), ('charging', False), ('owner', False), ('too_far_apart', False), ('new_command', False),
+])
+async def test_slow_polling_bridge_unplug_releases_reservation(admission, monkeypatch, between, released):
+    """Ticket 206: idle-car BLE receipts minutes apart never formed a pair."""
+    a = admission
+    now = [NOW]
+    bridge = _paired_ble(a, monkeypatch)
+    await _stale_cloud_reservation(a, monkeypatch, now)
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    gap = 1200 if between == 'too_far_apart' else 60
+    for step in range(1, gap // 20):
+        now[0] = NOW + step * 20
+        a.local.last_success_ts = now[0]
+        if step == 1 and between == 'charging':
+            bridge.state = 'Charging'
+        elif step == 1 and between == 'owner':
+            a.runtime['ev_ownership'] = {VIN: {'owner': 'powersync'}}
+        elif step == 1 and between == 'new_command':
+            a.budget.managed[VIN]['submitted_at'] = NOW + 20
+        else:
+            bridge.state = 'Disconnected'
+            a.runtime.pop('ev_ownership', None)
+        await a.m.refresh_managed_records(a.hass, a.budget)
+        assert VIN in a.budget.managed  # a receipt past 15 s is never enough alone
+    now[0] = NOW + gap
+    bridge.at = bridge.draw_at = now[0]
+    a.local.last_success_ts = now[0]
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    assert (VIN not in a.budget.managed) is released
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('case', [
     'charging', 'drawing_current', 'drawing_power', 'complete_without_draw_receipt',
     'unreceipted_state', 'same_receipt', 'stale_receipt', 'before_command',

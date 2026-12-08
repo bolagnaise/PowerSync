@@ -14997,6 +14997,9 @@ def test_scheduled_vin_releases_a_car_that_completed_at_its_limit(
         ("Complete", 900, "Charging", False, "sensor.test_vehicle_charging"),  # stale bridge falls back to native
         ("Complete", 900, "Complete", True, "sensor.test_vehicle_charging"),
         ("Complete", 900, "Complete", True, "sensor.test_vehicle_charge_state"),
+        # Unplugging a finished car: the cloud saw it before the bridge did (ticket 206)
+        ("Complete", 900, "Disconnected", True, "sensor.test_vehicle_charging"),
+        ("Complete", 900, "Stopped", False, "sensor.test_vehicle_charging"),
     ],
 )
 def test_scheduled_charge_complete_prefers_a_current_paired_ble_report(

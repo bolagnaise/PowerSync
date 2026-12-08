@@ -1791,6 +1791,12 @@ async def _scheduled_tesla_charge_complete(
         hass, r"sensor\..*_(charging_state|charging|charge_state)(?:_\d+)?$",
         vehicle_id, warn_on_missing=False, config_entry=config_entry,
     )
+    if (prefix and charging is not None
+            and str(getattr(charging, "state", "")).strip().lower() == "complete"
+            and _get_tesla_charging_state(hass, vehicle_id, entity_id) == "disconnected"):
+        # Unplugging a finished car: the cloud saw it before the bridge did.
+        # Plugged comes from the bridge, so do not start on the cloud's state.
+        return True
     return await _is_vehicle_charge_complete(hass, vehicle_id, entity_id)
 
 
