@@ -526,7 +526,7 @@ def test_optimizer_power_ceiling_quantizes_down_and_preserves_tesla_one_amp():
 def test_planned_ev_power_is_applied_as_a_ceiling_not_a_setpoint():
     source = (ROOT / "automations" / "actions.py").read_text()
 
-    assert "planned_ev_charge_kw - current_ev_power_kw," in source
+    assert "planned_ev_charge_kw - commanded_ev_power_kw," in source
     assert "available_power_kw = min(" in source
 
 

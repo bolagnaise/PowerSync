@@ -24055,6 +24055,90 @@ def test_dynamic_ev_does_not_reapply_headroom_from_cached_site_sample(monkeypatc
     assert set_calls[-1] == 13
 
 
+@pytest.mark.parametrize(
+    ("current_amps", "ev_power", "grid_power", "expected"),
+    [
+        # Charging at plan; the site EV total counts the car twice.
+        (32, 14_400, 4770, []),
+        # Two real cars: the other car's draw is not this car's.
+        (32, 11_000, 4770, []),
+        # Stopped, but the vehicle still reports its old 7 kW.
+        (0, 7000, -970, [32]),
+        # The plan still caps a car running above it.
+        (40, 9200, 4770, [32]),
+    ],
+)
+def test_dynamic_ev_plan_ceiling_uses_the_cars_own_rate(
+    monkeypatch, current_amps, ev_power, grid_power, expected
+):
+    """Site EV power must not stop a car that is within its plan (ticket 478).
+
+    A Tesla on a Sigenergy AC charger reported 7 kW from each, so the 7.36 kW
+    plan looked 7 kW exceeded and the car was cut from 32 A to 0 A.
+    """
+    loadpoint = "generic_ev"
+    set_calls: list[int] = []
+
+    async def keep_session(*args, **kwargs):
+        return False
+
+    async def keep_capability(*args, **kwargs):
+        return True
+
+    async def live_status(*args, **kwargs):
+        return {
+            "battery_power": -6000,
+            "grid_power": grid_power,
+            "solar_power": 9800,
+            "load_power": 0,
+            "ev_power": ev_power,
+            "battery_soc": 93,
+        }
+
+    async def import_limit(*args, **kwargs):
+        return 12.1
+
+    async def set_amps(_hass, _entry, _vehicle, amps, params):
+        set_calls.append(amps)
+        return True
+
+    monkeypatch.setattr(actions, "_release_dynamic_tesla_if_away", keep_session)
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", keep_session)
+    monkeypatch.setattr(actions, "_refresh_dynamic_tesla_charger_capability", keep_capability)
+    monkeypatch.setattr(actions, "_get_tesla_live_status", live_status)
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", import_limit)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+    monkeypatch.setattr(actions, "_optimizer_planned_battery_charge_kw", lambda *a: 3.3)
+    monkeypatch.setattr(actions, "_optimizer_planned_ev_charge_kw", lambda *a, **k: 7.36)
+
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {
+        loadpoint: {
+            "active": True,
+            "charging_started": True,
+            "current_amps": current_amps,
+            "target_amps": current_amps,
+            "ownership": {"lease": loadpoint},
+            "params": {
+                "vehicle_vin": loadpoint,
+                "vehicle_id": loadpoint,
+                "dynamic_mode": "battery_target",
+                "owner_mode": "smart_schedule",
+                "charger_type": "generic",
+                "charger_amps_entity": "number.charger_maximum_current",
+                "min_charge_amps": 6,
+                "max_charge_amps": 40,
+                "voltage": 230,
+                "phases": 1,
+            },
+        }
+    }
+    asyncio.run(
+        actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", loadpoint)
+    )
+    assert set_calls == expected
+
+
 @pytest.mark.parametrize("car_uses_limit", [True, False])
 def test_dynamic_ev_does_not_repeat_a_cut_for_a_cached_site_sample(monkeypatch, car_uses_limit):
     """One overshoot must cause one cut (owner site, 2026-12-08).

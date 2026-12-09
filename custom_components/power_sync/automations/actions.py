@@ -22019,15 +22019,20 @@ async def _dynamic_ev_update(
         )
         planned_ev_charge_kw = None
     if planned_ev_charge_kw is not None:
+        # The plan is for this car, and the delta is added to its own amps, so
+        # measure it from its own commanded rate. Site EV power can include
+        # other cars, or this car twice (charger meter plus vehicle), which
+        # cut a car charging at plan to 0 A (ticket 478).
+        commanded_ev_power_kw = current_amps * voltage * phases / 1000
         if params.get("charger_type", "tesla") == "tesla" and not no_grid_import:
             lendable_kw = managed_borrowable_w(hass, config_entry, vehicle_id, params)/1000
             if lendable_kw > 0:
                 site_headroom_kw += lendable_kw
                 available_power_kw = max(available_power_kw, min(
-                    planned_ev_charge_kw - current_ev_power_kw, site_headroom_kw))
+                    planned_ev_charge_kw - commanded_ev_power_kw, site_headroom_kw))
         available_power_kw = min(
             available_power_kw,
-            planned_ev_charge_kw - current_ev_power_kw,
+            planned_ev_charge_kw - commanded_ev_power_kw,
         )
 
     # Convert available power to amps (P = V × I × phases for AC charging)
