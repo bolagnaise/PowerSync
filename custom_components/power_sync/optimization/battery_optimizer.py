@@ -5863,6 +5863,8 @@ class BatteryOptimizer:
             # windows, anchoring charging to the window's front.
             for stage, (vehicle, _stage_slot, _stage_kwh) in enumerate(ev_stages):
                 plan = ev_plans_lp[vehicle]
+                # Shortfall is pack-side energy; the bounds are grid-side
+                # prices, so gross them up by the car's charging loss.
                 c[ev_shortfall_var(stage)] = (
                     opportunistic_solar_value_per_kwh(
                         [
@@ -5871,7 +5873,7 @@ class BatteryOptimizer:
                             if p_ev_max_by_vehicle[vehicle][t] > 1e-9
                         ],
                         p_import,
-                    )
+                    ) / max(0.1, plan.charge_efficiency)
                     if is_opportunistic_solar_plan(plan)
                     else EV_SHORTFALL_PENALTY_PER_KWH
                 )

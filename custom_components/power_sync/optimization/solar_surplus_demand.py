@@ -14,7 +14,8 @@ control of the charger. The plan mirrors the controller's rules:
 * solar only: no grid and no home battery energy;
 * a new session waits until the home battery reaches the configured minimum,
   unless parallel charging lets the car start while the battery keeps its
-  reserved charge rate;
+  reserved charge rate; a running non-parallel session stops below the
+  controller's pause level (minimum less 10 points);
 * nothing is planned in slots whose export price is above the configured
   ceiling, because the controller leaves that solar to export.
 """
@@ -53,6 +54,8 @@ class SolarSurplusPolicy:
 
     min_battery_soc_pct: float
     allow_parallel: bool = False
+    # The controller pauses a running non-parallel session below this level.
+    pause_below_soc_pct: float | None = None
     battery_reserve_kw: float = 0.0
     household_buffer_kw: float = 0.0
     max_export_price_cents: float | None = None
@@ -131,6 +134,14 @@ def solar_surplus_ev_plans(
     reserve_kw = (
         max(0.0, _finite(policy.battery_reserve_kw)) if policy.allow_parallel else 0.0
     )
+    pause_floor = 0.0
+    if not policy.allow_parallel:
+        pause_pct = (
+            policy.pause_below_soc_pct
+            if policy.pause_below_soc_pct is not None
+            else _finite(policy.min_battery_soc_pct) - 10.0
+        )
+        pause_floor = max(0.0, min(1.0, _finite(pause_pct) / 100.0))
     surplus = [
         _slot_surplus_kw(index, solar_kw, load_kw, buffer_kw)
         if _export_allowed(index, export_prices_cents, ceiling)
@@ -161,8 +172,8 @@ def solar_surplus_ev_plans(
                 allow_solar=(True,) * slots,
                 allow_battery=(False,) * slots,
                 min_start_soc=(min_start,) * slots,
-                battery_floor_soc=(0.0,) * slots,
-                stop_at_battery_floor=(False,) * slots,
+                battery_floor_soc=(pause_floor,) * slots,
+                stop_at_battery_floor=(pause_floor > 0.0,) * slots,
                 preserve_home_battery=(False,) * slots,
                 limit_grid_import=(False,) * slots,
                 allow_min_start_solar_exception=(policy.allow_parallel,) * slots,

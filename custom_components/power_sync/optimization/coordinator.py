@@ -20666,6 +20666,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 get_solar_surplus_vehicle_configs,
                 is_ev_plugged_in,
             )
+            from ..automations.ev_ownership import manual_stop_hold_reason
             from ..solar_surplus_config import (
                 get_household_buffer_kw,
                 get_parallel_charge_rate_kw,
@@ -20710,6 +20711,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not await is_ev_plugged_in(
                     self.hass, self._entry, vehicle_vin=vehicle_id
                 ):
+                    continue
+                # A manual stop blocks automatic restarts until its hold ends.
+                if manual_stop_hold_reason(self.hass, self._entry, vehicle_id):
                     continue
                 soc = await executor._get_vehicle_soc(vehicle_id)
                 if soc is None:

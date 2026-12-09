@@ -115,6 +115,9 @@ def test_plan_follows_forecast_surplus_and_solar_only_rules(modules):
     assert all(plan.allow_solar)
     assert set(plan.min_start_soc) == {0.8}
     assert not any(plan.allow_min_start_solar_exception)
+    # A running session stops below the controller's pause level (80 - 10).
+    assert all(value == pytest.approx(0.7) for value in plan.battery_floor_soc)
+    assert all(plan.stop_at_battery_floor)
     # The live controller owns the charger: forecast only, never a directive.
     assert plan.forecast_only is True
 
@@ -141,6 +144,9 @@ def test_export_price_ceiling_household_buffer_and_parallel_mode(modules):
     assert plan.max_power_kw[3] == pytest.approx(3.7)
     assert all(plan.allow_min_start_solar_exception)
     assert set(plan.solar_battery_reserve_kw) == {3.0}
+    # Parallel sessions have no pause floor.
+    assert set(plan.battery_floor_soc) == {0.0}
+    assert not any(plan.stop_at_battery_floor)
 
 
 def test_full_or_powerless_cars_add_nothing_and_priority_orders_plans(modules):
@@ -162,7 +168,7 @@ def test_full_or_powerless_cars_add_nothing_and_priority_orders_plans(modules):
     ) == []
 
 
-def _solve(modules, *, ev_plan=None, current_soc=0.20):
+def _solve(modules, *, ev_plan=None, current_soc=0.20, import_price=0.30):
     optimizer = modules.optimizer.BatteryOptimizer(
         capacity_wh=40_000,
         max_charge_w=10_000,
@@ -174,7 +180,7 @@ def _solve(modules, *, ev_plan=None, current_soc=0.20):
     )
     start = datetime(2026, 8, 19, 6, 0, tzinfo=timezone.utc)
     return optimizer.optimize(
-        import_prices=[0.30] * N,
+        import_prices=[import_price] * N,
         export_prices=[0.05] * N,
         solar_forecast=list(SOLAR_KW),
         load_forecast=list(LOAD_KW),
@@ -291,3 +297,15 @@ def test_cars_owned_by_smart_schedule_or_price_level_are_not_counted_twice(modul
     # Without a solar forecast nothing is added.
     coordinator._solar_surplus_forecast_inputs = None
     assert method(coordinator, None, n_slots=N) is None
+
+
+def test_charging_loss_does_not_make_export_beat_the_car(modules):
+    # Import barely above export: the value still beats exporting after the
+    # car's 10 % charging loss, so a full battery's surplus goes to the car.
+    demand = modules.demand
+    plans = demand.solar_surplus_ev_plans(
+        [_vehicle(demand)], _policy(demand, min_battery_soc_pct=20.0),
+        solar_kw=SOLAR_KW, load_kw=LOAD_KW,
+    )
+    result = _solve(modules, ev_plan=plans, current_soc=1.0, import_price=0.06)
+    assert sum(action.ev_charge_w for action in result.schedule.actions) / 1000.0 > 10.0
