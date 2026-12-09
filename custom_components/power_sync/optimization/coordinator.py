@@ -20658,6 +20658,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             from ..automations.actions import (
                 _dynamic_ev_state,
+                _generic_charger_effective_integer_bounds,
                 _resolve_tesla_active_charger_capability,
                 _solar_surplus_tesla_charge_limit,
             )
@@ -20761,6 +20762,22 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         max_amps = min(float(max_amps), float(capability["max_charge_amps"]))
                         voltage = float(capability.get("voltage") or voltage)
                         phases = int(capability.get("phases") or phases)
+                elif charger_type == "generic":
+                    # Live control intersects the profile with the charger
+                    # entity's own current range; forecast the same range.
+                    generic_params = {
+                        **vehicle_config,
+                        "min_charge_amps": min_amps,
+                        "max_charge_amps": max_amps,
+                        "charger_amps_entity": vehicle_config.get("charger_amps_entity")
+                        or getattr(settings, "charger_amps_entity", None),
+                    }
+                    low, high, valid = _generic_charger_effective_integer_bounds(
+                        self.hass, generic_params, int(max_amps),
+                    )
+                    if not valid:
+                        continue
+                    min_amps, max_amps = low, high
                 step_kw = voltage * phases / 1000.0
                 session = sessions.get(vehicle_id) or {}
                 vehicles.append(
