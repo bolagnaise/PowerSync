@@ -20908,7 +20908,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             mode_ids = [
                 *(vehicle.vehicle_id for vehicle in surplus_vehicles),
                 *(vehicle.vehicle_id for vehicle in scheduled_vehicles),
-                *(vehicle.vehicle_id for vehicle, _power in manual_vehicles),
+                *(vehicle.vehicle_id for vehicle, *_rest in manual_vehicles),
             ]
             canonical = self._canonical_ev_loadpoint_ids([*existing, *price_owned, *mode_ids])
             owned = {canonical.get(key, key) for key in (*existing, *price_owned)}
@@ -20932,7 +20932,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ))
             mode_candidates = [
                 *(vehicle for vehicle in scheduled_vehicles if free(vehicle)),
-                *(vehicle for vehicle, _power in manual_vehicles if free(vehicle)),
+                *(vehicle for vehicle, *_rest in manual_vehicles if free(vehicle)),
             ]
             if mode_inputs:
                 added.extend(self._ev_mode_plans(mode_inputs, owned, canonical, n_slots))

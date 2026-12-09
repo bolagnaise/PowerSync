@@ -48,6 +48,30 @@ def in_scheduled_window(moment: datetime, start_time: str, end_time: str) -> boo
     return now >= start or now < end
 
 
+def window_overlap_fraction(
+    moment: datetime, start_time: str, end_time: str, interval_minutes: int,
+) -> float:
+    """Share of the slot starting at ``moment`` that lies inside the window.
+
+    The executor charges whenever the clock is inside the window, so a
+    window that starts or ends mid-slot still charges for part of it.
+    """
+    length = max(1, int(interval_minutes))
+    begin = moment.hour * 60 + moment.minute
+    inside = sum(
+        1 for minute in range(length)
+        if _clock_in_window((begin + minute) % 1440, start_time, end_time)
+    )
+    return inside / length
+
+
+def _clock_in_window(now: int, start_time: str, end_time: str) -> bool:
+    start, end = _minutes(start_time), _minutes(end_time)
+    if start <= end:
+        return start <= now < end
+    return now >= start or now < end
+
+
 def _price_allows(price: float | None, ceiling: float) -> bool:
     # The live executor never starts on an unknown price.
     if price is None:
@@ -150,10 +174,11 @@ def scheduled_charging_ev_plan(
     powers: list[float] = []
     for index, moment in enumerate(timestamps):
         price = import_prices_cents[index] if index < len(import_prices_cents) else None
-        if not in_scheduled_window(moment, policy.start_time, policy.end_time) or not _price_allows(price, ceiling):
+        share = window_overlap_fraction(moment, policy.start_time, policy.end_time, interval_minutes)
+        if share <= 0 or not _price_allows(price, ceiling):
             powers.append(0.0)
             continue
-        power = maximum
+        power = maximum * share
         powers.append(power)
     stages: tuple[tuple[int, float], ...] = ()
     if not policy.no_grid_import:

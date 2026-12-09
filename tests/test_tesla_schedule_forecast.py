@@ -126,6 +126,19 @@ def test_solar_surplus_plan_survives_a_native_schedule_and_shares_its_budget():
     assert plans[0].energy_needed_kwh == pytest.approx(3)
 
 
+def test_a_surplus_plan_only_gets_the_charger_capacity_native_leaves():
+    native = m.TeslaScheduleForecast(VIN, [0, 2500, 0], 10)
+    surplus = SimpleNamespace(
+        vehicle_id=VIN, energy_needed_kwh=10, charge_efficiency=1, forecast_only=True,
+        window_source=("solar_surplus_mode",) * 3, allow_grid=(False,) * 3,
+        allow_battery=(False,) * 3, max_power_kw=(7.2, 7.2, 7.2),
+    )
+    _, _, plans = m.merge_native_schedules(
+        native={VIN: native}, smart={},
+        price={}, plans=[surplus], canonical={}, interval_minutes=60)
+    assert plans[0].max_power_kw == pytest.approx((7.2, 4.7, 7.2))
+
+
 def test_a_native_window_that_fills_the_car_leaves_the_surplus_plan_nothing():
     # Potential midday surplus never erases the native window: the car may
     # not start on solar, but its own schedule still runs.

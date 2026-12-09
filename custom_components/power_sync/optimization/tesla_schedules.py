@@ -441,10 +441,10 @@ def _is_fixed_timeline_plan(plan: Any) -> bool:
     )
 
 
-def _with_energy(plan: Any, energy: float) -> Any:
+def _with_fields(plan: Any, **changes: Any) -> Any:
     if dataclasses.is_dataclass(plan):
-        return dataclasses.replace(plan, energy_needed_kwh=energy)
-    return type(plan)(**{**vars(plan), "energy_needed_kwh": energy})
+        return dataclasses.replace(plan, **changes)
+    return type(plan)(**{**vars(plan), **changes})
 
 
 def merge_native_schedules(
@@ -472,6 +472,7 @@ def merge_native_schedules(
         or _is_spare_solar_plan(plan)
     ]
     native_delivered: dict[str, float] = {}
+    native_power_kw: dict[str, list[float]] = {}
     for vin, forecast in native.items():
         physical = canonical.get(vin, vin)
         values = list(forecast.power_w)
@@ -499,6 +500,9 @@ def merge_native_schedules(
             values[index] = min(watts, remaining * 60000 / interval_minutes)
             delivered += values[index] * interval_minutes / 60000
         merged[vin] = values
+        native_kw = native_power_kw.setdefault(physical, [0.0] * len(values))
+        for index, watts in enumerate(values):
+            native_kw[index] += watts / 1000
         native_delivered[physical] = native_delivered.get(physical, 0.0) + delivered
     if remaining_plans:
         # Shared budget: whatever the native windows deliver is no longer
@@ -510,7 +514,14 @@ def merge_native_schedules(
                 shared.append(plan)
                 continue
             energy = max(0.0, plan.energy_needed_kwh - native_delivered[physical] * plan.charge_efficiency)
-            if energy > 1e-6:
-                shared.append(_with_energy(plan, energy))
+            # One charger: the fixed native draw leaves only the rest of
+            # each slot's capability to the surplus plan.
+            native_kw = native_power_kw.get(physical, [])
+            powers = tuple(
+                max(0.0, _number(power) - (native_kw[index] if index < len(native_kw) else 0.0))
+                for index, power in enumerate(plan.max_power_kw)
+            )
+            if energy > 1e-6 and any(power > 1e-6 for power in powers):
+                shared.append(_with_fields(plan, energy_needed_kwh=energy, max_power_kw=powers))
         remaining_plans = shared
     return merged, prices, remaining_plans

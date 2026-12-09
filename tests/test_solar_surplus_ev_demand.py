@@ -312,6 +312,19 @@ def test_cars_owned_by_smart_schedule_or_price_level_are_not_counted_twice(modul
     # Without a solar forecast nothing is added.
     coordinator._solar_surplus_forecast_inputs = None
     assert method(coordinator, None, n_slots=N) is None
+    # A running manual session (vehicle, power, expiry) takes its car out of
+    # Solar Surplus and reaches the mode plans without breaking the merge.
+    coordinator._solar_surplus_forecast_inputs = (
+        [value * 1000 for value in SOLAR_KW], [value * 1000 for value in LOAD_KW], None,
+    )
+    coordinator._solar_surplus_ev_inputs = (_policy(demand), (_vehicle(demand, vehicle_id="car-b"),))
+    manual_car = _vehicle(demand, vehicle_id="car-m")
+    coordinator._ev_mode_inputs = (None, (), ((manual_car, 7.2, None),))
+    seen = []
+    coordinator._ev_mode_plans = lambda inputs, *_args: seen.append(inputs) or [
+        types.SimpleNamespace(vehicle_id="car-m")]
+    ids = [plan.vehicle_id for plan in method(coordinator, None, n_slots=N)]
+    assert sorted(ids) == ["car-b", "car-m"] and seen
 
 
 def test_charging_loss_does_not_make_export_beat_the_car(modules):
@@ -509,6 +522,13 @@ def test_scheduled_charging_plans_its_window_at_or_below_the_price_ceiling(modul
     assert not any(no_grid.allow_grid) and all(no_grid.allow_battery)
     assert no_grid.deadline_requirements == ()
     assert max(no_grid.max_power_kw) == pytest.approx(7.2)
+    # A window inside one 30-minute slot still charges for its 20 minutes.
+    short = modes.scheduled_charging_ev_plan(
+        _vehicle(demand), modes.ScheduledChargingPolicy(start_time="00:05", end_time="00:25"),
+        timestamps=[datetime(2026, 8, 20, 0, 0, tzinfo=timezone.utc) + timedelta(minutes=30 * i) for i in range(4)],
+        import_prices_cents=[20.0] * 4, interval_minutes=30,
+    )
+    assert short.max_power_kw == pytest.approx((7.2 * 20 / 30, 0, 0, 0))
     assert modes.scheduled_charging_ev_plan(
         _vehicle(demand, soc_pct=80.0), modes.ScheduledChargingPolicy(),
         timestamps=stamps, import_prices_cents=prices,
