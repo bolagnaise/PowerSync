@@ -397,3 +397,36 @@ def test_cheap_import_outside_the_cars_slots_does_not_zero_its_value(modules):
         allow_grid_charge=True, ev_plan=[plan],
     )
     assert sum(action.ev_charge_w for action in result.schedule.actions) / 1000.0 > 10.0
+
+
+def test_paid_grid_gate_is_slack_when_the_car_is_not_starting(modules):
+    # Battery grid-charged by day, then needed: a car that never starts must
+    # not stop the battery being used.
+    demand = modules.demand
+    solar = [1.0] * N
+    load = [0.5] * 4 + [6.0] * (N - 4)
+    plans = demand.solar_surplus_ev_plans(
+        [_vehicle(demand)], _policy(demand, min_battery_soc_pct=80.0),
+        solar_kw=[9.0] * N, load_kw=[0.0] * N,
+    )
+    optimizer = modules.optimizer.BatteryOptimizer(
+        capacity_wh=40_000, max_charge_w=10_000, max_discharge_w=10_000,
+        max_grid_import_w=20_000, backup_reserve=0.05, interval_minutes=60,
+        horizon_hours=N,
+    )
+    start = datetime(2026, 8, 19, 6, 0, tzinfo=timezone.utc)
+
+    def solve(ev_plan):
+        return optimizer.optimize(
+            import_prices=[0.05] * 4 + [0.60] * (N - 4), export_prices=[0.0] * N,
+            solar_forecast=solar, load_forecast=load, current_soc=0.1,
+            schedule_timestamps=[start + timedelta(hours=i) for i in range(N)],
+            allow_grid_charge=True, ev_plan=ev_plan,
+        )
+
+    with_car, without_car = solve(plans), solve(None)
+    # Same battery use either way: the gate costs nothing when the car is off.
+    def peak(result):
+        return sum((result.grid_import_w or [0.0] * N)[4:])
+
+    assert peak(with_car) <= peak(without_car) + 50.0
