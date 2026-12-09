@@ -533,7 +533,7 @@ set_self_consumption:
   fields:
     duration:
       name: Duration
-      description: Duration in minutes (15 minutes to 4 hours)
+      description: Duration in minutes (15 minutes to 12 hours)
       required: false
       default: 30
       example: 60
@@ -572,6 +572,22 @@ set_self_consumption:
               value: "225"
             - label: "4 hours"
               value: "240"
+            - label: "5 hours"
+              value: "300"
+            - label: "6 hours"
+              value: "360"
+            - label: "7 hours"
+              value: "420"
+            - label: "8 hours"
+              value: "480"
+            - label: "9 hours"
+              value: "540"
+            - label: "10 hours"
+              value: "600"
+            - label: "11 hours"
+              value: "660"
+            - label: "12 hours"
+              value: "720"
 
 set_backup_reserve:
   name: Set Backup Reserve
