@@ -20695,17 +20695,30 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             scheduled_enabled = bool(scheduled.get("enabled", False))
             sessions = _dynamic_ev_state.get(self._entry.entry_id, {}) or {}
 
+            def _manual_solar(session: dict) -> bool:
+                # A dashboard Solar-only session follows surplus like Solar
+                # Surplus does, so it is planned that way, not at a fixed rate.
+                params = session.get("params") or {}
+                return bool(session.get("active")) and (
+                    params.get("owner_mode") == "manual_solar_surplus"
+                    or params.get("dynamic_mode") == "solar_surplus"
+                ) and owner_family(params.get("owner_mode")) == "manual"
+
             def _manual_amps(session: dict) -> float:
                 params = session.get("params") or {}
                 if not session.get("active") or owner_family(params.get("owner_mode")) != "manual":
+                    return 0.0
+                if _manual_solar(session):
                     return 0.0
                 try:
                     return max(0.0, float(params.get("fixed_charge_amps") or session.get("current_amps") or 0.0))
                 except (TypeError, ValueError):
                     return 0.0
 
-            manual_running = any(_manual_amps(session) > 0 for session in sessions.values()
-                                 if isinstance(session, dict))
+            manual_running = any(
+                _manual_amps(session) > 0 or _manual_solar(session)
+                for session in sessions.values() if isinstance(session, dict)
+            )
             if not (surplus_enabled or scheduled_enabled or manual_running):
                 return
             executor = get_auto_schedule_executor()
@@ -20723,7 +20736,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not vehicle_id:
                     continue
                 solar_opt_in = vehicle_config.get("solar_charging_enabled", True) is not False
-                manual_now = _manual_amps(sessions.get(vehicle_id) or {}) > 0
+                manual_now = (
+                    _manual_amps(sessions.get(vehicle_id) or {}) > 0
+                    or _manual_solar(sessions.get(vehicle_id) or {})
+                )
                 if not (manual_now or scheduled_enabled or (surplus_enabled and solar_opt_in)):
                     continue
                 settings_key = executor._settings_vehicle_id(vehicle_id)
@@ -20849,7 +20865,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         facts, min(manual_amps, float(max_amps)) * step_kw,
                         (session.get("params") or {}).get("expires_at"),
                     ))
-                elif surplus_enabled and solar_opt_in:
+                elif _manual_solar(session) or (surplus_enabled and solar_opt_in):
                     vehicles.append(facts)
                 elif scheduled_enabled:
                     scheduled_vehicles.append(facts)
@@ -20864,7 +20880,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 tuple(scheduled_vehicles),
                 tuple(manual_vehicles),
             )
-            if not surplus_enabled:
+            if not (surplus_enabled or vehicles):
                 return
             self._solar_surplus_ev_inputs = (
                 SolarSurplusPolicy(
