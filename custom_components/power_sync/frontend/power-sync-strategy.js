@@ -9557,7 +9557,7 @@ function _boardCards(ctx) {
         { kind: 'select', entity: findEntity('select', 'tesla_control_method'), label: 'Battery control method' },
         { kind: 'number', entity: findEntity('number', 'backup_reserve'), label: 'Backup reserve', help: 'Kept for outages' },
         { kind: 'number', entity: findEntity('number', 'off_grid_ev_reserve'), label: 'Off-grid car reserve', help: 'Battery kept back from the car during an outage' },
-        { kind: 'switch', entity: findEntity('switch', 'grid_charging'), label: 'Grid charging', help: 'Lets the Powerwall charge from the grid' },
+        { kind: 'switch', entity: findEntity('switch', 'grid_charging'), label: 'Powerwall grid charging', help: 'Tesla’s own charge-from-grid setting. Smart Optimization has its own grid charging control.' },
         { kind: 'switch', entity: findEntity('switch', 'storm_watch'), label: 'Storm Watch', help: 'Charges ahead of severe weather alerts' },
         { kind: 'switch', entity: findEntity('switch', 'on_grid_solar_curtailment'), label: 'On-grid solar curtailment', help: 'Lets solar reduce output while connected' },
         ...vpp,
@@ -9576,7 +9576,7 @@ function _boardCards(ctx) {
     add({
       key: 'optset', title: 'Optimiser settings', native: 'ps-optimizer-card',
       config: { entities: optEntities, rows: [
-        { group: 'main', kind: 'switch', entity: optEntities.enabled, label: 'Smart Optimization', editor: 'optimizer', help: 'Plans the battery around prices and forecasts' },
+        { group: 'main', kind: 'switch', entity: optEntities.enabled, label: 'Smart Optimization', editor: 'optimizer', tariffUnit: _priceMeta(hass, e('current_import_price')).minorPriceUnit, help: 'Plans the battery around prices and forecasts' },
         { group: 'main', kind: 'switch', entity: optEntities.monitoring, label: 'Monitoring only', help: 'Plans and reports without sending battery commands' },
         { group: 'goal', kind: 'link', entity: optEntities.costNeutral, label: 'Daily supply charge', editor: 'cost_neutral', help: 'Counted in the Cost Neutral target' },
         { group: 'goal', kind: 'switch', entity: optEntities.chargeByTime, label: 'Charge by time', editor: 'charge_by_time', help: 'Reaches a target charge by a set time, whatever the goal' },
@@ -10332,7 +10332,7 @@ function _teslaEnergySiteControls(findEntity, findVppSwitches) {
     toggles.push({
       type: 'tile',
       entity: gridCharging,
-      name: 'Grid Charging',
+      name: 'Powerwall Grid Charging',
       icon: 'mdi:transmission-tower-import',
       vertical: false,
     });

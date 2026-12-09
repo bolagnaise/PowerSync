@@ -2692,7 +2692,7 @@ def test_battery_system_options_labels_are_translated():
         assert battery_step["data"]["battery_system"] == "Battery / control method"
         assert "primary battery" in battery_step["data_description"]["battery_system"]
         assert custom_step["data"]["custom_battery_level_entity"] == "Battery level sensor"
-        assert custom_step["data"]["optimization_allow_grid_charge"] == "Allow grid charging"
+        assert custom_step["data"]["optimization_allow_grid_charge"] == "Allow optimiser to charge from grid"
         assert anker_step["data"]["anker_solix_connection_type"] == "Connection type"
         assert anker_step["data"]["anker_solix_max_discharge_kw"] == "Maximum discharge power"
 

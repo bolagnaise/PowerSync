@@ -302,7 +302,7 @@
       "config.custom_battery.custom_grid_power_entity": "Grid power sensor",
       "config.custom_battery.custom_load_power_entity": "Home load sensor",
       "config.custom_battery.custom_solar_power_entity": "Solar power sensor",
-      "config.custom_battery.optimization_allow_grid_charge": "Allow grid charging",
+      "config.custom_battery.optimization_allow_grid_charge": "Allow optimiser to charge from grid",
       "config.custom_battery.optimization_backup_reserve": "Minimum discharge level",
       "config.custom_battery.optimization_battery_capacity_wh": "Battery capacity",
       "config.custom_battery.optimization_max_charge_w": "Maximum charge power",
@@ -408,7 +408,7 @@
       "config.ml_options.daily_supply_charge": "Daily supply charge",
       "config.ml_options.hardware_backup_reserve": "Hardware backup reserve",
       "config.ml_options.monitoring_mode": "Monitoring mode",
-      "config.ml_options.optimization_allow_grid_charge": "Allow grid charging",
+      "config.ml_options.optimization_allow_grid_charge": "Allow optimiser to charge from grid",
       "config.ml_options.optimization_auto_apply_reserve": "Auto-apply optimizer reserve",
       "config.ml_options.optimization_backup_energy_end": "Backup / V2X window end",
       "config.ml_options.optimization_backup_energy_max_power_w": "Backup / V2X maximum power",
@@ -641,7 +641,7 @@
       "options.custom_battery.custom_grid_power_entity": "Grid power sensor",
       "options.custom_battery.custom_load_power_entity": "Home load sensor",
       "options.custom_battery.custom_solar_power_entity": "Solar power sensor",
-      "options.custom_battery.optimization_allow_grid_charge": "Allow grid charging",
+      "options.custom_battery.optimization_allow_grid_charge": "Allow optimiser to charge from grid",
       "options.custom_battery.optimization_backup_reserve": "Minimum discharge level",
       "options.custom_battery.optimization_battery_capacity_wh": "Battery capacity",
       "options.custom_battery.optimization_max_charge_w": "Maximum charge power",
@@ -907,7 +907,7 @@
       "options.optimization.optimization_ai_summary_openai_model": "OpenAI / ChatGPT model identifier",
       "options.optimization.optimization_ai_summary_openrouter_model": "OpenRouter model identifier",
       "options.optimization.optimization_ai_summary_provider": "AI provider",
-      "options.optimization.optimization_allow_grid_charge": "Allow grid charging",
+      "options.optimization.optimization_allow_grid_charge": "Allow optimiser to charge from grid",
       "options.optimization.optimization_auto_apply_reserve": "Auto-apply optimizer reserve",
       "options.optimization.optimization_backup_energy_end": "Backup / V2X window end",
       "options.optimization.optimization_backup_energy_max_power_w": "Backup / V2X maximum power",
@@ -2615,7 +2615,7 @@
       "scope": "config",
       "form": "custom_battery",
       "field": "optimization_allow_grid_charge",
-      "label": "Allow grid charging",
+      "label": "Allow optimiser to charge from grid",
       "page": "Battery-Custom-Controller.md",
       "source_line": 3715,
       "group": null,
@@ -2785,7 +2785,7 @@
       "scope": "config",
       "form": "ml_options",
       "field": "optimization_allow_grid_charge",
-      "label": "Allow grid charging",
+      "label": "Allow optimiser to charge from grid",
       "page": "Optimization-Settings.md",
       "source_line": 4091,
       "group": null,
@@ -4685,7 +4685,7 @@
       "scope": "options",
       "form": "custom_battery",
       "field": "optimization_allow_grid_charge",
-      "label": "Allow grid charging",
+      "label": "Allow optimiser to charge from grid",
       "page": "Battery-Custom-Controller.md",
       "source_line": 9486,
       "group": null,
@@ -5848,7 +5848,7 @@
       "label": "Maximum grid export",
       "page": "Optimization-Settings.md",
       "source_line": 13167,
-      "group": "Grid & site constraints",
+      "group": "Grid charging, export price & site limits",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -5858,17 +5858,17 @@
       "label": "Maximum grid import",
       "page": "Optimization-Settings.md",
       "source_line": 13178,
-      "group": "Grid & site constraints",
+      "group": "Grid charging, export price & site limits",
       "rendering": "conditional union; see page availability notes"
     },
     {
       "scope": "options",
       "form": "optimization",
       "field": "optimization_allow_grid_charge",
-      "label": "Allow grid charging",
+      "label": "Allow optimiser to charge from grid",
       "page": "Optimization-Settings.md",
       "source_line": 13185,
-      "group": "Grid & site constraints",
+      "group": "Grid charging, export price & site limits",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -5878,7 +5878,7 @@
       "label": "Maximum grid charge price",
       "page": "Optimization-Settings.md",
       "source_line": 13189,
-      "group": "Grid & site constraints",
+      "group": "Grid charging, export price & site limits",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -5888,7 +5888,7 @@
       "label": "Minimum battery export price",
       "page": "Optimization-Settings.md",
       "source_line": 13196,
-      "group": "Grid & site constraints",
+      "group": "Grid charging, export price & site limits",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -5938,7 +5938,7 @@
       "label": "Grid charge SOC cap",
       "page": "Optimization-Settings.md",
       "source_line": 13225,
-      "group": "Grid & site constraints",
+      "group": "Grid charging, export price & site limits",
       "rendering": "conditional union; see page availability notes"
     },
     {
