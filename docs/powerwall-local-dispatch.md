@@ -171,6 +171,8 @@ From v2.12.1479, the optimiser checks fresh paired-gateway SOC before applying o
 
 While import is free or negative, a full Powerwall is held instead so the grid supplies the home. Local V1R and Automatic use the 0 W hold, which needs a known site import limit (from the gateway or the optimiser's grid import limit) and No Idle turned off; otherwise the Powerwall returns to self-consumption. Tariff control keeps its charge command on.
 
+When Preserve home battery is on during an EV charge, reaching the charge ceiling blocks battery discharge instead of returning to self-consumption. The backup-reserve hold cannot go above 80%, so above that Local V1R and Automatic hold the Powerwall at 0 W for the rest of the EV charge, renewed once per interval. Tariff control and batteries at or below 80% keep the reserve hold.
+
 Optimiser charge logs label the requested watts explicitly. The local acknowledgement reports the accepted battery target separately; measured battery/grid power establishes the physical result. A 20 kW request followed by a 10 kW acknowledgement is not proof of 20 kW charging.
 
 ## Spread Import, Spread Export and EV charging

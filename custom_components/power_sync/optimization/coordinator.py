@@ -1069,6 +1069,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._idle_hold_reserve: int | None = None
         self._idle_no_discharge_active = False
         self._scheduled_ev_no_discharge_active = False
+        self._ev_preserve_zero_hold_at: float | None = None
+        self._ev_preserve_zero_hold_operation: str | None = None
         # User's real backup reserve captured ONCE on startup, before any
         # IDLE modifies it. Used as the authoritative restore value.
         self._startup_backup_reserve: int | None = None
@@ -1300,6 +1302,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @optimizer_command
     async def _set_scheduled_ev_no_discharge_mode(self, battery, reason: str) -> bool:
         """Prevent home-battery discharge while still allowing battery charging."""
+        zero_hold_result = await self._hold_powerwall_for_ev_preserve(reason)
+        if zero_hold_result is not None:
+            return zero_hold_result
         # Another optimizer mode can replace the physical hold while EV
         # preservation intent remains active (for example GoodWe charge_pv).
         if (
@@ -1332,6 +1337,69 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "Scheduled EV preserve: battery discharge blocked, charging still allowed (%s)",
             reason,
         )
+        return True
+
+    def _ev_preserve_zero_hold_active(self) -> bool:
+        """True while the 0 W EV-preserve hold still owns the Powerwall."""
+        state = self._powerwall_runtime().get("force_charge_state") or {}
+        operation = getattr(self, "_ev_preserve_zero_hold_operation", None)
+        return (
+            getattr(self, "_ev_preserve_zero_hold_at", None) is not None
+            and operation is not None
+            and state.get("battery_output_operation_id") == operation
+            and state.get("active") is True
+            and state.get("source") == "optimizer"
+            and state.get("powerwall_local_dispatch") is True
+            and state.get("power_w") == 0
+        )
+
+    async def _hold_powerwall_for_ev_preserve(self, reason: str) -> bool | None:
+        """Block Powerwall discharge for Preserve home battery above 80%.
+
+        The reserve-based hold caps the Tesla backup reserve at 80%, so a
+        Powerwall above that kept discharging into the car (ticket 234). Local
+        V1R and Automatic hold it at 0 W instead, renewed once per interval.
+        Returns None when this hold does not apply, so callers keep the
+        existing reserve-based no-discharge hold.
+        """
+        holding = self._ev_preserve_zero_hold_active()
+        if (
+            self.battery_system != "tesla"
+            or self._powerwall_control_method() not in ("local", "auto")
+        ):
+            return None
+        zero_hold = self._powerwall_runtime().get("async_zero_power_optimizer_idle")
+        if not callable(zero_hold):
+            return None
+        if not holding:
+            soc, _ = await self._get_battery_state()
+            if soc is None or soc <= 0.80:
+                return None  # The reserve hold works up to 80%.
+        now = time.monotonic()
+        if holding and now - self._ev_preserve_zero_hold_at < 240:
+            return True
+        try:
+            held = await fenced_call(self, zero_hold, "ev_preserve_idle")
+        except OptimizerAccessLost:
+            raise
+        except Exception as err:  # noqa: BLE001 - the reserve hold is the fallback
+            _LOGGER.info("Scheduled EV preserve: 0 W Powerwall hold failed: %s", err)
+            held = False
+        if held is not True:
+            self._ev_preserve_zero_hold_at = None
+            self._ev_preserve_zero_hold_operation = None
+            return None
+        self._ev_preserve_zero_hold_at = now
+        self._ev_preserve_zero_hold_operation = (
+            self._powerwall_runtime().get("force_charge_state") or {}
+        ).get("battery_output_operation_id")
+        self._scheduled_ev_no_discharge_active = True
+        if not holding:
+            _LOGGER.info(
+                "Scheduled EV preserve: Powerwall above 80%%; holding it at 0 W "
+                "so it does not supply the car (%s)",
+                reason,
+            )
         return True
 
     def _idle_hold_kind_changed(self, action: Any, action_name: str | None) -> bool:
@@ -1444,6 +1512,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
 
         self._scheduled_ev_no_discharge_active = False
+        self._ev_preserve_zero_hold_at = None
+        self._ev_preserve_zero_hold_operation = None
         _LOGGER.info(
             "Scheduled EV preserve: battery no-discharge mode released%s",
             f" ({reason})" if reason else "",
@@ -13348,6 +13418,31 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         publish_optimizer_action(self, action, "runtime_target", "idle")
         return True
 
+    async def _hold_for_ev_preserve_at_charge_cap(
+        self, battery, action: Any, demand_protected: bool
+    ) -> bool:
+        """Keep Preserve home battery when the grid-charge cap stops a charge.
+
+        The cap fallback restored self-consumption and returned before the
+        Preserve override, so the battery fed the car (ticket 234).
+        """
+        if demand_protected or not self._scheduled_ev_preserve_active():
+            return False
+        if await self._set_scheduled_ev_no_discharge_mode(
+            battery, "grid-charge cap reached"
+        ) is False:
+            return False
+        from ..action_events import publish_optimizer_action
+
+        _LOGGER.info(
+            "Optimizer: grid-charge cap reached while Preserve home battery is "
+            "on; blocking discharge instead of restoring self_consumption"
+        )
+        self._last_executed_planned_action = action.action
+        self._last_executed_action = "no_discharge"
+        publish_optimizer_action(self, action, "runtime_target", "no_discharge")
+        return True
+
     async def _grid_charge_soc_cap_reached(
         self,
         action: Any | None = None,
@@ -13776,6 +13871,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_executed_action = "self_consumption"
             publish_optimizer_action(self, action, "runtime_target", "self_consumption")
             return
+        if (
+            force_state and force_state.get("active")
+            and getattr(action, "action", None) != "charge"
+            and self._ev_preserve_zero_hold_active()
+            and self._scheduled_ev_preserve_active()
+        ):
+            # The EV-preserve 0 W hold is renewed by the preserve override
+            # below; restoring it as a stale charge let the battery feed the car.
+            force_state = {"active": False}
         if force_state and force_state.get("active"):
                 force_type = force_state.get("type", "unknown")
                 force_source = force_state.get("source", "user")
@@ -13866,6 +13970,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             "force charge failed; restoring conservatively: %s",
                             cap_err,
                         )
+                    if lp_matches_force and self._ev_preserve_zero_hold_active():
+                        if not cap_reached:
+                            # The charge refresh below replaces the 0 W hold.
+                            self._ev_preserve_zero_hold_at = None
+                        elif await self._hold_for_ev_preserve_at_charge_cap(
+                            battery, action, demand_protected
+                        ):
+                            return
                     if lp_matches_force and self._full_battery_hold_active():
                         if not cap_reached:
                             # The charge refresh below replaces the 0 W hold.
@@ -13924,6 +14036,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 and await self._hold_full_powerwall_during_free_import(
                                     action, charge_soc_now, charge_soc_cap
                                 )
+                            ):
+                                return
+                            if await self._hold_for_ev_preserve_at_charge_cap(
+                                battery, action, demand_protected
                             ):
                                 return
                             self._last_executed_planned_action = action.action
@@ -14958,6 +15074,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if cap_reached:
                     if await self._hold_full_powerwall_during_free_import(
                         action, charge_soc_now, charge_soc_cap
+                    ):
+                        return
+                    if await self._hold_for_ev_preserve_at_charge_cap(
+                        battery, action, demand_protected
                     ):
                         return
                     if (

@@ -9962,6 +9962,91 @@ def test_full_powerwall_on_tariff_control_keeps_the_free_charge(opt_module):
     assert coordinator._last_executed_action == 'charge'
 
 
+def _preserve_site(opt_module, *, soc=100, method='local', price=0.30):
+    """Ticket 234: Price-Level charges the car with Preserve home battery on."""
+    site = _full_free_import_site(opt_module, method=method, price=price)
+    coordinator, _battery, _state, _holds, runtime = site
+    runtime['powerwall_local']['coordinator'].data.soc = soc
+    coordinator._get_battery_state = lambda: _async_value((soc / 100, 13.5))
+    coordinator._scheduled_ev_preserve_active = lambda: True
+    return site
+
+
+async def _async_value_impl(value):
+    return value
+
+
+def _async_value(value):
+    return _async_value_impl(value)
+
+
+@pytest.mark.parametrize('method', ['local', 'auto'])
+def test_preserve_holds_full_powerwall_at_paid_charge_cap(opt_module, method):
+    """The cap fallback no longer hands the car a full Powerwall at paid prices."""
+    coordinator, battery, _state, holds, _runtime = _preserve_site(opt_module, method=method)
+    run = lambda: asyncio.run(coordinator._execute_optimizer_action(_full_charge_action()))
+    run()
+    assert len(holds) == 1
+    assert coordinator._last_executed_action == 'no_discharge'
+    assert battery.restore_normal_calls == 0 and battery.self_consumption_calls == 0
+    run()
+    assert len(holds) == 1  # Same interval: the lease is still fresh.
+    coordinator._ev_preserve_zero_hold_at -= 300
+    run()
+    assert len(holds) == 2  # Renewed once per interval.
+    assert battery.force_charge_calls == []
+
+
+def test_charge_cap_without_preserve_keeps_self_consumption(opt_module):
+    coordinator, battery, _state, holds, _runtime = _preserve_site(opt_module)
+    coordinator._scheduled_ev_preserve_active = lambda: False
+    asyncio.run(coordinator._execute_optimizer_action(_full_charge_action()))
+    assert holds == []
+    assert coordinator._last_executed_action == 'self_consumption'
+
+
+@pytest.mark.parametrize('action', ['self_consumption', 'discharge'])
+def test_preserve_above_80_percent_holds_powerwall_at_zero(opt_module, action):
+    """The reserve hold stops at 80%, so a 96% Powerwall fed the car."""
+    coordinator, battery, _state, holds, _runtime = _preserve_site(opt_module, soc=96)
+    plan = SimpleNamespace(action=action, power_w=0, timestamp=datetime.now(timezone.utc))
+    run = lambda: asyncio.run(coordinator._execute_optimizer_action(plan))
+    run()
+    assert len(holds) == 1
+    assert coordinator._last_executed_action == 'no_discharge'
+    # The active 0 W lease is not torn down as a stale optimiser charge.
+    run()
+    assert len(holds) == 1 and battery.restore_normal_calls == 0
+    coordinator._ev_preserve_zero_hold_at -= 300
+    run()
+    assert len(holds) == 2 and battery.restore_normal_calls == 0
+    assert battery.force_discharge_calls == []
+
+
+@pytest.mark.parametrize('case', ['below_80', 'tariff'])
+def test_preserve_keeps_reserve_hold_where_it_works(opt_module, case):
+    coordinator, _battery, _state, holds, _runtime = _preserve_site(
+        opt_module,
+        soc=70 if case == 'below_80' else 96,
+        method='tariff' if case == 'tariff' else 'local',
+    )
+    plan = SimpleNamespace(action='self_consumption', power_w=0, timestamp=datetime.now(timezone.utc))
+    asyncio.run(coordinator._execute_optimizer_action(plan))
+    assert holds == []
+
+
+def test_preserve_release_clears_zero_hold(opt_module):
+    coordinator, battery, _state, holds, _runtime = _preserve_site(opt_module, soc=96)
+    plan = SimpleNamespace(action='self_consumption', power_w=0, timestamp=datetime.now(timezone.utc))
+    asyncio.run(coordinator._execute_optimizer_action(plan))
+    assert coordinator._ev_preserve_zero_hold_active()
+    coordinator._scheduled_ev_preserve_active = lambda: False
+    asyncio.run(coordinator._execute_optimizer_action(plan))
+    assert coordinator._ev_preserve_zero_hold_at is None
+    assert coordinator._scheduled_ev_no_discharge_active is False
+    assert battery.restore_normal_calls >= 1
+
+
 @pytest.mark.parametrize('age, success, soc', [(91, True, 100), (0, False, 100),
     (0, True, float('nan')), (0, True, True), (0, True, 101)])
 def test_native_tariff_full_soc_ignores_unverified_snapshot(opt_module, age, success, soc):
