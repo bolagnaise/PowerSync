@@ -163,6 +163,8 @@ AUTO_SCHEDULE_START_RETRY_BASE_SECONDS = 30
 SMART_SCHEDULE_CLAIM_MAX_AGE_SECONDS = 120.0
 # An unconfirmed Scheduled Stop blocks restarts at most this long without a draw.
 SCHEDULED_PENDING_STOP_MAX_SECONDS = 15 * 60
+# Above the EV floor by this much, an external-charge floor hold is released.
+EXTERNAL_FLOOR_HOLD_RELEASE_MARGIN_PCT = 2
 # Price-Level waits this long for a Zaptec poll to show its Stop took effect.
 # Afterwards it re-evaluates instead of waiting for ever: a charger still
 # charging is stopped again (or kept, if the price now allows it), and missing
@@ -5851,6 +5853,10 @@ class AutoScheduleExecutor:
         # must not hold the home battery at the vehicle's current SOC.
         self._active_charging_preserve_vehicles: set[str] = set()
         self._active_charging_preserve_reasons: Dict[str, str] = {}
+        # Vehicles charging outside PowerSync (Step back, or another app) whose
+        # home battery is held at the EV floor.  PowerSync never commands such
+        # a car; it only stops the home battery from covering it.
+        self._external_floor_hold_vehicles: set[str] = set()
         self._last_external_smart_schedule_stops: Dict[
             str, Tuple[str, float]
         ] = {}
@@ -7874,6 +7880,14 @@ class AutoScheduleExecutor:
         # - stop_at_battery_floor=True: block charging entirely
         # - stop_at_battery_floor=False: allow grid charging (planner proceeds normally)
         # Only a real reading at or below the floor stops a session.
+        if await self._hold_battery_for_external_charge_at_floor(
+            vehicle_id,
+            settings,
+            state,
+            known_battery_soc,
+            effective_consume_level if effective_stop_at_floor else 0,
+        ):
+            return
         if home_battery_floor_reached(known_battery_soc, effective_consume_level, True):
             if effective_stop_at_floor:
                 reason = (
@@ -8762,6 +8776,7 @@ class AutoScheduleExecutor:
 
         self._active_charging_preserve_vehicles.discard(vehicle_id)
         self._active_charging_preserve_reasons.pop(vehicle_id, None)
+        self._external_floor_hold_vehicles.discard(vehicle_id)
         entry_data = self.hass.data.get(DOMAIN, {}).get(
             self.config_entry.entry_id,
             {},
@@ -9797,6 +9812,99 @@ class AutoScheduleExecutor:
         return (
             time.monotonic() - last_time
         ) < EXTERNAL_SMART_SCHEDULE_STOP_SUPPRESS_SECONDS
+
+    async def _external_charge_drawing(
+        self,
+        vehicle_id: str,
+        settings: AutoScheduleSettings,
+    ) -> bool:
+        """Whether the car is charging at home in a session PowerSync did not start."""
+        vehicle_vin = (
+            self._resolve_vehicle_vin(vehicle_id)
+            if vehicle_id != "_default"
+            else None
+        )
+        opts = {
+            **getattr(self.config_entry, "data", {}),
+            **getattr(self.config_entry, "options", {}),
+        }
+        charger_type = _effective_auto_schedule_charger_type(settings, opts)
+        if charger_type != "tesla":
+            return _has_current_non_tesla_charge(
+                self.hass,
+                self.config_entry,
+                vehicle_vin or vehicle_id,
+            )
+        if vehicle_vin is None:
+            vehicle_vin = await _resolve_unspecified_tesla_start_vin(
+                self.hass,
+                self.config_entry,
+                None,
+            )
+            if vehicle_vin is None:
+                return False
+        return bool(
+            await is_ev_actively_charging(
+                self.hass,
+                self.config_entry,
+                vehicle_vin=vehicle_vin,
+            )
+        )
+
+    async def _hold_battery_for_external_charge_at_floor(
+        self,
+        vehicle_id: str,
+        settings: AutoScheduleSettings,
+        state: AutoScheduleState,
+        battery_soc: Optional[float],
+        floor_pct: float,
+    ) -> bool:
+        """Keep the EV floor while the car charges outside PowerSync.
+
+        A session PowerSync stepped back from (or that another app owns) is
+        never stopped or changed here.  The floor still describes how far the
+        home battery may cover this car, so at the floor the home battery is
+        held through the shared no-discharge intent and the car runs on grid.
+        A small margin above the floor avoids re-arming the hold every cycle.
+        Returns True when the hold is active for this cycle.
+        """
+        from ..home_battery_floor import home_battery_floor_reached
+
+        held = vehicle_id in self._external_floor_hold_vehicles
+        try:
+            floor = float(floor_pct or 0)
+        except (TypeError, ValueError):
+            floor = 0.0
+        at_floor = floor > 0 and home_battery_floor_reached(
+            battery_soc,
+            floor + (EXTERNAL_FLOOR_HOLD_RELEASE_MARGIN_PCT if held else 0),
+            True,
+        )
+        if state.is_charging or not at_floor:
+            if held:
+                self._clear_active_charging_preserve_intent(
+                    vehicle_id,
+                    "Home battery above the EV floor",
+                )
+            return False
+        if not await self._external_charge_drawing(vehicle_id, settings):
+            if held:
+                self._clear_active_charging_preserve_intent(
+                    vehicle_id,
+                    "External EV charge ended",
+                )
+            return False
+        reason = (
+            f"Battery {battery_soc:.0f}% at EV floor {floor:.0f}%; holding the "
+            "home battery while the car charges outside PowerSync"
+        )
+        self._external_floor_hold_vehicles.add(vehicle_id)
+        self._set_active_charging_preserve_intent(vehicle_id, reason)
+        state.last_decision = "external"
+        state.last_decision_reason = reason
+        if not held:
+            _LOGGER.info("Auto-schedule %s: %s", vehicle_id, reason)
+        return True
 
     async def _stop_external_charging_if_needed(
         self,

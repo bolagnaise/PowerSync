@@ -7173,6 +7173,134 @@ def test_auto_schedule_battery_floor_reports_stop_result(
         assert "stop unconfirmed" in state.last_decision_reason
 
 
+def _external_floor_executor(monkeypatch, *, drawing: bool):
+    """Smart Schedule with a solar + battery floor and a car charging outside PowerSync."""
+    async def at_home(*args, **kwargs):
+        return "home"
+
+    async def plugged_in(*args, **kwargs):
+        return True
+
+    async def vehicle_soc(self, vehicle_id):
+        return 60
+
+    monkeypatch.setattr(ev_planner, "get_ev_location", at_home)
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", plugged_in)
+    monkeypatch.setattr(ev_planner.AutoScheduleExecutor, "_get_vehicle_soc", vehicle_soc)
+
+    executor = ev_planner.AutoScheduleExecutor(
+        _FakeHass(),
+        _FakeConfigEntry(),
+        planner=SimpleNamespace(
+            should_charge_now=AsyncMock(return_value=(False, "No solar surplus", None)),
+        ),
+    )
+    vehicle_id = "ble_donkey"
+    executor._stop_charging = AsyncMock(return_value=True)
+    executor._stop_external_charging_if_needed = AsyncMock(return_value=False)
+    executor._external_charge_drawing = AsyncMock(return_value=drawing)
+    settings = ev_planner.AutoScheduleSettings(
+        enabled=True,
+        vehicle_id=vehicle_id,
+        target_soc=80,
+        charge_from="solar_battery",
+        home_battery_floor=30,
+    )
+    state = ev_planner.AutoScheduleState(vehicle_id=vehicle_id)
+    state.current_plan = SimpleNamespace(windows=[])
+    state.last_plan_update = ev_planner._ha_local_now_naive()
+    executor._settings[vehicle_id] = settings
+    executor._state[vehicle_id] = state
+
+    def evaluate(battery_soc):
+        asyncio.run(
+            executor._evaluate_vehicle(
+                vehicle_id,
+                settings,
+                {
+                    "battery_soc": battery_soc,
+                    "solar_power": 0,
+                    "load_power": 3200,
+                    "grid_power": 0,
+                },
+                current_price_cents=9,
+            )
+        )
+
+    return executor, state, evaluate
+
+
+def _ev_preserve_state(executor):
+    return (
+        executor.hass.data["power_sync"]["entry-1"]
+        .get("scheduled_ev_preserve_state", {})
+    )
+
+
+def test_external_charge_at_solar_battery_floor_holds_home_battery(monkeypatch):
+    """Step back must not drop the floor: hold the home battery, never the car."""
+    executor, state, evaluate = _external_floor_executor(monkeypatch, drawing=True)
+
+    evaluate(29)
+
+    assert state.last_decision == "external"
+    assert "holding the home battery" in state.last_decision_reason
+    assert _ev_preserve_state(executor).get("active") is True
+    assert executor.active_preserve_reason is not None
+    executor._stop_charging.assert_not_awaited()
+    executor._stop_external_charging_if_needed.assert_not_awaited()
+
+
+def test_external_charge_floor_hold_releases_above_margin(monkeypatch):
+    executor, state, evaluate = _external_floor_executor(monkeypatch, drawing=True)
+
+    evaluate(30)
+    assert _ev_preserve_state(executor).get("active") is True
+
+    # Solar nudges the held battery just above the floor: keep holding.
+    evaluate(31)
+    assert _ev_preserve_state(executor).get("active") is True
+    assert "ble_donkey" in executor._external_floor_hold_vehicles
+
+    # Clearly above the floor again: the battery may cover the car.
+    evaluate(33)
+    assert "ble_donkey" not in executor._external_floor_hold_vehicles
+    assert not _ev_preserve_state(executor).get("active")
+
+
+def test_external_floor_hold_releases_when_external_charge_ends(monkeypatch):
+    executor, state, evaluate = _external_floor_executor(monkeypatch, drawing=True)
+
+    evaluate(25)
+    assert _ev_preserve_state(executor).get("active") is True
+
+    executor._external_charge_drawing.return_value = False
+    evaluate(25)
+    assert "ble_donkey" not in executor._external_floor_hold_vehicles
+    assert not _ev_preserve_state(executor).get("active")
+
+
+def test_no_external_charge_at_floor_keeps_existing_wait(monkeypatch):
+    executor, state, evaluate = _external_floor_executor(monkeypatch, drawing=False)
+
+    evaluate(29)
+
+    assert state.last_decision == "waiting"
+    assert not _ev_preserve_state(executor).get("active")
+    executor._stop_external_charging_if_needed.assert_awaited_once()
+
+
+def test_managed_charge_at_floor_still_stops_car(monkeypatch):
+    executor, state, evaluate = _external_floor_executor(monkeypatch, drawing=True)
+    state.is_charging = True
+
+    evaluate(29)
+
+    executor._stop_charging.assert_awaited_once()
+    executor._external_charge_drawing.assert_not_awaited()
+    assert "ble_donkey" not in executor._external_floor_hold_vehicles
+
+
 def test_auto_schedule_owned_stop_suppression_is_per_vehicle(
     monkeypatch,
     fake_actions,
