@@ -115,7 +115,7 @@ To change an existing installation, open **Settings > Devices & Services > Power
 
 > **Tesla Powerwall users — two options:**
 > - **Home Assistant integration (this repo):** Monitoring, dashboards and manual controls remain free. HA optimiser access is A$4/month directly, or qualifying recurring GitHub sponsorship from US$3/month while active. Direct signup requires a card and gives one seven-day HA trial, then automatic monthly billing until cancelled. GitHub sponsorship starts paying immediately. [Activation and subscription guide](https://powersync.cc/ha-optimiser). Tesla provider sign-in remains separate from optimiser activation.
-> - **[PowerSync Cloud](https://powersync.cc/#cloud) ($4.99/month):** No Home Assistant required. Fully hosted service — sign in with Tesla, choose your retailer (Amber, GloBird, Energy Locals), and PowerSync handles negative-price protection, AEMO spike export, and real-time monitoring entirely in the cloud. Includes iOS/Android apps.
+> - **[PowerSync Cloud](https://powersync.cc/#cloud) (from A$5/month, free 7-day trial with no card):** No Home Assistant required. Fully hosted service — sign in with Tesla, choose your retailer (Amber, GloBird, Energy Locals), and PowerSync handles negative-price protection, AEMO spike export, and real-time monitoring entirely in the cloud. Includes iOS/Android apps.
 
 ---
 

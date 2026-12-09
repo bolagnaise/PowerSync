@@ -68,9 +68,11 @@ Stripe rewards.
 You can earn up to 12 rewards each UTC calendar year across both products.
 Unused rewards do not expire and cover successive renewals. Self-referrals,
 detected shared payment identities and repeated paying accounts do not qualify.
-A refunded or disputed referral payment can reverse unused rewards. New trials
-require card verification and are limited per account and detected payment
-identity for each product. Referral information being unavailable does not
+A refunded or disputed referral payment can reverse unused rewards. New HA
+optimiser trials require card verification and are limited per account and
+detected payment identity. PowerSync Cloud trials need no card: the free seven
+days start once you link a battery system, car or Tesla account, with one Cloud
+trial per system, car and Tesla account. Referral information being unavailable does not
 change your existing optimiser access.
 
 Minimal hashed account and payment-identity receipts are retained after account
