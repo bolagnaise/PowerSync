@@ -1423,6 +1423,7 @@
       "alphaess_cloud_invalid": "AlphaESS Cloud rejected the App ID or App Secret. Check them in the AlphaESS Open API portal.",
       "alphaess_cloud_partial": "Enter both the AlphaESS Cloud App ID and App Secret, or leave both empty.",
       "invalid_connection_profile": "That connection method is not available for the selected battery system.",
+      "solplanet_battery_specs_required": "Enter your Solplanet battery capacity and maximum charge and discharge power within the displayed ranges.",
       "battery_integration_missing_telemetry": "The selected battery integration is not providing the required sensors yet. Make sure it is set up and its entities are available, then try again.",
       "no_site_selected": "Select a site to continue."
     },

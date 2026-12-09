@@ -12,6 +12,7 @@ from ..const import (
     BATTERY_SENSOR_DISPLAY_ALL,
     BATTERY_SENSOR_DISPLAY_OFF,
     BATTERY_SYSTEM_SUNGROW,
+    BATTERY_SYSTEM_SOLPLANET,
 )
 
 _UNAVAILABLE = {"", "unknown", "unavailable", "none"}
@@ -253,7 +254,15 @@ def discover_canonical_entities(
     """Resolve the five normalized monitoring roles from a scoped catalog."""
     metrics = [metric for metric in catalog.get("metrics", []) if metric.get("enabled")]
     resolved: dict[str, str] = {}
-    for role, aliases in _CANONICAL_ALIASES.items():
+    roles = dict(_CANONICAL_ALIASES)
+    if battery_system == BATTERY_SYSTEM_SOLPLANET:
+        roles["battery_soh"] = ("battery_state_of_health", "state_of_health")
+    for role, aliases in roles.items():
+        if battery_system == BATTERY_SYSTEM_SOLPLANET:
+            if role == "grid_power":
+                aliases = ("meter_power",)
+            elif role == "load_power":
+                aliases = ("grid_load_power",)
         candidates: list[tuple[int, str]] = []
         for metric in metrics:
             entity_id = str(metric.get("entity_id") or "")
@@ -283,6 +292,8 @@ def discover_canonical_entities(
             resolved[role] = candidates[0][1]
 
     missing = [role for role in _CANONICAL_ALIASES if role not in resolved]
+    if battery_system == BATTERY_SYSTEM_SOLPLANET and "load_power" in missing:
+        missing.remove("load_power")
     if "grid_power" in resolved and (
         battery_system == BATTERY_SYSTEM_SUNGROW
         or "export_power" in resolved["grid_power"]

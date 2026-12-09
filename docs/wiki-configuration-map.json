@@ -9,18 +9,18 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "4c1125a7a5eebcc6baf638c8e1773c7f26d01055d1d701c40020f7bd41cf0a5e",
-      "const.py": "e38d84319868cf9830ed2dafe3ca495209a212a90e51191b39085e57bcab9194",
-      "battery_backend/profiles.py": "d308ecc78740d8dfc9cd895e4b9750a02859d46e5f0863dd5c098b8aaab2bcc2",
-      "battery_backend/discovery.py": "3a8c88c00d6c57f6101d55056968524d7971d1ac3b8e16365923bca978f9489b",
+      "config_flow.py": "0accaa663eadc56f285c908b33b202b8780ddac592c135eaceb03fbb955904b1",
+      "const.py": "53561a5c78b610e7c1aba51fb904cf27c4b7ed301d4347648e4768dae947d9a3",
+      "battery_backend/profiles.py": "e58612fa3b9c9d17a2397d9ff266df82f4918e8e2c189dada81ade12c8b35e7a",
+      "battery_backend/discovery.py": "9bc044038e92e518b7fee6b964bab34107ffb4b8e5b943781bf348e6e98a9026",
       "settings_metadata.py": "ea086d3fd143ef9f696ca091b902a0a02462aa508adb13c761dd185ea9db97ad",
-      "strings.json": "5d2881aac3502b4649a2dc28f629d99e16c2d93b565847747ae1d0fa53a098fd",
-      "translations/en.json": "5d2881aac3502b4649a2dc28f629d99e16c2d93b565847747ae1d0fa53a098fd",
+      "strings.json": "d8041253f894749c632498b2823645a10975f0207b5b66e7dacc26de7321a896",
+      "translations/en.json": "d8041253f894749c632498b2823645a10975f0207b5b66e7dacc26de7321a896",
       "services.yaml": "42e471d0285f6473807df5bbd2a694256a2b67b47780da65de3279a7e03d920f",
       "switch.py": "dd6651ab5bb1b3558b468b6bd9422142deb5ff833bb79ed5b4e9d4191499fbe5",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
       "number.py": "40580ccd7a21f43aa78d46c101c83f1da6a6eaf2f178d2ea8e2ecd299da14263",
-      "sensor.py": "fe35ac413dcd061db7a9b8617c90a0667d1f70f2e4846474a2cb15d018cce4c9",
+      "sensor.py": "d65b2dfe9a4d743fcd5dfb3ca19715873c8f36086a8d50cadf04f8ade4faa07b",
       "binary_sensor.py": "2a35b3dadb1a63f97f5ec8a1094c470d563717b87cceeb844b252894ccb049ae",
       "button.py": "69368d0dc0f8a1a9e336fed0da117103676670003db81d3360fc24bc0e6123b0",
       "automations/actions.py": "1834713881414e33c486c52af4882ce70e47946e75bbf6a6c5b4759771974785",
@@ -189,6 +189,7 @@
       "solaredge_composite",
       "solaredge_ha_only",
       "solax_ha",
+      "solplanet_ha",
       "sungrow_direct",
       "sungrow_ha_monitoring",
       "sungrow_ihomemanager",
@@ -9048,6 +9049,12 @@
       "label": "Neovolt integration",
       "page": "Battery-Neovolt",
       "monitoring_only": false
+    },
+    {
+      "id": "solplanet_ha",
+      "label": "Solplanet integration — monitoring only",
+      "page": "Battery-Solplanet",
+      "monitoring_only": true
     },
     {
       "id": "solaredge_composite",

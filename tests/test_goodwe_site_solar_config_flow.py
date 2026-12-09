@@ -408,6 +408,64 @@ def _setup_flow(flow: _Flow):
     return obj, created
 
 
+def test_switch_to_solplanet_opens_connection_profile(flow):
+    async def profile():
+        return {"type": "form", "step_id": "battery_connection_profile"}
+
+    obj = flow.bind(
+        "PowerSyncOptionsFlow",
+        ["_route_to_battery_options"],
+        {"async_step_battery_connection_profile": profile},
+    )
+    result = asyncio.run(obj._route_to_battery_options("solplanet"))
+    assert result["step_id"] == "battery_connection_profile"
+
+
+def test_solplanet_setup_saves_source_and_monitoring_profile(flow):
+    obj, _ = _setup_flow(flow)
+    obj._selected_battery_system = "solplanet"
+    obj._ml_options = {
+        "optimization_battery_capacity_wh": 13500,
+        "optimization_max_charge_w": 3200,
+        "optimization_max_discharge_w": 4500,
+    }
+    source = SimpleNamespace(entry_id="solplanet-entry", domain="solplanet", title="Solplanet")
+    obj.hass.config_entries.async_entries = lambda domain: [source] if domain == "solplanet" else []
+    obj.hass.config_entries.async_get_entry = lambda entry_id: source if entry_id == source.entry_id else None
+    env = obj.async_step_battery_connection_profile_setup.__func__.__globals__
+    env["discover_battery_sensor_catalog"] = lambda *args, **kwargs: {}
+    env["discover_canonical_entities"] = lambda *args, **kwargs: ({}, [])
+    result = asyncio.run(obj.async_step_battery_connection_profile_setup({
+        "battery_connection_profile": "solplanet_ha",
+        "battery_sensor_display_mode": "recommended",
+    }))
+    assert result["type"] == "create_entry"
+    assert result["title"] == "PowerSync - Solplanet"
+    assert result["data"]["battery_integration_config_entry_id"] == source.entry_id
+    assert result["data"]["battery_connection_profile"] == "solplanet_ha"
+    assert result["data"]["monitoring_mode"] is True
+    assert result["data"]["optimization_battery_capacity_wh"] == 13500
+    assert result["data"]["optimization_max_charge_w"] == 3200
+    assert result["data"]["optimization_max_discharge_w"] == 4500
+
+
+def test_solplanet_setup_rejects_missing_required_telemetry(flow):
+    obj, _ = _setup_flow(flow)
+    obj._selected_battery_system = "solplanet"
+    source = SimpleNamespace(entry_id="solplanet-entry", domain="solplanet", title="Solplanet")
+    obj.hass.config_entries.async_entries = lambda domain: [source] if domain == "solplanet" else []
+    obj.hass.config_entries.async_get_entry = lambda entry_id: source
+    env = obj.async_step_battery_connection_profile_setup.__func__.__globals__
+    env["discover_battery_sensor_catalog"] = lambda *args, **kwargs: {}
+    env["discover_canonical_entities"] = lambda *args, **kwargs: ({}, ["grid_power"])
+    result = asyncio.run(obj.async_step_battery_connection_profile_setup({
+        "battery_connection_profile": "solplanet_ha",
+        "battery_sensor_display_mode": "recommended",
+    }))
+    assert result["type"] == "form"
+    assert result["errors"]["base"] == "battery_integration_missing_telemetry"
+
+
 def _run_setup(obj, profile_inputs: list[dict], goodwe_input: dict | None = None):
     """Drive profile setup (re-submitted once per item, as when a user goes back),
     then the GoodWe connection form it routes to.  Every submission is validated
