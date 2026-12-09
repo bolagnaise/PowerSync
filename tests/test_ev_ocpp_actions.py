@@ -14151,6 +14151,55 @@ def test_waiting_tesla_solar_surplus_does_not_stop_for_standby_draw(
 
 
 @pytest.mark.parametrize(
+    ("power_kw", "charging", "stopped_before", "blocked", "expected"),
+    [
+        # Ticket 231: 0.73-1.54 kW of climate draw on a stopped three-phase
+        # car, with its commands held, was stopped again every 30 seconds.
+        (0.73, "stopped", True, True, []),
+        (1.54, "stopped", True, True, []),
+        # A real charge, or one PowerSync has not stopped yet, still stops.
+        (1.54, "charging", True, True, [0, 0]),
+        (1.54, "stopped", False, True, [0]),
+        (11.0, "stopped", True, True, [0, 0]),
+        (1.54, "stopped", True, False, []),
+    ],
+)
+def test_solar_surplus_does_not_repeat_stop_for_stopped_tesla_accessory_draw(
+    monkeypatch, power_kw, charging, stopped_before, blocked, expected,
+):
+    vin = "5YJ3E1EA1JF000001"
+    charging_entity = "sensor.test_vehicle_charging"
+    hass = _Hass([_State(charging_entity, charging)])
+    state = _solar_surplus_state(current_amps=0)
+    state.update(charging_started=False,
+                 low_surplus_start=datetime.now() - timedelta(minutes=10))
+    if stopped_before:
+        state["last_stop_command_at"] = datetime.now().astimezone()
+    state["params"].update(
+        owner_mode="smart_schedule_solar_surplus", vehicle_vin=vin,
+        voltage=230, phases=3, tesla_charging_state_entity=charging_entity,
+    )
+    monkeypatch.setitem(actions._dynamic_ev_state, "entry-1", {vin: state})
+    calls = _install_solar_surplus_runtime_stubs(monkeypatch, {
+        "battery_soc": 75, "battery_power": -10600 if blocked else 0,
+        "grid_power": 2900, "solar_power": 9900 if blocked else 0,
+    })
+    monkeypatch.setattr(actions, "_get_observed_ev_power_reading_kw",
+                        AsyncMock(return_value=(power_kw, True)))
+    monkeypatch.setattr(actions, "_ev_can_take_power", lambda *a, **k: not blocked)
+    monkeypatch.setattr(actions, "_refresh_dynamic_tesla_charger_capability",
+                        AsyncMock(return_value=True))
+    _set_external_policy(hass, vin, "override")
+
+    async def ticks():
+        for _ in range(2):
+            await actions._dynamic_ev_update_surplus(hass, _Entry(), "entry-1", vin)
+
+    asyncio.run(ticks())
+    assert calls == expected
+
+
+@pytest.mark.parametrize(
     "case,expected",
     [
         ("fresh", [0]),
