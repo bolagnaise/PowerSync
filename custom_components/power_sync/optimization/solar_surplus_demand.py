@@ -46,6 +46,8 @@ class SolarSurplusVehicle:
     min_power_kw: float = 0.0
     priority: int = 999
     charging: bool = False
+    # Charger wiring (voltage x phases / 1000) for shared-circuit limits.
+    kw_per_amp: float | None = None
 
 
 @dataclass(frozen=True)

@@ -5872,7 +5872,13 @@ class BatteryOptimizer:
                             for t in range(p_n)
                             if p_ev_max_by_vehicle[vehicle][t] > 1e-9
                         ],
-                        p_import,
+                        # The car takes neither grid nor battery, so only
+                        # import in the slots it can charge bounds its value.
+                        [
+                            p_import[t]
+                            for t in range(p_n)
+                            if p_ev_max_by_vehicle[vehicle][t] > 1e-9
+                        ],
                     ) / max(0.1, plan.charge_efficiency)
                     if is_opportunistic_solar_plan(plan)
                     else EV_SHORTFALL_PENALTY_PER_KWH

@@ -288,6 +288,7 @@ def test_cars_owned_by_smart_schedule_or_price_level_are_not_counted_twice(modul
         _canonical_ev_loadpoint_ids=lambda ids: {
             key: key.removeprefix("ble_") for key in ids
         },
+        _include_solar_surplus_circuit_wiring=lambda *_args: None,
     )
     smart_plan = types.SimpleNamespace(vehicle_id="car-a")
     coordinator._solar_surplus_forecast_inputs = (
@@ -352,3 +353,47 @@ def test_grid_is_never_bought_to_reach_the_start_threshold(modules):
     with_car, without_car = solve(plans), solve(None)
     assert sum(with_car.grid_import_w or [0.0]) <= sum(without_car.grid_import_w or [0.0]) + 1.0
     assert all(action.ev_charge_w <= 1.0 for action in with_car.schedule.actions[:1])
+
+
+def test_surplus_chargers_join_the_shared_circuit_conversion(modules):
+    import textwrap
+
+    namespace = {}
+    exec(textwrap.dedent(_extract_method("_include_solar_surplus_circuit_wiring")), namespace)
+    method = namespace["_include_solar_surplus_circuit_wiring"]
+    demand = modules.demand
+    optimizer = types.SimpleNamespace(ev_shared_circuit_kw=None)
+    # A three-phase Smart Schedule charger sets 0.72 kW/A; a single-phase
+    # surplus charger on the same 32 A circuit lowers it to 0.24 kW/A.
+    coordinator = types.SimpleNamespace(_ev_circuit_kw_per_amp=0.72, _optimizer=optimizer)
+    coordinator._ev_shared_circuit_kw = lambda: 32 * coordinator._ev_circuit_kw_per_amp
+    single = _vehicle(demand, vehicle_id="car-b")
+    single = type(single)(**{**single.__dict__, "kw_per_amp": 0.24})
+    unplanned = type(single)(**{**single.__dict__, "vehicle_id": "car-c", "kw_per_amp": 0.1})
+    method(coordinator, [single, unplanned], [types.SimpleNamespace(vehicle_id="car-b")])
+    assert coordinator._ev_circuit_kw_per_amp == pytest.approx(0.24)
+    assert optimizer.ev_shared_circuit_kw == pytest.approx(7.68)
+
+
+def test_cheap_import_outside_the_cars_slots_does_not_zero_its_value(modules):
+    from power_sync.optimization import ev_load_plan
+
+    demand = modules.demand
+    [plan] = demand.solar_surplus_ev_plans(
+        [_vehicle(demand)], _policy(demand, min_battery_soc_pct=20.0),
+        solar_kw=SOLAR_KW, load_kw=LOAD_KW,
+    )
+    optimizer = modules.optimizer.BatteryOptimizer(
+        capacity_wh=40_000, max_charge_w=10_000, max_discharge_w=10_000,
+        max_grid_import_w=20_000, backup_reserve=0.05, interval_minutes=60,
+        horizon_hours=N,
+    )
+    start = datetime(2026, 8, 19, 6, 0, tzinfo=timezone.utc)
+    # Free import in the first (sunless) hour only; battery already full.
+    result = optimizer.optimize(
+        import_prices=[0.0] + [0.30] * (N - 1), export_prices=[0.05] * N,
+        solar_forecast=list(SOLAR_KW), load_forecast=list(LOAD_KW), current_soc=1.0,
+        schedule_timestamps=[start + timedelta(hours=i) for i in range(N)],
+        allow_grid_charge=True, ev_plan=[plan],
+    )
+    assert sum(action.ev_charge_w for action in result.schedule.actions) / 1000.0 > 10.0

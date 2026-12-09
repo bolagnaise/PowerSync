@@ -20772,6 +20772,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         max_power_kw=float(max_amps) * step_kw,
                         min_power_kw=float(min_amps) * step_kw,
                         priority=int(vehicle_config.get("priority", 999) or 999),
+                        kw_per_amp=step_kw,
                         charging=bool(
                             session.get("active")
                             and not session.get("paused")
@@ -20838,10 +20839,32 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             if not added:
                 return plans
+            self._include_solar_surplus_circuit_wiring(candidates, added)
             return [*(plans or ()), *added]
         except Exception as err:
             _LOGGER.warning("Could not add Solar Surplus EV demand to the plan: %s", err)
             return plans
+
+    def _include_solar_surplus_circuit_wiring(self, vehicles, plans) -> None:
+        """Convert a shared circuit limit with the added chargers' wiring too.
+
+        A single-phase surplus charger sharing a circuit with a three-phase
+        Smart Schedule charger must use the smaller conversion, as the live
+        shared-circuit ceiling does.
+        """
+        planned = {str(plan.vehicle_id) for plan in plans}
+        steps = [
+            float(vehicle.kw_per_amp)
+            for vehicle in vehicles
+            if str(vehicle.vehicle_id) in planned and (vehicle.kw_per_amp or 0) > 0
+        ]
+        if not steps:
+            return
+        current = getattr(self, "_ev_circuit_kw_per_amp", None)
+        self._ev_circuit_kw_per_amp = min([*steps, current] if current else steps)
+        reader = getattr(self, "_ev_shared_circuit_kw", None)
+        if getattr(self, "_optimizer", None) is not None and callable(reader):
+            self._optimizer.ev_shared_circuit_kw = reader()
 
     async def _refresh_historical_ev_forecasts(self) -> None:
         """Build detached, forecast-only EV inputs from local recorded trips."""
