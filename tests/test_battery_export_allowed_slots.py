@@ -10035,6 +10035,31 @@ def test_preserve_keeps_reserve_hold_where_it_works(opt_module, case):
     assert holds == []
 
 
+def test_preserve_failed_zero_hold_renewal_applies_reserve_fallback(opt_module):
+    coordinator, battery, _state, holds, runtime = _preserve_site(opt_module, soc=96)
+    plan = SimpleNamespace(action='self_consumption', power_w=0, timestamp=datetime.now(timezone.utc))
+    asyncio.run(coordinator._execute_optimizer_action(plan))
+    assert coordinator._ev_preserve_zero_hold_active()
+
+    async def refused():
+        holds.append('refused')
+        return False
+
+    runtime['async_zero_power_optimizer_idle'] = refused
+    fallback = []
+
+    async def reserve_hold(_battery, preserve_charge=False):
+        fallback.append(preserve_charge)
+        return True
+
+    coordinator._set_idle_hold_mode = reserve_hold
+    coordinator._ev_preserve_zero_hold_at -= 300
+    asyncio.run(coordinator._set_scheduled_ev_no_discharge_mode(battery, 'renew'))
+    assert holds[-1] == 'refused'
+    assert fallback == [True]  # Not swallowed by the no-discharge dedup.
+    assert coordinator._scheduled_ev_no_discharge_active is True
+
+
 def test_preserve_release_clears_zero_hold(opt_module):
     coordinator, battery, _state, holds, _runtime = _preserve_site(opt_module, soc=96)
     plan = SimpleNamespace(action='self_consumption', power_w=0, timestamp=datetime.now(timezone.utc))

@@ -1388,6 +1388,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if held is not True:
             self._ev_preserve_zero_hold_at = None
             self._ev_preserve_zero_hold_operation = None
+            if holding:
+                # The lapsed 0 W lease no longer blocks discharge; let the
+                # reserve fallback apply instead of the no-discharge dedup.
+                self._scheduled_ev_no_discharge_active = False
             return None
         self._ev_preserve_zero_hold_at = now
         self._ev_preserve_zero_hold_operation = (
