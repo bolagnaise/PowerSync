@@ -20714,11 +20714,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             vehicles: list[SolarSurplusVehicle] = []
             scheduled_vehicles: list[SolarSurplusVehicle] = []
             manual_vehicles: list[tuple[SolarSurplusVehicle, float]] = []
+            # Scheduled Charging and manual sessions charge cars that opted
+            # out of solar charging too; only Solar Surplus honours that flag.
             for vehicle_config in get_solar_surplus_vehicle_configs(
-                self.hass, self._entry, stored
+                self.hass, self._entry, stored, include_solar_disabled=True,
             ):
                 vehicle_id = str(vehicle_config.get("vehicle_id") or "").strip()
                 if not vehicle_id:
+                    continue
+                solar_opt_in = vehicle_config.get("solar_charging_enabled", True) is not False
+                manual_now = _manual_amps(sessions.get(vehicle_id) or {}) > 0
+                if not (manual_now or scheduled_enabled or (surplus_enabled and solar_opt_in)):
                     continue
                 settings_key = executor._settings_vehicle_id(vehicle_id)
                 settings = (getattr(executor, "_settings", {}) or {}).get(settings_key)
@@ -20840,7 +20846,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 manual_amps = _manual_amps(session)
                 if manual_amps > 0:
                     manual_vehicles.append((facts, min(manual_amps, float(max_amps)) * step_kw))
-                elif surplus_enabled:
+                elif surplus_enabled and solar_opt_in:
                     vehicles.append(facts)
                 elif scheduled_enabled:
                     scheduled_vehicles.append(facts)
@@ -20956,6 +20962,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ],
                 solar_kw=[float(value or 0.0) / 1000.0 for value in (solar_w or [])],
                 load_kw=[float(value or 0.0) / 1000.0 for value in (load_w or [])],
+                interval_minutes=self._config.interval_minutes,
             )
             if plan is not None:
                 plans.append(plan)

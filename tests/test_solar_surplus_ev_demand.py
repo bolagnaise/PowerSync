@@ -468,14 +468,31 @@ def test_scheduled_charging_plans_its_window_at_or_below_the_price_ceiling(modul
     prices = [20.0] * N
     prices[3] = 45.0  # 01:00 above the 30c ceiling
     prices[4] = None  # unknown price: the executor never starts on it
+    prices[6] = 5.0  # a cheaper later hour must not pull the charging later
     plan = modes.scheduled_charging_ev_plan(
         _vehicle(demand), modes.ScheduledChargingPolicy(start_time="23:00", end_time="06:00"),
-        timestamps=stamps, import_prices_cents=prices,
+        timestamps=stamps, import_prices_cents=prices, interval_minutes=60,
     )
+    # The executor charges at full rate from the first allowed hour: 18 kWh
+    # at 7.2 kW x 0.9 takes 23:00, 00:00 and part of 02:00.
     open_slots = [power > 0 for power in plan.max_power_kw]
-    assert open_slots == [False, True, True, False, False, True, True, True, False, False, False, False]
+    assert open_slots == [False, True, True, False, False, True] + [False] * (N - 6)
+    assert plan.max_power_kw[5] == pytest.approx((18.0 - 2 * 6.48) / 0.9)
+    assert [slot for slot, _ in plan.deadline_requirements] == [1, 2, 5]
+    assert plan.deadline_requirements[-1][1] == pytest.approx(18.0)
     assert plan.forecast_only and all(plan.allow_grid) and all(plan.allow_battery)
     assert plan.energy_needed_kwh == pytest.approx(18.0)
+    optimizer = modules.optimizer.BatteryOptimizer(
+        capacity_wh=40_000, max_charge_w=10_000, max_discharge_w=10_000,
+        max_grid_import_w=20_000, backup_reserve=0.05, interval_minutes=60, horizon_hours=N)
+    result = optimizer.optimize(
+        import_prices=[(price or 20.0) / 100.0 for price in prices], export_prices=[0.05] * N,
+        solar_forecast=[0.0] * N, load_forecast=[0.5] * N, current_soc=0.5,
+        schedule_timestamps=stamps, allow_grid_charge=True, ev_plan=[plan],
+    )
+    ev_kw = [action.ev_charge_w / 1000.0 for action in result.schedule.actions]
+    assert ev_kw[1] == pytest.approx(7.2, rel=0.02) and ev_kw[2] == pytest.approx(7.2, rel=0.02)
+    assert ev_kw[6] == pytest.approx(0.0, abs=1e-3)
     preserved = modes.scheduled_charging_ev_plan(
         _vehicle(demand), modes.ScheduledChargingPolicy(
             start_time="23:00", end_time="06:00", preserve_home_battery=True),
@@ -501,8 +518,10 @@ def test_manual_session_runs_at_its_rate_until_the_car_is_full(modules):
     plan = modes.manual_session_ev_plan(
         _vehicle(demand), power_kw=7.2, n_slots=N, interval_minutes=60,
     )
-    # 18 kWh at 7.2 kW x 0.9 = 6.48 kWh per hour: three hours.
+    # 18 kWh at 7.2 kW x 0.9 = 6.48 kWh per hour: two full hours and a part.
     assert [power > 0 for power in plan.max_power_kw] == [True] * 3 + [False] * (N - 3)
+    assert plan.max_power_kw[2] == pytest.approx((18.0 - 2 * 6.48) / 0.9)
+    assert plan.min_power_kw == 0.0
     assert plan.forecast_only and plan.window_source[0] == "manual_session"
     optimizer = modules.optimizer.BatteryOptimizer(
         capacity_wh=40_000, max_charge_w=10_000, max_discharge_w=10_000,

@@ -59,6 +59,31 @@ def _price_allows(price: float | None, ceiling: float) -> bool:
     return math.isfinite(value) and value <= ceiling
 
 
+def _fixed_timeline(
+    open_powers: Sequence[float], energy: float, hours: float,
+) -> tuple[tuple[float, ...], tuple[tuple[int, float], ...]]:
+    """Return the executor's own timeline: full rate from the first open
+    slot until the car is full, with a partial final slot.
+
+    Scheduled Charging and manual sessions start as soon as they may, so
+    the optimiser must not move or throttle them. A cumulative delivery
+    stage at every charging slot pins the LP to that timeline.
+    """
+    powers: list[float] = []
+    stages: list[tuple[int, float]] = []
+    delivered = 0.0
+    for index, power in enumerate(open_powers):
+        remaining = energy - delivered
+        if power <= 1e-6 or remaining <= 1e-6:
+            powers.append(0.0)
+            continue
+        slot_power = min(power, remaining / (MODE_CHARGE_EFFICIENCY * hours))
+        powers.append(slot_power)
+        delivered += slot_power * MODE_CHARGE_EFFICIENCY * hours
+        stages.append((index, min(energy, delivered)))
+    return tuple(powers), tuple(stages)
+
+
 def _plan(
     vehicle: SolarSurplusVehicle,
     powers: tuple[float, ...],
@@ -68,11 +93,14 @@ def _plan(
     allow_battery: bool,
     preserve: bool,
     source: str,
+    stages: tuple[tuple[int, float], ...] = (),
 ) -> EVChargePlan | None:
     slots = len(powers)
     if slots == 0 or energy <= 1e-6 or not any(power > 1e-6 for power in powers):
         return None
-    minimum = max(0.0, min(max(powers), float(vehicle.min_power_kw or 0.0)))
+    # A fixed timeline already runs at the executor's rate; a minimum would
+    # forbid its partial final slot.
+    minimum = 0.0 if stages else max(0.0, min(max(powers), float(vehicle.min_power_kw or 0.0)))
     return normalize_ev_charge_plan(
         EVChargePlan(
             vehicle_id=vehicle.vehicle_id,
@@ -93,6 +121,7 @@ def _plan(
             window_source=(source,) * slots,
             initially_charging=bool(vehicle.charging),
             forecast_only=True,
+            deadline_requirements=stages,
         ),
         slots,
     )
@@ -106,6 +135,7 @@ def scheduled_charging_ev_plan(
     import_prices_cents: Sequence[float | None],
     solar_kw: Sequence[float] | None = None,
     load_kw: Sequence[float] | None = None,
+    interval_minutes: int = 30,
 ) -> EVChargePlan | None:
     """Return the car's Scheduled Charging demand, or None.
 
@@ -130,8 +160,14 @@ def scheduled_charging_ev_plan(
             if power + 1e-9 < float(vehicle.min_power_kw or 0.0):
                 power = 0.0
         powers.append(power)
+    stages: tuple[tuple[int, float], ...] = ()
+    if not policy.no_grid_import:
+        # The executor charges at full rate whenever window and price allow.
+        hours = max(1, int(interval_minutes)) / 60.0
+        powers_t, stages = _fixed_timeline(powers, energy, hours)
+        powers = list(powers_t)
     return _plan(
-        vehicle, tuple(powers), energy=energy,
+        vehicle, tuple(powers), energy=energy, stages=stages,
         allow_grid=not policy.no_grid_import,
         allow_battery=not policy.no_grid_import,
         preserve=policy.preserve_home_battery,
@@ -156,10 +192,9 @@ def manual_session_ev_plan(
     if energy <= 1e-6 or power <= 1e-6 or n_slots <= 0:
         return None
     hours = max(1, int(interval_minutes)) / 60.0
-    needed_slots = max(1, math.ceil(energy / (power * MODE_CHARGE_EFFICIENCY * hours) - 1e-9))
-    powers = tuple(power if index < needed_slots else 0.0 for index in range(n_slots))
+    powers, stages = _fixed_timeline([power] * n_slots, energy, hours)
     return _plan(
-        vehicle, powers, energy=energy,
+        vehicle, powers, energy=energy, stages=stages,
         allow_grid=True, allow_battery=True, preserve=False,
         source=MANUAL_SESSION_WINDOW_SOURCE,
     )

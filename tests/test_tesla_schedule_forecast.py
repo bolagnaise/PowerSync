@@ -121,8 +121,25 @@ def test_solar_surplus_plan_survives_a_native_schedule_and_shares_its_budget():
     smart, _, plans = m.merge_native_schedules(
         native={VIN: native}, smart={},
         price={}, plans=[surplus], canonical={}, interval_minutes=60)
-    assert plans == [surplus]
+    assert len(plans) == 1 and plans[0].max_power_kw == surplus.max_power_kw
     assert sum(smart[VIN]) / 1000 == pytest.approx(3)
+    # The surplus plan keeps only what the native windows leave: 8 - 3 kWh.
+    assert plans[0].energy_needed_kwh == pytest.approx(5)
+
+
+def test_a_native_window_before_the_sun_leaves_the_surplus_plan_nothing():
+    # The overnight native window delivers all 8 kWh before any solar.
+    native = m.TeslaScheduleForecast(VIN, [7200, 7200, 0, 0, 0], 8)
+    surplus = SimpleNamespace(
+        vehicle_id=VIN, energy_needed_kwh=8, charge_efficiency=1, forecast_only=True,
+        window_source=("solar_surplus_mode",) * 5, allow_grid=(False,) * 5,
+        allow_battery=(False,) * 5, max_power_kw=(0, 0, 5.0, 5.0, 5.0),
+    )
+    smart, _, plans = m.merge_native_schedules(
+        native={VIN: native}, smart={},
+        price={}, plans=[surplus], canonical={}, interval_minutes=60)
+    assert sum(smart[VIN]) / 1000 == pytest.approx(8)
+    assert plans == []
 
 
 def test_different_cars_at_same_time_are_separate_demand():

@@ -7,6 +7,7 @@ fixed in the battery solve, rather than offered as a movable EV decision.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 import logging
@@ -426,6 +427,12 @@ def _is_spare_solar_plan(plan: Any) -> bool:
     )
 
 
+def _with_energy(plan: Any, energy: float) -> Any:
+    if dataclasses.is_dataclass(plan):
+        return dataclasses.replace(plan, energy_needed_kwh=energy)
+    return type(plan)(**{**vars(plan), "energy_needed_kwh": energy})
+
+
 def merge_native_schedules(
     *, native: Mapping[str, TeslaScheduleForecast], smart: Mapping[str, Sequence[float]],
     price: Mapping[str, Sequence[float]], plans: Sequence[Any] | None,
@@ -450,6 +457,7 @@ def merge_native_schedules(
         if canonical.get(plan.vehicle_id, plan.vehicle_id) not in native_ids
         or _is_spare_solar_plan(plan)
     ]
+    native_delivered: dict[str, float] = {}
     for vin, forecast in native.items():
         physical = canonical.get(vin, vin)
         values = list(forecast.power_w)
@@ -478,4 +486,18 @@ def merge_native_schedules(
             delivered += values[index] * interval_minutes / 60000
             surplus_before = min(surplus_cap, surplus_before + surplus_kwh[index])
         merged[vin] = values
+        native_delivered[physical] = native_delivered.get(physical, 0.0) + delivered
+    if remaining_plans:
+        # Shared budget, the other way round: whatever the native windows
+        # deliver is no longer wanted by the car's retained surplus plan.
+        shared = []
+        for plan in remaining_plans:
+            physical = canonical.get(plan.vehicle_id, plan.vehicle_id)
+            if physical not in native_delivered or not _is_spare_solar_plan(plan):
+                shared.append(plan)
+                continue
+            energy = max(0.0, plan.energy_needed_kwh - native_delivered[physical] * plan.charge_efficiency)
+            if energy > 1e-6:
+                shared.append(_with_energy(plan, energy))
+        remaining_plans = shared
     return merged, prices, remaining_plans

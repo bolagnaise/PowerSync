@@ -10444,37 +10444,36 @@ def test_solar_surplus_configs_honor_enabled_toggle_and_coalesce_paired_ble():
             ),
         }
 
+    stored = {
+        "vehicle_charging_configs": [
+            {
+                "vehicle_id": VIN,
+                "display_name": "Primary EV",
+                "solar_charging_enabled": False,
+                "priority": 1,
+            },
+            {
+                "vehicle_id": second_vin,
+                "display_name": "Secondary EV",
+                "solar_charging_enabled": True,
+                "priority": 2,
+            },
+            {
+                "vehicle_id": "ble_bridge_alpha",
+                "display_name": "Primary bridge",
+                "solar_charging_enabled": True,
+                "priority": 3,
+            },
+            {
+                "vehicle_id": "ble_bridge_beta",
+                "display_name": "Secondary bridge",
+                "solar_charging_enabled": True,
+                "priority": 4,
+            },
+        ],
+    }
     configs = ev_planner.get_solar_surplus_vehicle_configs(
-        _FakeHass(),
-        PairedEntry(),
-        {
-            "vehicle_charging_configs": [
-                {
-                    "vehicle_id": VIN,
-                    "display_name": "Primary EV",
-                    "solar_charging_enabled": False,
-                    "priority": 1,
-                },
-                {
-                    "vehicle_id": second_vin,
-                    "display_name": "Secondary EV",
-                    "solar_charging_enabled": True,
-                    "priority": 2,
-                },
-                {
-                    "vehicle_id": "ble_bridge_alpha",
-                    "display_name": "Primary bridge",
-                    "solar_charging_enabled": True,
-                    "priority": 3,
-                },
-                {
-                    "vehicle_id": "ble_bridge_beta",
-                    "display_name": "Secondary bridge",
-                    "solar_charging_enabled": True,
-                    "priority": 4,
-                },
-            ],
-        },
+        _FakeHass(), PairedEntry(), stored,
     )
 
     assert configs == [
@@ -10485,6 +10484,12 @@ def test_solar_surplus_configs_honor_enabled_toggle_and_coalesce_paired_ble():
             "priority": 2,
         }
     ]
+    # Scheduled Charging and manual sessions still charge the opted-out car.
+    everything = ev_planner.get_solar_surplus_vehicle_configs(
+        _FakeHass(), PairedEntry(), stored,
+        include_solar_disabled=True,
+    )
+    assert [config["vehicle_id"] for config in everything] == [VIN, second_vin]
 
 
 def test_ble_only_multi_bridge_solar_configs_drop_stale_vin_profiles():

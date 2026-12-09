@@ -10884,8 +10884,14 @@ def get_solar_surplus_vehicle_configs(
     hass: "HomeAssistant",
     config_entry: "ConfigEntry",
     stored: Mapping[str, Any],
+    *,
+    include_solar_disabled: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return app solar-surplus vehicle configs, falling back to the entry charger."""
+    """Return app solar-surplus vehicle configs, falling back to the entry charger.
+
+    ``include_solar_disabled`` also returns profiles that opted out of solar
+    charging: Scheduled Charging and manual sessions still charge them.
+    """
     raw_configs = stored.get("vehicle_charging_configs", [])
     configs = _safe_vehicle_charging_configs(config_entry, raw_configs)
     if configs:
@@ -10900,7 +10906,8 @@ def get_solar_surplus_vehicle_configs(
                 configs,
                 _configured_ble_prefixes(config_entry, None, hass=hass),
             )
-            if config.get("solar_charging_enabled", True) is not False
+            if include_solar_disabled
+            or config.get("solar_charging_enabled", True) is not False
         ]
 
     opts = {**getattr(config_entry, "data", {}), **getattr(config_entry, "options", {})}
