@@ -13273,8 +13273,84 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and not runtime.get("_goodwe_load_following_replaced", False)
         )
 
+    def _full_battery_hold_active(self) -> bool:
+        """True while this plan's 0 W full-battery hold still owns the gateway."""
+        state = self._powerwall_runtime().get("force_charge_state") or {}
+        operation = getattr(self, "_full_battery_hold_operation", None)
+        return (
+            getattr(self, "_full_battery_hold_at", None) is not None
+            and operation is not None
+            and state.get("battery_output_operation_id") == operation
+            and getattr(self, "_last_executed_action", None) == "idle"
+            and state.get("active") is True
+            and state.get("source") == "optimizer"
+            and state.get("powerwall_local_dispatch") is True
+            and state.get("power_target_basis") == "battery_output"
+            and state.get("power_w") == 0
+        )
+
+    async def _hold_full_powerwall_during_free_import(
+        self, action: Any, soc: float | None, cap: float
+    ) -> bool:
+        """Hold a full Powerwall so a free or negative price serves the home.
+
+        The plan keeps such a slot as charge with no battery discharge.
+        Falling back to self-consumption spent the battery on the home instead
+        and bought the energy back minutes later (ticket 488).
+        """
+        if (
+            self.battery_system != "tesla"
+            or soc is None
+            or cap < 0.999
+            or self._powerwall_control_method() not in ("local", "auto")
+            or self._should_disable_idle_schedule()
+            or not self._current_import_price_is_free(action)
+        ):
+            return False
+        zero_hold = self._powerwall_runtime().get("async_zero_power_optimizer_idle")
+        if not callable(zero_hold):
+            return False
+        slot = getattr(action, "timestamp", None)
+        if slot is not None and getattr(self, "_full_battery_hold_refused", None) == slot:
+            return False  # Refused in this interval; self-consumption stands.
+        holding = self._full_battery_hold_active()
+        now = time.monotonic()
+        # The lease lasts ten minutes; renew it once per plan interval.
+        if not holding or now - self._full_battery_hold_at >= 240:
+            try:
+                held = await fenced_call(self, zero_hold, "full_battery_idle")
+            except OptimizerAccessLost:
+                raise
+            except Exception as err:  # noqa: BLE001 - self-consumption is the fallback
+                _LOGGER.info(
+                    "Optimizer: could not hold the full Powerwall during "
+                    "free import: %s", err,
+                )
+                held = False
+            if held is not True:
+                self._full_battery_hold_at = None
+                self._full_battery_hold_refused = slot
+                return False
+            self._full_battery_hold_at = now
+            self._full_battery_hold_operation = (
+                self._powerwall_runtime().get("force_charge_state") or {}
+            ).get("battery_output_operation_id")
+            if not holding:
+                _LOGGER.info(
+                    "Optimizer: Powerwall full at %.1f%%; holding it so the grid "
+                    "supplies the home while import is free or negative",
+                    soc * 100,
+                )
+        from ..action_events import publish_optimizer_action
+
+        self._last_executed_planned_action = action.action
+        self._last_executed_action = "idle"
+        publish_optimizer_action(self, action, "runtime_target", "idle")
+        return True
+
     async def _grid_charge_soc_cap_reached(
         self,
+        action: Any | None = None,
     ) -> tuple[bool, float | None, float]:
         """Return whether live SOC has reached the configured grid-charge cap."""
         cap = self._soc_ratio(
@@ -13298,6 +13374,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # Powerwall, including native tariff Max. Use the actuator's
                 # live local SOC to avoid repeated refusals from cached Fleet SOC.
                 soc = raw_soc / 100.0
+                if (cap >= 0.999 and action is not None
+                        and self._current_import_price_is_free(action)):
+                    if self._powerwall_control_method() == "tariff":
+                        # A cloud tariff charge is not refused at 100%; left on,
+                        # it keeps the full battery from powering the home.
+                        return False, soc, cap
+                    if self._full_battery_hold_active():
+                        # Do not swap the hold for a charge over standby losses.
+                        return soc >= 0.97, soc, cap
                 return soc >= cap - (0.0001 if cap < 0.999 else 0), soc, cap
         full_soc = self._goodwe_full_charge_blocks_curtailment()
         if full_soc is not None:
@@ -13767,7 +13852,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         return
                     try:
                         cap_reached, charge_soc_now, charge_soc_cap = (
-                            await self._grid_charge_soc_cap_reached()
+                            await self._grid_charge_soc_cap_reached(action)
                         )
                     except Exception as cap_err:
                         cap_reached = True
@@ -13781,6 +13866,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             "force charge failed; restoring conservatively: %s",
                             cap_err,
                         )
+                    if lp_matches_force and self._full_battery_hold_active():
+                        if not cap_reached:
+                            # The charge refresh below replaces the 0 W hold.
+                            self._full_battery_hold_at = None
+                        elif await self._hold_full_powerwall_during_free_import(
+                            action, charge_soc_now, charge_soc_cap
+                        ):
+                            return
                     if cap_reached:
                         if charge_soc_now is None:
                             _LOGGER.warning(
@@ -13826,6 +13919,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             "export",
                         )
                         if not cap_cancelled_for_new_action:
+                            if (
+                                lp_matches_force
+                                and await self._hold_full_powerwall_during_free_import(
+                                    action, charge_soc_now, charge_soc_cap
+                                )
+                            ):
+                                return
                             self._last_executed_planned_action = action.action
                             self._last_executed_action = "self_consumption"
                             publish_optimizer_action(self, action, "runtime_target", "self_consumption")
@@ -14841,7 +14941,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     return
                 try:
                     cap_reached, charge_soc_now, charge_soc_cap = (
-                        await self._grid_charge_soc_cap_reached()
+                        await self._grid_charge_soc_cap_reached(action)
                     )
                 except Exception as cap_err:
                     cap_reached = True
@@ -14856,10 +14956,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         cap_err,
                     )
                 if cap_reached:
+                    if await self._hold_full_powerwall_during_free_import(
+                        action, charge_soc_now, charge_soc_cap
+                    ):
+                        return
                     if (
                         getattr(self, "_last_executed_planned_action", None)
                         == action.action
                         and self._last_executed_action == "self_consumption"
+                        # A failed hold can leave its request to clean up.
+                        and not self._get_active_force_state().get("active")
                     ):
                         return
                     if self._goodwe_load_following_hold_active():

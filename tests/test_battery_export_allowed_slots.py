@@ -9826,6 +9826,142 @@ def test_full_native_tariff_powerwall_suppresses_charge_and_can_resume(opt_modul
     assert battery.force_charge_calls[0][1] == 0  # Native Max, not physical 0 W.
 
 
+def _full_free_import_site(opt_module, *, method='local', price=-0.291, hold_result=True):
+    """Ticket 488: full Powerwall, negative import, plan still says charge."""
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=1.0)
+    coordinator._config.grid_charge_soc_cap = 1.0
+    _with_local_charge_soc(coordinator, 100)
+    if method != 'local':
+        _with_native_tariff_charge_soc(coordinator, 100, method=method)
+    coordinator._supports_local_powerwall_target_power = lambda *args: method == 'local'
+    coordinator._entry.data['tesla_control_method'] = method
+    coordinator._last_display_import_prices = [price]
+    runtime = coordinator.hass.data['power_sync'][coordinator.entry_id]
+    state = runtime['force_charge_state'] = {'active': False}
+    holds = []
+
+    async def zero_hold():
+        holds.append(battery.restore_normal_calls)
+        state['battery_output_operation_id'] = f'op-{len(holds)}'
+        if isinstance(hold_result, Exception):
+            raise hold_result
+        if hold_result:
+            state.update(active=True, type='charge', source='optimizer', power_w=0,
+                         powerwall_local_dispatch=True, power_target_basis='battery_output')
+        return hold_result
+
+    runtime['async_zero_power_optimizer_idle'] = zero_hold
+    coordinator._force_state_getter = lambda: dict(state)
+    coordinator._force_state_clearer = lambda: state.update(active=False)
+    return coordinator, battery, state, holds, runtime
+
+
+def _full_charge_action():
+    return SimpleNamespace(action='charge', power_w=8174, timestamp=datetime.now(timezone.utc))
+
+
+@pytest.mark.parametrize('method', ['local', 'auto'])
+@pytest.mark.parametrize('price', [-0.291, 0.0])
+@pytest.mark.parametrize('charging', [False, True])
+def test_full_powerwall_holds_during_free_import(opt_module, method, price, charging):
+    coordinator, battery, state, holds, runtime = _full_free_import_site(
+        opt_module, method=method, price=price)
+    if charging:
+        state.update(active=True, type='charge', source='optimizer', power_w=8174,
+                     powerwall_local_dispatch=True, power_target_basis='battery')
+    run = lambda: asyncio.run(coordinator._execute_optimizer_action(_full_charge_action()))
+    run()
+    # An active charge is released before the hold takes over.
+    assert holds == [1 if charging else 0]
+    assert coordinator._last_executed_action == 'idle'
+    assert battery.self_consumption_calls == 0
+
+    # Same-interval refreshes and a small standby loss leave the hold alone.
+    runtime['powerwall_local']['coordinator'].data.soc = 98.5
+    run()
+    assert len(holds) == 1
+    # A later plan interval renews it without dropping to self-consumption.
+    coordinator._full_battery_hold_at -= 300
+    run()
+    assert len(holds) == 2
+    assert battery.restore_normal_calls == (1 if charging else 0)
+    assert battery.force_charge_calls == []
+    assert coordinator._last_executed_action == 'idle'
+
+    # The hold ends with the free price.
+    runtime['powerwall_local']['coordinator'].data.soc = 100
+    coordinator._last_display_import_prices = [0.30]
+    run()
+    assert battery.restore_normal_calls == (2 if charging else 1)
+    assert coordinator._last_executed_action == 'self_consumption'
+    assert len(holds) == 2
+
+
+def test_full_powerwall_hold_charges_again_after_real_discharge(opt_module):
+    coordinator, battery, _state, _holds, runtime = _full_free_import_site(opt_module)
+    asyncio.run(coordinator._execute_optimizer_action(_full_charge_action()))
+    runtime['powerwall_local']['coordinator'].data.soc = 96.5
+    coordinator._current_schedule = SimpleNamespace(actions=[_full_charge_action()])
+    asyncio.run(coordinator._execute_optimizer_action(coordinator._current_schedule.actions[0]))
+    assert len(battery.force_charge_calls) == 1
+    assert battery.force_charge_calls[0][1] > 0
+    assert coordinator._full_battery_hold_active() is False
+
+
+def test_full_powerwall_hold_yields_to_a_new_plan(opt_module):
+    coordinator, battery, _state, _holds, _runtime = _full_free_import_site(opt_module)
+    asyncio.run(coordinator._execute_optimizer_action(_full_charge_action()))
+    asyncio.run(coordinator._execute_optimizer_action(
+        SimpleNamespace(action='self_consumption', power_w=0, timestamp=datetime.now(timezone.utc))))
+    assert battery.restore_normal_calls == 1
+    assert coordinator._last_executed_action == 'self_consumption'
+
+
+@pytest.mark.parametrize('case', ['paid', 'no_idle', 'monitoring', 'cap'])
+def test_full_powerwall_hold_respects_settings(opt_module, case):
+    coordinator, _battery, _state, holds, _runtime = _full_free_import_site(
+        opt_module, price=0.05 if case == 'paid' else -0.1)
+    coordinator._config.disable_idle_enabled = case == 'no_idle'
+    coordinator._entry.options['monitoring_mode'] = case == 'monitoring'
+    if case == 'cap':
+        coordinator._config.grid_charge_soc_cap = 0.8
+    asyncio.run(coordinator._execute_optimizer_action(_full_charge_action()))
+    assert holds == []
+
+
+@pytest.mark.parametrize('result', [False, RuntimeError('known site import limit')])
+def test_full_powerwall_refused_hold_falls_back_once(opt_module, result):
+    coordinator, battery, _state, holds, _runtime = _full_free_import_site(
+        opt_module, hold_result=result)
+    action = _full_charge_action()
+    for _ in range(3):
+        asyncio.run(coordinator._execute_optimizer_action(action))
+    assert len(holds) == 1  # Not retried on every refresh in the same interval.
+    assert battery.restore_normal_calls == 1
+    assert coordinator._last_executed_action == 'self_consumption'
+    asyncio.run(coordinator._execute_optimizer_action(_full_charge_action()))
+    assert len(holds) == 2  # A new interval tries again.
+
+
+def test_other_zero_watt_hold_is_not_taken_for_the_full_battery_hold(opt_module):
+    coordinator, _battery, state, _holds, _runtime = _full_free_import_site(opt_module)
+    asyncio.run(coordinator._execute_optimizer_action(_full_charge_action()))
+    assert coordinator._full_battery_hold_active()
+    state['battery_output_operation_id'] = 'plain-idle-hold'
+    assert not coordinator._full_battery_hold_active()
+
+
+def test_full_powerwall_on_tariff_control_keeps_the_free_charge(opt_module):
+    """Cloud tariff charging is not refused at 100% and prevents discharge."""
+    coordinator, battery, _state, holds, _runtime = _full_free_import_site(
+        opt_module, method='tariff')
+    asyncio.run(coordinator._execute_optimizer_action(_full_charge_action()))
+    assert holds == [] and battery.restore_normal_calls == 0
+    assert len(battery.force_charge_calls) == 1
+    assert coordinator._last_executed_action == 'charge'
+
+
 @pytest.mark.parametrize('age, success, soc', [(91, True, 100), (0, False, 100),
     (0, True, float('nan')), (0, True, True), (0, True, 101)])
 def test_native_tariff_full_soc_ignores_unverified_snapshot(opt_module, age, success, soc):

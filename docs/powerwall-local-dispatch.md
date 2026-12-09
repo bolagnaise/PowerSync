@@ -169,6 +169,8 @@ Tariff discharge still requires confirmed Grid Charging Off for every configured
 
 From v2.12.1479, the optimiser checks fresh paired-gateway SOC before applying or extending a charge. At the configured charge ceiling, including 100%, it restores normal operation once and suppresses repeated cached charge attempts. It can resume charging when a later fresh reading is below the ceiling. Stale, failed or invalid local readings do not establish that the battery is full. The local command retains its independent safety check.
 
+While import is free or negative, a full Powerwall is held instead so the grid supplies the home. Local V1R and Automatic use the 0 W hold, which needs a known site import limit (from the gateway or the optimiser's grid import limit) and No Idle turned off; otherwise the Powerwall returns to self-consumption. Tariff control keeps its charge command on.
+
 Optimiser charge logs label the requested watts explicitly. The local acknowledgement reports the accepted battery target separately; measured battery/grid power establishes the physical result. A 20 kW request followed by a 10 kW acknowledgement is not proof of 20 kW charging.
 
 ## Spread Import, Spread Export and EV charging
