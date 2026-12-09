@@ -14961,6 +14961,19 @@ async def _solar_surplus_switch_to_next_vehicle(
     _LOGGER.info(f"⚡ Solar surplus EV: No other vehicles available for charging")
 
 
+def _vehicle_stop_push_message(vehicle_name: str, reason: Any) -> str:
+    """Prefix a stop reason with the car name without repeating "EV".
+
+    Stop reasons such as "EV reached target 80%" read naturally on their own,
+    but the push already names the car, so "Betty EV reached target 80%"
+    repeats the subject. Drop the generic leading "EV" in that case.
+    """
+    text = str(reason or "stopped").strip() or "stopped"
+    if text.startswith("EV ") and len(text) > 3:
+        text = text[3:].lstrip()
+    return f"{vehicle_name} {text}"
+
+
 def _refuse_rate(params: Any, reason: str, result: Optional[bool] = False) -> Optional[bool]:
     """Record why a rate command was not sent, so the caller can report it."""
     if isinstance(params, dict):
@@ -25294,7 +25307,7 @@ async def _action_stop_ev_charging_dynamic(
                     await _send_expo_push(
                         hass,
                         "EV Charging",
-                        f"{vehicle_name} {reason}",
+                        _vehicle_stop_push_message(vehicle_name, reason),
                         notification_type="ev_charge_stopped",
                     )
                 except Exception as e:

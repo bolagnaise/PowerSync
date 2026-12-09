@@ -24488,3 +24488,64 @@ def test_phase_guess_needs_comparable_current_and_power(amps, skew, expected):
         "sensor.tessy_charger_current", "sensor.tessy_charger_power", "sensor.tessy_charger_voltage",
     ])
     assert result["phases"] == expected
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("EV reached target 80%", "Betty reached target 80%"),
+        ("EV SOC unavailable", "Betty SOC unavailable"),
+        ("Outside schedule (00:00-01:00)", "Betty Outside schedule (00:00-01:00)"),
+        ("EVSE fault", "Betty EVSE fault"),
+        (None, "Betty stopped"),
+    ],
+)
+def test_stop_push_names_the_car_without_repeating_ev(reason, expected):
+    """Ticket 231: the stop push said "Betty EV reached target 80%"."""
+    assert actions._vehicle_stop_push_message("Betty", reason) == expected
+
+
+def test_dynamic_stop_push_drops_redundant_ev_prefix(monkeypatch):
+    """The Smart Schedule target stop push reads "Betty reached target 80%"."""
+    vehicle_id = "5YJTEST00000000A2"
+    pushes: list[str] = []
+    hass = _Hass([])
+    hass.bus = SimpleNamespace(async_fire=lambda name, data: None)
+
+    async def physical_stop(*_args, **_kwargs):
+        return True
+
+    async def push(_hass, _title, message, *, notification_type):
+        assert notification_type == "ev_charge_stopped"
+        pushes.append(message)
+
+    monkeypatch.setattr(actions, "_action_stop_ev_charging", physical_stop)
+    monkeypatch.setattr(actions, "_send_expo_push", push)
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {
+        vehicle_id: {
+            "active": True,
+            "cancel_timer": lambda: None,
+            "params": {
+                "owner_mode": "scheduled",
+                "dynamic_mode": "battery_target",
+                "charger_type": "tesla",
+                "vehicle_vin": vehicle_id,
+                "vehicle_name": "Betty",
+                "notify_on_complete": True,
+            },
+        }
+    }
+
+    assert asyncio.run(
+        actions._action_stop_ev_charging_dynamic(
+            hass,
+            _Entry(),
+            {
+                "vehicle_id": vehicle_id,
+                "stop_charging": True,
+                "stop_reason": "EV reached target 80%",
+            },
+        )
+    ) is True
+    assert pushes == ["Betty reached target 80%"]
