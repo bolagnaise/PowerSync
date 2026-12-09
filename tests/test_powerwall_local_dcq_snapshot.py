@@ -1522,6 +1522,10 @@ async def test_pw3_meter_snapshot_publishes_while_components_wait_then_carries_e
         api = coord.snapshot_as_api()
         assert api["v1r_components"] == coord.data.v1r_components
         assert api["solar_strings"]["strings"][0]["current_a"] == 4
+        # Ticket-21: components refresh on their slow cadence, not every poll.
+        assert client.get_pw3_components.await_count == 1
+        coord._v1r_components_next_at = 0.0
+        await coord._async_update_data()
         await coord._v1r_components_task
         assert client.get_pw3_components.await_count == 2
     finally:
@@ -1721,3 +1725,133 @@ def test_calibration_request_flag_tracks_raw_request_for_controlled_calibration(
 
     asyncio.run(coord._sync_calibration_alert(_calibration_snapshot(False)))
     assert entry_data["calibration_request_raised"] is False
+
+
+@pytest.mark.asyncio
+async def test_ticket21_pw3_components_are_read_on_slow_cadence_not_every_poll(monkeypatch):
+    """Ticket-21: a 2s meter poll must not add a components read every poll."""
+    from unittest.mock import AsyncMock
+
+    now = 1000.0
+    monkeypatch.setattr(coordinator_mod.time, "monotonic", lambda: now)
+
+    def snapshot():
+        snap = client_mod._snapshot_from_dcq(_sample_dcq(), None)
+        snap.observed_monotonic = now
+        return snap
+
+    client = SimpleNamespace(
+        version=client_mod.PowerwallVersion.PW3, local_access_enabled=True,
+        get_snapshot=AsyncMock(side_effect=snapshot),
+        get_pw3_components=AsyncMock(return_value={"components": {
+            "pch": [{"signals": [{"name": "PCH_PvVoltageA", "value": 300}]}],
+        }}),
+    )
+    coord, entry_data = _local_telemetry_coordinator(monkeypatch, client)
+    try:
+        polls = int(coordinator_mod.POWERWALL_COMPONENTS_INTERVAL // 2)
+        for _ in range(polls):
+            await coord._async_update_data()
+            if coord._v1r_components_task is not None:
+                await coord._v1r_components_task
+            now += 2.0
+        assert client.get_snapshot.await_count == polls
+        assert client.get_pw3_components.await_count == 1
+        # The local scan stays authoritative between slow refreshes, so the
+        # 30s cloud fallback poll does not take over.
+        assert coordinator_mod.POWERWALL_LOCAL_STRING_MAX_AGE > coordinator_mod.POWERWALL_COMPONENTS_INTERVAL
+        await coord._async_update_data()
+        await coord._v1r_components_task
+        assert client.get_pw3_components.await_count == 2
+    finally:
+        await coord.async_shutdown()
+
+
+def _backoff_coordinator(get_snapshot):
+    from unittest.mock import AsyncMock
+
+    client = SimpleNamespace(local_access_enabled=True, get_snapshot=AsyncMock(side_effect=get_snapshot))
+    coord = _make_poll_coordinator({})
+    coord._client = client
+    coord.update_interval = timedelta(seconds=coordinator_mod.POWERWALL_LOCAL_POLL_INTERVAL)
+    coord._schedule_v1r_diagnostics_if_due = lambda: None
+    return coord
+
+
+@pytest.mark.parametrize("failure", ["timeout", "unreachable", "incomplete"])
+def test_ticket21_meter_poll_backs_off_while_gateway_struggles_then_resets(failure, monkeypatch):
+    """Ticket-21: timeouts and incomplete DCQ reads slow the poll; a good read restores 2s."""
+    monkeypatch.setattr(coordinator_mod, "POWERWALL_LOCAL_POLL_INTERVAL", 2)
+    state = {"bad": True}
+
+    async def get_snapshot():
+        if state["bad"] and failure == "timeout":
+            raise asyncio.TimeoutError
+        if state["bad"] and failure == "unreachable":
+            raise _PowerwallUnreachableError("Gateway returned no DeviceControllerQuery data")
+        snap = await _FakeLocalClient().get_snapshot()
+        if state["bad"]:
+            snap.battery_w = None
+        return snap
+
+    coord = _backoff_coordinator(get_snapshot)
+    if failure == "incomplete":
+        # The gateway has already shown it reports every meter.
+        state["bad"] = False
+        asyncio.run(coord._async_update_data())
+        state["bad"] = True
+    intervals = []
+    for _ in range(5):
+        try:
+            asyncio.run(coord._async_update_data())
+        except Exception:
+            pass
+        intervals.append(coord.update_interval.total_seconds())
+    assert intervals == [4.0, 8.0, 10.0, 10.0, 10.0]
+
+    state["bad"] = False
+    asyncio.run(coord._async_update_data())
+    assert coord.update_interval == timedelta(seconds=2)
+
+
+def test_ticket21_backoff_never_rearms_a_stopped_poll():
+    async def get_snapshot():
+        raise asyncio.TimeoutError
+
+    coord = _backoff_coordinator(get_snapshot)
+    coord.update_interval = None
+    with pytest.raises(Exception):
+        asyncio.run(coord._async_update_data())
+    assert coord.update_interval is None
+
+
+def test_ticket21_site_that_never_reports_every_meter_keeps_normal_poll(monkeypatch):
+    monkeypatch.setattr(coordinator_mod, "POWERWALL_LOCAL_POLL_INTERVAL", 2)
+
+    async def get_snapshot():
+        snap = await _FakeLocalClient().get_snapshot()
+        snap.solar_w = None
+        return snap
+
+    coord = _backoff_coordinator(get_snapshot)
+    for _ in range(3):
+        asyncio.run(coord._async_update_data())
+    assert coord.update_interval == timedelta(seconds=2)
+
+
+def test_ticket21_replaced_client_starts_from_normal_poll(monkeypatch):
+    monkeypatch.setattr(coordinator_mod, "POWERWALL_LOCAL_POLL_INTERVAL", 2)
+
+    async def get_snapshot():
+        raise asyncio.TimeoutError
+
+    coord = _backoff_coordinator(get_snapshot)
+    for _ in range(2):
+        with pytest.raises(Exception):
+            asyncio.run(coord._async_update_data())
+    assert coord.update_interval == timedelta(seconds=8)
+    coord._seen_complete_snapshot = True
+    coord._v1r_components_task = None
+    coord.replace_client(_FakeLocalClient())
+    assert coord.update_interval == timedelta(seconds=2)
+    assert coord._seen_complete_snapshot is False

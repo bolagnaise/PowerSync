@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -75,7 +76,14 @@ POWERWALL_LOCAL_DIAGNOSTICS_INTERVAL = 300.0
 POWERWALL_LOCAL_DIAGNOSTICS_TIMEOUT = 15.0
 POWERWALL_COMPONENTS_TIMEOUT = 1.5
 POWERWALL_COMPONENTS_RETRY_INTERVAL = 30
-POWERWALL_LOCAL_STRING_MAX_AGE = 3 * POWERWALL_LOCAL_POLL_INTERVAL
+# Component readings feed diagnostics only. Reading them on every 2s meter poll
+# added a third signed V1R request per poll, so refresh them on a slower cadence.
+POWERWALL_COMPONENTS_INTERVAL = 30.0
+POWERWALL_LOCAL_STRING_MAX_AGE = 2 * POWERWALL_COMPONENTS_INTERVAL
+# Back off the meter poll while the gateway times out or returns incomplete
+# data, so a struggling gateway is not read harder. Dispatch renewals take
+# their own fresh snapshot and are not affected by this cadence.
+POWERWALL_LOCAL_BACKOFF_MAX_INTERVAL = 10.0
 POWERWALL_CALIBRATION_CLEAR_POLLS = 3
 _BACKUP_RESERVE_WRITE_LOCAL_KEY = "powerwall_local_backup_reserve_write_local_pct"
 _BACKUP_RESERVE_WRITE_USER_KEY = "powerwall_local_backup_reserve_write_user_pct"
@@ -135,7 +143,9 @@ class PowerwallLocalCoordinator(DataUpdateCoordinator[PowerwallSnapshot | None])
         self._v1r_diagnostics_task: asyncio.Task[None] | None = None
         self._v1r_components_task: asyncio.Task[None] | None = None
         self._v1r_components_retry_at = 0.0
+        self._v1r_components_next_at = 0.0
         self._v1r_components: dict[str, Any] | None = None
+        self._poll_backoff_level = 0
         self._calibration_notification_tasks: set[asyncio.Task[None]] = set()
 
         # DataUpdateCoordinator pauses its periodic schedule when it has zero
@@ -186,7 +196,14 @@ class PowerwallLocalCoordinator(DataUpdateCoordinator[PowerwallSnapshot | None])
         if task is not None:
             task.cancel()
         self._v1r_components_retry_at = 0.0
+        self._v1r_components_next_at = 0.0
         self._v1r_components = None
+        # A re-paired gateway starts from the normal cadence and must show a
+        # complete reading again before incomplete reads slow its poll.
+        self._seen_complete_snapshot = False
+        self._poll_backoff_level = 0
+        if getattr(self, "update_interval", None) is not None:
+            self.update_interval = timedelta(seconds=POWERWALL_LOCAL_POLL_INTERVAL)
         self._client = client
         self._consecutive_failures = 0
 
@@ -205,6 +222,7 @@ class PowerwallLocalCoordinator(DataUpdateCoordinator[PowerwallSnapshot | None])
             )
         except (asyncio.TimeoutError, TimeoutError) as err:
             self._consecutive_failures += 1
+            self._set_poll_backoff(True)
             if self._consecutive_failures <= 3:
                 _LOGGER.debug(
                     "Powerwall local snapshot timed out after %.0fs (attempt %s)",
@@ -227,6 +245,7 @@ class PowerwallLocalCoordinator(DataUpdateCoordinator[PowerwallSnapshot | None])
             raise UpdateFailed(f"Powerwall key rejected: {err}") from err
         except PowerwallUnreachableError as err:
             self._consecutive_failures += 1
+            self._set_poll_backoff(True)
             if self._consecutive_failures <= 3:
                 _LOGGER.debug(
                     "Powerwall local unreachable (attempt %s): %s",
@@ -236,6 +255,7 @@ class PowerwallLocalCoordinator(DataUpdateCoordinator[PowerwallSnapshot | None])
             raise UpdateFailed(f"Powerwall unreachable: {err}") from err
         except PowerwallLocalError as err:
             self._consecutive_failures += 1
+            self._set_poll_backoff(True)
             raise UpdateFailed(f"Powerwall local error: {err}") from err
 
         entry_data = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
@@ -246,6 +266,13 @@ class PowerwallLocalCoordinator(DataUpdateCoordinator[PowerwallSnapshot | None])
             self._last_success_ts = time.time()
             self._last_success_monotonic = time.monotonic()
         self._consecutive_failures = 0
+        # Incomplete reads only count once this gateway has shown it reports
+        # every meter, so a site that never does is not slowed permanently.
+        if self._snapshot_complete(snap):
+            self._seen_complete_snapshot = True
+            self._set_poll_backoff(False)
+        else:
+            self._set_poll_backoff(getattr(self, "_seen_complete_snapshot", False))
         self._discard_unverified_backup_reserve(snap)
         await self._sync_calibration_alert(snap)
         # A poll can have started before a settings write. Apply newer signed
@@ -275,6 +302,24 @@ class PowerwallLocalCoordinator(DataUpdateCoordinator[PowerwallSnapshot | None])
             snap.solar_strings = entry_data.get("solar_string_diagnostics")
         return snap
 
+    @staticmethod
+    def _snapshot_complete(snap: PowerwallSnapshot) -> bool:
+        values = (snap.soc, snap.battery_w, snap.grid_w, snap.load_w, snap.solar_w)
+        return all(type(v) in (int, float) and math.isfinite(v) for v in values)
+
+    def _set_poll_backoff(self, degraded: bool) -> None:
+        """Slow the meter poll while reads fail or are incomplete; reset on a good read."""
+        if getattr(self, "update_interval", None) is None:
+            # Polling was stopped (unpair/unload); never re-arm it here.
+            return
+        level = getattr(self, "_poll_backoff_level", 0)
+        level = min(level + 1, 3) if degraded else 0
+        self._poll_backoff_level = level
+        self.update_interval = timedelta(seconds=min(
+            POWERWALL_LOCAL_POLL_INTERVAL * 2 ** level,
+            POWERWALL_LOCAL_BACKOFF_MAX_INTERVAL,
+        ))
+
     def _update_v1r_components(self, snap: PowerwallSnapshot) -> None:
         """Collect read-only component telemetry alongside successful meter polls."""
         if getattr(self, "_v1r_components_stopped", False):
@@ -296,6 +341,10 @@ class PowerwallLocalCoordinator(DataUpdateCoordinator[PowerwallSnapshot | None])
         ):
             self._publish_legacy_solar_strings(dcq, scanned_at)
             return
+        if now < getattr(self, "_v1r_components_next_at", 0.0):
+            # Keep the last component readings until the next slow refresh.
+            return
+        self._v1r_components_next_at = now + POWERWALL_COMPONENTS_INTERVAL
         self._v1r_components_task = self.hass.async_create_task(
             self._async_refresh_v1r_components(self._client, dcq, scanned_at),
             f"powerwall_v1r_components_{self._entry_id}",
