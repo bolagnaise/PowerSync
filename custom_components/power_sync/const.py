@@ -480,9 +480,16 @@ CONF_POWERWALL_LOCAL_PAIRED_AT = "powerwall_local_paired_at"
 # Minimum battery SOC (%) below which off-grid commands are refused.
 CONF_POWERWALL_OFF_GRID_MIN_SOC = "powerwall_off_grid_min_soc"
 DEFAULT_POWERWALL_OFF_GRID_MIN_SOC = 20
-# Local poll interval for meters/SOC/grid_status when paired. Gateway samples
-# at ~1 Hz natively; 2s gives near-real-time updates with a small margin.
-POWERWALL_LOCAL_POLL_INTERVAL = 2  # seconds
+# Local poll interval for meters/SOC/grid_status when paired. Each poll costs
+# two signed v1r requests (DCQ + config.json). 2 s polling plus a PW3 component
+# read every poll (~90 requests/min) coincided with gateways timing out and
+# returning empty DCQ during local dispatch, so poll at 5 s and back off on
+# failures. Active dispatch renewals take their own fresh reads.
+POWERWALL_LOCAL_POLL_INTERVAL = 5  # seconds
+# Failed or incomplete polls double the interval up to this cap. Kept under
+# TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS (30 s) so one good poll after recovery
+# is immediately trusted again.
+POWERWALL_LOCAL_POLL_MAX_BACKOFF = 20  # seconds
 # Pairing window the user has to toggle the Powerwall switch.
 POWERWALL_PAIRING_WINDOW_SECONDS = 120
 

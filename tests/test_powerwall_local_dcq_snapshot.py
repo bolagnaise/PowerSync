@@ -74,6 +74,7 @@ const_stub = types.ModuleType(f"{PKG}.const")
 const_stub.CONF_POWERWALL_LOCAL_PAIRED = "powerwall_local_paired"
 const_stub.DOMAIN = "power_sync"
 const_stub.POWERWALL_LOCAL_POLL_INTERVAL = 5
+const_stub.POWERWALL_LOCAL_POLL_MAX_BACKOFF = 20
 const_stub.TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS = 30
 sys.modules[f"{PKG}.const"] = const_stub
 
@@ -1515,6 +1516,8 @@ async def test_pw3_meter_snapshot_publishes_while_components_wait_then_carries_e
         assert published["strings"][0]["power_w"] == 1200
         dispatch.assert_called_once_with(coord.hass, "power_sync_solar_strings_update_entry", published)
 
+        # Component reads are rate limited; let the 30 s window lapse.
+        coord._v1r_components_next_at = 0.0
         coord.data = await coord._async_update_data()
         assert coord.data.v1r_components == {
             "last_scan": published["last_scan"], "components": components, "pw3_can": firmware,
@@ -1721,3 +1724,91 @@ def test_calibration_request_flag_tracks_raw_request_for_controlled_calibration(
 
     asyncio.run(coord._sync_calibration_alert(_calibration_snapshot(False)))
     assert entry_data["calibration_request_raised"] is False
+
+
+def test_failed_and_incomplete_polls_back_off_then_recover():
+    """A struggling gateway gets polled less often; one clean poll restores the rate."""
+    from datetime import timedelta as _td
+
+    coord = _make_poll_coordinator({})
+    coord.update_interval = _td(seconds=5)
+    good = coord._client
+    incomplete = SimpleNamespace(local_access_enabled=True, get_snapshot=None)
+
+    async def _incomplete():
+        return client_mod.PowerwallSnapshot(
+            soc=50.0, solar_w=0.0, battery_w=None, grid_w=0.0, load_w=0.0,
+            grid_status="SystemGridConnected", operation_mode="self_consumption",
+            backup_reserve_percent=10, raw={},
+        )
+    incomplete.get_snapshot = _incomplete
+
+    async def _timeout():
+        raise _PowerwallUnreachableError("Timed out connecting to Powerwall gateway")
+    failing = SimpleNamespace(local_access_enabled=True, get_snapshot=_timeout)
+
+    seen = []
+    for client in (failing, failing, incomplete, failing, failing, failing):
+        coord._client = client
+        try:
+            asyncio.run(coord._async_update_data())
+        except Exception:
+            pass
+        seen.append(coord.update_interval.total_seconds())
+    assert seen == [10, 20, 20, 20, 20, 20]
+    assert coord.poll_backing_off
+
+    coord._client = good
+    asyncio.run(coord._async_update_data())
+    assert coord.update_interval.total_seconds() == 5
+    assert not coord.poll_backing_off
+    # Backoff never pushes past the control freshness window.
+    assert const_stub.POWERWALL_LOCAL_POLL_MAX_BACKOFF < const_stub.TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_pw3_components_read_at_most_every_interval_and_not_while_backing_off(monkeypatch):
+    coord = coordinator_mod.PowerwallLocalCoordinator.__new__(coordinator_mod.PowerwallLocalCoordinator)
+    calls = []
+
+    async def _components():
+        calls.append(now)
+        return {"components": {"pch": [{"signals": []}]}}
+
+    coord._client = SimpleNamespace(version=client_mod.PowerwallVersion.PW3, get_pw3_components=_components)
+    coord._entry_id = "entry"
+    coord._v1r_components_retry_at = 0.0
+    coord._v1r_components_task = None
+    coord._poll_trouble_streak = 0
+    coord.hass = SimpleNamespace(
+        data={"power_sync": {}},
+        async_create_task=lambda coro, name: asyncio.create_task(coro, name=name),
+    )
+    monkeypatch.setattr(fleet_stub, "normalize_pw3_components_strings", lambda payload: None, raising=False)
+    published = []
+    coord._publish_legacy_solar_strings = lambda dcq, at: published.append(at)
+    now = 100.0
+    monkeypatch.setattr(coordinator_mod.time, "monotonic", lambda: now)
+
+    def _poll(at):
+        return SimpleNamespace(raw={"dcq": {}}, observed_monotonic=at)
+
+    for now in (100.0, 105.0, 110.0, 125.0, 130.0, 135.0):
+        if now == 130.0:
+            coord._poll_trouble_streak = 1
+        elif now == 135.0:
+            coord._poll_trouble_streak = 0
+        coord._update_v1r_components(_poll(now))
+        if coord._v1r_components_task is not None:
+            await coord._v1r_components_task
+
+    # 100 reads; 105-125 are inside the 30 s window; 130 is backing off; 135 is due.
+    assert calls == [100.0, 135.0]
+
+    # Once component strings exist, rate-limited polls keep them untouched.
+    published.clear()
+    coord._v1r_components = {"components": {"pch": []}}
+    for now in (140.0, 145.0):
+        coord._update_v1r_components(_poll(now))
+    assert published == []
+    assert calls == [100.0, 135.0]
