@@ -789,6 +789,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._planned_ev_load_entity_id: str | None = None
         self._warned_dual_ev_overlay = False
         self._pending_ev_charge_plan: Any | None = None
+        self._solar_surplus_ev_inputs: Any | None = None
+        self._solar_surplus_forecast_inputs: Any | None = None
         if self._entry:
             from ..const import (
                 CONF_OPTIMIZATION_EV_INTEGRATION,
@@ -857,6 +859,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_planned_ev_load_forecast_w: list[float] | None = None
         self._last_effective_ev_load_forecast_w: list[float] | None = None
         self._last_ev_charge_by_vehicle_w: dict[str, list[float]] | None = None
+        self._last_solar_surplus_ev_by_vehicle_w: dict[str, list[float]] | None = None
         self._last_ev_charge_schedule_updated: datetime | None = None
         self._last_ev_source_by_vehicle_w: dict[str, dict[str, list[float]]] | None = None
         self._last_ev_optimizer_policy: dict[str, dict[str, Any]] | None = None
@@ -2726,6 +2729,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_update_time = None
         self._last_published_optimizer_parameters = None
         self._last_ev_charge_by_vehicle_w = None
+        self._last_solar_surplus_ev_by_vehicle_w = None
         self._last_ev_source_by_vehicle_w = None
         self._last_ev_charge_schedule_updated = None
         self._last_ev_optimizer_policy = None
@@ -7345,6 +7349,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._near_term_status = None
         self._last_update_time = None
         self._last_ev_charge_by_vehicle_w = None
+        self._last_solar_surplus_ev_by_vehicle_w = None
         self._last_ev_charge_schedule_updated = None
         manager = manager_for(self) if licensing else None
         control_lock = manager.control_lock(self.entry_id) if manager else nullcontext()
@@ -8703,6 +8708,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._refresh_ev_forecast_inputs()
             await self._refresh_historical_ev_forecasts()
             await self._refresh_ev_return_decisions()
+            await self._refresh_solar_surplus_ev_inputs()
             run.check_current()
             historical_ev_generation = getattr(self, "_historical_ev_generation", 0)
 
@@ -8734,6 +8740,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # overlay. The planning-only backup/V2X allowance may offset this
             # native-home import, never EV charging or battery charging.
             native_home_load_w = list(load or [])
+            # House-only load, before any EV overlay: Solar Surplus demand is
+            # what is left of the solar after the house.
+            self._solar_surplus_forecast_inputs = (
+                list(solar or []),
+                list(native_home_load_w),
+                list(prices[1]) if prices else None,
+            )
             soc, capacity = await self._get_battery_state()
             run.check_current()
             # Settle the measured interval before comparing inventory with SOC.
@@ -8797,6 +8810,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # Price-Level demand from another loadpoint.
                     self._pending_ev_charge_plan = self._build_ev_charge_plan(
                         self._price_timestamps(n_ev)
+                    )
+                    self._pending_ev_charge_plan = self._with_solar_surplus_ev_plans(
+                        self._pending_ev_charge_plan,
+                        n_slots=n_ev,
+                        price_level_loadpoints=price_projection.expected_by_loadpoint,
                     )
                     smart_components, price_components, native_loadpoint_ids = (
                         self._incorporate_tesla_schedule_forecasts(
@@ -11003,6 +11021,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             identifier: values for identifier, values in
             (getattr(result, "ev_charge_by_vehicle_w", None) or {}).items()
             if identifier not in speculative
+        } or None
+        # Solar Surplus cars are forecast only: never EV directives, but the
+        # plan graph still labels their expected charging per car.
+        from .ev_load_plan import is_opportunistic_solar_plan
+
+        solar_surplus_ids = {
+            plan.vehicle_id for plan in (getattr(self, "_pending_ev_charge_plan", None) or ())
+            if is_opportunistic_solar_plan(plan)
+        }
+        self._last_solar_surplus_ev_by_vehicle_w = {
+            identifier: values for identifier, values in
+            (getattr(result, "ev_charge_by_vehicle_w", None) or {}).items()
+            if identifier in solar_surplus_ids
         } or None
         schedule = getattr(result, "schedule", None)
         self._last_ev_charge_schedule_updated = (
@@ -20613,6 +20644,261 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as err:
             _LOGGER.debug("Optimizer: EV forecast refresh skipped: %s", err)
 
+    async def _refresh_solar_surplus_ev_inputs(self) -> None:
+        """Read plugged-in Solar Surplus cars before a solve, without commands.
+
+        Smart Schedule cars reach the solver through their charging plan. A
+        car charged by standalone Solar Surplus had none, so the battery plan
+        and the graph ignored it. Only live facts are read here: no car is
+        woken and no charger is commanded.
+        """
+        self._solar_surplus_ev_inputs = None
+        if not getattr(self, "_ev_integration_enabled", False) or self._entry is None:
+            return
+        try:
+            from ..automations.actions import (
+                _dynamic_ev_state,
+                _effective_min_charge_amps,
+                _generic_charger_effective_integer_bounds,
+                _resolve_tesla_active_charger_capability,
+                _solar_surplus_tesla_charge_limit,
+            )
+            from ..automations.ev_charging_planner import (
+                get_auto_schedule_executor,
+                get_ev_location,
+                get_solar_surplus_vehicle_configs,
+                is_ev_plugged_in,
+            )
+            from ..automations.ev_ownership import manual_stop_hold_reason
+            from ..solar_surplus_config import (
+                get_household_buffer_kw,
+                get_parallel_charge_rate_kw,
+                get_solar_surplus_max_export_price_cents,
+                get_solar_surplus_min_battery_soc,
+                get_stored_solar_surplus_config,
+            )
+            from .solar_surplus_demand import (
+                SolarSurplusPolicy,
+                SolarSurplusVehicle,
+            )
+
+            entry_data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
+            config = get_stored_solar_surplus_config(entry_data)
+            if not config.get("enabled", False):
+                return
+            executor = get_auto_schedule_executor()
+            if executor is None or getattr(executor, "config_entry", None) is not self._entry:
+                return
+            stored = getattr(entry_data.get("automation_store"), "_data", {}) or {}
+            sessions = _dynamic_ev_state.get(self._entry.entry_id, {}) or {}
+            vehicles: list[SolarSurplusVehicle] = []
+            for vehicle_config in get_solar_surplus_vehicle_configs(
+                self.hass, self._entry, stored
+            ):
+                vehicle_id = str(vehicle_config.get("vehicle_id") or "").strip()
+                if not vehicle_id:
+                    continue
+                settings_key = executor._settings_vehicle_id(vehicle_id)
+                settings = (getattr(executor, "_settings", {}) or {}).get(settings_key)
+                # Smart Schedule owns its cars, with or without a ready-by
+                # time; its own plan already carries their demand.
+                if settings is not None and getattr(settings, "enabled", False):
+                    continue
+                charger_type = vehicle_config.get("charger_type", "tesla")
+                if charger_type == "tesla":
+                    location = await get_ev_location(
+                        self.hass, self._entry, vehicle_vin=vehicle_id
+                    )
+                    if location not in ("home", "unknown"):
+                        continue
+                if not await is_ev_plugged_in(
+                    self.hass, self._entry, vehicle_vin=vehicle_id
+                ):
+                    continue
+                # A manual stop blocks automatic restarts until its hold ends.
+                if manual_stop_hold_reason(self.hass, self._entry, vehicle_id):
+                    continue
+                soc = await executor._get_vehicle_soc(vehicle_id)
+                if soc is None:
+                    continue
+                target = None
+                if charger_type == "tesla":
+                    target = await _solar_surplus_tesla_charge_limit(
+                        self.hass, self._entry, vehicle_id
+                    )
+                if target is None:
+                    # Standalone Solar Surplus has no ceiling of its own; a
+                    # disabled Smart Schedule target does not apply either.
+                    target = 100.0
+                if settings is not None:
+                    capacity = executor.resolve_vehicle_capacity(
+                        vehicle_id, settings
+                    ).effective_battery_capacity_kwh
+                else:
+                    from ..automations.ev_vehicle_capacity import (
+                        resolve_ev_battery_capacity_contract,
+                    )
+
+                    capacity = resolve_ev_battery_capacity_contract(
+                        vehicle_config,
+                        anonymous_loadpoint=charger_type != "tesla",
+                    )["effective_battery_capacity_kwh"]
+                voltage = float(vehicle_config.get("voltage") or getattr(settings, "voltage", 240) or 240)
+                phases = int(vehicle_config.get("phases") or getattr(settings, "phases", 1) or 1)
+                max_amps = vehicle_config.get("max_amps", vehicle_config.get("max_charge_amps"))
+                min_amps = vehicle_config.get("min_amps", vehicle_config.get("min_charge_amps"))
+                if max_amps is None:
+                    max_amps = getattr(settings, "max_charge_amps", 32)
+                if min_amps is None:
+                    min_amps = getattr(settings, "min_charge_amps", 5)
+                if charger_type == "tesla":
+                    # Live control limits a Tesla to the attached EVSE.
+                    capability = await _resolve_tesla_active_charger_capability(
+                        self.hass, self._entry, vehicle_id,
+                        configured_max_amps=int(max_amps),
+                        configured_voltage=int(voltage),
+                        configured_phases=phases,
+                    )
+                    if capability.get("capability_known"):
+                        max_amps = min(float(max_amps), float(capability["max_charge_amps"]))
+                        voltage = float(capability.get("voltage") or voltage)
+                        phases = int(capability.get("phases") or phases)
+                elif charger_type == "generic":
+                    # Live control intersects the profile with the charger
+                    # entity's own current range; forecast the same range.
+                    generic_params = {
+                        **vehicle_config,
+                        "min_charge_amps": min_amps,
+                        "max_charge_amps": max_amps,
+                        "charger_amps_entity": vehicle_config.get("charger_amps_entity")
+                        or getattr(settings, "charger_amps_entity", None),
+                    }
+                    low, high, valid = _generic_charger_effective_integer_bounds(
+                        self.hass, generic_params, int(max_amps),
+                    )
+                    if not valid:
+                        continue
+                    min_amps, max_amps = low, high
+                # The same backend minimum the live controller enforces
+                # (Tesla hardware floor, OCPP/Sigenergy 6 A).
+                min_amps = max(float(min_amps), float(_effective_min_charge_amps(
+                    {
+                        **vehicle_config,
+                        "charger_type": charger_type,
+                        "min_charge_amps": int(min_amps),
+                        "max_charge_amps": int(max_amps),
+                        "charger_amps_entity": vehicle_config.get("charger_amps_entity")
+                        or getattr(settings, "charger_amps_entity", None),
+                    },
+                    self.hass,
+                )))
+                if min_amps > float(max_amps):
+                    continue
+                step_kw = voltage * phases / 1000.0
+                session = sessions.get(vehicle_id) or {}
+                vehicles.append(
+                    SolarSurplusVehicle(
+                        vehicle_id=vehicle_id,
+                        soc_pct=float(soc),
+                        target_soc_pct=float(target),
+                        capacity_kwh=float(capacity or 0.0),
+                        max_power_kw=float(max_amps) * step_kw,
+                        min_power_kw=float(min_amps) * step_kw,
+                        priority=int(vehicle_config.get("priority", 999) or 999),
+                        kw_per_amp=step_kw,
+                        charging=bool(
+                            session.get("active")
+                            and not session.get("paused")
+                            and session.get("charging_started")
+                        ),
+                    )
+                )
+            self._solar_surplus_ev_inputs = (
+                SolarSurplusPolicy(
+                    min_battery_soc_pct=get_solar_surplus_min_battery_soc(config),
+                    allow_parallel=bool(config.get("allow_parallel_charging", False)),
+                    battery_reserve_kw=get_parallel_charge_rate_kw(config),
+                    household_buffer_kw=get_household_buffer_kw(config),
+                    max_export_price_cents=get_solar_surplus_max_export_price_cents(config),
+                ),
+                tuple(vehicles),
+            )
+        except Exception as err:
+            _LOGGER.debug("Optimizer: Solar Surplus EV demand unavailable: %s", err)
+
+    def _with_solar_surplus_ev_plans(
+        self,
+        plans: list | None,
+        *,
+        n_slots: int,
+        price_level_loadpoints: dict | None = None,
+    ) -> list | None:
+        """Add forecast-only Solar Surplus demand to this solve's EV plans."""
+        inputs = getattr(self, "_solar_surplus_ev_inputs", None)
+        solar_w, load_w, export_prices = (
+            getattr(self, "_solar_surplus_forecast_inputs", None) or (None, None, None)
+        )
+        if not inputs or not solar_w:
+            return plans
+        try:
+            from .solar_surplus_demand import solar_surplus_ev_plans
+
+            policy, vehicles = inputs
+            existing = [str(plan.vehicle_id) for plan in (plans or ())]
+            price_owned = [
+                str(key) for key, values in (price_level_loadpoints or {}).items()
+                if any(float(value or 0.0) > 0 for value in values)
+            ]
+            canonical = self._canonical_ev_loadpoint_ids(
+                [*existing, *price_owned, *(vehicle.vehicle_id for vehicle in vehicles)]
+            )
+            owned = {canonical.get(key, key) for key in (*existing, *price_owned)}
+            candidates = [
+                vehicle for vehicle in vehicles
+                if canonical.get(vehicle.vehicle_id, vehicle.vehicle_id) not in owned
+            ]
+            if not candidates:
+                return plans
+            added = solar_surplus_ev_plans(
+                candidates,
+                policy,
+                solar_kw=[float(value or 0.0) / 1000.0 for value in solar_w],
+                load_kw=[float(value or 0.0) / 1000.0 for value in (load_w or [])],
+                export_prices_cents=(
+                    [float(value) * 100.0 for value in export_prices]
+                    if export_prices else None
+                ),
+                n_slots=n_slots,
+            )
+            if not added:
+                return plans
+            self._include_solar_surplus_circuit_wiring(candidates, added)
+            return [*(plans or ()), *added]
+        except Exception as err:
+            _LOGGER.warning("Could not add Solar Surplus EV demand to the plan: %s", err)
+            return plans
+
+    def _include_solar_surplus_circuit_wiring(self, vehicles, plans) -> None:
+        """Convert a shared circuit limit with the added chargers' wiring too.
+
+        A single-phase surplus charger sharing a circuit with a three-phase
+        Smart Schedule charger must use the smaller conversion, as the live
+        shared-circuit ceiling does.
+        """
+        planned = {str(plan.vehicle_id) for plan in plans}
+        steps = [
+            float(vehicle.kw_per_amp)
+            for vehicle in vehicles
+            if str(vehicle.vehicle_id) in planned and (vehicle.kw_per_amp or 0) > 0
+        ]
+        if not steps:
+            return
+        current = getattr(self, "_ev_circuit_kw_per_amp", None)
+        self._ev_circuit_kw_per_amp = min([*steps, current] if current else steps)
+        reader = getattr(self, "_ev_shared_circuit_kw", None)
+        if getattr(self, "_optimizer", None) is not None and callable(reader):
+            self._optimizer.ev_shared_circuit_kw = reader()
+
     async def _refresh_historical_ev_forecasts(self) -> None:
         """Build detached, forecast-only EV inputs from local recorded trips."""
         self._historical_ev_forecasts = {}
@@ -20671,6 +20957,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._historical_ev_forecasts = {}
                     self._historical_ev_plans = {}
                     self._last_ev_charge_by_vehicle_w = None
+                    self._last_solar_surplus_ev_by_vehicle_w = None
                     self._last_ev_charge_schedule_updated = None
                     if getattr(self, "_enabled", False):
                         self._schedule_settings_reoptimization()
@@ -25137,7 +25424,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             if ev_series is not None:
                 api_response["ev_charging_w"] = ev_series
-            by_vehicle = getattr(self, "_last_ev_charge_by_vehicle_w", None)
+            by_vehicle = {
+                **(getattr(self, "_last_ev_charge_by_vehicle_w", None) or {}),
+                **(getattr(self, "_last_solar_surplus_ev_by_vehicle_w", None) or {}),
+            }
             if by_vehicle:
                 aligned_by_vehicle = {
                     vehicle_id: aligned
@@ -26151,6 +26441,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Discard old directives and recompute; no speculative allocations
             # may survive a disable/re-enable cycle.
             self._last_ev_charge_by_vehicle_w = None
+            self._last_solar_surplus_ev_by_vehicle_w = None
             self._last_ev_charge_schedule_updated = None
             if self._entry:
                 options = {**self._entry.options, CONF_OPTIMIZATION_USE_HISTORICAL_EV_DATA: enabled}
@@ -26166,6 +26457,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # also discard its result if participation changed mid-solve.
                 self._historical_ev_generation = getattr(self, "_historical_ev_generation", 0) + 1
                 self._last_ev_charge_by_vehicle_w = None
+                self._last_solar_surplus_ev_by_vehicle_w = None
                 self._last_ev_charge_schedule_updated = None
                 self._last_ev_source_by_vehicle_w = None
             self._ev_integration_enabled = ev_enabled

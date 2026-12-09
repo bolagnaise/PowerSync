@@ -42,7 +42,9 @@ from .ev_load_plan import (
     ev_charge_bounds_kw,
     expected_ev_load_kw,
     expected_ev_policy_profile,
+    is_opportunistic_solar_plan,
     normalize_ev_charge_plan,
+    opportunistic_solar_value_per_kwh,
 )
 from .planning_run import (
     FREE_PREFERENCE_DEADLINE,
@@ -5854,12 +5856,33 @@ class BatteryOptimizer:
 
         if ev_charge_active:
             # Undelivered EV energy is priced above any realistic import price
-            # so charging always wins where it is physically possible. The
+            # so charging always wins where it is physically possible, except
+            # spare-solar demand, valued just above the export it replaces. The
             # energy itself is already priced through grid_import. A tiny
             # elapsed-time coefficient only breaks ties inside free grid
             # windows, anchoring charging to the window's front.
-            for stage in range(len(ev_stages)):
-                c[ev_shortfall_var(stage)] = EV_SHORTFALL_PENALTY_PER_KWH
+            for stage, (vehicle, _stage_slot, _stage_kwh) in enumerate(ev_stages):
+                plan = ev_plans_lp[vehicle]
+                # Shortfall is pack-side energy; the bounds are grid-side
+                # prices, so gross them up by the car's charging loss.
+                c[ev_shortfall_var(stage)] = (
+                    opportunistic_solar_value_per_kwh(
+                        [
+                            p_export[t]
+                            for t in range(p_n)
+                            if p_ev_max_by_vehicle[vehicle][t] > 1e-9
+                        ],
+                        # The car takes neither grid nor battery, so only
+                        # import in the slots it can charge bounds its value.
+                        [
+                            p_import[t]
+                            for t in range(p_n)
+                            if p_ev_max_by_vehicle[vehicle][t] > 1e-9
+                        ],
+                    ) / max(0.1, plan.charge_efficiency)
+                    if is_opportunistic_solar_plan(plan)
+                    else EV_SHORTFALL_PENALTY_PER_KWH
+                )
             elapsed_hours = 0.0
             for t in range(p_n):
                 for vehicle in range(n_ev_vehicles):
@@ -6564,12 +6587,34 @@ class BatteryOptimizer:
                         b_ub.append(1.0)
 
                     min_start = p_ev_min_start_soc[vehicle][t]
+                    # Spare-solar cars must not justify buying grid to reach
+                    # their start threshold: paid grid energy charged since
+                    # this daylight run began does not count. Overnight and
+                    # free/negative-price grid charging (which happens
+                    # anyway) still does.
+                    paid_grid_slots: list[int] = []
+                    if min_start > 0.0 and is_opportunistic_solar_plan(
+                        ev_plans_lp[vehicle]
+                    ):
+                        for k in range(t - 1, -1, -1):
+                            if p_solar[k] <= 0.05:
+                                break
+                            if p_import[k] > 0.0:
+                                paid_grid_slots.append(k)
+                    # Big-M large enough that the row is slack whenever the
+                    # car is not starting, even with the grid-energy term.
+                    gate_m = cap + sum(
+                        eff * p_dt[k] * max(0.0, self.max_charge_kw)
+                        for k in paid_grid_slots
+                    )
                     A_ub[len(b_ub), energy_var(t)] = -1.0
-                    A_ub[len(b_ub), ev_start_var(vehicle, t)] = cap
+                    A_ub[len(b_ub), ev_start_var(vehicle, t)] = gate_m
                     A_ub[
                         len(b_ub), ev_solar_exception_var(vehicle, t)
-                    ] = -cap
-                    b_ub.append(cap - min_start * cap)
+                    ] = -gate_m
+                    for k in paid_grid_slots:
+                        A_ub[len(b_ub), grid_charge_var(k)] = eff * p_dt[k]
+                    b_ub.append(gate_m - min_start * cap)
 
                     raw_floor = p_ev_battery_floor_soc[vehicle][t]
                     stop_floor = (
