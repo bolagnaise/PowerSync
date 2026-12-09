@@ -1622,8 +1622,9 @@ async def test_coordinator_reconciles_setting_after_its_final_await():
         _sync_calibration_alert=alert, _update_v1r_components=lambda s: None, _consecutive_failures=0)
     ns.update(POWERWALL_LOCAL_SNAPSHOT_TIMEOUT=1, _CLOUD_FALLBACK_PENDING_KEY="pending_cloud",
               TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS=30)
-    fn = load_function(ROOT / "powerwall_local/coordinator.py", "_async_update_data", ns)
-    poll = asyncio.create_task(fn(coordinator))
+    # _async_update_data wraps this poll body with the failure backoff.
+    fn = load_function(ROOT / "powerwall_local/coordinator.py", "_async_poll_snapshot", ns)
+    poll = asyncio.create_task(fn(coordinator, coordinator._client))
     await started.wait()
     ns["_record_setting_observation"](runtime, {"default_real_mode": "autonomous"}, "local")
     release.set()
@@ -2003,7 +2004,8 @@ async def test_new_dcq_with_missing_config_cannot_discard_recent_setting_readbac
         _sync_calibration_alert=AsyncMock(), _update_v1r_components=lambda s: None, _consecutive_failures=0)
     ns.update(POWERWALL_LOCAL_SNAPSHOT_TIMEOUT=1, _CLOUD_FALLBACK_PENDING_KEY="pending_cloud",
               TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS=30)
-    fn = load_function(ROOT / "powerwall_local/coordinator.py", "_async_update_data", ns)
+    poll = load_function(ROOT / "powerwall_local/coordinator.py", "_async_poll_snapshot", ns)
+    fn = lambda coord: poll(coord, coord._client)
     assert (await fn(coordinator)).operation_mode is None
     getter = load_function(ROOT / "powerwall_host.py", "confirmed_local_powerwall_setting", ns)
     assert getter(ns["hass"], ns["entry"], "operation_mode", max_age=30) == "autonomous"
@@ -2318,8 +2320,8 @@ async def test_actual_getters_cannot_recover_expired_settings_from_newer_dcq(
     load_function(ROOT / "powerwall_host.py", "confirmed_local_powerwall_setting", ns)
     load_function(ROOT / "tesla_grid_control.py", "_optional_bool", ns)
     load_function(ROOT / "tesla_grid_control.py", "tesla_grid_charging_enabled_from_site_info", ns)
-    update = load_function(ROOT / "powerwall_local/coordinator.py", "_async_update_data", ns)
-    coordinator.data = await update(coordinator)
+    poll = load_function(ROOT / "powerwall_local/coordinator.py", "_async_poll_snapshot", ns)
+    coordinator.data = await poll(coordinator, coordinator._client)
     cls = next(node for node in ast.parse((ROOT / filename).read_text()).body
                if isinstance(node, ast.ClassDef) and node.name == classname)
     getter = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == property_name)
@@ -2341,7 +2343,7 @@ async def test_actual_getters_cannot_recover_expired_settings_from_newer_dcq(
     clock[0] = 1032.0
     snap.observed_monotonic = clock[0]
     setattr(snap, field, cloud_value)
-    coordinator.data = await update(coordinator)
+    coordinator.data = await poll(coordinator, coordinator._client)
     assert field not in runtime["powerwall_setting_observations"]
     assert ns["confirmed_local_powerwall_setting"](ns["hass"], ns["entry"], field, max_age=30) == cloud_value
     assert ns[property_name](entity) == cloud_value
