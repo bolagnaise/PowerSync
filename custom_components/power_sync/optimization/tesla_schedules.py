@@ -441,6 +441,25 @@ def _is_fixed_timeline_plan(plan: Any) -> bool:
     )
 
 
+def _is_retained_plan(plan: Any) -> bool:
+    """Plans that stay with the LP for a native-scheduled car.
+
+    Solar Surplus and No-grid-import Scheduled Charging take only solar (and
+    for Scheduled, the home battery): the LP picks their rate, so they share
+    the car's energy and charger with the fixed native windows.
+    """
+    if _is_spare_solar_plan(plan):
+        return True
+    sources = tuple(getattr(plan, "window_source", ()) or ())
+    return (
+        bool(getattr(plan, "forecast_only", False))
+        and bool(sources)
+        and all(source == "scheduled_charging" for source in sources)
+        and not getattr(plan, "deadline_requirements", ())
+        and not any(getattr(plan, "allow_grid", ()) or ())
+    )
+
+
 def _with_fields(plan: Any, **changes: Any) -> Any:
     if dataclasses.is_dataclass(plan):
         return dataclasses.replace(plan, **changes)
@@ -469,7 +488,7 @@ def merge_native_schedules(
     remaining_plans = None if plans is None else [
         plan for plan in plans
         if canonical.get(plan.vehicle_id, plan.vehicle_id) not in native_ids
-        or _is_spare_solar_plan(plan)
+        or _is_retained_plan(plan)
     ]
     native_delivered: dict[str, float] = {}
     native_power_kw: dict[str, list[float]] = {}
@@ -510,7 +529,7 @@ def merge_native_schedules(
         shared = []
         for plan in remaining_plans:
             physical = canonical.get(plan.vehicle_id, plan.vehicle_id)
-            if physical not in native_delivered or not _is_spare_solar_plan(plan):
+            if physical not in native_delivered or not _is_retained_plan(plan):
                 shared.append(plan)
                 continue
             energy = max(0.0, plan.energy_needed_kwh - native_delivered[physical] * plan.charge_efficiency)

@@ -155,6 +155,21 @@ def test_a_native_window_that_fills_the_car_leaves_the_surplus_plan_nothing():
     assert plans == []
 
 
+def test_a_no_grid_scheduled_plan_stays_with_the_lp_and_shares_the_budget():
+    native = m.TeslaScheduleForecast(VIN, [0, 5000, 0], 10)
+    scheduled = SimpleNamespace(
+        vehicle_id=VIN, energy_needed_kwh=10, charge_efficiency=1, forecast_only=True,
+        window_source=("scheduled_charging",) * 3, allow_grid=(False,) * 3,
+        allow_battery=(True,) * 3, max_power_kw=(7.2, 7.2, 0), deadline_requirements=(),
+    )
+    smart, _, plans = m.merge_native_schedules(
+        native={VIN: native}, smart={},
+        price={}, plans=[scheduled], canonical={}, interval_minutes=60)
+    assert smart[VIN] == pytest.approx([0, 5000, 0])
+    assert len(plans) == 1 and plans[0].energy_needed_kwh == pytest.approx(5)
+    assert plans[0].max_power_kw == pytest.approx((7.2, 2.2, 0))
+
+
 def test_a_manual_session_joins_the_native_union():
     native = m.TeslaScheduleForecast(VIN, [0, 5000, 0], 10)
     manual = SimpleNamespace(
