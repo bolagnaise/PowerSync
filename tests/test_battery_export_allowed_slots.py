@@ -7949,6 +7949,133 @@ def test_active_grid_charge_is_released_when_mains_headroom_runs_out(opt_module)
     assert coordinator._last_executed_action == "self_consumption"
 
 
+def _ticket_477_mains_hold_coordinator(opt_module, battery, hold_result=True):
+    """Ticket 477: a car fills a 16 A three-phase mains limit before dawn."""
+    coordinator = _ticket_220_mains_coordinator(
+        opt_module,
+        battery,
+        0.12,
+        {"phase_type": "three", "max_grid_import_amps": 16, "default_voltage": 240},
+    )
+    hold_calls = []
+
+    async def _set_backup_mode():
+        hold_calls.append(True)
+        return hold_result
+
+    # 11.5 kW house and car within the 11.52 kW limit; no room to charge.
+    coordinator.energy_coordinator = SimpleNamespace(
+        data={
+            "solar_power": 0.0,
+            "load_power": 11.4,
+            "grid_power": 11.4,
+            "battery_power": 0.0,
+        },
+        set_backup_mode=_set_backup_mode,
+    )
+    return coordinator, hold_calls
+
+
+def test_mains_limited_grid_charge_holds_battery_instead_of_feeding_car(opt_module):
+    """Ticket 477: self-consumption drained a battery planned to charge into the car."""
+    battery = _FakeBattery()
+    coordinator, hold_calls = _ticket_477_mains_hold_coordinator(opt_module, battery)
+
+    action = SimpleNamespace(action="charge", power_w=5000)
+    asyncio.run(coordinator._execute_optimizer_action(action))
+
+    assert battery.force_charge_calls == []
+    assert battery.self_consumption_calls == 0
+    assert hold_calls == [True]
+    assert coordinator._last_executed_action == "idle"
+
+    # The next cycle keeps the hold instead of releasing it and re-applying.
+    restores = []
+
+    async def _restore_work_mode_from_idle():
+        restores.append(True)
+        return True
+
+    coordinator.energy_coordinator.restore_work_mode_from_idle = (
+        _restore_work_mode_from_idle
+    )
+    asyncio.run(coordinator._execute_optimizer_action(action))
+
+    assert restores == []
+    assert battery.self_consumption_calls == 0
+    assert battery.force_charge_calls == []
+    assert coordinator._last_executed_action == "idle"
+
+
+def test_active_grid_charge_holds_battery_when_mains_headroom_runs_out(opt_module):
+    """Ticket 477: the active force charge ended in self-consumption at 06:10."""
+    from datetime import timedelta
+
+    battery = _FakeBattery()
+    coordinator, hold_calls = _ticket_477_mains_hold_coordinator(opt_module, battery)
+    now = opt_module.dt_util.utcnow()
+    coordinator._optimizer_force_state = {
+        "active": True,
+        "type": "charge",
+        "power_w": 250,
+        "expires_at": now + timedelta(minutes=10),
+        "hardware_expires_at": now + timedelta(minutes=10),
+        "source": "optimizer",
+        "scope": "optimizer",
+    }
+    coordinator._last_executed_planned_action = "charge"
+    coordinator._last_executed_action = "charge"
+
+    asyncio.run(
+        coordinator._execute_optimizer_action(
+            SimpleNamespace(action="charge", power_w=5000)
+        )
+    )
+
+    assert battery.force_charge_calls == []
+    assert hold_calls == [True]
+    assert battery.self_consumption_calls == 0
+    assert coordinator._optimizer_force_state.get("active") is not True
+    assert coordinator._last_executed_action == "idle"
+
+
+def test_mains_limited_charge_uses_self_consumption_when_hold_unconfirmed(opt_module):
+    battery = _FakeBattery()
+    coordinator, hold_calls = _ticket_477_mains_hold_coordinator(
+        opt_module, battery, hold_result=False
+    )
+
+    asyncio.run(
+        coordinator._execute_optimizer_action(
+            SimpleNamespace(action="charge", power_w=5000)
+        )
+    )
+
+    assert hold_calls == [True]
+    assert battery.force_charge_calls == []
+    assert battery.self_consumption_calls == 1
+    assert coordinator._last_executed_action == "self_consumption"
+
+
+def test_mains_limited_charge_keeps_self_consumption_when_load_exceeds_limit(opt_module):
+    """Holding would leave the grid above the mains limit, so the battery helps."""
+    battery = _FakeBattery()
+    coordinator, hold_calls = _ticket_477_mains_hold_coordinator(opt_module, battery)
+    coordinator.energy_coordinator.data.update(
+        {"load_power": 12.5, "grid_power": 12.5}
+    )
+
+    asyncio.run(
+        coordinator._execute_optimizer_action(
+            SimpleNamespace(action="charge", power_w=5000)
+        )
+    )
+
+    assert hold_calls == []
+    assert battery.self_consumption_calls == 1
+    assert coordinator._last_executed_action == "self_consumption"
+
+
 def test_grid_charge_without_home_power_mains_limit_keeps_scheduled_power(opt_module):
     battery = _FakeBattery()
     coordinator = _ticket_220_mains_coordinator(

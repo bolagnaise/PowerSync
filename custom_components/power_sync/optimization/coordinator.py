@@ -12986,17 +12986,84 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         sized without it stacked a full battery charge on a running car and
         tripped the main breaker (ticket 220). Live site load includes the car.
         """
+        limit_w = self._home_power_mains_limit_w()
+        if limit_w is None:
+            return None
+        return self._live_site_import_charge_limit_w(limit_w, use_optimizer_limit=False)
+
+    def _home_power_mains_limit_w(self) -> float | None:
+        """Return the configured Home Power mains limit in W, if any."""
         try:
             entry_data = self.hass.data.get(DOMAIN, {}).get(self.entry_id, {})
             store = entry_data.get("automation_store") if isinstance(entry_data, dict) else None
             settings = (getattr(store, "_data", None) or {}).get("home_power_settings")
-            limit_w = _home_power_site_import_limit_w(settings)
+            return _home_power_site_import_limit_w(settings)
         except Exception as err:  # noqa: BLE001 - settings are optional
             _LOGGER.debug("Optimizer: Home Power mains limit unavailable: %s", err)
             return None
-        if limit_w is None:
-            return None
-        return self._live_site_import_charge_limit_w(limit_w, use_optimizer_limit=False)
+
+    def _site_load_fits_mains_limit(self) -> bool:
+        """Return True when house and car load fit the mains limit unaided.
+
+        Holding the battery leaves the grid to supply the site load net of
+        solar. Only then is a hold as safe as self-consumption for the main.
+        """
+        limit_w = self._home_power_mains_limit_w()
+        data = self._get_energy_data()
+        if limit_w is None or not isinstance(data, dict):
+            return False
+        solar_w = self._kw_to_w(data.get("solar_power"))
+        load_w = self._kw_to_w(data.get("site_load_power", data.get("load_power")))
+        if solar_w is not None and load_w is not None:
+            net_w = load_w - solar_w
+        else:
+            grid_w = self._kw_to_w(data.get("grid_power"))
+            battery_w = self._kw_to_w(data.get("battery_power"))
+            if grid_w is None or battery_w is None:
+                return False
+            # Battery power is positive while discharging.
+            net_w = grid_w + battery_w
+        return net_w <= limit_w
+
+    def _mains_limit_charge_hold_continues(self, action: Any) -> bool:
+        """Return True while a mains-limited charge should keep its hold."""
+        return (
+            getattr(self, "_mains_limit_charge_hold", False) is True
+            # A later plain IDLE replaces the preserve hold this relies on.
+            and getattr(self, "_idle_ev_grid_hold_applied", False) is True
+            and self._last_executed_action == "idle"
+            and self._mains_limit_blocks_grid_charge(action)
+            and self._site_load_fits_mains_limit()
+        )
+
+    async def _hold_for_mains_limited_charge(self, battery, action) -> bool:
+        """Hold the battery when the mains limit leaves no room to charge it.
+
+        The plan values this energy enough to buy it now, so self-consumption
+        would spend it on the car that fills the mains limit instead (ticket
+        477). Keep self-consumption only when the load alone exceeds the limit
+        or the hold is not confirmed.
+        """
+        if not self._site_load_fits_mains_limit():
+            return False
+        if await self._set_idle_hold_mode(battery, preserve_charge=True) is not True:
+            _LOGGER.warning(
+                "Optimizer: battery hold at the mains limit was not confirmed; "
+                "using self_consumption"
+            )
+            return False
+        from ..action_events import publish_optimizer_action
+
+        self._mains_limit_charge_hold = True
+        self._idle_ev_grid_hold_applied = True
+        self._last_executed_planned_action = action.action
+        self._last_executed_action = "idle"
+        publish_optimizer_action(self, action, "runtime_target", "idle")
+        _LOGGER.info(
+            "Optimizer: mains limit leaves no room to charge; holding the "
+            "battery so it does not supply the site load"
+        )
+        return True
 
     def _mains_limit_blocks_grid_charge(self, action: Any) -> bool:
         """Return True when the mains limit leaves no room for grid charging.
@@ -14140,6 +14207,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             await battery.restore_normal()
                         elif hasattr(battery, "set_self_consumption_mode"):
                             await fenced_call(self, lambda: battery.set_self_consumption_mode(), 'set_self_consumption_mode')
+                        if await self._hold_for_mains_limited_charge(battery, action):
+                            return
                         self._last_executed_planned_action = action.action
                         self._last_executed_action = "self_consumption"
                         publish_optimizer_action(self, action, "runtime_target", "self_consumption")
@@ -14884,6 +14953,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._last_executed_planned_action = action.action
                 publish_optimizer_action(self, action, "runtime_target", "idle")
                 return
+            if (
+                prev == "idle"
+                and effective_action == "charge"
+                and self._mains_limit_charge_hold_continues(action)
+            ):
+                # Exiting the hold would release it until the same mains
+                # check holds again, letting the battery feed the car.
+                self._last_executed_planned_action = action.action
+                publish_optimizer_action(self, action, "runtime_target", "idle")
+                return
             if prev == "idle" and effective_action == "charge":
                 charge_headroom_blocked = getattr(self, "_cloud_tariff_charge_headroom_blocked", None)
                 if self.battery_system == "tesla" and charge_headroom_blocked is not None:
@@ -14901,6 +14980,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if prev == "idle" and effective_action != "idle":
                 self._idle_ev_grid_hold_applied = False
                 self._managed_ev_refusal_hold = False
+                self._mains_limit_charge_hold = False
                 if getattr(self, "_idle_no_discharge_active", False):
                     if not await self._restore_idle_no_discharge_mode(
                         "optimizer action transition"
@@ -15126,10 +15206,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     publish_optimizer_action(self, action, "runtime_target", "self_consumption")
                     return
                 if hasattr(battery, "force_charge"):
-                    if (
+                    yield_to_solar = (
                         self._tesla_force_charge_should_yield_to_live_solar(action)
-                        or self._mains_limit_blocks_grid_charge(action)
-                    ):
+                    )
+                    if yield_to_solar or self._mains_limit_blocks_grid_charge(action):
+                        if (
+                            not yield_to_solar
+                            and await self._hold_for_mains_limited_charge(
+                                battery, action
+                            )
+                        ):
+                            return
                         effective_action = "self_consumption"
                         if hasattr(battery, "set_self_consumption_mode"):
                             await fenced_call(self, lambda: battery.set_self_consumption_mode(), 'set_self_consumption_mode')
