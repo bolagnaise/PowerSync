@@ -258,6 +258,13 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict,
     if software_import not in (None, 0):
         value = _number(software_import, "site import limit")
         imported = value if imported is None else min(imported, value)
+    site_info = (getattr(snapshot, "raw", {}) or {}).get("config", {}).get("site_info", {})
+    if imported is None and target_w == 0 and site_info.get("max_site_meter_power_ac") is not None:
+        # A 0 W hold adds no battery import. When the gateway explicitly
+        # reports no import limit and PowerSync has none, there is no limit
+        # for the home's own draw to breach; the site is left to its owner
+        # (ticket 488). A missing field is not proof of "unset".
+        imported = math.inf
     if imported is None or imported < 0:
         raise ValueError("Fixed battery output requires a known site import limit")
     # Up-to discharge never exceeds home demand after solar, and charging takes

@@ -405,3 +405,50 @@ async def test_up_to_start_rejects_charge_and_non_output_bases():
         with pytest.raises(ValueError, match="mode"):
             await controller.start(mode, 1800, 600, target_basis=basis, output_mode="up_to")
     client.dispatch_battery_power.assert_not_awaited()
+
+
+@pytest.mark.parametrize("gateway_import", [1e9, 2e9])
+@pytest.mark.parametrize("software_import", [None, 0])
+@pytest.mark.parametrize("mode", ["charge", "discharge"])
+def test_zero_hold_runs_on_a_site_with_no_import_limit_anywhere(gateway_import, software_import, mode):
+    # Ticket 488: many sites have no gateway or PowerSync import limit. A 0 W
+    # hold adds no battery import, so there is no limit for it to breach and
+    # the full-battery free-import hold must not be refused there.
+    sample = fixed_snapshot(soc=100, imported=gateway_import, grid_charging_enabled=True)
+    options = config(optimization_max_discharge_w=10000, optimization_max_charge_w=10000,
+                     optimization_max_grid_import_w=software_import)
+    assert module.battery_watts(mode, 0, sample, options, target_basis="battery_output") == 0
+
+
+@pytest.mark.parametrize("mode,power", [("charge", 3000), ("discharge", 1800)])
+def test_nonzero_fixed_output_still_needs_a_known_import_limit(mode, power):
+    sample = fixed_snapshot(soc=50, imported=None, grid_charging_enabled=True)
+    options = config(optimization_max_discharge_w=10000, optimization_max_charge_w=10000,
+                     optimization_max_grid_import_w=None)
+    with pytest.raises(ValueError, match="known site import limit"):
+        module.battery_watts(mode, power, sample, options, target_basis="battery_output")
+
+
+def test_zero_hold_still_respects_a_known_import_limit():
+    with pytest.raises(ValueError, match="import"):
+        module.battery_watts("charge", 0, fixed_snapshot(load=9000, solar=0, imported=5),
+                             fixed_config(), target_basis="battery_output")
+
+
+def test_zero_hold_without_import_limits_needs_a_readable_gateway_config():
+    sample = fixed_snapshot(soc=100, imported=None)
+    sample.raw["config"]["site_info"] = "unavailable"
+    with pytest.raises(ValueError, match="site limits unavailable"):
+        module.battery_watts("charge", 0, sample, config(), target_basis="battery_output")
+
+
+@pytest.mark.parametrize("site_info", [{}, {"max_site_meter_power_ac": None}, None])
+def test_zero_hold_treats_a_missing_gateway_import_field_as_unknown(site_info):
+    sample = fixed_snapshot(soc=100)
+    if site_info is None:
+        del sample.raw["config"]["site_info"]
+    else:
+        sample.raw["config"]["site_info"] = site_info
+    options = config(optimization_max_grid_import_w=None)
+    with pytest.raises(ValueError, match="known site import limit"):
+        module.battery_watts("charge", 0, sample, options, target_basis="battery_output")
