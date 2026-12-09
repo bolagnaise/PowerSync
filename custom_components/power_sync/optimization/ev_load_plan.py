@@ -40,7 +40,6 @@ OPPORTUNISTIC_SOLAR_SOURCES = frozenset(
 # margin above export, and below the cheapest import so buying grid energy
 # to unlock the car's start can never pay.
 OPPORTUNISTIC_SOLAR_MARGIN_PER_KWH = 0.05
-OPPORTUNISTIC_SOLAR_MIN_MARGIN_PER_KWH = 0.005
 
 
 def is_opportunistic_solar_plan(plan) -> bool:
@@ -69,8 +68,12 @@ def opportunistic_solar_value_per_kwh(
     value = best_export + OPPORTUNISTIC_SOLAR_MARGIN_PER_KWH
     imports = _finite_values(import_prices)
     if imports:
-        value = min(value, min(imports) - 0.01)
-    return max(value, best_export + OPPORTUNISTIC_SOLAR_MIN_MARGIN_PER_KWH)
+        # Halfway between export and the cheapest import beats exporting
+        # without making grid energy worth buying. If export beats import,
+        # the import price wins: buying grid for the car never pays.
+        cheapest = min(imports)
+        value = min(value, (best_export + cheapest) / 2.0, cheapest)
+    return max(0.0, value)
 
 
 def _finite(value: object, default: float = 0.0) -> float:

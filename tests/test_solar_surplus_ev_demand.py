@@ -237,9 +237,11 @@ def test_spare_solar_value_sits_between_export_and_cheapest_import(modules):
     from power_sync.optimization import ev_load_plan
 
     assert ev_load_plan.opportunistic_solar_value_per_kwh([0.05, 0.08], [0.30]) == pytest.approx(0.13)
-    # Cheap overnight import caps it, but it always beats exporting.
-    assert ev_load_plan.opportunistic_solar_value_per_kwh([0.05], [0.09]) == pytest.approx(0.08)
-    assert ev_load_plan.opportunistic_solar_value_per_kwh([0.05], [0.02]) == pytest.approx(0.055)
+    # Cheap overnight import caps it; when export beats import the import
+    # ceiling still wins, so grid energy is never bought for the car.
+    assert ev_load_plan.opportunistic_solar_value_per_kwh([0.05], [0.09]) == pytest.approx(0.07)
+    assert ev_load_plan.opportunistic_solar_value_per_kwh([0.05], [0.02]) == pytest.approx(0.02)
+    assert ev_load_plan.opportunistic_solar_value_per_kwh([0.0], [-0.05]) == 0.0
     demand = modules.demand
     [plan] = demand.solar_surplus_ev_plans(
         [_vehicle(demand)], _policy(demand), solar_kw=SOLAR_KW, load_kw=LOAD_KW,
