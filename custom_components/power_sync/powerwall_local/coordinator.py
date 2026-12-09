@@ -90,8 +90,8 @@ _CLOUD_FALLBACK_PENDING_KEY = "powerwall_local_cloud_fallback_pending"
 
 
 def _snapshot_complete(snap: Any) -> bool:
-    """Whether a poll carried the core readings control depends on."""
-    for attr in ("soc", "battery_w", "grid_w"):
+    """Whether a poll carried every reading the client's retry requires."""
+    for attr in ("soc", "battery_w", "grid_w", "load_w", "solar_w"):
         value = getattr(snap, attr, None)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
             return False

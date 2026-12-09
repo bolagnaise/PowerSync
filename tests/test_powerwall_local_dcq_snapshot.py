@@ -1747,8 +1747,16 @@ def test_failed_and_incomplete_polls_back_off_then_recover():
         raise _PowerwallUnreachableError("Timed out connecting to Powerwall gateway")
     failing = SimpleNamespace(local_access_enabled=True, get_snapshot=_timeout)
 
+    async def _no_solar():
+        return client_mod.PowerwallSnapshot(
+            soc=50.0, solar_w=None, battery_w=0.0, grid_w=0.0, load_w=0.0,
+            grid_status="SystemGridConnected", operation_mode="self_consumption",
+            backup_reserve_percent=10, raw={},
+        )
+    no_solar = SimpleNamespace(local_access_enabled=True, get_snapshot=_no_solar)
+
     seen = []
-    for client in (failing, failing, incomplete, failing, failing, failing):
+    for client in (failing, failing, incomplete, no_solar, failing, failing):
         coord._client = client
         try:
             asyncio.run(coord._async_update_data())
