@@ -352,11 +352,15 @@ existing behaviour. Battery Mode shows the tariff control path and
 `low_usable_soc_export` reason; Battery Power and Grid Power show the measured
 result.
 
-### Allow grid charging
+### Allow optimiser to charge from grid
 
 When enabled, Smart Optimization may plan forced battery charging from grid
 import when prices make it worthwhile. When disabled, Charge By Time cannot force
 grid charging, but solar surplus can still charge the battery naturally.
+
+This is not the Powerwall **Grid Charging** switch. That switch is Tesla's own
+charge-from-grid setting, shown under Powerwall settings as **Powerwall grid
+charging**. The optimiser setting decides whether PowerSync plans grid charging.
 
 For paired Powerwalls using Local V1R or Automatic control's native tariff
 route, an authorised optimiser charge can temporarily enable Tesla's
@@ -480,10 +484,10 @@ grid charging; solar surplus can still charge the battery.
 
 ### Grid charge blackout windows
 
-In **Smart Optimization → Grid & site constraints**, set **Grid charge
+In **Smart Optimization → Grid charging, export price & site limits**, set **Grid charge
 blackout windows** to the daily times when PowerSync should block forced grid
 charging. Times use the site's local clock. For example, to allow grid charging
-from midnight to 6 am, enable **Allow grid charging** and paste this range.
+from midnight to 6 am, enable **Allow optimiser to charge from grid** and paste this range.
 
 ```json
 [{"start":"06:00","end":"00:00"}]
@@ -599,7 +603,7 @@ Sigenergy and AlphaESS from their configured export limit, and Fronius
 Reserva/GEN24 from the inverter's Export Limit Control soft limit when the
 `fronius_modbus` web API is configured and that soft limit is enabled. On every
 other path, and on Fronius sites without the soft limit, set **Maximum grid
-export** under Smart Optimization → Grid & site constraints. While it is blank,
+export** under Smart Optimization → Grid charging, export price & site limits. While it is blank,
 `profit_max_solar_export.capability.reason` reads `export_limit_not_configured`,
 a repair is raised naming the setting, and every candidate slot falls back to
 self-consumption. A deliberate 0 reports `zero_export_site` instead and raises no

@@ -1581,7 +1581,9 @@ const PS_SETTING_FIELDS = {
   max_discharge_w: { label: 'Maximum battery discharge power', unit: 'W', min: 1 },
   max_grid_import_w: { label: 'Maximum grid import', unit: 'W', min: 0, blankIsZero: true, help: 'Blank or zero uses the system default.' },
   max_grid_export_w: { label: 'Maximum grid export', unit: 'W', min: 0, nullable: true, help: 'Leave blank to use the system limit. Zero prevents planned export.' },
-  allow_grid_charge: { label: 'Allow grid charging', type: 'checkbox' },
+  allow_grid_charge: { label: 'Allow optimiser to charge from grid', type: 'checkbox', help: 'Lets Smart Optimization plan battery charging from the grid. Separate from your battery’s own grid charging setting.' },
+  max_grid_charge_price: { label: 'Maximum grid charge price', tariffUnit: true, min: 0, max: 5000, step: 'any', help: 'Never grid-charge the battery above this import price. Zero turns the cap off.' },
+  min_export_price: { label: 'Minimum battery export price', tariffUnit: true, min: 0, max: 500, step: 'any', help: 'Never export from the battery below this feed-in price. Solar export is unchanged. Zero turns the floor off.' },
   block_battery_export: { label: 'Block battery export', type: 'checkbox', help: 'Keeps stored battery energy for your home. Solar can still export.' },
   grid_charge_soc_cap: { label: 'Grid charge ceiling', unit: '%', min: 0, max: 100, ratio: true },
   use_historical_ev_data: { label: 'Use historical car data', type: 'checkbox', requires: 'vehicle', help: 'Expects weekday car charging while the car is away. Live car data takes over when it returns.' },
@@ -1599,7 +1601,7 @@ const PS_SETTING_FIELDS = {
 };
 const PS_SETTING_EDITORS = {
   auto_update: { path: 'power_sync/auto_update/settings', entityScoped: true, fields: ['auto_update_time'] },
-  optimizer: { path: 'power_sync/optimization/settings', fields: ['backup_reserve', 'battery_capacity_wh', 'max_charge_w', 'max_discharge_w', 'max_grid_import_w', 'max_grid_export_w', 'allow_grid_charge', 'block_battery_export', 'grid_charge_soc_cap', 'ev_integration', 'use_historical_ev_data', 'battery_efficiency_learning_enabled'] },
+  optimizer: { path: 'power_sync/optimization/settings', fields: ['backup_reserve', 'battery_capacity_wh', 'max_charge_w', 'max_discharge_w', 'max_grid_import_w', 'max_grid_export_w', 'allow_grid_charge', 'max_grid_charge_price', 'grid_charge_soc_cap', 'block_battery_export', 'min_export_price', 'ev_integration', 'use_historical_ev_data', 'battery_efficiency_learning_enabled'] },
   reserve: { path: 'power_sync/optimization/settings', fields: ['backup_reserve'] },
   cost_neutral: { path: 'power_sync/optimization/settings', fields: ['daily_supply_charge'] },
   charge_by_time: { path: 'power_sync/optimization/settings', fields: ['charge_by_time_target_soc', 'charge_by_time_target_time'] },
