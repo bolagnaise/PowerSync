@@ -151,6 +151,16 @@ def solar_surplus_ev_plans(
 
     plans: list[EVChargePlan] = []
     ordered = sorted(vehicles, key=lambda vehicle: (vehicle.priority, vehicle.vehicle_id))
+    if not policy.allow_parallel:
+        # The controller runs one car at a time: the one already charging,
+        # else the first by priority that still needs energy.
+        needing = [
+            vehicle for vehicle in ordered
+            if solar_surplus_energy_needed_kwh(vehicle) > 1e-6
+            and _finite(vehicle.max_power_kw) > 1e-6
+        ]
+        active = [vehicle for vehicle in needing if vehicle.charging]
+        ordered = (active or needing)[:1]
     for vehicle in ordered:
         energy = solar_surplus_energy_needed_kwh(vehicle)
         maximum = max(0.0, _finite(vehicle.max_power_kw))

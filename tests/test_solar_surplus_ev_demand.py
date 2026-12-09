@@ -158,11 +158,22 @@ def test_full_or_powerless_cars_add_nothing_and_priority_orders_plans(modules):
             _vehicle(demand, vehicle_id="first", priority=1),
             _vehicle(demand, vehicle_id="no-charger", max_power_kw=0.0),
         ],
-        _policy(demand),
+        _policy(demand, allow_parallel=True),
         solar_kw=SOLAR_KW,
         load_kw=LOAD_KW,
     )
     assert [plan.vehicle_id for plan in plans] == ["first", "second"]
+    # Without parallel charging the controller runs one car: the one already
+    # charging, else the first by priority.
+    cars = [
+        _vehicle(demand, vehicle_id="second", priority=2),
+        _vehicle(demand, vehicle_id="first", priority=1),
+    ]
+    single = demand.solar_surplus_ev_plans(cars, _policy(demand), solar_kw=SOLAR_KW, load_kw=LOAD_KW)
+    assert [plan.vehicle_id for plan in single] == ["first"]
+    cars[0] = _vehicle(demand, vehicle_id="second", priority=2, charging=True)
+    single = demand.solar_surplus_ev_plans(cars, _policy(demand), solar_kw=SOLAR_KW, load_kw=LOAD_KW)
+    assert [plan.vehicle_id for plan in single] == ["second"]
     assert demand.solar_surplus_ev_plans(
         [_vehicle(demand)], _policy(demand), solar_kw=[0.0] * N, load_kw=LOAD_KW,
     ) == []

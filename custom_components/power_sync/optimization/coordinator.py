@@ -20658,6 +20658,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             from ..automations.actions import (
                 _dynamic_ev_state,
+                _resolve_tesla_active_charger_capability,
                 _solar_surplus_tesla_charge_limit,
             )
             from ..automations.ev_charging_planner import (
@@ -20723,9 +20724,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     target = await _solar_surplus_tesla_charge_limit(
                         self.hass, self._entry, vehicle_id
                     )
-                if target is None and settings is not None:
-                    target = getattr(settings, "target_soc", None)
                 if target is None:
+                    # Standalone Solar Surplus has no ceiling of its own; a
+                    # disabled Smart Schedule target does not apply either.
                     target = 100.0
                 if settings is not None:
                     capacity = executor.resolve_vehicle_capacity(
@@ -20742,13 +20743,25 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )["effective_battery_capacity_kwh"]
                 voltage = float(vehicle_config.get("voltage") or getattr(settings, "voltage", 240) or 240)
                 phases = int(vehicle_config.get("phases") or getattr(settings, "phases", 1) or 1)
-                step_kw = voltage * phases / 1000.0
                 max_amps = vehicle_config.get("max_amps", vehicle_config.get("max_charge_amps"))
                 min_amps = vehicle_config.get("min_amps", vehicle_config.get("min_charge_amps"))
                 if max_amps is None:
                     max_amps = getattr(settings, "max_charge_amps", 32)
                 if min_amps is None:
                     min_amps = getattr(settings, "min_charge_amps", 5)
+                if charger_type == "tesla":
+                    # Live control limits a Tesla to the attached EVSE.
+                    capability = await _resolve_tesla_active_charger_capability(
+                        self.hass, self._entry, vehicle_id,
+                        configured_max_amps=int(max_amps),
+                        configured_voltage=int(voltage),
+                        configured_phases=phases,
+                    )
+                    if capability.get("capability_known"):
+                        max_amps = min(float(max_amps), float(capability["max_charge_amps"]))
+                        voltage = float(capability.get("voltage") or voltage)
+                        phases = int(capability.get("phases") or phases)
+                step_kw = voltage * phases / 1000.0
                 session = sessions.get(vehicle_id) or {}
                 vehicles.append(
                     SolarSurplusVehicle(
