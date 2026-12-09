@@ -4267,7 +4267,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                     mode=NumberSelectorMode.BOX,
                 )
             ),
-            vol.Required(
+            vol.Optional(
                 CONF_OPTIMIZATION_BACKUP_ENERGY_WH,
                 default=DEFAULT_OPTIMIZATION_BACKUP_ENERGY_WH / 1000,
             ): NumberSelector(
@@ -4279,7 +4279,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                     mode=NumberSelectorMode.BOX,
                 )
             ),
-            vol.Required(
+            vol.Optional(
                 CONF_OPTIMIZATION_BACKUP_ENERGY_MAX_POWER_W,
                 default=DEFAULT_OPTIMIZATION_BACKUP_ENERGY_MAX_POWER_W / 1000,
             ): NumberSelector(
@@ -4291,11 +4291,11 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                     mode=NumberSelectorMode.BOX,
                 )
             ),
-            vol.Required(
+            vol.Optional(
                 CONF_OPTIMIZATION_BACKUP_ENERGY_START,
                 default=DEFAULT_OPTIMIZATION_BACKUP_ENERGY_START,
             ): TimeSelector(),
-            vol.Required(
+            vol.Optional(
                 CONF_OPTIMIZATION_BACKUP_ENERGY_END,
                 default=DEFAULT_OPTIMIZATION_BACKUP_ENERGY_END,
             ): TimeSelector(),
@@ -8219,6 +8219,10 @@ OPTIMIZATION_SECTION_FIELDS: dict[str, frozenset[str]] = {
         CONF_OPTIMIZATION_LOAD_ENTITY,
         CONF_OPTIMIZATION_EV_INTEGRATION,
         CONF_OPTIMIZATION_PLANNED_EV_LOAD_ENTITY,
+    }),
+    # Planning-only backup / V2X allowance. Kept in its own collapsed group so
+    # sites without a backup source or bidirectional EV never see it as active.
+    "backup_v2x": frozenset({
         CONF_OPTIMIZATION_BACKUP_ENERGY_WH,
         CONF_OPTIMIZATION_BACKUP_ENERGY_MAX_POWER_W,
         CONF_OPTIMIZATION_BACKUP_ENERGY_START,
@@ -12387,6 +12391,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 "core_goals",
                 "reserve_controls",
                 "battery_forecast_inputs",
+                "backup_v2x",
                 "grid_site_constraints",
                 "dispatch_behaviour",
                 "ai_explanations",
@@ -13794,25 +13799,25 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     min=0, max=500, step=0.1, unit_of_measurement="c/kWh",
                     mode=NumberSelectorMode.BOX,
                 )),
-                vol.Required(
+                vol.Optional(
                     CONF_OPTIMIZATION_BACKUP_ENERGY_WH,
                     default=current_backup_energy_kwh,
                 ): NumberSelector(NumberSelectorConfig(
                     min=0, max=200, step=0.1, unit_of_measurement="kWh",
                     mode=NumberSelectorMode.BOX,
                 )),
-                vol.Required(
+                vol.Optional(
                     CONF_OPTIMIZATION_BACKUP_ENERGY_MAX_POWER_W,
                     default=current_backup_energy_max_power_kw,
                 ): NumberSelector(NumberSelectorConfig(
                     min=0.1, max=50, step=0.1, unit_of_measurement="kW",
                     mode=NumberSelectorMode.BOX,
                 )),
-                vol.Required(
+                vol.Optional(
                     CONF_OPTIMIZATION_BACKUP_ENERGY_START,
                     default=current_backup_energy_start,
                 ): TimeSelector(),
-                vol.Required(
+                vol.Optional(
                     CONF_OPTIMIZATION_BACKUP_ENERGY_END,
                     default=current_backup_energy_end,
                 ): TimeSelector(),
@@ -13917,6 +13922,8 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 CONF_OPTIMIZATION_LOAD_ENTITY,
                 CONF_OPTIMIZATION_EV_INTEGRATION,
                 CONF_OPTIMIZATION_PLANNED_EV_LOAD_ENTITY,
+            },
+            "backup_v2x": {
                 CONF_OPTIMIZATION_BACKUP_ENERGY_WH,
                 CONF_OPTIMIZATION_BACKUP_ENERGY_MAX_POWER_W,
                 CONF_OPTIMIZATION_BACKUP_ENERGY_START,
