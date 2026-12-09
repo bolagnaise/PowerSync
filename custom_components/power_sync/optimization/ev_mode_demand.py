@@ -80,7 +80,8 @@ def _price_allows(price: float | None, ceiling: float) -> bool:
         value = float(price)
     except (TypeError, ValueError):
         return False
-    return math.isfinite(value) and value <= ceiling
+    # A hundredth of a cent absorbs solver stand-ins for a free rate.
+    return math.isfinite(value) and value <= ceiling + 0.01
 
 
 def _fixed_timeline(

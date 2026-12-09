@@ -522,6 +522,12 @@ def test_scheduled_charging_plans_its_window_at_or_below_the_price_ceiling(modul
     assert not any(no_grid.allow_grid) and all(no_grid.allow_battery)
     assert no_grid.deadline_requirements == ()
     assert max(no_grid.max_power_kw) == pytest.approx(7.2)
+    # A free window stays open at a 0c ceiling even with a solver stand-in.
+    free = modes.scheduled_charging_ev_plan(
+        _vehicle(demand), modes.ScheduledChargingPolicy(start_time="23:00", end_time="06:00", max_price_cents=0),
+        timestamps=stamps, import_prices_cents=[0.0001] * N, interval_minutes=60,
+    )
+    assert free is not None and free.max_power_kw[1] > 0
     # A window inside one 30-minute slot still charges for its 20 minutes.
     short = modes.scheduled_charging_ev_plan(
         _vehicle(demand), modes.ScheduledChargingPolicy(start_time="00:05", end_time="00:25"),
