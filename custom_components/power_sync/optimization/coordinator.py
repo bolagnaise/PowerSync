@@ -20658,6 +20658,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             from ..automations.actions import (
                 _dynamic_ev_state,
+                _effective_min_charge_amps,
                 _generic_charger_effective_integer_bounds,
                 _resolve_tesla_active_charger_capability,
                 _solar_surplus_tesla_charge_limit,
@@ -20778,6 +20779,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if not valid:
                         continue
                     min_amps, max_amps = low, high
+                # The same backend minimum the live controller enforces
+                # (Tesla hardware floor, OCPP/Sigenergy 6 A).
+                min_amps = max(float(min_amps), float(_effective_min_charge_amps(
+                    {
+                        **vehicle_config,
+                        "charger_type": charger_type,
+                        "min_charge_amps": int(min_amps),
+                        "max_charge_amps": int(max_amps),
+                        "charger_amps_entity": vehicle_config.get("charger_amps_entity")
+                        or getattr(settings, "charger_amps_entity", None),
+                    },
+                    self.hass,
+                )))
+                if min_amps > float(max_amps):
+                    continue
                 step_kw = voltage * phases / 1000.0
                 session = sessions.get(vehicle_id) or {}
                 vehicles.append(
