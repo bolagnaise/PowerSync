@@ -411,6 +411,21 @@ class TeslaScheduleReader:
         return forecasts
 
 
+def _is_spare_solar_plan(plan: Any) -> bool:
+    """Mirror ev_load_plan.is_opportunistic_solar_plan without importing it.
+
+    This module also loads standalone (Cloud parity export, unit tests).
+    """
+    sources = tuple(getattr(plan, "window_source", ()) or ())
+    return (
+        bool(getattr(plan, "forecast_only", False))
+        and bool(sources)
+        and all(source in ("solar_surplus_mode", "solar_surplus_mode_waiting") for source in sources)
+        and not any(getattr(plan, "allow_grid", ()) or ())
+        and not any(getattr(plan, "allow_battery", ()) or ())
+    )
+
+
 def merge_native_schedules(
     *, native: Mapping[str, TeslaScheduleForecast], smart: Mapping[str, Sequence[float]],
     price: Mapping[str, Sequence[float]], plans: Sequence[Any] | None,
@@ -427,8 +442,13 @@ def merge_native_schedules(
               if canonical.get(key, key) not in native_ids}
     prices = {key: values for key, values in price.items()
               if canonical.get(key, key) not in native_ids}
+    # Spare-solar (Solar Surplus) plans stay with the LP even for a car with a
+    # native schedule: they only take forecast surplus, which the fixed native
+    # windows never cover, and dropping them hid the car's daytime charging.
     remaining_plans = None if plans is None else [
-        plan for plan in plans if canonical.get(plan.vehicle_id, plan.vehicle_id) not in native_ids
+        plan for plan in plans
+        if canonical.get(plan.vehicle_id, plan.vehicle_id) not in native_ids
+        or _is_spare_solar_plan(plan)
     ]
     for vin, forecast in native.items():
         physical = canonical.get(vin, vin)
@@ -439,12 +459,23 @@ def merge_native_schedules(
                 if canonical.get(key, key) == physical:
                     for index in range(min(len(values), len(series))):
                         values[index] = max(values[index], _number(series[index]))
+        surplus_kwh = [0.0] * len(values)
         for plan in plans or ():
-            if canonical.get(plan.vehicle_id, plan.vehicle_id) == physical:
-                energy = max(energy, plan.energy_needed_kwh / plan.charge_efficiency)
-        remaining = energy
+            if canonical.get(plan.vehicle_id, plan.vehicle_id) != physical:
+                continue
+            energy = max(energy, plan.energy_needed_kwh / plan.charge_efficiency)
+            if _is_spare_solar_plan(plan):
+                for index in range(min(len(values), len(plan.max_power_kw))):
+                    surplus_kwh[index] += max(0.0, _number(plan.max_power_kw[index])) * interval_minutes / 60
+        # Count energy once: surplus that can charge before a native window
+        # (assumed taken, as live Solar Surplus does) leaves less for it.
+        surplus_cap = energy
+        surplus_before = 0.0
+        delivered = 0.0
         for index, watts in enumerate(values):
+            remaining = max(0.0, energy - delivered - surplus_before)
             values[index] = min(watts, remaining * 60000 / interval_minutes)
-            remaining = max(0.0, remaining - values[index] * interval_minutes / 60000)
+            delivered += values[index] * interval_minutes / 60000
+            surplus_before = min(surplus_cap, surplus_before + surplus_kwh[index])
         merged[vin] = values
     return merged, prices, remaining_plans

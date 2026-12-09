@@ -8747,6 +8747,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 list(native_home_load_w),
                 list(prices[1]) if prices else None,
             )
+            self._solar_surplus_import_prices = list(prices[0]) if prices else None
             soc, capacity = await self._get_battery_state()
             run.check_current()
             # Settle the measured interval before comparing inventory with SOC.
@@ -20653,9 +20654,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         woken and no charger is commanded.
         """
         self._solar_surplus_ev_inputs = None
+        self._ev_mode_inputs = None
         if not getattr(self, "_ev_integration_enabled", False) or self._entry is None:
             return
         try:
+            from ..ev_mode_settings import charging_mode_settings
+            from .ev_mode_demand import ScheduledChargingPolicy
+            from ..automations.ev_ownership import owner_family
             from ..automations.actions import (
                 _dynamic_ev_state,
                 _effective_min_charge_amps,
@@ -20684,14 +20689,31 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             entry_data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
             config = get_stored_solar_surplus_config(entry_data)
-            if not config.get("enabled", False):
+            surplus_enabled = bool(config.get("enabled", False))
+            stored = getattr(entry_data.get("automation_store"), "_data", {}) or {}
+            scheduled = charging_mode_settings("scheduled_charging", stored.get("scheduled_charging"))
+            scheduled_enabled = bool(scheduled.get("enabled", False))
+            sessions = _dynamic_ev_state.get(self._entry.entry_id, {}) or {}
+
+            def _manual_amps(session: dict) -> float:
+                params = session.get("params") or {}
+                if not session.get("active") or owner_family(params.get("owner_mode")) != "manual":
+                    return 0.0
+                try:
+                    return max(0.0, float(params.get("fixed_charge_amps") or session.get("current_amps") or 0.0))
+                except (TypeError, ValueError):
+                    return 0.0
+
+            manual_running = any(_manual_amps(session) > 0 for session in sessions.values()
+                                 if isinstance(session, dict))
+            if not (surplus_enabled or scheduled_enabled or manual_running):
                 return
             executor = get_auto_schedule_executor()
             if executor is None or getattr(executor, "config_entry", None) is not self._entry:
                 return
-            stored = getattr(entry_data.get("automation_store"), "_data", {}) or {}
-            sessions = _dynamic_ev_state.get(self._entry.entry_id, {}) or {}
             vehicles: list[SolarSurplusVehicle] = []
+            scheduled_vehicles: list[SolarSurplusVehicle] = []
+            manual_vehicles: list[tuple[SolarSurplusVehicle, float]] = []
             for vehicle_config in get_solar_surplus_vehicle_configs(
                 self.hass, self._entry, stored
             ):
@@ -20796,7 +20818,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     continue
                 step_kw = voltage * phases / 1000.0
                 session = sessions.get(vehicle_id) or {}
-                vehicles.append(
+                facts = (
                     SolarSurplusVehicle(
                         vehicle_id=vehicle_id,
                         soc_pct=float(soc),
@@ -20813,6 +20835,28 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         ),
                     )
                 )
+                # A running manual session owns the car at its fixed rate;
+                # otherwise Solar Surplus, else Scheduled Charging plans it.
+                manual_amps = _manual_amps(session)
+                if manual_amps > 0:
+                    manual_vehicles.append((facts, min(manual_amps, float(max_amps)) * step_kw))
+                elif surplus_enabled:
+                    vehicles.append(facts)
+                elif scheduled_enabled:
+                    scheduled_vehicles.append(facts)
+            self._ev_mode_inputs = (
+                ScheduledChargingPolicy(
+                    start_time=str(scheduled.get("start_time", "00:00")),
+                    end_time=str(scheduled.get("end_time", "06:00")),
+                    max_price_cents=float(scheduled.get("max_price_cents", 30)),
+                    preserve_home_battery=bool(scheduled.get("preserve_home_battery", False)),
+                    no_grid_import=bool(scheduled.get("no_grid_import", False)),
+                ),
+                tuple(scheduled_vehicles),
+                tuple(manual_vehicles),
+            )
+            if not surplus_enabled:
+                return
             self._solar_surplus_ev_inputs = (
                 SolarSurplusPolicy(
                     min_battery_soc_pct=get_solar_surplus_min_battery_soc(config),
@@ -20833,50 +20877,98 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         n_slots: int,
         price_level_loadpoints: dict | None = None,
     ) -> list | None:
-        """Add forecast-only Solar Surplus demand to this solve's EV plans."""
+        """Add forecast-only Solar Surplus, Scheduled and manual demand."""
         inputs = getattr(self, "_solar_surplus_ev_inputs", None)
+        mode_inputs = getattr(self, "_ev_mode_inputs", None)
         solar_w, load_w, export_prices = (
             getattr(self, "_solar_surplus_forecast_inputs", None) or (None, None, None)
         )
-        if not inputs or not solar_w:
+        if not inputs and not mode_inputs:
             return plans
         try:
             from .solar_surplus_demand import solar_surplus_ev_plans
 
-            policy, vehicles = inputs
+            surplus_vehicles = inputs[1] if inputs else ()
+            scheduled_vehicles = mode_inputs[1] if mode_inputs else ()
+            manual_vehicles = mode_inputs[2] if mode_inputs else ()
             existing = [str(plan.vehicle_id) for plan in (plans or ())]
             price_owned = [
                 str(key) for key, values in (price_level_loadpoints or {}).items()
                 if any(float(value or 0.0) > 0 for value in values)
             ]
-            canonical = self._canonical_ev_loadpoint_ids(
-                [*existing, *price_owned, *(vehicle.vehicle_id for vehicle in vehicles)]
-            )
-            owned = {canonical.get(key, key) for key in (*existing, *price_owned)}
-            candidates = [
-                vehicle for vehicle in vehicles
-                if canonical.get(vehicle.vehicle_id, vehicle.vehicle_id) not in owned
+            mode_ids = [
+                *(vehicle.vehicle_id for vehicle in surplus_vehicles),
+                *(vehicle.vehicle_id for vehicle in scheduled_vehicles),
+                *(vehicle.vehicle_id for vehicle, _power in manual_vehicles),
             ]
-            if not candidates:
-                return plans
-            added = solar_surplus_ev_plans(
-                candidates,
-                policy,
-                solar_kw=[float(value or 0.0) / 1000.0 for value in solar_w],
-                load_kw=[float(value or 0.0) / 1000.0 for value in (load_w or [])],
-                export_prices_cents=(
-                    [float(value) * 100.0 for value in export_prices]
-                    if export_prices else None
-                ),
-                n_slots=n_slots,
-            )
+            canonical = self._canonical_ev_loadpoint_ids([*existing, *price_owned, *mode_ids])
+            owned = {canonical.get(key, key) for key in (*existing, *price_owned)}
+
+            def free(vehicle) -> bool:
+                return canonical.get(vehicle.vehicle_id, vehicle.vehicle_id) not in owned
+
+            added: list = []
+            candidates = [vehicle for vehicle in surplus_vehicles if free(vehicle)]
+            if inputs and candidates and solar_w:
+                added.extend(solar_surplus_ev_plans(
+                    candidates,
+                    inputs[0],
+                    solar_kw=[float(value or 0.0) / 1000.0 for value in solar_w],
+                    load_kw=[float(value or 0.0) / 1000.0 for value in (load_w or [])],
+                    export_prices_cents=(
+                        [float(value) * 100.0 for value in export_prices]
+                        if export_prices else None
+                    ),
+                    n_slots=n_slots,
+                ))
+            mode_candidates = [
+                *(vehicle for vehicle in scheduled_vehicles if free(vehicle)),
+                *(vehicle for vehicle, _power in manual_vehicles if free(vehicle)),
+            ]
+            if mode_inputs:
+                added.extend(self._ev_mode_plans(mode_inputs, owned, canonical, n_slots))
             if not added:
                 return plans
-            self._include_solar_surplus_circuit_wiring(candidates, added)
+            self._include_solar_surplus_circuit_wiring([*candidates, *mode_candidates], added)
             return [*(plans or ()), *added]
         except Exception as err:
             _LOGGER.warning("Could not add Solar Surplus EV demand to the plan: %s", err)
             return plans
+
+    def _ev_mode_plans(self, mode_inputs, owned, canonical, n_slots: int) -> list:
+        """Scheduled Charging and manual-session plans for unowned cars."""
+        from .ev_mode_demand import manual_session_ev_plan, scheduled_charging_ev_plan
+
+        policy, scheduled_vehicles, manual_vehicles = mode_inputs
+        solar_w, load_w, _export = (
+            getattr(self, "_solar_surplus_forecast_inputs", None) or (None, None, None)
+        )
+        import_prices = getattr(self, "_solar_surplus_import_prices", None) or []
+        timestamps = [dt_util.as_local(moment) for moment in self._price_timestamps(n_slots)]
+        plans = []
+        for vehicle in scheduled_vehicles:
+            if canonical.get(vehicle.vehicle_id, vehicle.vehicle_id) in owned:
+                continue
+            plan = scheduled_charging_ev_plan(
+                vehicle, policy, timestamps=timestamps,
+                import_prices_cents=[
+                    None if value is None else float(value) * 100.0 for value in import_prices
+                ],
+                solar_kw=[float(value or 0.0) / 1000.0 for value in (solar_w or [])],
+                load_kw=[float(value or 0.0) / 1000.0 for value in (load_w or [])],
+            )
+            if plan is not None:
+                plans.append(plan)
+        for vehicle, power_kw in manual_vehicles:
+            if canonical.get(vehicle.vehicle_id, vehicle.vehicle_id) in owned:
+                continue
+            plan = manual_session_ev_plan(
+                vehicle, power_kw=power_kw, n_slots=n_slots,
+                interval_minutes=self._config.interval_minutes,
+            )
+            if plan is not None:
+                plans.append(plan)
+        return plans
 
     def _include_solar_surplus_circuit_wiring(self, vehicles, plans) -> None:
         """Convert a shared circuit limit with the added chargers' wiring too.
