@@ -6125,6 +6125,15 @@ class BatteryOptimizer:
             # charger/policy rows per vehicle-period (on, start, minimum
             # power, minimum start SOC, consume floor and preserve mode).
             A_ub_rows += 5 * p_n + 17 * n_ev_vehicles * p_n
+            # Parallel Solar Surplus: one below-minimum reserve row per slot.
+            A_ub_rows += sum(
+                1
+                for vehicle in range(n_ev_vehicles)
+                if is_opportunistic_solar_plan(ev_plans_lp[vehicle])
+                for t in range(p_n)
+                if p_ev_allow_min_start_solar_exception[vehicle][t]
+                and p_ev_min_start_soc[vehicle][t] > 0.0
+            )
             ev_solar_periods = {
                 t for t in range(p_n)
                 if p_solar[t] > 0 and any(
@@ -6687,11 +6696,31 @@ class BatteryOptimizer:
                         ] = capability
                     b_ub.append(capability)
 
+                    # Parallel Solar Surplus keeps the battery reserve for
+                    # every slot it charges below the minimum, not only the
+                    # start: the exception may cover any running slot, and a
+                    # running slot below the minimum must take it.
+                    whole_session_reserve = (
+                        p_ev_allow_min_start_solar_exception[vehicle][t]
+                        and p_ev_min_start_soc[vehicle][t] > 0.0
+                        and is_opportunistic_solar_plan(ev_plans_lp[vehicle])
+                    )
                     A_ub[
                         len(b_ub), ev_solar_exception_var(vehicle, t)
                     ] = 1.0
-                    A_ub[len(b_ub), ev_start_var(vehicle, t)] = -1.0
+                    if whole_session_reserve:
+                        A_ub[len(b_ub), ev_on_var(vehicle, t)] = -1.0
+                    else:
+                        A_ub[len(b_ub), ev_start_var(vehicle, t)] = -1.0
                     b_ub.append(0.0)
+                    if whole_session_reserve:
+                        below_min = p_ev_min_start_soc[vehicle][t] * cap
+                        A_ub[len(b_ub), energy_var(t)] = -1.0
+                        A_ub[len(b_ub), ev_on_var(vehicle, t)] = below_min
+                        A_ub[
+                            len(b_ub), ev_solar_exception_var(vehicle, t)
+                        ] = -below_min
+                        b_ub.append(0.0)
 
                     # The below-minimum start exception is solar-only even if
                     # a low-level caller accidentally enables grid too.

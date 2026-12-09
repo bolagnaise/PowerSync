@@ -109,6 +109,82 @@ def test_both_controllers_share_one_remaining_energy_budget():
     assert smart[VIN] == pytest.approx([7200, 800, 0, 0, 0])
 
 
+def test_solar_surplus_plan_survives_a_native_schedule_and_shares_its_budget():
+    # 8 kWh needed. The native window (slots 1 to 2) is executed by the car,
+    # so it claims 5 kWh first; the surplus plan keeps the 3 kWh left.
+    native = m.TeslaScheduleForecast(VIN, [0, 2500, 2500, 0, 0], 8)
+    surplus = SimpleNamespace(
+        vehicle_id=VIN, energy_needed_kwh=8, charge_efficiency=1, forecast_only=True,
+        window_source=("solar_surplus_mode",) * 5, allow_grid=(False,) * 5,
+        allow_battery=(False,) * 5, max_power_kw=(5.0, 0, 0, 5.0, 5.0),
+    )
+    smart, _, plans = m.merge_native_schedules(
+        native={VIN: native}, smart={},
+        price={}, plans=[surplus], canonical={}, interval_minutes=60)
+    assert sum(smart[VIN]) / 1000 == pytest.approx(5)
+    assert len(plans) == 1 and plans[0].max_power_kw == surplus.max_power_kw
+    assert plans[0].energy_needed_kwh == pytest.approx(3)
+
+
+def test_a_surplus_plan_only_gets_the_charger_capacity_native_leaves():
+    native = m.TeslaScheduleForecast(VIN, [0, 2500, 0], 10)
+    surplus = SimpleNamespace(
+        vehicle_id=VIN, energy_needed_kwh=10, charge_efficiency=1, forecast_only=True,
+        window_source=("solar_surplus_mode",) * 3, allow_grid=(False,) * 3,
+        allow_battery=(False,) * 3, max_power_kw=(7.2, 7.2, 7.2),
+    )
+    _, _, plans = m.merge_native_schedules(
+        native={VIN: native}, smart={},
+        price={}, plans=[surplus], canonical={}, interval_minutes=60)
+    assert plans[0].max_power_kw == pytest.approx((7.2, 4.7, 7.2))
+
+
+def test_a_native_window_that_fills_the_car_leaves_the_surplus_plan_nothing():
+    # Potential midday surplus never erases the native window: the car may
+    # not start on solar, but its own schedule still runs.
+    native = m.TeslaScheduleForecast(VIN, [0, 0, 0, 7200, 7200], 8)
+    surplus = SimpleNamespace(
+        vehicle_id=VIN, energy_needed_kwh=8, charge_efficiency=1, forecast_only=True,
+        window_source=("solar_surplus_mode",) * 5, allow_grid=(False,) * 5,
+        allow_battery=(False,) * 5, max_power_kw=(5.0, 5.0, 5.0, 0, 0),
+    )
+    smart, _, plans = m.merge_native_schedules(
+        native={VIN: native}, smart={},
+        price={}, plans=[surplus], canonical={}, interval_minutes=60)
+    assert sum(smart[VIN]) / 1000 == pytest.approx(8)
+    assert plans == []
+
+
+def test_a_no_grid_scheduled_plan_stays_with_the_lp_and_shares_the_budget():
+    native = m.TeslaScheduleForecast(VIN, [0, 5000, 0], 10)
+    scheduled = SimpleNamespace(
+        vehicle_id=VIN, energy_needed_kwh=10, charge_efficiency=1, forecast_only=True,
+        window_source=("scheduled_charging",) * 3, allow_grid=(False,) * 3,
+        allow_battery=(True,) * 3, max_power_kw=(7.2, 7.2, 0), deadline_requirements=(),
+    )
+    smart, _, plans = m.merge_native_schedules(
+        native={VIN: native}, smart={},
+        price={}, plans=[scheduled], canonical={}, interval_minutes=60)
+    assert smart[VIN] == pytest.approx([0, 5000, 0])
+    assert len(plans) == 1 and plans[0].energy_needed_kwh == pytest.approx(5)
+    assert plans[0].max_power_kw == pytest.approx((7.2, 2.2, 0))
+
+
+def test_a_manual_session_joins_the_native_union():
+    native = m.TeslaScheduleForecast(VIN, [0, 5000, 0], 10)
+    manual = SimpleNamespace(
+        vehicle_id=VIN, energy_needed_kwh=9, charge_efficiency=0.9, forecast_only=True,
+        window_source=("manual_session",) * 3, allow_grid=(True,) * 3,
+        allow_battery=(True,) * 3, max_power_kw=(5.0, 0, 0),
+        deadline_requirements=((0, 4.5),),
+    )
+    smart, _, plans = m.merge_native_schedules(
+        native={VIN: native}, smart={},
+        price={}, plans=[manual], canonical={}, interval_minutes=60)
+    assert smart[VIN] == pytest.approx([5000, 5000, 0])
+    assert plans == []
+
+
 def test_different_cars_at_same_time_are_separate_demand():
     native = forecast()
     smart, _, _ = m.merge_native_schedules(
