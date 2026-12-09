@@ -20713,7 +20713,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
             vehicles: list[SolarSurplusVehicle] = []
             scheduled_vehicles: list[SolarSurplusVehicle] = []
-            manual_vehicles: list[tuple[SolarSurplusVehicle, float]] = []
+            manual_vehicles: list[tuple[SolarSurplusVehicle, float, Any]] = []
             # Scheduled Charging and manual sessions charge cars that opted
             # out of solar charging too; only Solar Surplus honours that flag.
             for vehicle_config in get_solar_surplus_vehicle_configs(
@@ -20845,7 +20845,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # otherwise Solar Surplus, else Scheduled Charging plans it.
                 manual_amps = _manual_amps(session)
                 if manual_amps > 0:
-                    manual_vehicles.append((facts, min(manual_amps, float(max_amps)) * step_kw))
+                    manual_vehicles.append((
+                        facts, min(manual_amps, float(max_amps)) * step_kw,
+                        (session.get("params") or {}).get("expires_at"),
+                    ))
                 elif surplus_enabled and solar_opt_in:
                     vehicles.append(facts)
                 elif scheduled_enabled:
@@ -20966,12 +20969,22 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             if plan is not None:
                 plans.append(plan)
-        for vehicle, power_kw in manual_vehicles:
+        for vehicle, power_kw, expires_at in manual_vehicles:
             if canonical.get(vehicle.vehicle_id, vehicle.vehicle_id) in owned:
                 continue
+            # A timed quick charge stops itself at expires_at.
+            stop_slots = None
+            stops_at = dt_util.parse_datetime(str(expires_at)) if expires_at else None
+            if stops_at is not None and timestamps:
+                if stops_at.tzinfo is None:
+                    stops_at = dt_util.as_local(stops_at)
+                stop_slots = (stops_at - timestamps[0]).total_seconds() / (
+                    60.0 * self._config.interval_minutes
+                )
             plan = manual_session_ev_plan(
                 vehicle, power_kw=power_kw, n_slots=n_slots,
                 interval_minutes=self._config.interval_minutes,
+                stop_slots=stop_slots,
             )
             if plan is not None:
                 plans.append(plan)

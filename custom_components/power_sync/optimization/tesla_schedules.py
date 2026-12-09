@@ -427,6 +427,20 @@ def _is_spare_solar_plan(plan: Any) -> bool:
     )
 
 
+_FIXED_TIMELINE_SOURCES = ("scheduled_charging", "manual_session")
+
+
+def _is_fixed_timeline_plan(plan: Any) -> bool:
+    """Scheduled Charging or manual-session plan with a pinned timeline."""
+    sources = tuple(getattr(plan, "window_source", ()) or ())
+    return (
+        bool(getattr(plan, "forecast_only", False))
+        and bool(sources)
+        and all(source in _FIXED_TIMELINE_SOURCES for source in sources)
+        and bool(getattr(plan, "deadline_requirements", ()))
+    )
+
+
 def _with_energy(plan: Any, energy: float) -> Any:
     if dataclasses.is_dataclass(plan):
         return dataclasses.replace(plan, energy_needed_kwh=energy)
@@ -467,29 +481,28 @@ def merge_native_schedules(
                 if canonical.get(key, key) == physical:
                     for index in range(min(len(values), len(series))):
                         values[index] = max(values[index], _number(series[index]))
-        surplus_kwh = [0.0] * len(values)
         for plan in plans or ():
             if canonical.get(plan.vehicle_id, plan.vehicle_id) != physical:
                 continue
             energy = max(energy, plan.energy_needed_kwh / plan.charge_efficiency)
-            if _is_spare_solar_plan(plan):
+            if _is_fixed_timeline_plan(plan):
+                # Scheduled Charging and manual sessions run on their own
+                # timeline; it joins the fixed union instead of vanishing.
                 for index in range(min(len(values), len(plan.max_power_kw))):
-                    surplus_kwh[index] += max(0.0, _number(plan.max_power_kw[index])) * interval_minutes / 60
-        # Count energy once: surplus that can charge before a native window
-        # (assumed taken, as live Solar Surplus does) leaves less for it.
-        surplus_cap = energy
-        surplus_before = 0.0
+                    values[index] = max(values[index], _number(plan.max_power_kw[index]) * 1000)
+        # Native windows are executed by the car itself, so they claim the
+        # energy first. A retained surplus plan keeps only what is left: its
+        # solar delivery is the LP's choice, never guaranteed.
         delivered = 0.0
         for index, watts in enumerate(values):
-            remaining = max(0.0, energy - delivered - surplus_before)
+            remaining = max(0.0, energy - delivered)
             values[index] = min(watts, remaining * 60000 / interval_minutes)
             delivered += values[index] * interval_minutes / 60000
-            surplus_before = min(surplus_cap, surplus_before + surplus_kwh[index])
         merged[vin] = values
         native_delivered[physical] = native_delivered.get(physical, 0.0) + delivered
     if remaining_plans:
-        # Shared budget, the other way round: whatever the native windows
-        # deliver is no longer wanted by the car's retained surplus plan.
+        # Shared budget: whatever the native windows deliver is no longer
+        # wanted by the car's retained surplus plan.
         shared = []
         for plan in remaining_plans:
             physical = canonical.get(plan.vehicle_id, plan.vehicle_id)

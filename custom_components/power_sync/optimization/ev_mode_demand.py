@@ -141,7 +141,8 @@ def scheduled_charging_ev_plan(
 
     ``timestamps`` are slot starts in the site's local time zone. A slot is
     usable inside the window when its import price is at or below the
-    ceiling. With No grid import the car can only take forecast surplus.
+    ceiling. With No grid import the live controller runs the car on solar
+    and the home battery, so the LP chooses the rate within those sources.
     """
     energy = solar_surplus_energy_needed_kwh(vehicle)
     maximum = max(0.0, float(vehicle.max_power_kw or 0.0))
@@ -153,12 +154,6 @@ def scheduled_charging_ev_plan(
             powers.append(0.0)
             continue
         power = maximum
-        if policy.no_grid_import:
-            solar = float((solar_kw or ())[index]) if index < len(solar_kw or ()) else 0.0
-            load = float((load_kw or ())[index]) if index < len(load_kw or ()) else 0.0
-            power = min(maximum, max(0.0, solar - load))
-            if power + 1e-9 < float(vehicle.min_power_kw or 0.0):
-                power = 0.0
         powers.append(power)
     stages: tuple[tuple[int, float], ...] = ()
     if not policy.no_grid_import:
@@ -169,7 +164,7 @@ def scheduled_charging_ev_plan(
     return _plan(
         vehicle, tuple(powers), energy=energy, stages=stages,
         allow_grid=not policy.no_grid_import,
-        allow_battery=not policy.no_grid_import,
+        allow_battery=True,
         preserve=policy.preserve_home_battery,
         source=SCHEDULED_CHARGING_WINDOW_SOURCE,
     )
@@ -181,8 +176,12 @@ def manual_session_ev_plan(
     power_kw: float,
     n_slots: int,
     interval_minutes: int,
+    stop_slots: float | None = None,
 ) -> EVChargePlan | None:
     """Return a running manual session's demand: its fixed rate from now.
+
+    ``stop_slots`` is how many slots remain before a timed session stops
+    itself (fractional for a stop inside a slot); None runs until full.
 
     Only the slots the session needs at that rate are open, so the plan's
     deadline matches when the car will be full.
@@ -192,7 +191,14 @@ def manual_session_ev_plan(
     if energy <= 1e-6 or power <= 1e-6 or n_slots <= 0:
         return None
     hours = max(1, int(interval_minutes)) / 60.0
-    powers, stages = _fixed_timeline([power] * n_slots, energy, hours)
+    rates = [power] * n_slots
+    if stop_slots is not None:
+        stop = max(0.0, float(stop_slots))
+        rates = [power * max(0.0, min(1.0, stop - index)) for index in range(n_slots)]
+    powers, stages = _fixed_timeline(rates, energy, hours)
+    if not stages:
+        return None
+    energy = stages[-1][1]
     return _plan(
         vehicle, powers, energy=energy, stages=stages,
         allow_grid=True, allow_battery=True, preserve=False,

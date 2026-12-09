@@ -499,13 +499,16 @@ def test_scheduled_charging_plans_its_window_at_or_below_the_price_ceiling(modul
         timestamps=stamps, import_prices_cents=prices,
     )
     assert not any(preserved.allow_battery) and all(preserved.preserve_home_battery)
-    # No grid import: only forecast surplus, never grid or battery.
+    # No grid import: the live controller runs the car on solar and the home
+    # battery, so the LP picks the rate; never grid.
     no_grid = modes.scheduled_charging_ev_plan(
         _vehicle(demand), modes.ScheduledChargingPolicy(
             start_time="23:00", end_time="06:00", no_grid_import=True),
-        timestamps=stamps, import_prices_cents=prices, solar_kw=[0.0] * N, load_kw=[0.5] * N,
+        timestamps=stamps, import_prices_cents=prices, interval_minutes=60,
     )
-    assert no_grid is None
+    assert not any(no_grid.allow_grid) and all(no_grid.allow_battery)
+    assert no_grid.deadline_requirements == ()
+    assert max(no_grid.max_power_kw) == pytest.approx(7.2)
     assert modes.scheduled_charging_ev_plan(
         _vehicle(demand, soc_pct=80.0), modes.ScheduledChargingPolicy(),
         timestamps=stamps, import_prices_cents=prices,
@@ -522,6 +525,12 @@ def test_manual_session_runs_at_its_rate_until_the_car_is_full(modules):
     assert [power > 0 for power in plan.max_power_kw] == [True] * 3 + [False] * (N - 3)
     assert plan.max_power_kw[2] == pytest.approx((18.0 - 2 * 6.48) / 0.9)
     assert plan.min_power_kw == 0.0
+    # A timed quick charge that stops 90 minutes from now plans only that.
+    timed = modes.manual_session_ev_plan(
+        _vehicle(demand), power_kw=7.2, n_slots=N, interval_minutes=60, stop_slots=1.5,
+    )
+    assert timed.max_power_kw[:3] == pytest.approx((7.2, 3.6, 0.0))
+    assert timed.energy_needed_kwh == pytest.approx(1.5 * 6.48)
     assert plan.forecast_only and plan.window_source[0] == "manual_session"
     optimizer = modules.optimizer.BatteryOptimizer(
         capacity_wh=40_000, max_charge_w=10_000, max_discharge_w=10_000,
