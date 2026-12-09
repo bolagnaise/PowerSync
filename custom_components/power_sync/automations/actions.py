@@ -14520,6 +14520,8 @@ _SPLIT_MIN_USEFUL_AMPS = 6
 # surplus near the threshold does not flip allocation every cycle.
 _surplus_split_active: Dict[str, bool] = {}
 _SPLIT_RESUME_MARGIN = 1.1
+# Below Tesla's usual 5 A charging floor: draw of a car that reports stopped.
+_TESLA_STOPPED_ACCESSORY_MAX_AMPS = 5
 _EV_NO_POWER_STATES = frozenset({"nopower", "disconnected", "notpluggedin", "unplugged"})
 _EV_BRIDGE_STATE_MAX_AGE_SECONDS = 600
 
@@ -18375,6 +18377,18 @@ async def _dynamic_ev_update_surplus(
             ):
                 # Sub-amp standby draw cannot become a controllable amp for
                 # a waiting Tesla or one with a confirmed open contactor.
+                observed_power_kw = 0.0
+            elif (
+                not waiting_for_start_readback and observed_power_available
+                and charging_state == "stopped"
+                and commanded_power_kw <= 0
+                and isinstance(v_state.get("last_stop_command_at"), datetime)
+                and observed_power_kw
+                < _TESLA_STOPPED_ACCESSORY_MAX_AMPS * one_amp_kw
+            ):
+                # Already stopped by PowerSync: climate or electronics draw is
+                # not charging. Reading it as 1-2 A repeated the Stop every
+                # tick, and each Stop interrupted command recovery (ticket 231).
                 observed_power_kw = 0.0
         # Only a car that can actually take power shares the solar split.
         v_state["can_take_power"] = (
