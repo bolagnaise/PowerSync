@@ -57,13 +57,14 @@ def trial_system_identities(entries: Iterable[Mapping]) -> list[dict[str, str]]:
             found.append({"provider": provider, "id": ident})
 
     for settings in entries:
-        source = _SOURCES.get(settings.get(CONF_BATTERY_SYSTEM) or BATTERY_SYSTEM_TESLA)
-        if source:
-            provider, keys = source
-            for key in keys:
-                if _clean(settings.get(key)):
-                    add(provider, settings.get(key))
-                    break
+        brand = settings.get(CONF_BATTERY_SYSTEM)
+        # Legacy entries carry no brand: use whichever brand's identifier is present.
+        sources = [_SOURCES[brand]] if brand in _SOURCES else [] if brand else list(_SOURCES.values())
+        for provider, keys in sources:
+            value = next((settings.get(key) for key in keys if _clean(settings.get(key))), None)
+            if value is not None:
+                add(provider, value)
+                break
         # An Envoy serial identifies the site whichever battery is configured.
         add("enphase", settings.get(CONF_ENPHASE_SERIAL))
     return found

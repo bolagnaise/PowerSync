@@ -52,3 +52,10 @@ def test_instance_id_is_hashed_and_stable():
     assert first == hashed_instance_id("0123456789abcdef0123456789abcdef")
     assert len(first) == 64 and "0123456789abcdef" not in first
     assert hashed_instance_id("") is None and hashed_instance_id(None) is None
+
+
+def test_legacy_entry_without_brand_uses_present_identifier():
+    assert identity.trial_system_identities([{const.CONF_SIGENERGY_STATION_ID: "102025092300219"}]) == [
+        {"provider": "sigenergy", "id": "102025092300219"}]
+    assert identity.trial_system_identities([{const.CONF_TESLA_ENERGY_SITE_ID: 1234567}]) == [
+        {"provider": "tesla", "id": "1234567"}]
