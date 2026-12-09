@@ -228,11 +228,11 @@ def test_force_price_fields_live_in_optimizer_dispatch_group():
                     and any(isinstance(t, ast.Name) and t.id == "section_fields" for t in node.targets))
     namespace = _flow_namespace()
     groups = eval(compile(ast.Expression(body=sections), "<sections>", "eval"), namespace)
-    assert {BUY_KEY, SELL_KEY} <= groups["dispatch_behaviour"]
+    assert {BUY_KEY, SELL_KEY} <= groups["site_dispatch"]
     for name in ("strings.json", "translations/en.json"):
         translations = json.loads((ROOT / name).read_text())
         for step in (translations["config"]["step"]["tesla_provider"], translations["options"]["step"]["tesla_connection"]):
             assert not {BUY_KEY, SELL_KEY} & step["data"].keys()
-        dispatch = translations["options"]["step"]["optimization"]["sections"]["dispatch_behaviour"]
+        dispatch = translations["options"]["step"]["optimization"]["sections"]["site_dispatch"]
         assert {BUY_KEY, SELL_KEY} <= dispatch["data"].keys()
         assert {BUY_KEY, SELL_KEY} <= dispatch["data_description"].keys()

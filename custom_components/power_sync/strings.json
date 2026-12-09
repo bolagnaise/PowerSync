@@ -193,7 +193,7 @@
           "force_tariff_mode_toggle": "Force mode toggle after sync",
           "export_boost_enabled": "Enable export price boost",
           "export_price_offset": "Offset to add",
-          "export_min_price": "Minimum floor",
+          "export_min_price": "Export boost price floor",
           "export_boost_start": "Boost start time (HH:MM)",
           "export_boost_end": "Boost end time (HH:MM)",
           "export_boost_threshold": "Only boost above",
@@ -209,7 +209,7 @@
           "force_tariff_mode_toggle": "After uploading a new tariff, briefly toggle operation mode to force immediate recalculation. Tesla only, causes a ~5 second interruption.",
           "export_boost_enabled": "Artificially increase sell prices during configured hours to encourage battery export during high-value periods.",
           "export_price_offset": "Amount added to the actual Amber export price. Example: Amber 18c + Offset 5c = battery sees 23c.",
-          "export_min_price": "Floor price after offset. Example: Amber 12c + Offset 5c = 17c, bumped to Floor 20c.",
+          "export_min_price": "Floor price after offset. Example: Amber 12c + Offset 5c = 17c, bumped to Floor 20c. Only affects Export Boost; it is not the optimiser's Minimum battery export price.",
           "export_boost_start": "Start time for the export boost window (24-hour format).",
           "export_boost_end": "End time for the export boost window (24-hour format).",
           "export_boost_threshold": "Only apply boost when the actual Amber price (before boost) is at or above this value. Use 0 to always boost.",
@@ -644,38 +644,46 @@
               "optimization_backup_energy_end": "Local end of the daily window. An end earlier than the start creates an overnight window. Ignored while the allowance is 0."
             }
           },
-          "grid_site_constraints": {
-            "name": "Grid charging, export price & site limits",
-            "description": "Grid charging permission and price cap, minimum battery export price, and whole-site import and export limits.",
+          "grid_charging": {
+            "name": "Grid charging",
+            "description": "Whether the optimiser may charge the battery from the grid, and the price, charge level and time limits it must respect.",
+            "data": {
+              "optimization_allow_grid_charge": "Allow optimiser to charge from grid",
+              "optimization_max_grid_charge_price": "Maximum grid charge price",
+              "optimization_grid_charge_soc_cap": "Grid charge SOC cap",
+              "optimization_grid_charge_blackout_windows": "Grid charge blackout windows"
+            },
+            "data_description": {
+              "optimization_allow_grid_charge": "When disabled, Smart Optimization can still charge from solar surplus but will not plan forced battery charging from grid import. This is separate from your battery's own grid charging setting, such as the Powerwall Grid Charging switch.",
+              "optimization_max_grid_charge_price": "Advanced: never plan forced battery charging from grid import above this import price. Set 0 to disable the price cap.",
+              "optimization_grid_charge_soc_cap": "Advanced: stop forced grid charging once forecast battery SOC reaches this cap. Solar surplus can still charge above the cap.",
+              "optimization_grid_charge_blackout_windows": "Optional JSON list of local-time ranges. Each range has a start and end time; an overnight range can start at 22:00 and end at 06:00. Smart Optimization will not force grid charging during these ranges; solar charging is unchanged."
+            }
+          },
+          "battery_export": {
+            "name": "Battery export",
+            "description": "The lowest feed-in price at which the optimiser will export stored battery energy.",
+            "data": {
+              "optimization_min_export_price": "Minimum battery export price"
+            },
+            "data_description": {
+              "optimization_min_export_price": "Never plan or execute intentional battery export below this real feed-in price. Natural solar export is unchanged. Set 0 to disable this floor and preserve existing tariff-event behavior."
+            }
+          },
+          "site_dispatch": {
+            "name": "Site limits & dispatch",
+            "description": "Whole-site grid import and export limits, and how the plan is carried out, including Monitoring Mode and idle behaviour.",
             "data": {
               "optimization_max_grid_export_w": "Maximum grid export",
               "optimization_max_grid_import_w": "Maximum grid import",
-              "optimization_max_grid_charge_price": "Maximum grid charge price",
-              "optimization_min_export_price": "Minimum battery export price",
-              "optimization_grid_charge_soc_cap": "Grid charge SOC cap",
-              "optimization_grid_charge_blackout_windows": "Grid charge blackout windows",
-              "optimization_allow_grid_charge": "Allow optimiser to charge from grid"
-            },
-            "data_description": {
-              "optimization_max_grid_export_w": "Site/DNSP export cap in kW. Auto-detected only when your inverter reports its own export limit; otherwise Profit Max solar export stays off until you set this. Set 0 for zero-export sites. This does not limit battery power used by house loads.",
-              "optimization_max_grid_import_w": "Maximum total site grid import in kW. Set 0 for no site import cap; solar can still add charging power above this limit.",
-              "optimization_max_grid_charge_price": "Advanced: never plan forced battery charging from grid import above this import price. Set 0 to disable the price cap.",
-              "optimization_min_export_price": "Never plan or execute intentional battery export below this real feed-in price. Natural solar export is unchanged. Set 0 to disable this floor and preserve existing tariff-event behavior.",
-              "optimization_grid_charge_soc_cap": "Advanced: stop forced grid charging once forecast battery SOC reaches this cap. Solar surplus can still charge above the cap.",
-              "optimization_grid_charge_blackout_windows": "Optional JSON list of local-time ranges. Each range has a start and end time; an overnight range can start at 22:00 and end at 06:00. Smart Optimization will not force grid charging during these ranges; solar charging is unchanged.",
-              "optimization_allow_grid_charge": "When disabled, Smart Optimization can still charge from solar surplus but will not plan forced battery charging from grid import. This is separate from your battery's own grid charging setting, such as the Powerwall Grid Charging switch."
-            }
-          },
-          "dispatch_behaviour": {
-            "name": "Dispatch behaviour",
-            "description": "Control plan execution, including Monitoring Mode and idle behaviour.",
-            "data": {
               "monitoring_mode": "Monitoring mode",
               "optimization_spread_export_enabled": "Spread export across window",
               "optimization_spread_import_enabled": "Spread import across window",
               "optimization_disable_idle": "Disable idle mode"
             },
             "data_description": {
+              "optimization_max_grid_export_w": "Site/DNSP export cap in kW. Auto-detected only when your inverter reports its own export limit; otherwise Profit Max solar export stays off until you set this. Set 0 for zero-export sites. This does not limit battery power used by house loads.",
+              "optimization_max_grid_import_w": "Maximum total site grid import in kW. Set 0 for no site import cap; solar can still add charging power above this limit.",
               "monitoring_mode": "Block battery and inverter control commands while still updating prices, sensors, and plans for observation.",
               "optimization_spread_export_enabled": "When enabled on supported batteries, Smart Optimization spreads planned battery export across the full eligible export window instead of using maximum discharge power.",
               "optimization_spread_import_enabled": "When enabled on supported batteries, Smart Optimization spreads planned grid charging across each same-price import window instead of using maximum charge power.",
@@ -2116,32 +2124,38 @@
               "optimization_backup_energy_end": "Local end of the daily window. An end earlier than the start creates an overnight window. Ignored while the allowance is 0."
             }
           },
-          "grid_site_constraints": {
-            "name": "Grid charging, export price & site limits",
-            "description": "Grid charging permission and price cap, minimum battery export price, and whole-site import and export limits.",
+          "grid_charging": {
+            "name": "Grid charging",
+            "description": "Whether the optimiser may charge the battery from the grid, and the price, charge level and time limits it must respect.",
             "data": {
               "optimization_allow_grid_charge": "Allow optimiser to charge from grid",
               "optimization_max_grid_charge_price": "Maximum grid charge price",
-              "optimization_min_export_price": "Minimum battery export price",
               "optimization_grid_charge_soc_cap": "Grid charge SOC cap",
-              "optimization_grid_charge_blackout_windows": "Grid charge blackout windows",
-              "optimization_max_grid_export_w": "Maximum grid export",
-              "optimization_max_grid_import_w": "Maximum grid import"
+              "optimization_grid_charge_blackout_windows": "Grid charge blackout windows"
             },
             "data_description": {
               "optimization_allow_grid_charge": "When disabled, Smart Optimization can still charge from solar surplus but will not plan forced battery charging from grid import. This is separate from your battery's own grid charging setting, such as the Powerwall Grid Charging switch.",
               "optimization_max_grid_charge_price": "Advanced: never plan forced battery charging from grid import above this import price. Set 0 to disable the price cap.",
-              "optimization_min_export_price": "Never plan or execute intentional battery export below this real feed-in price. Natural solar export is unchanged. Set 0 to disable this floor and preserve existing tariff-event behavior.",
               "optimization_grid_charge_soc_cap": "Advanced: stop forced grid charging once forecast battery SOC reaches this cap. Solar surplus can still charge above the cap.",
-              "optimization_grid_charge_blackout_windows": "Optional JSON list of site-local start/end ranges. Smart Optimization will not force grid charging during these ranges; solar charging is unchanged.",
-              "optimization_max_grid_export_w": "Site/DNSP export cap in kW. Auto-detected only when your inverter reports its own export limit; otherwise Profit Max solar export stays off until you set this. Set 0 for zero-export sites. This does not limit battery power used by house loads.",
-              "optimization_max_grid_import_w": "Maximum total site grid import in kW. Set 0 for no site import cap; solar can still add charging power above this limit."
+              "optimization_grid_charge_blackout_windows": "Optional JSON list of site-local start/end ranges. Smart Optimization will not force grid charging during these ranges; solar charging is unchanged."
             }
           },
-          "dispatch_behaviour": {
-            "name": "Dispatch behaviour",
-            "description": "Control plan execution, including Monitoring Mode and idle behaviour.",
+          "battery_export": {
+            "name": "Battery export",
+            "description": "The lowest feed-in price at which the optimiser will export stored battery energy.",
             "data": {
+              "optimization_min_export_price": "Minimum battery export price"
+            },
+            "data_description": {
+              "optimization_min_export_price": "Never plan or execute intentional battery export below this real feed-in price. Natural solar export is unchanged. Set 0 to disable this floor and preserve existing tariff-event behavior."
+            }
+          },
+          "site_dispatch": {
+            "name": "Site limits & dispatch",
+            "description": "Whole-site grid import and export limits, and how the plan is carried out, including Monitoring Mode and idle behaviour.",
+            "data": {
+              "optimization_max_grid_export_w": "Maximum grid export",
+              "optimization_max_grid_import_w": "Maximum grid import",
               "optimization_spread_export_enabled": "Spread export across window",
               "optimization_spread_import_enabled": "Spread import across window",
               "optimization_disable_idle": "Disable idle mode",
@@ -2151,6 +2165,8 @@
               "tesla_force_discharge_sell_price": "Force-discharge sell price ($/kWh)"
             },
             "data_description": {
+              "optimization_max_grid_export_w": "Site/DNSP export cap in kW. Auto-detected only when your inverter reports its own export limit; otherwise Profit Max solar export stays off until you set this. Set 0 for zero-export sites. This does not limit battery power used by house loads.",
+              "optimization_max_grid_import_w": "Maximum total site grid import in kW. Set 0 for no site import cap; solar can still add charging power above this limit.",
               "optimization_spread_export_enabled": "When enabled on supported batteries, Smart Optimization spreads planned battery export across the full eligible export window instead of using maximum discharge power.",
               "optimization_spread_import_enabled": "When enabled on supported batteries, Smart Optimization spreads planned grid charging across each same-price import window instead of using maximum charge power.",
               "optimization_disable_idle": "Replace every Smart Optimization idle hold action with self-consumption for any electricity provider. This takes precedence over Charge By Time.",
@@ -2464,7 +2480,7 @@
           "force_tariff_mode_toggle": "Force mode toggle after sync",
           "export_boost_enabled": "Enable export price boost",
           "export_price_offset": "Offset to add",
-          "export_min_price": "Minimum floor",
+          "export_min_price": "Export boost price floor",
           "export_boost_start": "Boost start time (HH:MM)",
           "export_boost_end": "Boost end time (HH:MM)",
           "export_boost_threshold": "Only boost above",
@@ -2494,7 +2510,7 @@
           "force_tariff_mode_toggle": "After uploading a new tariff, briefly toggle operation mode to force immediate recalculation. Tesla only, causes a ~5 second interruption.",
           "export_boost_enabled": "Artificially increase sell prices during configured hours to encourage battery export during high-value periods.",
           "export_price_offset": "Amount added to the actual Amber export price. Example: Amber 18c + Offset 5c = battery sees 23c.",
-          "export_min_price": "Floor price after offset. Example: Amber 12c + Offset 5c = 17c, bumped to Floor 20c.",
+          "export_min_price": "Floor price after offset. Example: Amber 12c + Offset 5c = 17c, bumped to Floor 20c. Only affects Export Boost; it is not the optimiser's Minimum battery export price.",
           "export_boost_threshold": "Only apply boost when the actual Amber price (before boost) is at or above this value. Use 0 to always boost.",
           "chip_mode_enabled": "Suppress exports during configured hours unless price exceeds threshold. The inverse of export boost.",
           "chip_mode_threshold": "Allow exports only when the price is at or above this value during chip mode hours.",
@@ -2514,7 +2530,7 @@
             "data": {
               "export_boost_enabled": "Enable export price boost",
               "export_price_offset": "Offset to add",
-              "export_min_price": "Minimum floor",
+              "export_min_price": "Export boost price floor",
               "export_boost_start": "Boost start time (HH:MM)",
               "export_boost_end": "Boost end time (HH:MM)",
               "export_boost_threshold": "Only boost above"
@@ -2522,7 +2538,7 @@
             "data_description": {
               "export_boost_enabled": "Artificially increase sell prices during configured hours to encourage battery export during high-value periods.",
               "export_price_offset": "Amount added to the actual Amber export price. Example: Amber 18c + Offset 5c = battery sees 23c.",
-              "export_min_price": "Floor price after offset. Example: Amber 12c + Offset 5c = 17c, bumped to Floor 20c.",
+              "export_min_price": "Floor price after offset. Example: Amber 12c + Offset 5c = 17c, bumped to Floor 20c. Only affects Export Boost; it is not the optimiser's Minimum battery export price.",
               "export_boost_start": "Start time for the export boost window (24-hour format).",
               "export_boost_end": "End time for the export boost window (24-hour format).",
               "export_boost_threshold": "Only apply boost when the actual Amber price (before boost) is at or above this value. Use 0 to always boost."
@@ -3310,7 +3326,7 @@
     },
     "solar_export_limit_not_configured": {
       "title": "Set your maximum grid export for Profit Max solar export",
-      "description": "Profit Max can hold battery charging so high-priced solar exports instead, but it needs to know your site export cap first. Your battery connection does not report one, so PowerSync cannot auto-detect it. Open **Settings > Devices & Services > PowerSync > Configure > Smart Optimization > Grid charging, export price & site limits** and set **Maximum grid export** to your site/DNSP export cap in kW (for example 5 for a 5 kW limit). Until then every candidate slot falls back to self-consumption."
+      "description": "Profit Max can hold battery charging so high-priced solar exports instead, but it needs to know your site export cap first. Your battery connection does not report one, so PowerSync cannot auto-detect it. Open **Settings > Devices & Services > PowerSync > Configure > Smart Optimization > Site limits & dispatch** and set **Maximum grid export** to your site/DNSP export cap in kW (for example 5 for a 5 kW limit). Until then every candidate slot falls back to self-consumption."
     },
     "covau_plan_withdrawn": {
       "title": "CovaU SolarMax plan snapshot has been withdrawn",

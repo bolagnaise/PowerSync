@@ -52,7 +52,7 @@ For Home Assistant scripts, use `power_sync.dispatch_battery_power`, `power_sync
 
 ### Tesla force-discharge prices
 
-From v2.12.1642, configure **Force-discharge buy price ($/kWh)** and **Force-discharge sell price ($/kWh)** under **Settings > Devices & Services > PowerSync > Configure > Smart Optimization > Dispatch behaviour**. These fields appear only for Tesla Powerwall sites and have moved out of Tesla API connection. Existing saved values are retained.
+From v2.12.1642, configure **Force-discharge buy price ($/kWh)** and **Force-discharge sell price ($/kWh)** under **Settings > Devices & Services > PowerSync > Configure > Smart Optimization > Site limits & dispatch**. These fields appear only for Tesla Powerwall sites and have moved out of Tesla API connection. Existing saved values are retained.
 
 These are temporary prices sent to Tesla to trigger force discharge for both optimiser and manual sessions. They are not retail/feed-in tariffs or price thresholds for the optimiser's charge/discharge decisions. Changes apply to the next force-discharge session. Force charge continues to use fixed $0/kWh buy and sell prices.
 
@@ -484,7 +484,7 @@ grid charging; solar surplus can still charge the battery.
 
 ### Grid charge blackout windows
 
-In **Smart Optimization → Grid charging, export price & site limits**, set **Grid charge
+In **Smart Optimization → Grid charging**, set **Grid charge
 blackout windows** to the daily times when PowerSync should block forced grid
 charging. Times use the site's local clock. For example, to allow grid charging
 from midnight to 6 am, enable **Allow optimiser to charge from grid** and paste this range.
@@ -603,7 +603,7 @@ Sigenergy and AlphaESS from their configured export limit, and Fronius
 Reserva/GEN24 from the inverter's Export Limit Control soft limit when the
 `fronius_modbus` web API is configured and that soft limit is enabled. On every
 other path, and on Fronius sites without the soft limit, set **Maximum grid
-export** under Smart Optimization → Grid charging, export price & site limits. While it is blank,
+export** under Smart Optimization → Site limits & dispatch. While it is blank,
 `profit_max_solar_export.capability.reason` reads `export_limit_not_configured`,
 a repair is raised naming the setting, and every candidate slot falls back to
 self-consumption. A deliberate 0 reports `zero_export_site` instead and raises no

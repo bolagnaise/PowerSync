@@ -229,7 +229,7 @@ def _board_script(body: str) -> str:
         + r"""
   vm.createContext(context);
   const src = fs.readFileSync(process.argv[1], 'utf8').replace(/^export \{[^}]*\};?\s*$/m, '');
-  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, PsSettingsCard, PsTodayCard, PsNowCard, PsTariffCard, psExportOffer, PsPlanCard, PsControlsCard, PsInverterControlsCard, PsCurtailmentCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsSolarLoadCard, PsBatteryPlanCard, psApiCache, psPlannedRunEnd, psBatteryControl, PsOptimizerCard, psOptimizerStatus, psOptimizerAccess, psCommandFailureChip, psForecastSeries, psShownCars, PsDetailDialog, psRollingRange, psShiftDate, psCalibrationReserveNote };', context);
+  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, psGroupedFieldsHtml, PsSettingsCard, PsTodayCard, PsNowCard, PsTariffCard, psExportOffer, PsPlanCard, PsControlsCard, PsInverterControlsCard, PsCurtailmentCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsSolarLoadCard, PsBatteryPlanCard, psApiCache, psPlannedRunEnd, psBatteryControl, PsOptimizerCard, psOptimizerStatus, psOptimizerAccess, psCommandFailureChip, psForecastSeries, psShownCars, PsDetailDialog, psRollingRange, psShiftDate, psCalibrationReserveNote };', context);
   const T = context.__t;
 """
         + body
@@ -3633,6 +3633,38 @@ def test_optimizer_settings_hide_car_inputs_until_a_vehicle_or_charger_exists():
     for case in ("unknown", "failed", "standaloneCharger", "loadpointsFailed"):
         assert car <= set(out[case]["fields"]), case
         assert out[case]["hidden"] is False
+
+
+def test_optimizer_settings_use_the_shared_schema_groups():
+    out = _run_board(r"""
+  const schema = {
+    groups: [
+      { key: 'grid_charging', title: 'Grid charging' },
+      { key: 'battery_export', title: 'Battery export' },
+      { key: 'site_dispatch', title: 'Site limits & dispatch' },
+    ],
+    fields: {
+      allow_grid_charge: { group: 'grid_charging' },
+      min_export_price: { group: 'battery_export' },
+      max_grid_export_w: { group: 'site_dispatch' },
+    },
+  };
+  const fields = ['max_grid_export_w', 'min_export_price', 'allow_grid_charge', 'ungrouped'];
+  console.log(JSON.stringify({
+    grouped: T.psGroupedFieldsHtml(fields, schema, key => `[${key}]`),
+    legacy: T.psGroupedFieldsHtml(fields, { fields: {} }, key => `[${key}]`),
+    editor: T.PS_SETTING_EDITORS.optimizer.fields,
+  }));
+""")
+    grouped = out["grouped"]
+    # Groups follow the schema order, not the editor's field order.
+    assert grouped.index("Grid charging") < grouped.index("Battery export") < grouped.index("Site limits &amp; dispatch")
+    assert grouped.index("[allow_grid_charge]") < grouped.index("[min_export_price]") < grouped.index("[max_grid_export_w]")
+    assert grouped.endswith("[ungrouped]")
+    # An older backend without groups keeps the flat editor order.
+    assert out["legacy"] == "[max_grid_export_w][min_export_price][allow_grid_charge][ungrouped]"
+    for key in ("allow_grid_charge", "max_grid_charge_price", "min_export_price", "block_battery_export"):
+        assert key in out["editor"]
 
 
 def test_monitoring_row_is_disabled_when_the_connection_is_read_only():

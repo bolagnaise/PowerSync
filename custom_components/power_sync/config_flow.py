@@ -8228,16 +8228,18 @@ OPTIMIZATION_SECTION_FIELDS: dict[str, frozenset[str]] = {
         CONF_OPTIMIZATION_BACKUP_ENERGY_START,
         CONF_OPTIMIZATION_BACKUP_ENERGY_END,
     }),
-    "grid_site_constraints": frozenset({
+    "grid_charging": frozenset({
         CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
         CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE,
         CONF_OPTIMIZATION_GRID_CHARGE_SOC_CAP,
         CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS,
-        CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
-        CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
+    }),
+    "battery_export": frozenset({
         CONF_OPTIMIZATION_MIN_EXPORT_PRICE,
     }),
-    "dispatch_behaviour": frozenset({
+    "site_dispatch": frozenset({
+        CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
+        CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
         CONF_TESLA_FORCE_DISCHARGE_BUY_PRICE,
         CONF_TESLA_FORCE_DISCHARGE_SELL_PRICE,
         CONF_OPTIMIZATION_SPREAD_EXPORT_ENABLED,
@@ -12392,8 +12394,9 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 "reserve_controls",
                 "battery_forecast_inputs",
                 "backup_v2x",
-                "grid_site_constraints",
-                "dispatch_behaviour",
+                "grid_charging",
+                "battery_export",
+                "site_dispatch",
                 "ai_explanations",
             } and isinstance(value, dict):
                 submitted.update(value)
@@ -13929,16 +13932,18 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 CONF_OPTIMIZATION_BACKUP_ENERGY_START,
                 CONF_OPTIMIZATION_BACKUP_ENERGY_END,
             },
-            "grid_site_constraints": {
+            "grid_charging": {
                 CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
                 CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE,
                 CONF_OPTIMIZATION_GRID_CHARGE_SOC_CAP,
                 CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS,
-                CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
-                CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
+            },
+            "battery_export": {
                 CONF_OPTIMIZATION_MIN_EXPORT_PRICE,
             },
-            "dispatch_behaviour": {
+            "site_dispatch": {
+                CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
+                CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
                 CONF_TESLA_FORCE_DISCHARGE_BUY_PRICE,
                 CONF_TESLA_FORCE_DISCHARGE_SELL_PRICE,
                 CONF_OPTIMIZATION_SPREAD_EXPORT_ENABLED,

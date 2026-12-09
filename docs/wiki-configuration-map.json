@@ -9,13 +9,13 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "bfbf1388e0c9f5620dbb82b4f40e6ddc04ac634589f1b51dbefdd464b599dcf0",
+      "config_flow.py": "4c1125a7a5eebcc6baf638c8e1773c7f26d01055d1d701c40020f7bd41cf0a5e",
       "const.py": "5f1477564ef39e310370582feeab5b2293f0da5ee092a39c1cc46d88df86d1c5",
       "battery_backend/profiles.py": "d308ecc78740d8dfc9cd895e4b9750a02859d46e5f0863dd5c098b8aaab2bcc2",
       "battery_backend/discovery.py": "3a8c88c00d6c57f6101d55056968524d7971d1ac3b8e16365923bca978f9489b",
-      "settings_metadata.py": "a87911595289a146af2c38c8f8bc1f7c289ec6b0ce37e58e6620d9910a6a7aa7",
-      "strings.json": "3220af41763ac1b2d7419f1f973aae8e6fce751991367f05b55f9bd724b5bbf5",
-      "translations/en.json": "3220af41763ac1b2d7419f1f973aae8e6fce751991367f05b55f9bd724b5bbf5",
+      "settings_metadata.py": "e6117f358ab166d06ad6b10e9be17aff91c1a2aba33b91201a766b4c2f344422",
+      "strings.json": "5d2881aac3502b4649a2dc28f629d99e16c2d93b565847747ae1d0fa53a098fd",
+      "translations/en.json": "5d2881aac3502b4649a2dc28f629d99e16c2d93b565847747ae1d0fa53a098fd",
       "services.yaml": "8b20687a2b7f6afd65f40f20cee4c921cffb5fd26d98bd39cf70ba3d8b3df686",
       "switch.py": "dd6651ab5bb1b3558b468b6bd9422142deb5ff833bb79ed5b4e9d4191499fbe5",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
@@ -240,7 +240,7 @@
       "config.amber_settings.export_boost_end": "Boost end time (HH:MM)",
       "config.amber_settings.export_boost_start": "Boost start time (HH:MM)",
       "config.amber_settings.export_boost_threshold": "Only boost above",
-      "config.amber_settings.export_min_price": "Minimum floor",
+      "config.amber_settings.export_min_price": "Export boost price floor",
       "config.amber_settings.export_price_offset": "Offset to add",
       "config.amber_settings.force_tariff_mode_toggle": "Force mode toggle after sync",
       "config.amber_settings.forecast_discrepancy_alert": "Enable Amber forecast confidence alert",
@@ -569,7 +569,7 @@
       "options.amber_options.export_boost_end": "Boost end time (HH:MM)",
       "options.amber_options.export_boost_start": "Boost start time (HH:MM)",
       "options.amber_options.export_boost_threshold": "Only boost above",
-      "options.amber_options.export_min_price": "Minimum floor",
+      "options.amber_options.export_min_price": "Export boost price floor",
       "options.amber_options.export_price_offset": "Offset to add",
       "options.amber_options.force_tariff_mode_toggle": "Force mode toggle after sync",
       "options.amber_options.forecast_discrepancy_alert": "Enable Amber forecast confidence alert",
@@ -5588,7 +5588,7 @@
       "label": "Disable idle mode",
       "page": "Optimization-Settings.md",
       "source_line": 13250,
-      "group": "Dispatch behaviour",
+      "group": "Site limits & dispatch",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -5668,7 +5668,7 @@
       "label": "Monitoring mode",
       "page": "Optimization-Settings.md",
       "source_line": 13065,
-      "group": "Dispatch behaviour",
+      "group": "Site limits & dispatch",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -5778,7 +5778,7 @@
       "label": "Independent stack surplus balancing",
       "page": "Optimization-Settings.md",
       "source_line": 13113,
-      "group": "Dispatch behaviour",
+      "group": "Site limits & dispatch",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -5848,7 +5848,7 @@
       "label": "Maximum grid export",
       "page": "Optimization-Settings.md",
       "source_line": 13167,
-      "group": "Grid charging, export price & site limits",
+      "group": "Site limits & dispatch",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -5858,7 +5858,7 @@
       "label": "Maximum grid import",
       "page": "Optimization-Settings.md",
       "source_line": 13178,
-      "group": "Grid charging, export price & site limits",
+      "group": "Site limits & dispatch",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -5868,7 +5868,7 @@
       "label": "Allow optimiser to charge from grid",
       "page": "Optimization-Settings.md",
       "source_line": 13185,
-      "group": "Grid charging, export price & site limits",
+      "group": "Grid charging",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -5878,7 +5878,7 @@
       "label": "Maximum grid charge price",
       "page": "Optimization-Settings.md",
       "source_line": 13189,
-      "group": "Grid charging, export price & site limits",
+      "group": "Grid charging",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -5888,7 +5888,7 @@
       "label": "Minimum battery export price",
       "page": "Optimization-Settings.md",
       "source_line": 13196,
-      "group": "Grid charging, export price & site limits",
+      "group": "Battery export",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -5938,7 +5938,7 @@
       "label": "Grid charge SOC cap",
       "page": "Optimization-Settings.md",
       "source_line": 13225,
-      "group": "Grid charging, export price & site limits",
+      "group": "Grid charging",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -6018,7 +6018,7 @@
       "label": "Spread export across window",
       "page": "Optimization-Settings.md",
       "source_line": 13240,
-      "group": "Dispatch behaviour",
+      "group": "Site limits & dispatch",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -6028,7 +6028,7 @@
       "label": "Spread import across window",
       "page": "Optimization-Settings.md",
       "source_line": 13244,
-      "group": "Dispatch behaviour",
+      "group": "Site limits & dispatch",
       "rendering": "conditional union; see page availability notes"
     },
     {
@@ -6285,7 +6285,7 @@
       "scope": "options",
       "form": "amber_options",
       "field": "export_min_price",
-      "label": "Minimum floor",
+      "label": "Export boost price floor",
       "page": "Provider-Amber.md",
       "source_line": 14874,
       "group": null,

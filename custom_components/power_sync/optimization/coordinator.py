@@ -16703,7 +16703,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.warning(
                 "Profit Max solar export is disabled: no site export limit "
                 "is available. This battery connection does not report one, "
-                "so set Smart Optimization -> Grid charging, export price & site limits -> "
+                "so set Smart Optimization -> Site limits & dispatch -> "
                 "Maximum grid export to your site/DNSP export cap in kW"
             )
         elif notice == "zero_export_site":
