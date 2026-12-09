@@ -355,6 +355,8 @@ details.res .kv { margin-top: 10px; font-size: 13px; }
 .settings-dialog .hint, .settings-dialog small { color: var(--muted); }
 .settings-dialog small { display: block; font-size: 12.5px; }
 .settings-fields { display: flex; flex-direction: column; gap: 20px; margin-top: 20px; }
+.settings-group { display: flex; flex-direction: column; gap: 16px; margin: 0; padding: 0; border: 0; }
+.settings-group legend { padding: 0 0 4px; color: var(--muted); font-size: 12.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
 .settings-dialog .pick { box-sizing: border-box; width: 100%; max-width: 100%; padding: 10px 12px; font-family: var(--mono); }
 .settings-dialog footer { display: flex; justify-content: flex-end; gap: 10px; margin-top: 24px; }
 .settings-dialog .settings-error { color: var(--red); background: var(--tint-red); padding: 10px 12px; border-radius: var(--r); }
@@ -1601,7 +1603,7 @@ const PS_SETTING_FIELDS = {
 };
 const PS_SETTING_EDITORS = {
   auto_update: { path: 'power_sync/auto_update/settings', entityScoped: true, fields: ['auto_update_time'] },
-  optimizer: { path: 'power_sync/optimization/settings', fields: ['backup_reserve', 'battery_capacity_wh', 'max_charge_w', 'max_discharge_w', 'max_grid_import_w', 'max_grid_export_w', 'allow_grid_charge', 'max_grid_charge_price', 'grid_charge_soc_cap', 'block_battery_export', 'min_export_price', 'ev_integration', 'use_historical_ev_data', 'battery_efficiency_learning_enabled'] },
+  optimizer: { path: 'power_sync/optimization/settings', fields: ['daily_supply_charge', 'charge_by_time_target_soc', 'charge_by_time_target_time', 'backup_reserve', 'battery_capacity_wh', 'max_charge_w', 'max_discharge_w', 'ev_integration', 'use_historical_ev_data', 'battery_efficiency_learning_enabled', 'allow_grid_charge', 'max_grid_charge_price', 'grid_charge_soc_cap', 'block_battery_export', 'min_export_price', 'max_grid_import_w', 'max_grid_export_w'] },
   reserve: { path: 'power_sync/optimization/settings', fields: ['backup_reserve'] },
   cost_neutral: { path: 'power_sync/optimization/settings', fields: ['daily_supply_charge'] },
   charge_by_time: { path: 'power_sync/optimization/settings', fields: ['charge_by_time_target_soc', 'charge_by_time_target_time'] },
@@ -1631,6 +1633,21 @@ function psSettingValues(data) {
     if (f.blankIsZero && values[key] === null) values[key] = 0;
   }
   return values;
+}
+
+// Lay fields out under the shared optimiser groups that HA Configure and the
+// mobile app also use. Fields without a known group keep their editor order.
+function psGroupedFieldsHtml(fields, schema, fieldHtml) {
+  const groups = Array.isArray(schema?.groups) ? schema.groups : [];
+  const groupOf = key => schema?.fields?.[key]?.group;
+  if (!groups.length || !fields.some(groupOf)) return fields.map(fieldHtml).join('');
+  const known = new Set(groups.map(g => g.key));
+  const sections = groups
+    .map(g => ({ title: g.title, keys: fields.filter(key => groupOf(key) === g.key) }))
+    .filter(g => g.keys.length);
+  const rest = fields.filter(key => !known.has(groupOf(key)));
+  return sections.map(g => `<fieldset class="settings-group"><legend>${psEsc(g.title)}</legend>${g.keys.map(fieldHtml).join('')}</fieldset>`).join('')
+    + rest.map(fieldHtml).join('');
 }
 
 class PsSettingsDialog extends HTMLElement {
@@ -1671,7 +1688,7 @@ class PsSettingsDialog extends HTMLElement {
       this._fields = fields;
       const carHint = hidden ? '<p class="hint">Car charging settings appear here once a vehicle or charger is set up.</p>' : '';
       this.querySelector('[data-body]').innerHTML = this._fields.length
-        ? `<form id="ps-settings-form" class="settings-fields">${this._fields.map(key => this._fieldHtml(key)).join('')}${carHint}</form>`
+        ? `<form id="ps-settings-form" class="settings-fields">${psGroupedFieldsHtml(this._fields, data.settings_schema, key => this._fieldHtml(key))}${carHint}</form>`
         : '<p class="hint">No configurable options are available for this system.</p>';
       this.querySelector('[data-body]').removeAttribute('role');
       this.querySelector('form')?.addEventListener('submit', e => { e.preventDefault(); this._save(); });

@@ -2488,8 +2488,9 @@ def test_optimization_options_use_one_grouped_form_without_stale_replay():
         "reserve_controls",
         "battery_forecast_inputs",
         "backup_v2x",
-        "grid_site_constraints",
-        "dispatch_behaviour",
+        "grid_charging",
+        "battery_export",
+        "site_dispatch",
         "ai_explanations",
     ):
         assert f'"{section}": {{' in implementation_source
@@ -2514,7 +2515,7 @@ def test_optimization_options_use_one_grouped_form_without_stale_replay():
         1,
     )[0]
     assert "CONF_HARDWARE_BACKUP_RESERVE" in reserve_fields
-    dispatch_fields = implementation_source.split('"dispatch_behaviour": {', 1)[1].split(
+    dispatch_fields = implementation_source.split('"site_dispatch": {', 1)[1].split(
         "},",
         1,
     )[0]
@@ -2541,8 +2542,9 @@ def test_optimization_options_use_one_grouped_form_without_stale_replay():
             "reserve_controls",
             "battery_forecast_inputs",
             "backup_v2x",
-            "grid_site_constraints",
-            "dispatch_behaviour",
+            "grid_charging",
+            "battery_export",
+            "site_dispatch",
             "ai_explanations",
         }
 
@@ -3777,8 +3779,9 @@ def test_smart_optimization_setup_and_sectioned_options_labels_match():
             "reserve_controls",
             "battery_forecast_inputs",
             "backup_v2x",
-            "grid_site_constraints",
-            "dispatch_behaviour",
+            "grid_charging",
+            "battery_export",
+            "site_dispatch",
             "ai_explanations",
         }
         assert config_step["data"] == options_step["data"]

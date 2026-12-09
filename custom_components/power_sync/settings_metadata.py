@@ -50,7 +50,57 @@ def submitted_live_settings(
     }
 
 
+# Display groups shared by HA Configure, the HA dashboard and the mobile app.
+# Keys match the Smart Optimization options-flow sections. ``section`` keeps
+# its version-2 meaning for older mobile clients; new clients use ``group``.
+OPTIMIZER_SETTINGS_GROUPS: tuple[dict[str, str], ...] = (
+    {"key": "core_goals", "title": "Core goals"},
+    {"key": "reserve_controls", "title": "Reserve controls"},
+    {"key": "battery_forecast_inputs", "title": "Battery & forecast inputs"},
+    {"key": "backup_v2x", "title": "Backup / V2X source (optional)"},
+    {"key": "grid_charging", "title": "Grid charging"},
+    {"key": "battery_export", "title": "Battery export"},
+    {"key": "site_dispatch", "title": "Site limits & dispatch"},
+)
+
+_GROUP_BY_SECTION = {
+    "core_goals": "core_goals",
+    "reserve_controls": "reserve_controls",
+    "battery_forecast_inputs": "battery_forecast_inputs",
+    "dispatch_behaviour": "site_dispatch",
+}
+
+_GROUP_OVERRIDES = {
+    "backup_energy_wh": "backup_v2x",
+    "backup_energy_max_power_w": "backup_v2x",
+    "backup_energy_start": "backup_v2x",
+    "backup_energy_end": "backup_v2x",
+    "allow_grid_charge": "grid_charging",
+    "max_grid_charge_price": "grid_charging",
+    "grid_charge_soc_cap": "grid_charging",
+    "grid_charge_blackout_windows": "grid_charging",
+    "block_battery_export": "battery_export",
+    "min_export_price": "battery_export",
+    "max_grid_import_w": "site_dispatch",
+    "max_grid_export_w": "site_dispatch",
+}
+
+
+def optimizer_setting_group(field: str, section: str) -> str:
+    """Return the shared display group for one optimizer settings field."""
+    return _GROUP_OVERRIDES.get(field) or _GROUP_BY_SECTION.get(section, section)
+
+
 def optimizer_settings_schema(*, local_power_control: bool = False) -> dict[str, Any]:
+    """Return cross-client ownership metadata, with shared display groups."""
+    schema = _optimizer_settings_schema_v2(local_power_control=local_power_control)
+    for key, field in schema["fields"].items():
+        field["group"] = optimizer_setting_group(key, field["section"])
+    schema["groups"] = [dict(group) for group in OPTIMIZER_SETTINGS_GROUPS]
+    return schema
+
+
+def _optimizer_settings_schema_v2(*, local_power_control: bool = False) -> dict[str, Any]:
     """Return cross-client ownership metadata for PowerSync settings.
 
     ``category`` is retained for version-1 mobile clients. New clients should
