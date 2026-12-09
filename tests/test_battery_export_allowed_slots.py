@@ -3772,6 +3772,18 @@ def test_zero_export_floor_preserves_legacy_bonus_window_behavior(opt_module):
     assert coordinator._battery_export_allowed_slots(1, [0.0]) == [True]
 
 
+def test_zero_backup_allowance_disables_external_energy_resource(opt_module):
+    """The default 3.6 kW / 18:00-06:00 values are inert while the allowance is 0."""
+    coordinator = object.__new__(opt_module.OptimizationCoordinator)
+    coordinator.entry_id = "entry-1"
+    coordinator._config = opt_module.OptimizationConfig(interval_minutes=5)
+    coordinator.hass = SimpleNamespace(config=SimpleNamespace(time_zone="UTC"))
+
+    assert coordinator._config.backup_energy_wh == 0
+    assert coordinator._config.backup_energy_max_power_w > 0
+    assert coordinator._external_energy_resource_config() is None
+
+
 def test_external_energy_second_stage_offsets_only_native_home_import(opt_module):
     coordinator = object.__new__(opt_module.OptimizationCoordinator)
     coordinator.entry_id = "entry-1"

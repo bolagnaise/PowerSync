@@ -103,3 +103,25 @@ def test_amber_options_sections_have_text_for_every_field():
     for name, body in found:
         fields = {consts[c] for c in re.findall(r"CONF_\w+", body)}
         assert fields == set(sections[name]["data"]) == set(sections[name]["data_description"])
+
+
+def test_backup_v2x_fields_are_optional_and_grouped_on_their_own():
+    """Sites without a backup source must not see V2X fields as required."""
+    backup_fields = {
+        "CONF_OPTIMIZATION_BACKUP_ENERGY_WH",
+        "CONF_OPTIMIZATION_BACKUP_ENERGY_MAX_POWER_W",
+        "CONF_OPTIMIZATION_BACKUP_ENERGY_START",
+        "CONF_OPTIMIZATION_BACKUP_ENERGY_END",
+    }
+    for name in backup_fields:
+        assert not re.search(rf"vol\.Required\(\s*{name},", SOURCE), name
+    consts = _const_values()
+    sections = _module_helpers()["OPTIMIZATION_SECTION_FIELDS"]
+    assert set(sections["backup_v2x"]) == {consts[name] for name in backup_fields}
+    for step in (
+        EN["config"]["step"]["ml_options"],
+        EN["options"]["step"]["optimization"],
+    ):
+        text = step["sections"]["backup_v2x"]
+        assert set(text["data"]) == set(sections["backup_v2x"])
+        assert "0" in text["description"]
