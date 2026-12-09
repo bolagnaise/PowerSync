@@ -13,7 +13,7 @@
       "const.py": "5f1477564ef39e310370582feeab5b2293f0da5ee092a39c1cc46d88df86d1c5",
       "battery_backend/profiles.py": "d308ecc78740d8dfc9cd895e4b9750a02859d46e5f0863dd5c098b8aaab2bcc2",
       "battery_backend/discovery.py": "3a8c88c00d6c57f6101d55056968524d7971d1ac3b8e16365923bca978f9489b",
-      "settings_metadata.py": "e6117f358ab166d06ad6b10e9be17aff91c1a2aba33b91201a766b4c2f344422",
+      "settings_metadata.py": "ea086d3fd143ef9f696ca091b902a0a02462aa508adb13c761dd185ea9db97ad",
       "strings.json": "5d2881aac3502b4649a2dc28f629d99e16c2d93b565847747ae1d0fa53a098fd",
       "translations/en.json": "5d2881aac3502b4649a2dc28f629d99e16c2d93b565847747ae1d0fa53a098fd",
       "services.yaml": "8b20687a2b7f6afd65f40f20cee4c921cffb5fd26d98bd39cf70ba3d8b3df686",
