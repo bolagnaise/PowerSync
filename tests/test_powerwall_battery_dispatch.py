@@ -4,7 +4,7 @@ import importlib.util
 import inspect
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from conftest import load_power_sync_function, load_power_sync_submodule
@@ -467,7 +467,7 @@ def load_routing(monitored=False, paired=True, **options):
              '_stop_local_powerwall_dispatch_locked', '_stop_native_max_charge_locked',
              '_set_tesla_control_method', '_restore_local_grid_charging_via_cloud', '_stop_native_max_charge', '_try_native_max_charge', '_try_native_powerwall_force', '_powerwall_prefers_native_tariff',
              '_cloud_tariff_control_requested', '_cloud_tariff_charge_headroom_blocked', '_prepare_cloud_tariff_control', '_native_gateway_unreadable', '_cloud_renewal_while_gateway_unread',
-             '_finish_pending_tesla_restore_before_force',
+             '_finish_pending_tesla_restore_before_force', '_schedule_optimizer_retry_after_telemetry_gap',
              'handle_force_charge', 'handle_force_discharge', 'persist_force_mode_state', 'restore_force_mode_from_persistence',
              '_local_powerwall_dispatch_config', '_local_powerwall_dispatch_acknowledged', '_local_powerwall_dispatch_failed', '_local_powerwall_generation_current', '_local_powerwall_settings_write_allowed'}
     nodes = [n for n in load_source_nodes(ROOT / 'custom_components/power_sync/__init__.py', names,
@@ -529,7 +529,15 @@ def load_routing(monitored=False, paired=True, **options):
               _resolve_force_command_power_w=lambda mode, value: value, _coerce_force_power_w=int,
               DEFAULT_DISCHARGE_DURATION=30, DISCHARGE_DURATIONS=[15,30,60],
               store=store, _select_restorable_tesla_tariff=lambda value: value,
-              tesla_grid_charging_preferences={}, persisted_force_state={}, persisted_pending_restore={})
+              tesla_grid_charging_preferences={}, persisted_force_state={}, persisted_pending_restore={},
+              callback=lambda function: function,
+              TELEMETRY_GAP_REPLAN_SECONDS=module.TELEMETRY_GAP_REPLAN_SECONDS)
+    replans = []
+    def call_later(_hass, delay, action):
+        replans.append((delay, action))
+        return lambda: replans.remove((delay, action))
+    ns['async_call_later'] = call_later
+    ns['telemetry_gap_replans'] = replans
     ns['make_service_call'] = load_power_sync_function('make_service_call',
         {'signature': inspect.signature, 'ServiceCall': CurrentServiceCall},
         path=ROOT/'custom_components/power_sync/service_calls.py')
@@ -995,6 +1003,68 @@ def test_incomplete_renewal_telemetry_still_releases_outside_the_single_discharg
         assert any(r.levelname == 'ERROR' and 'renewal stopped' in r.getMessage()
                    and ('battery power' in r.getMessage() or 'home power' in r.getMessage())
                    for r in caplog.records)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['optimizer_gap', 'optimizer_unreachable', 'user_gap', 'optimizer_refusal'])
+def test_optimizer_export_replans_soon_after_a_reading_gap_release(monkeypatch, case):
+    """Ticket 21 revision 112: two incomplete gateway readings in a row released
+    the optimiser export at 17:15:32 and 17:22:14, and nothing started it again
+    until the next five-minute cycle. The release stands; the optimiser now
+    re-plans shortly afterwards and applies every check to fresh telemetry."""
+    monkeypatch.setattr(module, 'RENEW_SECONDS', .01)
+    async def run():
+        ns, c, client, saved = load_routing()
+        reoptimize = Mock()
+        ns['hass'].data['power_sync']['entry']['optimization_coordinator'] = SimpleNamespace(
+            _schedule_settings_reoptimization=reoptimize)
+        complete = snapshot(battery_w=3000, grid_w=-2000)
+        incomplete = snapshot(battery_w=None, load_w=None, grid_w=-2000)
+        down = TimeoutError('Connection timeout to host')
+        if case == 'optimizer_unreachable':
+            _gateway_reads_or_raise(client, complete, down, down, then=complete)
+        elif case == 'optimizer_refusal':
+            # A complete reading that proves the grid is down is a refusal.
+            _gateway_reads(client, complete, snapshot(battery_w=3000, grid_w=-2000,
+                           grid_status='SystemIslandedActive'), then=complete)
+        else:
+            _gateway_reads(client, complete, incomplete, incomplete, then=complete)
+        source = 'user' if case == 'user_gap' else 'optimizer'
+        await ns['handle_force_discharge'](call(source=source, power_w=2000, duration=15))
+        assert c.pending
+        # Wait for the renewal task to finish its release and clear callback.
+        assert await _wait_until(lambda: c._task.done())
+        assert not c.pending and c.completion_reason == 'safety_refused'
+        client.resume_battery_operation.assert_awaited_once()
+        assert not ns['force_discharge_state']['active']
+        assert client.dispatch_battery_power.await_count == 1
+        replans = ns['telemetry_gap_replans']
+        if case in ('optimizer_gap', 'optimizer_unreachable'):
+            assert [delay for delay, _ in replans] == [module.TELEMETRY_GAP_REPLAN_SECONDS]
+            reoptimize.assert_not_called()
+            replans[0][1](None)
+            reoptimize.assert_called_once_with()
+            # The re-plan itself never sends watts; a new start does, after its checks.
+            assert client.dispatch_battery_power.await_count == 1
+        else:
+            assert replans == []
+            reoptimize.assert_not_called()
+    asyncio.run(run())
+
+
+def test_reading_gap_replan_is_skipped_after_a_newer_command():
+    async def run():
+        ns, c, client, saved = load_routing()
+        reoptimize = Mock()
+        ns['hass'].data['power_sync']['entry']['optimization_coordinator'] = SimpleNamespace(
+            _schedule_settings_reoptimization=reoptimize)
+        ns['_schedule_optimizer_retry_after_telemetry_gap']()
+        ns['_schedule_optimizer_retry_after_telemetry_gap']()
+        # A repeat replaces the pending re-plan rather than stacking another.
+        assert len(ns['telemetry_gap_replans']) == 1
+        ns['_command_generation'][0] += 1
+        ns['telemetry_gap_replans'][0][1](None)
+        reoptimize.assert_not_called()
     asyncio.run(run())
 
 

@@ -37726,6 +37726,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         runtime = hass.data[DOMAIN][entry.entry_id]
         runtime["powerwall_local_recovery_pending"] = False
         runtime["optimizer_force_restart_restore_pending"] = False
+        controller = _local_powerwall_runtime.get("powerwall_battery_dispatch")
+        retry_optimizer_export = bool(
+            getattr(controller, "released_for_telemetry_gap", False)
+            and force_discharge_state.get("powerwall_local_dispatch")
+            and force_discharge_state.get("source") == "optimizer")
         for mode, state in (("charge", force_charge_state), ("discharge", force_discharge_state)):
             if state.pop("powerwall_local_dispatch", False):
                 state.pop("local_grid_charge_restore", None)
@@ -37733,6 +37738,37 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                              commitment_eligible=False, command_status=None)
                 async_dispatcher_send(hass, f"{DOMAIN}_force_{mode}_state", {"active": False})
         await persist_force_mode_state()
+        if retry_optimizer_export:
+            _schedule_optimizer_retry_after_telemetry_gap()
+
+    def _schedule_optimizer_retry_after_telemetry_gap():
+        """Re-plan soon after a gateway reading gap ended an optimiser export.
+
+        The released lease stays released. The re-plan applies every normal
+        check to fresh telemetry before any new command, instead of leaving the
+        export stopped until the next five-minute cycle.
+        """
+        from homeassistant.helpers.event import async_call_later
+        from .powerwall_local.battery_dispatch import TELEMETRY_GAP_REPLAN_SECONDS
+
+        generation = _command_generation[0]
+        previous = _local_powerwall_runtime.pop("telemetry_gap_replan_cancel", None)
+        if previous:
+            previous()
+
+        @callback
+        def _replan(_now):
+            _local_powerwall_runtime.pop("telemetry_gap_replan_cancel", None)
+            if not _local_powerwall_generation_current() or _command_generation[0] != generation:
+                return
+            optimization = hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("optimization_coordinator")
+            refresh = getattr(optimization, "_schedule_settings_reoptimization", None)
+            if refresh:
+                _LOGGER.info("Re-planning after a Powerwall reading gap ended the optimiser export")
+                refresh()
+
+        _local_powerwall_runtime["telemetry_gap_replan_cancel"] = async_call_later(
+            hass, TELEMETRY_GAP_REPLAN_SECONDS, _replan)
 
     def _local_powerwall_dispatch_config():
         config = {**entry.data, **entry.options}

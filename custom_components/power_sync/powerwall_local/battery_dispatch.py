@@ -59,6 +59,9 @@ RENEW_SECONDS = 10
 TELEMETRY_MAX_AGE_SECONDS = 5
 # Shortest pause before re-reading after a renewal skipped an incomplete sample.
 TELEMETRY_WAIT_MIN_PAUSE_SECONDS = 1
+# After a reading gap releases an optimiser export, re-plan this soon
+# rather than waiting for the next five-minute cycle.
+TELEMETRY_GAP_REPLAN_SECONDS = 15
 TIMED_DISPATCH_MAX_W = 10_000
 # LAN signatures accept for 12 s; include the rounded expiry and a guard second.
 FIXED_SIGNATURE_BUDGET_SECONDS = 14
@@ -453,6 +456,9 @@ class LocalBatteryDispatch:
         self._resume_confirmed = False
         self._snapshot_check = None
         self.completion_reason = None
+        # The renewal released because a gateway reading was missing or did
+        # not connect. A new start must pass every check on fresh telemetry.
+        self.released_for_telemetry_gap = False
         self._lease_until = 0.0
         self._telemetry_wait_used = False
         self._renewal_sample = None
@@ -600,6 +606,7 @@ class LocalBatteryDispatch:
             self._target_basis = target_basis
             self._output_mode = output_mode
             self.completion_reason = None
+            self.released_for_telemetry_gap = False
             self._deadline = time.monotonic() + duration_seconds
             if deadline_monotonic is not None:
                 if (target_basis != "battery_output" or type(deadline_monotonic) not in (int, float)
@@ -1024,6 +1031,8 @@ class LocalBatteryDispatch:
             else:
                 self.completion_reason = "safety_refused"
                 _LOGGER.exception("Powerwall local dispatch renewal stopped; releasing lease: %s", err)
+                self.released_for_telemetry_gap = isinstance(
+                    err, (_MissingTelemetryReading, _TelemetryUnreachable))
             # Retry release only; never renew power after a failed cycle.
             for attempt in range(3):
                 try:

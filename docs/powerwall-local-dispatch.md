@@ -267,6 +267,12 @@ lease ends. It sends nothing from that sample. A reading that shows low SOC or
 an unhealthy or disconnected grid still releases. A discharge start reads the
 gateway once more after an incomplete sample.
 
+If a second consecutive missing or unreachable reading releases an optimiser
+export, PowerSync re-plans 15 seconds later instead of waiting for the next
+five-minute cycle. The release itself is unchanged. Any new export starts only
+after fresh telemetry passes every normal check. A newer command cancels the
+re-plan, and manual exports are not restarted.
+
 If telemetry goes stale during a local renewal, PowerSync can read the gateway
 once more before requesting power. This includes fixed-output renewals that age
 out during final submission checks. The new read must pass all safety checks
