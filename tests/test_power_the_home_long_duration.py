@@ -1,8 +1,10 @@
-"""Manual "Power the home" (set_self_consumption) accepts presets up to 12 hours.
+"""Manual timed battery controls accept presets up to 12 hours.
 
 Owner directive (ticket #452, 2026-12-09): one-off hot-day decisions use the
-manual Power the home control, extended to 12 hours. Hold charge, charge and
-discharge keep their existing duration rules.
+manual Power the home control, extended to 12 hours; a follow-up directive
+extended every Run for control (Hold charge, Charge, Discharge) to 12 hours.
+Hold charge and Power the home are timer-only; manual charge/discharge already
+accept 1-1440 minutes with brand preflight limits.
 """
 from __future__ import annotations
 
@@ -24,7 +26,7 @@ def _const(name):
     for node in ast.parse(CONST_PATH.read_text()).body:
         if isinstance(node, ast.Assign) and any(
             getattr(t, "id", None) in {"DISCHARGE_DURATIONS", "SELF_CONSUMPTION_DURATIONS",
-                                       "DEFAULT_DISCHARGE_DURATION"} for t in node.targets):
+                                       "HOLD_SOC_DURATIONS", "DEFAULT_DISCHARGE_DURATION"} for t in node.targets):
             exec(compile(ast.Module(body=[node], type_ignores=[]), str(CONST_PATH), "exec"), ns)
     return ns[name]
 
@@ -40,7 +42,7 @@ def _duration_resolver(handler: str):
     resolver = ast.parse("def resolve(call):\n    pass").body[0]
     resolver.body = body[start:end + 1] + [ast.parse("return duration").body[0]]
     ns = {name: _const(name) for name in ("DISCHARGE_DURATIONS", "SELF_CONSUMPTION_DURATIONS",
-                                          "DEFAULT_DISCHARGE_DURATION")}
+                                          "HOLD_SOC_DURATIONS", "DEFAULT_DISCHARGE_DURATION")}
     ns["_LOGGER"] = logging.getLogger(__name__)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[resolver], type_ignores=[])),
                  str(INIT_PATH), "exec"), ns)
@@ -60,10 +62,20 @@ def test_power_the_home_service_keeps_long_presets(value, expected):
     assert _duration_resolver("handle_set_self_consumption")(value) == expected
 
 
-def test_hold_charge_duration_rule_is_unchanged():
-    resolve = _duration_resolver("handle_hold_battery_soc")
-    assert resolve("240") == 240
-    assert resolve("720") == 30
+@pytest.mark.parametrize("value,expected", [("720", 720), (480, 480), ("240", 240),
+                                            ("721", 30), ("250", 30), ("bad", 30)])
+def test_hold_charge_service_keeps_long_presets(value, expected):
+    assert _duration_resolver("handle_hold_battery_soc")(value) == expected
+
+
+def test_manual_charge_and_discharge_accept_twelve_hours():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "fdd", ROOT / "custom_components/power_sync/force_discharge_duration.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.resolve_manual_force_duration({"duration": "720"}, {}, "UTC") == 720
+    assert mod.resolve_manual_force_duration({"duration": "480"}, {}, "UTC") == 480
 
 
 def test_services_yaml_offers_twelve_hour_power_the_home():
@@ -75,7 +87,7 @@ def test_services_yaml_offers_twelve_hour_power_the_home():
     assert values[-1] == 720
 
 
-def test_dashboard_twelve_hour_chip_runs_power_the_home_only():
+def test_dashboard_twelve_hour_chip_runs_every_timed_control():
     from test_dashboard_board import _run_board
 
     out = _run_board(r"""
@@ -92,14 +104,14 @@ def test_dashboard_twelve_hour_chip_runs_power_the_home_only():
   const chip = m => card._onClick({ target: { closest: s => (s === 'button[data-min]' ? { dataset: { min: String(m) } } : null) } });
   const press = kind => { const e = { target: { closest: s => (s === 'button[data-kind]' ? { dataset: { kind } } : null) } }; card._onClick(e); card._onClick(e); };
   chip(720);
-  press('hold'); press('charge'); press('discharge');
-  const blocked = ['hold', 'charge', 'discharge', 'self'].map(k => card._selfOnlyBlocks(k));
-  press('self');
-  chip(240); press('hold');
-  setTimeout(() => console.log(JSON.stringify({ durations, calls, blocked, toasts })), 20);
+  press('hold'); press('charge'); press('discharge'); press('self');
+  chip(480); press('hold');
+  setTimeout(() => console.log(JSON.stringify({ durations, calls, toasts })), 20);
 """)
     assert out["durations"][-2:] == [480, 720]
-    assert out["blocked"] == [True, True, True, False]
-    assert out["calls"] == [["set_self_consumption", {"duration": "720"}],
-                            ["hold_battery_soc", {"duration": "240"}]]
-    assert out["toasts"][0] == "8h and 12h presets apply to Power the home only"
+    assert out["calls"] == [["hold_battery_soc", {"duration": "720"}],
+                            ["force_charge", {"duration": "720"}],
+                            ["force_discharge", {"duration": "720"}],
+                            ["set_self_consumption", {"duration": "720"}],
+                            ["hold_battery_soc", {"duration": "480"}]]
+    assert not any("Power the home only" in t for t in out["toasts"])

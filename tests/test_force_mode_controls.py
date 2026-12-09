@@ -1550,6 +1550,7 @@ def test_tesla_hold_soc_tracks_failed_transition_and_preserves_supersession(star
             "HomeAssistantError": HomeAssistantError,
             "DEFAULT_DISCHARGE_DURATION": 60,
             "DISCHARGE_DURATIONS": (30, 60, 120),
+            "HOLD_SOC_DURATIONS": (30, 60, 120),
             "DOMAIN": "power_sync",
             "SERVICE_SET_BACKUP_RESERVE": "set_backup_reserve",
             "SERVICE_RESTORE_NORMAL": "restore_normal",

@@ -900,6 +900,7 @@ from .const import (
     INVERTER_CONTROL_MODES,
     DISCHARGE_DURATIONS,
     SELF_CONSUMPTION_DURATIONS,
+    HOLD_SOC_DURATIONS,
     DEFAULT_DISCHARGE_DURATION,
     TESLEMETRY_API_BASE_URL,
     FLEET_API_BASE_URL,
@@ -45448,7 +45449,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             duration = int(raw_duration)
         except (ValueError, TypeError):
             duration = DEFAULT_DISCHARGE_DURATION
-        if duration not in DISCHARGE_DURATIONS:
+        if duration not in HOLD_SOC_DURATIONS:
+            _LOGGER.warning(
+                "Hold SoC duration %s not in allowed values %s, using default %d",
+                duration,
+                HOLD_SOC_DURATIONS,
+                DEFAULT_DISCHARGE_DURATION,
+            )
             duration = DEFAULT_DISCHARGE_DURATION
 
         source = _control_call_source(call)

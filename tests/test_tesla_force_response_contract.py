@@ -54,7 +54,7 @@ def force_handler(monkeypatch, source_tree):
             "hass": SimpleNamespace(data={"power_sync": {"entry": runtime}}),
             "entry": SimpleNamespace(entry_id="entry", data={"battery_system": "tesla"}, options={}),
             "DOMAIN": "power_sync", "_LOGGER": logging.getLogger(__name__),
-            "DEFAULT_DISCHARGE_DURATION": 30, "DISCHARGE_DURATIONS": [5, 15, 30, 60],
+            "DEFAULT_DISCHARGE_DURATION": 30, "DISCHARGE_DURATIONS": [5, 15, 30, 60], "HOLD_SOC_DURATIONS": [5, 15, 30, 60],
             "HomeAssistantError": RuntimeError,
             "asyncio": asyncio, "active_battery_system": "tesla", "BATTERY_SYSTEM_TESLA": "tesla",
             "_local_powerwall_runtime": runtime, "time": SimpleNamespace(time=lambda: 100),

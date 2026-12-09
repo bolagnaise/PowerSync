@@ -1623,10 +1623,12 @@ DEFAULT_DISCHARGE_DURATION = 30
 # Keep the original list for Charge, Hold and Self Consumption.
 FORCE_DISCHARGE_DURATIONS = [*DISCHARGE_DURATIONS, 255, 270, 285, 300, 315, 330, 345, 360]
 CONF_HOLD_SELF_DURATION = "hold_self_duration"
-# Manual "Power the home" (self-consumption) also accepts long one-off presets
-# up to 12 hours. Its duration is only the PowerSync auto-restore timer; no
-# brand writes the duration to hardware. The optimizer keeps DISCHARGE_DURATIONS.
+# Manual "Power the home" (self-consumption) and "Hold charge" also accept long
+# one-off presets up to 12 hours. Their duration is only the PowerSync
+# auto-restore timer; no brand writes it to hardware. The optimizer keeps
+# DISCHARGE_DURATIONS. Manual charge/discharge already accept 1-1440 minutes.
 SELF_CONSUMPTION_DURATIONS = [*DISCHARGE_DURATIONS, 300, 360, 420, 480, 540, 600, 660, 720]
+HOLD_SOC_DURATIONS = SELF_CONSUMPTION_DURATIONS
 
 # Duration dropdown entity option keys (stored in ConfigEntry.options)
 CONF_FORCE_CHARGE_DURATION = "force_charge_duration"
