@@ -459,6 +459,10 @@ class _FakeOverlayCoordinator:
     def _price_level_projection_payload(self, **_kwargs):
         return {"schema_version": 1, "components": {}, "windows": []}
 
+    def _with_solar_surplus_ev_plans(self, plans, **_kwargs):
+        # No standalone Solar Surplus car in these scenarios.
+        return plans
+
 
 def _run_overlay(coordinator: _FakeOverlayCoordinator, load: list[float]) -> list[float]:
     source = _ev_overlay_block_source()

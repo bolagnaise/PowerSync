@@ -26,6 +26,52 @@ from typing import Iterable, Sequence
 # limit-infeasible. Expressed in $/kWh against import prices in the same unit.
 EV_SHORTFALL_PENALTY_PER_KWH = 100.0
 
+# Window sources of a car that only takes spare solar when it is there
+# (standalone Solar Surplus). Its energy is worth a little more than exporting
+# that solar, never the deadline penalty above: valuing it at the penalty made
+# the solver buy peak grid energy to lift the home battery to the car's start
+# minimum, a purchase the live controller would never make.
+OPPORTUNISTIC_SOLAR_SOURCES = frozenset(
+    {"solar_surplus_mode", "solar_surplus_mode_waiting"}
+)
+# The car's spare-solar energy is valued this far above the best export price
+# it competes with. A margin of a fraction of a cent fell inside the MIP gap
+# and the solver exported the solar instead. It stays at least the floor
+# margin above export, and below the cheapest import so buying grid energy
+# to unlock the car's start can never pay.
+OPPORTUNISTIC_SOLAR_MARGIN_PER_KWH = 0.05
+OPPORTUNISTIC_SOLAR_MIN_MARGIN_PER_KWH = 0.005
+
+
+def is_opportunistic_solar_plan(plan) -> bool:
+    """Return whether a plan is speculative spare-solar demand only."""
+    sources = tuple(getattr(plan, "window_source", ()) or ())
+    return (
+        bool(getattr(plan, "forecast_only", False))
+        and bool(sources)
+        and all(source in OPPORTUNISTIC_SOLAR_SOURCES for source in sources)
+        and not any(getattr(plan, "allow_grid", ()) or ())
+        and not any(getattr(plan, "allow_battery", ()) or ())
+    )
+
+
+def opportunistic_solar_value_per_kwh(
+    export_prices: Sequence[float],
+    import_prices: Sequence[float] = (),
+) -> float:
+    """Return the value of one delivered kWh of spare-solar EV charging."""
+
+    def _finite_values(values: Sequence[float]) -> list[float]:
+        numbers = [_finite(value, math.nan) for value in values]
+        return [number for number in numbers if math.isfinite(number)]
+
+    best_export = max(0.0, max(_finite_values(export_prices), default=0.0))
+    value = best_export + OPPORTUNISTIC_SOLAR_MARGIN_PER_KWH
+    imports = _finite_values(import_prices)
+    if imports:
+        value = min(value, min(imports) - 0.01)
+    return max(value, best_export + OPPORTUNISTIC_SOLAR_MIN_MARGIN_PER_KWH)
+
 
 def _finite(value: object, default: float = 0.0) -> float:
     try:

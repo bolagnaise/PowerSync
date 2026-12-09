@@ -42,7 +42,9 @@ from .ev_load_plan import (
     ev_charge_bounds_kw,
     expected_ev_load_kw,
     expected_ev_policy_profile,
+    is_opportunistic_solar_plan,
     normalize_ev_charge_plan,
+    opportunistic_solar_value_per_kwh,
 )
 from .planning_run import (
     FREE_PREFERENCE_DEADLINE,
@@ -5854,12 +5856,25 @@ class BatteryOptimizer:
 
         if ev_charge_active:
             # Undelivered EV energy is priced above any realistic import price
-            # so charging always wins where it is physically possible. The
+            # so charging always wins where it is physically possible, except
+            # spare-solar demand, valued just above the export it replaces. The
             # energy itself is already priced through grid_import. A tiny
             # elapsed-time coefficient only breaks ties inside free grid
             # windows, anchoring charging to the window's front.
-            for stage in range(len(ev_stages)):
-                c[ev_shortfall_var(stage)] = EV_SHORTFALL_PENALTY_PER_KWH
+            for stage, (vehicle, _stage_slot, _stage_kwh) in enumerate(ev_stages):
+                plan = ev_plans_lp[vehicle]
+                c[ev_shortfall_var(stage)] = (
+                    opportunistic_solar_value_per_kwh(
+                        [
+                            p_export[t]
+                            for t in range(p_n)
+                            if p_ev_max_by_vehicle[vehicle][t] > 1e-9
+                        ],
+                        p_import,
+                    )
+                    if is_opportunistic_solar_plan(plan)
+                    else EV_SHORTFALL_PENALTY_PER_KWH
+                )
             elapsed_hours = 0.0
             for t in range(p_n):
                 for vehicle in range(n_ev_vehicles):
