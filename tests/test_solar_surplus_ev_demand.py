@@ -322,3 +322,33 @@ def test_charging_loss_does_not_make_export_beat_the_car(modules):
     )
     result = _solve(modules, ev_plan=plans, current_soc=1.0, import_price=0.06)
     assert sum(action.ev_charge_w for action in result.schedule.actions) / 1000.0 > 10.0
+
+
+def test_grid_is_never_bought_to_reach_the_start_threshold(modules):
+    # Battery a sliver under the Solar Surplus minimum with grid charging on:
+    # a tiny grid top-up must not unlock the car's solar session.
+    demand = modules.demand
+    surplus = [9.0] * N
+    plans = demand.solar_surplus_ev_plans(
+        [_vehicle(demand)], _policy(demand, min_battery_soc_pct=60.0),
+        solar_kw=surplus, load_kw=[0.0] * N,
+    )
+    optimizer = modules.optimizer.BatteryOptimizer(
+        capacity_wh=40_000, max_charge_w=10_000, max_discharge_w=10_000,
+        max_grid_import_w=20_000, backup_reserve=0.05, interval_minutes=60,
+        horizon_hours=N,
+    )
+    start = datetime(2026, 8, 19, 6, 0, tzinfo=timezone.utc)
+
+    def solve(ev_plan):
+        return optimizer.optimize(
+            import_prices=[0.30] * N, export_prices=[0.05] * N,
+            solar_forecast=list(surplus), load_forecast=[0.0] * N,
+            current_soc=0.599,
+            schedule_timestamps=[start + timedelta(hours=i) for i in range(N)],
+            allow_grid_charge=True, ev_plan=ev_plan,
+        )
+
+    with_car, without_car = solve(plans), solve(None)
+    assert sum(with_car.grid_import_w or [0.0]) <= sum(without_car.grid_import_w or [0.0]) + 1.0
+    assert all(action.ev_charge_w <= 1.0 for action in with_car.schedule.actions[:1])

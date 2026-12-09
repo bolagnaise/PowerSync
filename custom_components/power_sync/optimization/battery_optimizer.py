@@ -6586,6 +6586,21 @@ class BatteryOptimizer:
                     A_ub[
                         len(b_ub), ev_solar_exception_var(vehicle, t)
                     ] = -cap
+                    if min_start > 0.0 and is_opportunistic_solar_plan(
+                        ev_plans_lp[vehicle]
+                    ):
+                        # Spare-solar cars must not justify buying grid to
+                        # reach their start threshold: paid grid energy
+                        # charged since this daylight run began does not
+                        # count. Overnight and free/negative-price grid
+                        # charging (which happens anyway) still does.
+                        for k in range(t - 1, -1, -1):
+                            if p_solar[k] <= 0.05:
+                                break
+                            if p_import[k] > 0.0:
+                                A_ub[len(b_ub), grid_charge_var(k)] = (
+                                    eff * p_dt[k]
+                                )
                     b_ub.append(cap - min_start * cap)
 
                     raw_floor = p_ev_battery_floor_soc[vehicle][t]
