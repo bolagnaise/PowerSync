@@ -47,6 +47,14 @@ class LicenseRuntime:
         self.error = None
         self.storage_ok = True
 
+    def trial_systems(self):
+        """System identifiers for one-trial-per-system checks; the HA manager supplies them."""
+        return []
+
+    async def trial_instance(self):
+        """Hashed Home Assistant instance ID, tying a trial to this HA; the HA manager supplies it."""
+        return None
+
     def now(self):
         # Neither an NTP correction nor a restart can roll time backwards to prolong a trial.
         return int(max(self._wall(), self._anchor + max(0, self._mono() - self._anchor_mono)))
@@ -175,7 +183,8 @@ class LicenseRuntime:
             if self.paired and (force or current >= self._permission_retry) and (force or not permission or current >= permission.refresh_after or permission.epoch < self.policy_epoch):
                 self._permission_retry = current + 300
                 try:
-                    response = await self._request("/refresh", {"installation_id": self.installation_id, "credential": self.credential})
+                    response = await self._request("/refresh", {"installation_id": self.installation_id, "credential": self.credential,
+                        "systems": self.trial_systems(), "ha_instance": await self.trial_instance()})
                     try:
                         permission = verify_permission(response["permission"], self._keys, self.installation_id, current,
                             minimum_epoch=max(self.minimum_epoch, self.policy_epoch), minimum_revision=self.minimum_revision)
