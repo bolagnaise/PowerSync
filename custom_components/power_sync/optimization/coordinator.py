@@ -20849,8 +20849,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # otherwise Solar Surplus, else Scheduled Charging plans it.
                 manual_amps = _manual_amps(session)
                 if manual_amps > 0:
+                    # The live controller clamps the request into the
+                    # charger's effective range; forecast what it delivers.
                     manual_vehicles.append((
-                        facts, min(manual_amps, float(max_amps)) * step_kw,
+                        facts, max(float(min_amps), min(manual_amps, float(max_amps))) * step_kw,
                         (session.get("params") or {}).get("expires_at"),
                     ))
                 elif surplus_enabled and solar_opt_in:
