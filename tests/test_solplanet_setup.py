@@ -25,6 +25,8 @@ SENSOR_PATH = INIT_PATH.parent / "sensor.py"
 def test_solplanet_setup_and_options_have_translated_setting_descriptions():
     keys = {
         "solplanet_inverter_ac_limit_kw",
+        "solplanet_inverter_efficiency_percent",
+        "solplanet_dynamic_export_adjustment",
     }
     for path in (INIT_PATH.parent / "strings.json", INIT_PATH.parent / "translations/en.json"):
         translations = json.loads(path.read_text())
@@ -100,7 +102,8 @@ def test_solplanet_setup_reads_persisted_battery_values():
 
     assert "_entry_value(CONF_SOLPLANET_BATTERY_CAPACITY_KWH)" in branch_source
     assert "_entry_value(CONF_SOLPLANET_INVERTER_AC_LIMIT_KW)" in branch_source
-    assert "dynamic_export_adjustment" not in branch_source
+    assert "_entry_value(CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT, DEFAULT_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT)" in branch_source
+    assert "dynamic_export_adjustment=dynamic_export_adjustment" in branch_source
     assert "DEFAULT_SOLPLANET_BATTERY_CAPACITY_KWH" not in branch_source
     assert "DEFAULT_SOLPLANET_INVERTER_AC_LIMIT_KW" not in branch_source
 

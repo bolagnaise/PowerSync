@@ -155,11 +155,15 @@ def test_solplanet_control_uses_shared_telemetry_and_live_readiness():
     async def connect():
         return True
 
+    async def refresh():
+        return None
+
     control._controller = SimpleNamespace(
         connect=connect, _current_mode=lambda: "Self-consumption mode",
         _battery_capacity_kwh=13.5, _max_charge_w=3200, _max_discharge_w=4500,
     )
     control._validated = False
+    control._refresh_export_from_live_pv = refresh
     monitored = asyncio.run(monitoring._async_update_data())
     controlled = asyncio.run(control._async_update_data())
     for key in ("solar_power", "battery_power", "grid_power", "load_power", "battery_level", "battery_soh"):
@@ -199,8 +203,10 @@ def test_solplanet_control_constructor_uses_selected_canonical_entities(monkeypa
     inverters = ModuleType("solplanet_shared_test.inverters")
     inverters.__path__ = []
     controller_module = ModuleType("solplanet_shared_test.inverters.solplanet")
+    feedback_module = ModuleType("solplanet_shared_test.inverters.solplanet_feedback")
     controller_module.SolplanetBatteryController = lambda *args, **kwargs: SimpleNamespace()
-    for module in (package, inverters, controller_module):
+    feedback_module.SolplanetExportFeedback = object
+    for module in (package, inverters, controller_module, feedback_module):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     namespace.update({"__package__": package.__name__, "asyncio": asyncio})
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(COORDINATOR_PATH), "exec"), namespace)
@@ -211,32 +217,6 @@ def test_solplanet_control_constructor_uses_selected_canonical_entities(monkeypa
     assert coordinator._source_entities == selected
     assert coordinator.profile_id == "solplanet_control"
     assert not coordinator.startup_control_ready()
-
-
-def test_solplanet_discharge_uses_requested_power_without_pv_feedback():
-    namespace = _solplanet_coordinator_namespace()
-    tree = ast.parse(COORDINATOR_PATH.read_text())
-    node = next(
-        node for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "SolplanetEnergyCoordinator"
-    )
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(COORDINATOR_PATH), "exec"), namespace)
-    control = namespace["SolplanetEnergyCoordinator"].__new__(namespace["SolplanetEnergyCoordinator"])
-    calls = []
-
-    async def force_discharge(duration, power, *, bounded=False):
-        calls.append((duration, power))
-        return True
-
-    control._controller = SimpleNamespace(force_discharge=force_discharge)
-    control._control_lock = asyncio.Lock()
-    control._native_control_allowed = lambda operation: operation == "Solplanet force_discharge"
-    assert asyncio.run(control.force_discharge(60, 8000))
-    assert calls == [(60, 8000)]
-    control._native_control_allowed = lambda _operation: False
-    assert not asyncio.run(control.force_discharge(60, 5000))
-    assert calls == [(60, 8000)]
-    assert not hasattr(control, "_refresh_export_from_live_pv")
 
 
 @pytest.mark.parametrize("load,expected,estimated", [

@@ -1178,8 +1178,12 @@ from .const import (
     CONF_SOLPLANET_METER_DEVICE_ID,
     CONF_SOLPLANET_BATTERY_CAPACITY_KWH,
     CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+    CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+    CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
     DEFAULT_SOLPLANET_BATTERY_CAPACITY_KWH,
     DEFAULT_SOLPLANET_INVERTER_AC_LIMIT_KW,
+    DEFAULT_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+    DEFAULT_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
     BATTERY_SYSTEM_SOLAREDGE,
     BATTERY_SYSTEM_ANKER_SOLIX,
     BATTERY_SYSTEM_CUSTOM,
@@ -27043,9 +27047,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "Solplanet battery settings are missing. Open PowerSync settings "
                 "and save the Solplanet battery configuration."
             )
+        inverter_efficiency_percent = _entry_value(
+            CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT
+        )
+        dynamic_export_adjustment = _entry_value(
+            CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+            DEFAULT_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+        )
+        if not isinstance(dynamic_export_adjustment, bool):
+            raise ConfigEntryNotReady(
+                "Solplanet dynamic export adjustment setting is invalid. Open "
+                "PowerSync settings and save the Solplanet battery configuration."
+            )
+        if inverter_efficiency_percent is None:
+            inverter_efficiency_percent = DEFAULT_SOLPLANET_INVERTER_EFFICIENCY_PERCENT
         try:
             battery_capacity_kwh = float(battery_capacity_kwh)
             inverter_ac_limit_kw = float(inverter_ac_limit_kw)
+            inverter_efficiency_percent = float(inverter_efficiency_percent)
         except (TypeError, ValueError) as err:
             raise ConfigEntryNotReady(
                 "Solplanet battery settings are invalid. Open PowerSync settings "
@@ -27056,6 +27075,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             or inverter_ac_limit_kw <= 0
             or not math.isfinite(battery_capacity_kwh)
             or not math.isfinite(inverter_ac_limit_kw)
+            or not math.isfinite(inverter_efficiency_percent)
+            or not 50 <= inverter_efficiency_percent <= 100
         ):
             raise ConfigEntryNotReady(
                 "Solplanet battery settings must be greater than zero. Open "
@@ -27071,7 +27092,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             battery_capacity_kwh=battery_capacity_kwh,
             max_charge_kw=inverter_ac_limit_kw,
             max_discharge_kw=inverter_ac_limit_kw,
+            inverter_ac_limit_kw=inverter_ac_limit_kw,
+            inverter_efficiency_percent=inverter_efficiency_percent,
             entry_id=entry.entry_id,
+            dynamic_export_adjustment=dynamic_export_adjustment,
         )
     elif is_solaredge:
         _LOGGER.info(
