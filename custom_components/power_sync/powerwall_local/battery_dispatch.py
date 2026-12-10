@@ -451,8 +451,11 @@ class LocalBatteryDispatch:
     """
 
     def __init__(self, client, config, allowed, persist, stopped, guarded_write=None, acknowledged=None, failed=None,
-                 cleanup_allowed=None, settings_write_allowed=None):
+                 cleanup_allowed=None, settings_write_allowed=None, gateway_fault=None):
         self.client = client
+        # Called as soon as a renewal fails because the gateway faulted, before
+        # cleanup runs, so a cleanup that also fails cannot skip the hold.
+        self.gateway_fault = gateway_fault
         self.config = config
         self.allowed = allowed
         self.persist = persist
@@ -1067,6 +1070,11 @@ class LocalBatteryDispatch:
                 self.released_for_telemetry_gap = isinstance(
                     err, (_MissingTelemetryReading, _TelemetryUnreachable))
                 self.released_for_gateway_fault = is_gateway_fault(err)
+                if self.released_for_gateway_fault and self.gateway_fault is not None:
+                    try:
+                        self.gateway_fault()
+                    except Exception:
+                        _LOGGER.exception("Could not record the Powerwall gateway fault")
             # Retry release only; never renew power after a failed cycle.
             for attempt in range(3):
                 try:

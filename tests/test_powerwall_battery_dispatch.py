@@ -555,6 +555,7 @@ def load_routing(monitored=False, paired=True, **options):
     c.failed=ns['_local_powerwall_dispatch_failed']
     c.persist=ns['persist_force_mode_state']
     c.stopped=ns['_clear_local_powerwall_dispatch']
+    c.gateway_fault=ns['_note_local_gateway_fault']
     runtime['powerwall_local']={'client':client,'coordinator':SimpleNamespace(data=client.get_snapshot.return_value,last_success_monotonic=__import__('time').monotonic())}
     runtime['powerwall_battery_dispatch']=c
     ns['_get_local_powerwall_dispatch']=AsyncMock(return_value=c)
@@ -2886,6 +2887,30 @@ def test_local_v1r_hold_applies_while_failed_cleanup_remains_pending():
             await ns['_try_local_powerwall_force']('discharge', call(source='optimizer'), 15, 2000)
         client.dispatch_battery_power.assert_not_called()
         await c.stop()
+    asyncio.run(run())
+
+
+def test_renewal_gateway_fault_is_held_even_when_cleanup_fails(monkeypatch):
+    """Codex review on PR 302: a renewal fault whose resume attempts all fail
+    must still start the Local V1R retry hold."""
+    monkeypatch.setattr(module, 'RENEW_SECONDS', .01)
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing(tesla_control_method='local')
+        complete = snapshot(battery_w=3000, grid_w=-2000)
+        down = TimeoutError('Connection timeout to host')
+        _gateway_reads_or_raise(client, complete, down, down, then=complete)
+        await ns['handle_force_discharge'](call(source='optimizer', power_w=2000, duration=15))
+        assert c.pending
+        client.resume_battery_operation.return_value = False
+        client.resume_battery_operation.side_effect = None
+        assert await _wait_until(lambda: c._task.done())
+        assert c.released_for_gateway_fault
+        assert policy.local_retry_held(ns['_local_powerwall_runtime'])
+        sent = client.dispatch_battery_power.await_count
+        with pytest.raises(RuntimeError, match='retries Local V1R after 15 minutes'):
+            await ns['_try_local_powerwall_force']('discharge', call(source='optimizer'), 15, 2000)
+        assert client.dispatch_battery_power.await_count == sent
     asyncio.run(run())
 
 

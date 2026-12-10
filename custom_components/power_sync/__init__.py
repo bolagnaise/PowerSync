@@ -37737,8 +37737,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         runtime["powerwall_local_recovery_pending"] = False
         runtime["optimizer_force_restart_restore_pending"] = False
         controller = _local_powerwall_runtime.get("powerwall_battery_dispatch")
-        if getattr(controller, "released_for_gateway_fault", False):
-            _note_local_gateway_fault()
         retry_optimizer_export = bool(
             getattr(controller, "released_for_telemetry_gap", False)
             and force_discharge_state.get("powerwall_local_dispatch")
@@ -37916,6 +37914,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             acknowledged=_local_powerwall_dispatch_acknowledged, failed=_local_powerwall_dispatch_failed,
             cleanup_allowed=_local_powerwall_generation_current,
             settings_write_allowed=_local_powerwall_settings_write_allowed,
+            gateway_fault=_note_local_gateway_fault,
         )
         runtime["powerwall_battery_dispatch"] = controller
         return controller
