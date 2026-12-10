@@ -45,6 +45,31 @@ class _MissingTelemetryReading(ValueError):
     """A live gateway SOC or power reading was absent from this sample."""
 
 
+def is_gateway_fault(err: BaseException) -> bool:
+    """The gateway failed a read or a command, not a policy check.
+
+    A missing or unreachable reading, a command the gateway did not take, or a
+    timeout counts. A signed command that expired before it was sent never
+    reached the gateway, so it says nothing about the gateway's health; nor
+    does a command stopped because its telemetry aged out before submission.
+    """
+    from .exceptions import PowerwallCommandExpired, PowerwallUnreachableError
+    # Both of these stop a command before it is submitted.
+    unsent = (PowerwallCommandExpired, ControlTelemetryExpired)
+    if isinstance(err, unsent) or isinstance(err.__cause__, unsent):
+        return False
+    faults = (_MissingTelemetryReading, DispatchCommandFailed, PowerwallUnreachableError, TimeoutError)
+    # A failed cleanup can replace the original gateway fault; keep looking
+    # through the exceptions it was raised while handling.
+    seen = set()
+    while err is not None and id(err) not in seen:
+        seen.add(id(err))
+        if isinstance(err, faults):
+            return not isinstance(err.__cause__, unsent)
+        err = err.__context__
+    return False
+
+
 class GridChargingPermissionError(ValueError):
     """A charging request was refused by an explicit permission gate."""
 
@@ -429,8 +454,11 @@ class LocalBatteryDispatch:
     """
 
     def __init__(self, client, config, allowed, persist, stopped, guarded_write=None, acknowledged=None, failed=None,
-                 cleanup_allowed=None, settings_write_allowed=None):
+                 cleanup_allowed=None, settings_write_allowed=None, gateway_fault=None):
         self.client = client
+        # Called as soon as a renewal fails because the gateway faulted, before
+        # cleanup runs, so a cleanup that also fails cannot skip the hold.
+        self.gateway_fault = gateway_fault
         self.config = config
         self.allowed = allowed
         self.persist = persist
@@ -466,6 +494,9 @@ class LocalBatteryDispatch:
         # The renewal released because a gateway reading was missing or did
         # not connect. A new start must pass every check on fresh telemetry.
         self.released_for_telemetry_gap = False
+        # The renewal released because the gateway failed: a missing reading,
+        # a read that did not connect, or a command it did not take.
+        self.released_for_gateway_fault = False
         self._lease_until = 0.0
         self._telemetry_wait_used = False
         self._renewal_sample = None
@@ -487,6 +518,15 @@ class LocalBatteryDispatch:
         return max((max(0.0, -value) for value in (self._last_watts, self._pending_watts)
                     if value is not None), default=0.0)
 
+    def _note_gateway_fault(self, err):
+        """Record a gateway fault before cleanup, which can itself fail."""
+        self.released_for_gateway_fault = is_gateway_fault(err)
+        if self.released_for_gateway_fault and self.gateway_fault is not None:
+            try:
+                self.gateway_fault()
+            except Exception:
+                _LOGGER.exception("Could not record the Powerwall gateway fault")
+
     async def refresh_current_generation(self, expected_generation):
         """Apply the current reservation without replacing owner or deadline."""
         async with self._lock:
@@ -495,7 +535,9 @@ class LocalBatteryDispatch:
                 return None
             try:
                 watts = await self._write_with_limit_retry()
-            except BaseException:
+            except BaseException as err:
+                if isinstance(err, Exception):
+                    self._note_gateway_fault(err)
                 await self._cancel_task()
                 await self._release()
                 raise
@@ -614,6 +656,7 @@ class LocalBatteryDispatch:
             self._output_mode = output_mode
             self.completion_reason = None
             self.released_for_telemetry_gap = False
+            self.released_for_gateway_fault = False
             self._deadline = time.monotonic() + duration_seconds
             if deadline_monotonic is not None:
                 if (target_basis != "battery_output" or type(deadline_monotonic) not in (int, float)
@@ -1040,6 +1083,7 @@ class LocalBatteryDispatch:
                 _LOGGER.exception("Powerwall local dispatch renewal stopped; releasing lease: %s", err)
                 self.released_for_telemetry_gap = isinstance(
                     err, (_MissingTelemetryReading, _TelemetryUnreachable))
+                self._note_gateway_fault(err)
             # Retry release only; never renew power after a failed cycle.
             for attempt in range(3):
                 try:

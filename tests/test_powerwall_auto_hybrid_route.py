@@ -52,6 +52,7 @@ def _harness(method="auto", paired=True, low_soc=False):
         "control_method": lambda config: config.get("tesla_control_method", "tariff"),
         "local_battery_dispatch_configured": lambda config: bool(config.get("powerwall_local_paired")),
         "optimizer_low_soc_export": lambda runtime: low_soc,
+        "gateway_fault_active": lambda runtime: runtime.get("powerwall_local_gateway_fault_until", 0) > time.monotonic(),
         "dt_util": SimpleNamespace(now=lambda: NOW, utcnow=lambda: NOW),
     }
     module = ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(
@@ -95,7 +96,8 @@ def test_short_auto_block_uses_local_watts_and_sustained_block_keeps_tariff():
 
 
 @pytest.mark.parametrize("change", ["tariff_method", "local_method", "active_tariff", "stale",
-                                    "fallback", "low_soc", "export_guard", "unreadable_export_guard", "no_power"])
+                                    "fallback", "low_soc", "export_guard", "unreadable_export_guard", "no_power",
+                                    "gateway_fault"])
 def test_fast_window_keeps_existing_route_when_local_is_not_safe(change):
     obj, runtime = _harness(method={"tariff_method": "tariff", "local_method": "local"}.get(change, "auto"),
                             low_soc=change == "low_soc")
@@ -107,6 +109,9 @@ def test_fast_window_keeps_existing_route_when_local_is_not_safe(change):
         runtime["powerwall_local"]["coordinator"].last_success_monotonic = time.monotonic() - 120
     if change == "fallback":
         runtime["powerwall_dispatch_fallback_pending"] = True
+    if change == "gateway_fault":
+        # Ticket 21: a gateway that just failed gets no short local block either.
+        runtime["powerwall_local_gateway_fault_until"] = time.monotonic() + 3600
     if change == "export_guard":
         runtime["network_export_guard"] = _guard("active")
     if change == "unreadable_export_guard":

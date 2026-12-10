@@ -349,6 +349,23 @@ async def test_pending_battery_charge_draw_survives_uncertain_ack_until_resume()
 
 
 @pytest.mark.asyncio
+async def test_failed_ev_headroom_refresh_records_the_gateway_fault_before_cleanup():
+    """Codex review on PR 302: an unacknowledged EV headroom refresh is a
+    gateway fault too, recorded before cleanup runs."""
+    c, client, _ = controller()
+    cfg = config()
+    c.config = lambda: cfg
+    recorded = Mock()
+    c.gateway_fault = recorded
+    await c.start('charge', 6000, 20, target_basis='grid_import')
+    client.dispatch_battery_power.return_value = False
+    with pytest.raises(module.DispatchCommandFailed):
+        await c.refresh_current_generation(c.charge_generation)
+    recorded.assert_called_once_with()
+    assert c.released_for_gateway_fault and not c.pending
+
+
+@pytest.mark.asyncio
 async def test_borrow_refresh_preserves_exact_generation_owner_target_and_deadline():
     c, client, _ = controller()
     cfg = config()
@@ -467,7 +484,7 @@ def load_routing(monitored=False, paired=True, **options):
              '_stop_local_powerwall_dispatch_locked', '_stop_native_max_charge_locked',
              '_set_tesla_control_method', '_restore_local_grid_charging_via_cloud', '_stop_native_max_charge', '_try_native_max_charge', '_try_native_powerwall_force', '_powerwall_prefers_native_tariff',
              '_cloud_tariff_control_requested', '_cloud_tariff_charge_headroom_blocked', '_prepare_cloud_tariff_control', '_native_gateway_unreadable', '_cloud_renewal_while_gateway_unread',
-             '_finish_pending_tesla_restore_before_force', '_schedule_optimizer_retry_after_telemetry_gap',
+             '_finish_pending_tesla_restore_before_force', '_schedule_optimizer_retry_after_telemetry_gap', '_note_local_gateway_fault',
              'handle_force_charge', 'handle_force_discharge', 'persist_force_mode_state', 'restore_force_mode_from_persistence',
              '_local_powerwall_dispatch_config', '_local_powerwall_dispatch_acknowledged', '_local_powerwall_dispatch_failed', '_local_powerwall_generation_current', '_local_powerwall_settings_write_allowed'}
     nodes = [n for n in load_source_nodes(ROOT / 'custom_components/power_sync/__init__.py', names,
@@ -531,7 +548,14 @@ def load_routing(monitored=False, paired=True, **options):
               store=store, _select_restorable_tesla_tariff=lambda value: value,
               tesla_grid_charging_preferences={}, persisted_force_state={}, persisted_pending_restore={},
               callback=lambda function: function,
-              TELEMETRY_GAP_REPLAN_SECONDS=module.TELEMETRY_GAP_REPLAN_SECONDS)
+              TELEMETRY_GAP_REPLAN_SECONDS=module.TELEMETRY_GAP_REPLAN_SECONDS,
+              GATEWAY_FAULT_TARIFF_SECONDS=policy.GATEWAY_FAULT_TARIFF_SECONDS,
+              record_gateway_fault=policy.record_gateway_fault,
+              LOCAL_FAULT_RETRY_SECONDS=policy.LOCAL_FAULT_RETRY_SECONDS,
+              local_retry_held=policy.local_retry_held,
+              gateway_fault_active=policy.gateway_fault_active,
+              is_gateway_fault=module.is_gateway_fault,
+              persistent_notification=SimpleNamespace(async_create=Mock()))
     replans = []
     def call_later(_hass, delay, action):
         replans.append((delay, action))
@@ -548,6 +572,7 @@ def load_routing(monitored=False, paired=True, **options):
     c.failed=ns['_local_powerwall_dispatch_failed']
     c.persist=ns['persist_force_mode_state']
     c.stopped=ns['_clear_local_powerwall_dispatch']
+    c.gateway_fault=ns['_note_local_gateway_fault']
     runtime['powerwall_local']={'client':client,'coordinator':SimpleNamespace(data=client.get_snapshot.return_value,last_success_monotonic=__import__('time').monotonic())}
     runtime['powerwall_battery_dispatch']=c
     ns['_get_local_powerwall_dispatch']=AsyncMock(return_value=c)
@@ -1038,6 +1063,17 @@ def test_optimizer_export_replans_soon_after_a_reading_gap_release(monkeypatch, 
         client.resume_battery_operation.assert_awaited_once()
         assert not ns['force_discharge_state']['active']
         assert client.dispatch_battery_power.await_count == 1
+        # Ticket 21 (Dec 10): a gateway failure holds Automatic on Tariff, so
+        # the re-plan does not hand the struggling gateway another local command.
+        runtime = ns['_local_powerwall_runtime']
+        from test_powerwall_control_method import policy
+        if case == 'optimizer_refusal':
+            assert not c.released_for_gateway_fault
+            assert not policy.gateway_fault_active(runtime)
+        else:
+            assert c.released_for_gateway_fault
+            assert policy.gateway_fault_active(runtime)
+            assert policy.runtime_route(runtime, ns['entry'].data, 'discharge', optimizer=True) == 'tariff'
         replans = ns['telemetry_gap_replans']
         if case in ('optimizer_gap', 'optimizer_unreachable'):
             assert [delay for delay, _ in replans] == [module.TELEMETRY_GAP_REPLAN_SECONDS]
@@ -1238,8 +1274,18 @@ def test_first_optimizer_fallback_defers_for_targetless_reserve_safe_replan():
         assert not c.pending
         assert saved['force_mode_state'] is None
         client.resume_battery_operation.assert_awaited_once()
-        # Only the next targetless-safeguarded request may enter the legacy
-        # handler. Do not repeatedly retry local with targetless scheduling.
+        from test_powerwall_control_method import policy
+        runtime=ns['_local_powerwall_runtime']
+        # Ticket 21 (Dec 10): Automatic now stays on Tariff after the gateway
+        # failed, so the next optimiser request takes the native tariff route
+        # (absent in this harness) and never sends local watts again.
+        assert policy.gateway_fault_active(runtime)
+        with pytest.raises(RuntimeError,match='Native Powerwall tariff provider is unavailable'):
+            await ns['_try_local_powerwall_force']('discharge',call(source='optimizer'),1,500)
+        assert client.dispatch_battery_power.await_count==1
+        # Once the hold ends, only the next targetless-safeguarded request may
+        # enter the legacy handler. Do not repeatedly retry local.
+        runtime.pop(policy.GATEWAY_FAULT_KEY)
         assert await ns['_try_local_powerwall_force']('discharge',call(source='optimizer'),1,500) is None
         assert client.dispatch_battery_power.await_count==1
     asyncio.run(run())
@@ -1508,6 +1554,9 @@ def test_failed_grid_target_does_not_enter_tariff_fallback():
         client.resume_battery_operation.assert_awaited()
         assert not c.pending
         assert not ns['_local_powerwall_runtime'].get('powerwall_dispatch_fallback_pending')
+        # Codex review on PR 302: the gateway fault is still recorded.
+        from test_powerwall_control_method import policy
+        assert policy.gateway_fault_active(ns['_local_powerwall_runtime'])
     asyncio.run(run())
 
 
@@ -2815,3 +2864,188 @@ def test_unsent_expired_command_does_not_switch_to_tariff_fallback(expired):
         client.resume_battery_operation.assert_awaited_once()
         assert bool(ns['_local_powerwall_runtime'].get('powerwall_dispatch_fallback_pending')) is not expired
     asyncio.run(run())
+
+
+def test_local_v1r_waits_fifteen_minutes_after_a_gateway_fault_without_tariff():
+    """Ticket 21 (Dec 10): explicit Local V1R keeps its no-Tariff promise but
+    stops handing a gateway that just failed a new optimiser command."""
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing(tesla_control_method='local')
+        runtime = ns['_local_powerwall_runtime']
+        ns['_note_local_gateway_fault']()
+        ns['persistent_notification'].async_create.assert_called_once()
+        assert 'Automatic' in ns['persistent_notification'].async_create.call_args.args[1]
+        assert policy.local_retry_held(runtime)
+        # Local never becomes Tariff, even during the hold.
+        assert policy.runtime_route(runtime, ns['entry'].data, 'discharge', optimizer=True) == 'local'
+        with pytest.raises(RuntimeError, match='retries Local V1R after 15 minutes'):
+            await ns['_try_local_powerwall_force']('discharge', call(source='optimizer'), 15, 2000)
+        client.dispatch_battery_power.assert_not_called()
+        assert not ns['force_discharge_state']['active']
+        # After the hold the optimiser may use Local V1R again.
+        policy.record_gateway_fault(runtime, now=__import__('time').monotonic() - policy.LOCAL_FAULT_RETRY_SECONDS - 1)
+        assert not policy.local_retry_held(runtime)
+        await ns['_try_local_powerwall_force']('discharge', call(source='optimizer'), 15, 2000)
+        client.dispatch_battery_power.assert_awaited()
+        await c.stop()
+    asyncio.run(run())
+
+
+def test_local_v1r_hold_applies_while_failed_cleanup_remains_pending():
+    """Codex review on PR 302: an unacknowledged start whose cleanup also
+    failed leaves the force state pending; the optimiser must still wait."""
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing(tesla_control_method='local')
+        policy.record_gateway_fault(ns['_local_powerwall_runtime'])
+        ns['force_discharge_state']['powerwall_local_dispatch'] = True
+        with pytest.raises(RuntimeError, match='retries Local V1R after 15 minutes'):
+            await ns['_try_local_powerwall_force']('discharge', call(source='optimizer'), 15, 2000)
+        client.dispatch_battery_power.assert_not_called()
+        await c.stop()
+    asyncio.run(run())
+
+
+def test_renewal_gateway_fault_is_held_even_when_cleanup_fails(monkeypatch):
+    """Codex review on PR 302: a renewal fault whose resume attempts all fail
+    must still start the Local V1R retry hold."""
+    monkeypatch.setattr(module, 'RENEW_SECONDS', .01)
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing(tesla_control_method='local')
+        complete = snapshot(battery_w=3000, grid_w=-2000)
+        down = TimeoutError('Connection timeout to host')
+        _gateway_reads_or_raise(client, complete, down, down, then=complete)
+        await ns['handle_force_discharge'](call(source='optimizer', power_w=2000, duration=15))
+        assert c.pending
+        client.resume_battery_operation.return_value = False
+        client.resume_battery_operation.side_effect = None
+        assert await _wait_until(lambda: c._task.done())
+        assert c.released_for_gateway_fault
+        assert policy.local_retry_held(ns['_local_powerwall_runtime'])
+        sent = client.dispatch_battery_power.await_count
+        with pytest.raises(RuntimeError, match='retries Local V1R after 15 minutes'):
+            await ns['_try_local_powerwall_force']('discharge', call(source='optimizer'), 15, 2000)
+        assert client.dispatch_battery_power.await_count == sent
+    asyncio.run(run())
+
+
+def test_local_v1r_hold_applies_to_optimizer_zero_power_idle_lease():
+    """Codex review on PR 302: a 0 W optimiser idle lease still renews against
+    the gateway, so it waits out the 15-minute hold too."""
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing(tesla_control_method='local')
+        policy.record_gateway_fault(ns['_local_powerwall_runtime'])
+        idle = {'power_w': 0, 'operation_id': 'idle', 'expires_at': __import__('time').time() + 600,
+                'expected_control_revision': 0}
+        with pytest.raises(RuntimeError, match='retries Local V1R after 15 minutes'):
+            async with ns['_local_powerwall_route_lock']:
+                await ns['_try_local_powerwall_force_locked'](
+                    'charge', call(source='optimizer', power_w=0), 10, 0, fixed_output=idle)
+        client.dispatch_battery_power.assert_not_called()
+        await c.stop()
+    asyncio.run(run())
+
+
+def test_automatic_gateway_hold_applies_to_optimizer_zero_power_idle_lease():
+    """Codex review on PR 302: Automatic's hour-long hold also stops 0 W
+    optimiser idle leases, which have no Tariff form."""
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing(tesla_control_method='auto')
+        policy.record_gateway_fault(ns['_local_powerwall_runtime'])
+        idle = {'power_w': 0, 'operation_id': 'idle', 'expires_at': __import__('time').time() + 600,
+                'expected_control_revision': 0}
+        with pytest.raises(RuntimeError, match='Automatic holds local idle leases'):
+            async with ns['_local_powerwall_route_lock']:
+                await ns['_try_local_powerwall_force_locked'](
+                    'charge', call(source='optimizer', power_w=0), 10, 0, fixed_output=idle)
+        client.dispatch_battery_power.assert_not_called()
+        await c.stop()
+    asyncio.run(run())
+
+
+def test_manual_local_command_is_not_held_by_a_recent_gateway_fault():
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing(tesla_control_method='local')
+        policy.record_gateway_fault(ns['_local_powerwall_runtime'])
+        await ns['_try_local_powerwall_force']('discharge', call(source='user', power_w=2000), 15, 2000)
+        client.dispatch_battery_power.assert_awaited()
+        await c.stop()
+    asyncio.run(run())
+
+
+def test_gateway_fault_classification_covers_reads_and_skips_unsent_commands():
+    """Codex review on PR 302: an incomplete sample during a local start is a
+    gateway fault; a renewal command that expired unsent is not."""
+    expired_type = local_errors.PowerwallCommandExpired
+    assert module.is_gateway_fault(module._MissingTelemetryReading('battery power'))
+    assert module.is_gateway_fault(module.DispatchCommandFailed('transport failed'))
+    assert module.is_gateway_fault(TimeoutError())
+    unsent = module.DispatchCommandFailed('Local battery dispatch transport failed')
+    unsent.__cause__ = expired_type('expired before it was sent')
+    assert not module.is_gateway_fault(unsent)
+    stale = module.DispatchCommandFailed('Local battery dispatch stopped before submission')
+    stale.__cause__ = module.ControlTelemetryExpired('aged out before submission')
+    assert not module.is_gateway_fault(stale)
+    assert not module.is_gateway_fault(module.ControlTelemetryExpired('aged out'))
+    assert not module.is_gateway_fault(ValueError('Local dispatch blocked by network export envelope'))
+
+
+def test_incomplete_readings_during_a_local_start_hold_automatic_on_tariff():
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing()
+        incomplete = snapshot(battery_w=None, load_w=None, grid_w=-2000)
+        _gateway_reads(client, incomplete, incomplete, then=incomplete)
+        with pytest.raises(RuntimeError):
+            await ns['_try_local_powerwall_force']('discharge', call(source='optimizer'), 15, 2000)
+        client.dispatch_battery_power.assert_not_called()
+        assert policy.gateway_fault_active(ns['_local_powerwall_runtime'])
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('direction',['charge','discharge'])
+async def test_gateway_fault_hold_suppresses_the_native_startup_pulse(direction):
+    """Codex review on PR 302: the tariff route kept its local startup pulse."""
+    from test_powerwall_control_method import policy
+    ns,c,client,_=load_routing(tesla_control_method='auto',optimization_max_charge_w=20000,optimization_max_discharge_w=20000)
+    runtime=ns['_local_powerwall_runtime']
+    policy.record_gateway_fault(runtime)
+    runtime['battery_route_requested_at']=__import__('time').time()-30
+    runtime['tesla_coordinator']=SimpleNamespace(_site_info_cache={'nameplate_power':20000},
+                                               _site_info_last_fetch=__import__('time').monotonic())
+    native=SimpleNamespace(pending=False,record=None,adapter=SimpleNamespace(guard=AsyncMock(return_value=True)),
+                           start=AsyncMock(return_value={'expires_at':2000}))
+    ns['entry'].options={'tesla_control_method':'auto'}
+    ns['_powerwall_prefers_native_tariff'] = lambda direction='discharge': True
+    ns.update(_native_max_context={'call':None},_get_native_max_charge=AsyncMock(return_value=native),
+        _get_tesla_site_configs=lambda *_:[('site','token','provider')],
+        _create_charge_tariff=lambda minutes:({'code':'charge'},None),
+        _create_discharge_tariff=lambda minutes:({'code':'discharge'},None))
+    result=await ns['_try_local_powerwall_force'](direction,call(source='optimizer',power_w=0),15,20000)
+    assert result['control_path']=='powerwall_native_tariff'
+    assert native.adapter.startup_kick is False
+    client.dispatch_battery_power.assert_not_called()
+
+
+def test_gateway_fault_survives_a_failed_cleanup():
+    """Codex review on PR 302: a failed release replaced the original fault."""
+    try:
+        try:
+            raise module.DispatchCommandFailed('Gateway did not acknowledge local battery dispatch')
+        except module.DispatchCommandFailed:
+            raise ValueError('Powerwall normal operation was not confirmed')
+    except ValueError as err:
+        assert module.is_gateway_fault(err)
+    try:
+        try:
+            raise ValueError('export envelope')
+        except ValueError:
+            raise ValueError('cleanup failed')
+    except ValueError as err:
+        assert not module.is_gateway_fault(err)

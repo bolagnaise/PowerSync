@@ -17,6 +17,15 @@ LABELS = {"tariff": "Tariff", "local": "Local V1R", "auto": "Automatic"}
 DEFAULT_METHOD = "tariff"
 LOCAL_MAX_W = 10000
 LOCAL_EXPORT_MIN_SOC_PERCENT = 20
+# After the gateway fails during a local action, Automatic stays on Tariff for
+# this long (each new failure restarts it) instead of returning to Local V1R as
+# soon as one read succeeds. A tariff episode then keeps its route until it ends.
+GATEWAY_FAULT_TARIFF_SECONDS = 3600
+GATEWAY_FAULT_KEY = "powerwall_local_gateway_fault_until"
+# Explicit Local V1R never falls back to Tariff. After a gateway fault the
+# optimiser waits this long before it sends the gateway another local command.
+LOCAL_FAULT_RETRY_SECONDS = 900
+GATEWAY_FAULT_AT_KEY = "powerwall_local_gateway_fault_at"
 
 
 class ControlTargetKind(str, Enum):
@@ -223,12 +232,35 @@ def optimizer_low_soc_export(runtime):
             and 0 <= soc <= LOCAL_EXPORT_MIN_SOC_PERCENT)
 
 
+def record_gateway_fault(runtime, now=None):
+    """Hold Automatic on Tariff after the gateway failed during a local action."""
+    now = time.monotonic() if now is None else now
+    runtime[GATEWAY_FAULT_KEY] = now + GATEWAY_FAULT_TARIFF_SECONDS
+    runtime[GATEWAY_FAULT_AT_KEY] = now
+
+
+def gateway_fault_active(runtime, now=None):
+    until = runtime.get(GATEWAY_FAULT_KEY)
+    now = time.monotonic() if now is None else now
+    return type(until) in (int, float) and math.isfinite(until) and now < until
+
+
+def local_retry_held(runtime, now=None):
+    """True while an optimiser Local V1R start waits out a recent gateway fault."""
+    at = runtime.get(GATEWAY_FAULT_AT_KEY)
+    now = time.monotonic() if now is None else now
+    return (type(at) in (int, float) and math.isfinite(at)
+            and 0 <= now - at < LOCAL_FAULT_RETRY_SECONDS)
+
+
 def runtime_route(runtime, config, direction, *, optimizer=False):
     """Select control; optimizer low-SOC export uses a stable tariff episode."""
     from ..powerwall_host import local_battery_dispatch_configured
     method = control_method(config)
     state = runtime.get(f"force_{direction}_state", {})
     if method == "auto" and state.get("active") and state.get("native_tariff_force"):
+        return "tariff"
+    if method == "auto" and gateway_fault_active(runtime):
         return "tariff"
     if optimizer and direction == "discharge" and (
             (state.get("active") and state.get("source") == "optimizer"
