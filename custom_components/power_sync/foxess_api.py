@@ -96,6 +96,64 @@ def _parse_time_range(start: datetime, end: datetime) -> tuple[int, int, int, in
     return start.hour, start.minute, end.hour, end.minute
 
 
+def _scheduler_property(raw: object, name: str) -> Optional[dict]:
+    """Return a Scheduler V3 property description by case-insensitive name."""
+    properties = raw.get("properties") if isinstance(raw, dict) else None
+    if not isinstance(properties, dict):
+        return None
+    for key, value in properties.items():
+        if isinstance(key, str) and key.lower() == name and isinstance(value, dict):
+            return value
+    return None
+
+
+def _property_watts(prop: Optional[dict]) -> Optional[tuple[float, float]]:
+    """Return (unit scale to watts, step in watts) for a W or kW property."""
+    if not prop:
+        return None
+    unit = prop.get("unit")
+    unit = unit.strip().lower() if isinstance(unit, str) else None
+    scale = 1.0 if unit == "w" else 1000.0 if unit == "kw" else None
+    if scale is None:
+        return None
+    precision = prop.get("precision")
+    step = precision * scale if isinstance(precision, (int, float)) and precision > 0 else 1.0
+    return scale, step
+
+
+def force_discharge_output_params(scheduler_raw: object, export_w: float) -> dict:
+    """Size a ForceDischarge row so house load does not cut the export.
+
+    FoxESS ``fdPwr`` is the inverter's total AC output: house load is served
+    from it first and only the rest is exported. Writing the export target as
+    ``fdPwr`` therefore exports less whenever the house uses power. When the
+    device reports a per-row ``exportLimit`` in watts, the row's export cap
+    is set to the target and ``fdPwr`` to the inverter maximum (less one
+    safety step), so the meter holds export at the target and the remaining
+    output covers the house. Without that, the target stays the output.
+    """
+    target = max(0.0, float(export_w))
+    fallback = {"fd_pwr": target, "export_limit": None}
+    output = _property_watts(_scheduler_property(scheduler_raw, "fdpwr"))
+    export = _scheduler_property(scheduler_raw, "exportlimit")
+    export_units = _property_watts(export)
+    # Both values are written in watts, so both must be reported in watts.
+    if target <= 0 or output is None or output[0] != 1.0 or export_units is None or export_units[0] != 1.0:
+        return fallback
+    scale, step = output
+    max_raw = (_scheduler_property(scheduler_raw, "fdpwr") or {}).get("range", {})
+    max_raw = max_raw.get("max") if isinstance(max_raw, dict) else None
+    if not isinstance(max_raw, (int, float)) or max_raw <= 0:
+        return fallback
+    maximum_w = (int(max_raw * scale / step) * step) - max(100.0, step)
+    maximum_w = int(maximum_w / step) * step
+    export_step = export_units[1]
+    export_limit = int(target / export_step) * export_step
+    if maximum_w <= target or export_limit <= 0:
+        return fallback
+    return {"fd_pwr": maximum_w, "export_limit": export_limit}
+
+
 def _schedule_extra_params(
     *,
     min_soc: float = 10,
@@ -509,23 +567,65 @@ class FoxESSCloudClient:
         target_soc: int = 10,
         min_soc: int = 10,
     ) -> dict:
-        """Create an immediate ForceDischarge Scheduler V3 group."""
+        """Create an immediate ForceDischarge Scheduler V3 group.
+
+        ``power_w`` is the grid export target. See
+        :func:`force_discharge_output_params` for how the row is sized.
+        """
+        try:
+            scheduler_raw = await self.get_scheduler()
+        except Exception as err:  # noqa: BLE001 - sizing falls back safely
+            _LOGGER.debug("FoxESS Cloud: scheduler read for discharge sizing failed: %s", err)
+            scheduler_raw = None
+        sizing = force_discharge_output_params(scheduler_raw, power_w)
         now = datetime.now()
         end = now + timedelta(minutes=max(1, duration_minutes))
         sh, sm, eh, em = _parse_time_range(now, end)
-        group = {
-            "startHour": sh,
-            "startMinute": sm,
-            "endHour": eh,
-            "endMinute": em,
-            "workMode": "ForceDischarge",
-            "extraParam": _schedule_extra_params(
-                min_soc=min_soc,
-                fd_soc=max(target_soc, min_soc),
-                fd_pwr=max(0, power_w),
-            ),
-        }
-        return await self.set_scheduler_v3([group])
+
+        def _group(params: dict) -> dict:
+            return {
+                "startHour": sh,
+                "startMinute": sm,
+                "endHour": eh,
+                "endMinute": em,
+                "workMode": "ForceDischarge",
+                "extraParam": _schedule_extra_params(
+                    min_soc=min_soc,
+                    fd_soc=max(target_soc, min_soc),
+                    fd_pwr=max(0, params["fd_pwr"]),
+                    export_limit=params["export_limit"],
+                ),
+            }
+
+        plain = {"fd_pwr": max(0.0, float(power_w)), "export_limit": None}
+        if sizing["export_limit"] is None:
+            return await self.set_scheduler_v3([_group(plain)])
+        # Establish the row export cap while output is still the plain target,
+        # and raise output only once the device reports that cap. A failed or
+        # rate-limited readback then leaves the safe target running.
+        result = await self.set_scheduler_v3(
+            [_group({"fd_pwr": plain["fd_pwr"], "export_limit": sizing["export_limit"]})]
+        )
+        try:
+            readback = await self.get_scheduler()
+            groups = readback.get("groups") if isinstance(readback, dict) else None
+            held = any(
+                isinstance(g, dict)
+                and g.get("workMode") == "ForceDischarge"
+                and isinstance(g.get("extraParam"), dict)
+                and isinstance(g["extraParam"].get("exportLimit"), (int, float))
+                and g["extraParam"]["exportLimit"] <= sizing["export_limit"]
+                for g in groups or []
+            )
+        except Exception as err:  # noqa: BLE001 - treat as unconfirmed
+            _LOGGER.debug("FoxESS Cloud: discharge export cap readback failed: %s", err)
+            held = False
+        if not held:
+            _LOGGER.warning(
+                "FoxESS Cloud: force discharge export cap not confirmed; output stays at the export target"
+            )
+            return result
+        return await self.set_scheduler_v3([_group(sizing)])
 
     async def test_connection(self) -> tuple[bool, str]:
         """Test the connection to FoxESS Cloud API.
