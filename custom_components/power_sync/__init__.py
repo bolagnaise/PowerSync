@@ -38720,12 +38720,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise HomeAssistantError("Optimizer local dispatch requires positive power")
         config = {**entry.data, **entry.options}
         from .powerwall_local.control_method import control_method, local_retry_held
-        if (source == "optimizer" and fixed_output is None
+        if (source == "optimizer"
                 and control_method(config) == "local" and local_retry_held(_local_powerwall_runtime)):
             # Explicit Local V1R never becomes Tariff. Give a gateway that just
             # failed time to recover instead of sending it another command,
-            # even while the failed action's cleanup is still pending; that
-            # cleanup retries on its own path.
+            # even while the failed action's cleanup is still pending (that
+            # cleanup retries on its own path) and for a 0 W idle lease, which
+            # still reads the gateway and signs a command every renewal.
             raise HomeAssistantError(
                 "Powerwall gateway failed during a recent Local V1R action; "
                 "the optimiser retries Local V1R after 15 minutes")
@@ -39077,6 +39078,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             return None  # Unpaired sites retain their existing hold mechanism.
         if not _battery_output_allowed(automatic=True):
             return False
+        from .powerwall_local.control_method import control_method, local_retry_held
+        if (control_method({**entry.data, **entry.options}) == "local"
+                and local_retry_held(_local_powerwall_runtime)):
+            return False  # Local V1R gives a gateway that just failed 15 minutes.
         states = (force_charge_state, force_discharge_state, hold_soc_state, self_consumption_state)
         if any(s.get("active") and s.get("source") != "optimizer" for s in states):
             return False

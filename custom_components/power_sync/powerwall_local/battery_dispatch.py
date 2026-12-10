@@ -50,10 +50,13 @@ def is_gateway_fault(err: BaseException) -> bool:
 
     A missing or unreachable reading, a command the gateway did not take, or a
     timeout counts. A signed command that expired before it was sent never
-    reached the gateway, so it says nothing about the gateway's health.
+    reached the gateway, so it says nothing about the gateway's health; nor
+    does a command stopped because its telemetry aged out before submission.
     """
     from .exceptions import PowerwallCommandExpired, PowerwallUnreachableError
-    if isinstance(err, PowerwallCommandExpired) or isinstance(err.__cause__, PowerwallCommandExpired):
+    # Both of these stop a command before it is submitted.
+    unsent = (PowerwallCommandExpired, ControlTelemetryExpired)
+    if isinstance(err, unsent) or isinstance(err.__cause__, unsent):
         return False
     faults = (_MissingTelemetryReading, DispatchCommandFailed, PowerwallUnreachableError, TimeoutError)
     # A failed cleanup can replace the original gateway fault; keep looking
@@ -62,7 +65,7 @@ def is_gateway_fault(err: BaseException) -> bool:
     while err is not None and id(err) not in seen:
         seen.add(id(err))
         if isinstance(err, faults):
-            return not isinstance(err.__cause__, PowerwallCommandExpired)
+            return not isinstance(err.__cause__, unsent)
         err = err.__context__
     return False
 

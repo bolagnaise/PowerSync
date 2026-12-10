@@ -2914,6 +2914,24 @@ def test_renewal_gateway_fault_is_held_even_when_cleanup_fails(monkeypatch):
     asyncio.run(run())
 
 
+def test_local_v1r_hold_applies_to_optimizer_zero_power_idle_lease():
+    """Codex review on PR 302: a 0 W optimiser idle lease still renews against
+    the gateway, so it waits out the 15-minute hold too."""
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing(tesla_control_method='local')
+        policy.record_gateway_fault(ns['_local_powerwall_runtime'])
+        idle = {'power_w': 0, 'operation_id': 'idle', 'expires_at': __import__('time').time() + 600,
+                'expected_control_revision': 0}
+        with pytest.raises(RuntimeError, match='retries Local V1R after 15 minutes'):
+            async with ns['_local_powerwall_route_lock']:
+                await ns['_try_local_powerwall_force_locked'](
+                    'charge', call(source='optimizer', power_w=0), 10, 0, fixed_output=idle)
+        client.dispatch_battery_power.assert_not_called()
+        await c.stop()
+    asyncio.run(run())
+
+
 def test_manual_local_command_is_not_held_by_a_recent_gateway_fault():
     async def run():
         from test_powerwall_control_method import policy
@@ -2935,6 +2953,10 @@ def test_gateway_fault_classification_covers_reads_and_skips_unsent_commands():
     unsent = module.DispatchCommandFailed('Local battery dispatch transport failed')
     unsent.__cause__ = expired_type('expired before it was sent')
     assert not module.is_gateway_fault(unsent)
+    stale = module.DispatchCommandFailed('Local battery dispatch stopped before submission')
+    stale.__cause__ = module.ControlTelemetryExpired('aged out before submission')
+    assert not module.is_gateway_fault(stale)
+    assert not module.is_gateway_fault(module.ControlTelemetryExpired('aged out'))
     assert not module.is_gateway_fault(ValueError('Local dispatch blocked by network export envelope'))
 
 
