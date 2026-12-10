@@ -2664,6 +2664,7 @@ async def async_setup_entry(
             ])
             if local_coord.client.version.value == "pw3":
                 entities.append(PowerwallV1rComponentsSensor(local_coord, entry))
+            entities.append(PowerwallPhaseReadingsSensor(local_coord, entry))
     # Pack-level sensors come from the richer BMS health scan because
     # batteryBlocks only contains shallow block identity/count data on PW3 sites.
     if battery_system == "tesla":
@@ -3750,6 +3751,54 @@ class PowerwallV1rComponentsSensor(_PowerwallLocalSensorBase):
     def extra_state_attributes(self) -> dict[str, Any]:
         telemetry = self._telemetry or {}
         return {key: telemetry[key] for key in ("components", "pw3_can") if telemetry.get(key)}
+
+
+class PowerwallPhaseReadingsSensor(_PowerwallLocalSensorBase):
+    """Gateway per-phase CT readings and each Powerwall's detected phase.
+
+    Read-only, from the battery health query PowerSync already runs every few
+    minutes. Comparing it with an independent per-phase meter shows a CT on the
+    wrong phase or reversed on three-phase installs.
+    """
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:sine-wave"
+    _attr_entity_registry_enabled_default = True
+
+    def __init__(self, coordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, entry, "pw_phase_readings", "Phase Readings")
+        self._published_at: str | None = None
+
+    @property
+    def _readings(self) -> dict[str, Any] | None:
+        hass = getattr(self, "hass", None)
+        runtime = ((hass.data.get(DOMAIN) or {}).get(self._entry.entry_id) if hass else None) or {}
+        readings = runtime.get("powerwall_phase_diagnostics")
+        return readings if isinstance(readings, dict) and readings.get("observed_at") else None
+
+    def _handle_coordinator_update(self) -> None:
+        # The local coordinator ticks every 2 s; the readings change every few
+        # minutes. Publish only when a new reading has arrived.
+        readings = self._readings
+        observed_at = readings.get("observed_at") if readings else None
+        if observed_at == self._published_at:
+            return
+        self._published_at = observed_at
+        super()._handle_coordinator_update()
+
+    @property
+    def available(self) -> bool:
+        return self._readings is not None
+
+    @property
+    def native_value(self) -> datetime | None:
+        readings = self._readings
+        return datetime.fromisoformat(readings["observed_at"]) if readings else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        readings = self._readings or {}
+        return {key: value for key, value in readings.items() if key != "observed_at"}
 
 
 class PowerwallSystemIslandStateSensor(_PowerwallLocalSensorBase):

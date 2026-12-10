@@ -10333,6 +10333,19 @@ class BatteryHealthView(HomeAssistantView):
                 _LOGGER.warning("fleet_api_bms: failed to extract text from response envelope")
                 return None
 
+        try:
+            from .powerwall_local.fleet_api_bms import normalize_phase_diagnostics
+            phase_readings = normalize_phase_diagnostics(data)
+            entry_runtime = self._hass.data.get(DOMAIN, {}).get(entry.entry_id)
+            if phase_readings and isinstance(entry_runtime, dict):
+                from homeassistant.util import dt as _dt_util
+                entry_runtime["powerwall_phase_diagnostics"] = {
+                    **phase_readings,
+                    "observed_at": _dt_util.utcnow().isoformat(),
+                }
+        except Exception as err:
+            _LOGGER.debug("fleet_api_bms: phase diagnostics skipped: %s", err)
+
         gateway_config = None
         try:
             runtime = self._hass.data.get(DOMAIN, {}).get(entry.entry_id, {})

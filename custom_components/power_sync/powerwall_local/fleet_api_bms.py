@@ -488,3 +488,127 @@ def build_signed_routable_message(
     routable.signature_data.rsa_data.signature = signature
 
     return routable.SerializeToString()
+
+
+# ── Per-phase site metering diagnostics ───────────────────────────────────────
+
+_PHASES = (("A", "CTA", "VL1N"), ("B", "CTB", "VL2N"), ("C", "CTC", "VL3N"))
+
+
+def _masked_din(din: Any) -> str | None:
+    text = _string_or_none(din)
+    return f"…{text[-4:]}" if text else None
+
+
+def _sync_meter_phases(measurements: Any, prefix: str) -> dict[str, dict[str, float | None]] | None:
+    if not isinstance(measurements, dict) or measurements.get("isMIA") is True:
+        return None
+    phases: dict[str, dict[str, float | None]] = {}
+    for phase, ct, voltage in _PHASES:
+        reading = {
+            "power_w": _number_or_none(measurements.get(f"{prefix}_{ct}_InstRealPower")),
+            "reactive_var": _number_or_none(measurements.get(f"{prefix}_{ct}_InstReactivePower")),
+            "current_a": _number_or_none(measurements.get(f"{prefix}_{ct}_I")),
+            "voltage_v": _number_or_none(measurements.get(f"{prefix}_{voltage}")),
+        }
+        if any(value is not None for value in reading.values()):
+            phases[phase] = reading
+    return phases or None
+
+
+def _ct_reading(reading: Any) -> dict[str, float | None] | None:
+    if not isinstance(reading, dict):
+        return None
+    result = {
+        "power_w": _number_or_none(reading.get("realPowerW")),
+        "reactive_var": _number_or_none(reading.get("reactivePowerVAR")),
+        "current_a": _number_or_none(reading.get("currentA")),
+        "voltage_v": _number_or_none(reading.get("voltageV")),
+    }
+    return result if any(value is not None for value in result.values()) else None
+
+
+def normalize_phase_diagnostics(data: Any) -> dict[str, Any] | None:
+    """Per-phase site meter and Powerwall phase readings from a DeviceControllerQuery.
+
+    Read-only diagnostics for three-phase installs: the gateway's own CT
+    readings per phase, the phase each Powerwall detected, and the main/load
+    voltages it sees. Serial numbers are reduced to their last four characters.
+    """
+    if not isinstance(data, dict):
+        return None
+    result: dict[str, Any] = {}
+
+    sync = ((data.get("esCan") or {}).get("bus") or {}).get("SYNC")
+    sync_units = sync if isinstance(sync, list) else [sync] if isinstance(sync, dict) else []
+    site_meters = []
+    for unit in sync_units:
+        if not isinstance(unit, dict):
+            continue
+        for name, prefix in (("meter_x", "METER_X"), ("meter_y", "METER_Y")):
+            phases = _sync_meter_phases(unit.get(f"{prefix}_AcMeasurements"), prefix)
+            if phases:
+                site_meters.append({"meter": name, "phases": phases})
+    if site_meters:
+        result["gateway_meters"] = site_meters
+
+    remote = []
+    for meter in ((data.get("teslaRemoteMeter") or {}).get("meters") or []):
+        if not isinstance(meter, dict):
+            continue
+        cts = [
+            ct for ct in (
+                _ct_reading(reading)
+                for reading in (((meter.get("reading") or {}).get("ctReadings")) or [])
+            )
+            if ct is not None
+        ]
+        if cts:
+            remote.append({"din": _masked_din(meter.get("din")), "cts": cts})
+    for reading in ((data.get("neurio") or {}).get("readings") or []):
+        if not isinstance(reading, dict):
+            continue
+        cts = [ct for ct in (_ct_reading(r) for r in (reading.get("dataRead") or [])) if ct is not None]
+        if cts:
+            remote.append({"serial": _masked_din(reading.get("serial")), "cts": cts})
+    if remote:
+        result["remote_meters"] = remote
+
+    aggregates = []
+    for aggregate in (((data.get("control") or {}).get("meterAggregates")) or []):
+        if isinstance(aggregate, dict) and _string_or_none(aggregate.get("location")):
+            aggregates.append({
+                "location": aggregate["location"],
+                "power_w": _number_or_none(aggregate.get("realPowerW")),
+            })
+    if aggregates:
+        result["meter_aggregates"] = aggregates
+
+    islander = ((data.get("esCan") or {}).get("bus") or {}).get("ISLANDER")
+    island = (islander or {}).get("ISLAND_AcMeasurements") if isinstance(islander, dict) else None
+    if isinstance(island, dict) and island.get("isMIA") is not True:
+        voltages = {}
+        for phase, index in (("A", 1), ("B", 2), ("C", 3)):
+            entry = {
+                "main_v": _number_or_none(island.get(f"ISLAND_VL{index}N_Main")),
+                "load_v": _number_or_none(island.get(f"ISLAND_VL{index}N_Load")),
+                "main_hz": _number_or_none(island.get(f"ISLAND_FreqL{index}_Main")),
+            }
+            if any(value is not None for value in entry.values()):
+                voltages[phase] = entry
+        if voltages:
+            result["gateway_voltages"] = voltages
+
+    detection = data.get("phaseDetection")
+    if isinstance(detection, dict):
+        powerwalls = [
+            {"din": _masked_din(pw.get("din")), "phase": pw.get("phase"), "progress": pw.get("progress")}
+            for pw in (detection.get("powerwalls") or [])
+            if isinstance(pw, dict)
+        ]
+        if powerwalls or detection.get("inProgress") is not None:
+            result["powerwall_phases"] = powerwalls
+            result["phase_detection_in_progress"] = _bool_or_none(detection.get("inProgress"))
+            result["phase_detection_updated"] = detection.get("lastUpdateTimestamp")
+
+    return result or None
