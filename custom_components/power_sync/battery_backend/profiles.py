@@ -35,6 +35,9 @@ from ..const import (
     CONF_BATTERY_CONNECTION_PROFILE,
     CONF_BATTERY_SYSTEM,
     CONF_FOXESS_CONNECTION_TYPE,
+    CONF_SOLPLANET_BATTERY_CAPACITY_KWH,
+    CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+    CONF_SOLPLANET_PROFILE_EXPLICIT,
     CONF_SUNGROW_CONNECTION_TYPE,
     FOXESS_CONNECTION_CLOUD,
     FOXESS_CONNECTION_ENTITY,
@@ -203,10 +206,22 @@ _PROFILES: tuple[BatteryConnectionProfile, ...] = (
     _p("fronius_ha", BATTERY_SYSTEM_FRONIUS_RESERVA, "Fronius Modbus integration", "ha_control", upstream_domains=("fronius_modbus",), requires_upstream=True),
     _p("neovolt_ha", BATTERY_SYSTEM_NEOVOLT, "Neovolt integration", "ha_control", upstream_domains=("neovolt",), requires_upstream=True),
     _p(
-        "solplanet_ha", BATTERY_SYSTEM_SOLPLANET,
-        "Solplanet integration — monitoring only", "ha_monitoring",
-        upstream_domains=("solplanet",), monitoring_only=True, requires_upstream=True,
+        "solplanet_ha",
+        BATTERY_SYSTEM_SOLPLANET,
+        "Solplanet integration — monitoring only",
+        "ha_monitoring",
+        upstream_domains=("solplanet",),
+        monitoring_only=True,
+        requires_upstream=True,
         controls_summary="Monitoring only; no Solplanet battery or meter writes",
+    ),
+    _p(
+        "solplanet_control",
+        BATTERY_SYSTEM_SOLPLANET,
+        "Solplanet integration — battery control + curtailment",
+        "ha_control",
+        upstream_domains=("solplanet",),
+        requires_upstream=True,
     ),
     _p("solaredge_composite", BATTERY_SYSTEM_SOLAREDGE, "HA telemetry plus direct curtailment", "hybrid"),
     _p(
@@ -306,6 +321,22 @@ def resolve_connection_profile(
 ) -> BatteryConnectionProfile:
     """Resolve an explicit profile or the exact legacy-equivalent default."""
     system = battery_system or str(_value(data, options, CONF_BATTERY_SYSTEM, BATTERY_SYSTEM_TESLA))
+    if system == BATTERY_SYSTEM_SOLPLANET:
+        requested = str(_value(data, options, CONF_BATTERY_CONNECTION_PROFILE, "") or "")
+        has_control_settings = any(
+            _value(data, options, key) is not None
+            for key in (
+                CONF_SOLPLANET_BATTERY_CAPACITY_KWH,
+                CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+            )
+        )
+        if (
+            has_control_settings
+            and requested in {"", "solplanet_ha"}
+            and _value(data, options, CONF_SOLPLANET_PROFILE_EXPLICIT) is not True
+        ):
+            return PROFILE_REGISTRY["solplanet_control"]
+
     requested = _value(data, options, CONF_BATTERY_CONNECTION_PROFILE)
     profile = PROFILE_REGISTRY.get(str(requested)) if requested else None
     if profile is None or profile.battery_system != system:

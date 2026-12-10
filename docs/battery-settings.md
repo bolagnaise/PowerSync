@@ -32,7 +32,53 @@ data:
   until: "18:30"
 ```
 
-Existing `duration: Custom` discharge automations still resolve the saved custom duration. The same value is accepted for charge. Provider restrictions still apply: Amber overrides support at most 240 minutes; FoxESS supports at most 1092 minutes; SolaX and Neovolt must support the requested native duration. SolaX native charge schedules cannot represent an exact 24-hour window. Unsupported requests fail before taking ownership or changing an existing timer.
+Existing `duration: Custom` discharge automations still resolve the saved custom duration. The same value is accepted for charge. Provider restrictions still apply: Amber overrides support at most 240 minutes; FoxESS supports at most 1092 minutes; SolaX and Neovolt must support the requested native duration. Solplanet dispatch uses the integration's 1–4 hour schedule slots, cannot cross midnight, and rejects requests that do not fit. It replaces that day's complete schedule, including any previously configured slots. SolaX native charge schedules cannot represent an exact 24-hour window. Unsupported requests fail before taking ownership or changing an existing timer.
+
+### Solplanet Home Assistant integration
+
+PowerSync's Solplanet compatibility requires the
+[Solplanet Home Assistant integration by calvinbui](https://github.com/calvinbui/home-assistant-solplanet).
+Install and configure it in Home Assistant first, then select its integration
+entry in PowerSync.
+
+In Home Assistant, enable the Solplanet meter's **Import current limit** and
+**Export current limit** sensors. These diagnostic entities are disabled by
+default; open the Solplanet integration's meter device, show disabled entities,
+and enable them individually.
+
+Select **Solplanet — via Solplanet Home Assistant integration** and enter the
+inverter AC capacity. PowerSync uses that value as both the maximum battery
+charge and discharge power. The optimizer battery capacity remains at its
+existing value (51.2 kWh by default for new entries). PowerSync uses the
+selected integration entry's battery, meter, work-mode, schedule power, and
+Schedule Configured entities. Battery power is treated as negative while
+charging and positive while discharging; grid power is positive while
+importing and negative while exporting. When no house-load sensor is available,
+PowerSync estimates load from inverter AC plus grid power when available,
+or from solar, grid, and battery power as a fallback.
+
+Set **Inverter AC capacity** to the inverter's total AC rating. Solplanet
+inverters may curtail PV when battery discharge and solar generation approach
+the inverter's output limit; PowerSync does not adjust battery output to
+reserve PV headroom. The requested battery power, configured battery maximum,
+grid-export limit and network export guard still apply. For optimizer exports,
+the requested power is the planned total `battery_discharge_w`, including
+the household contribution; manual exports use their requested power.
+
+PowerSync requires the integration's **Replace Schedule Day** and
+**Clear Schedule** actions. A force charge/discharge replaces that day's
+complete slot list with the temporary slot. `pin` uses the requested charge
+power, capped at the configured charge maximum; `pout` uses the requested
+discharge power capped by the configured discharge maximum. It then selects Custom mode. On restore, PowerSync calls
+**Clear Schedule** with `day: all` and selects Self-consumption mode, removing
+schedule slots from every day. Update
+the Solplanet integration if either action is unavailable.
+
+Temporary charge, discharge, and zero-power hold use the most recent half-hour
+boundary. Solplanet's integration restricts a slot to 1–4 whole hours and
+disallows crossing midnight. The optimizer refreshes an active hold on its
+normal control cycle; verify the inverter's response before relying on a
+temporary schedule.
 
 The classic dashboard provides an editable custom duration and finish-at controls too. A request or countdown confirms command handling; fresh battery/grid telemetry is needed to establish the physical result. Safety limits, power limits, and restoration rules still apply.
 

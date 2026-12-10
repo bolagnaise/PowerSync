@@ -855,6 +855,24 @@ def test_energy_sensor_health_publication_does_not_renew_old_flow_snapshot():
     assert entity.available is False
 
 
+def test_solplanet_home_load_exposes_calculation_source():
+    sensor = _sensor_module()
+    desc = next(d for d in sensor.ENERGY_SENSORS if d.key == "home_load")
+    entity = sensor.TeslaEnergySensor(
+        SimpleNamespace(data={
+            "load_power": 3.5,
+            "solplanet_load_source": "inverter_grid",
+            "source_entities": {"inverter_power": "sensor.asw_power"},
+        }),
+        desc,
+        _entry("amber"),
+    )
+    entity.hass = _hass("AUD")
+    attrs = entity.extra_state_attributes
+    assert attrs["solplanet_load_source"] == "inverter_grid"
+    assert attrs["solplanet_inverter_power_entity"] == "sensor.asw_power"
+
+
 def test_local_powerwall_home_load_excludes_observed_ev_power():
     sensor = _sensor_module()
     desc = next(d for d in sensor.ENERGY_SENSORS if d.key == "home_load")

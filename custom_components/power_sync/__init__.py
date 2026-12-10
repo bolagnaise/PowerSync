@@ -1133,6 +1133,12 @@ from .const import (
     DEFAULT_NEOVOLT_MAX_DISCHARGE_KW,
     DEFAULT_NEOVOLT_SURPLUS_BALANCER_MODE,
     DEFAULT_NEOVOLT_SOC_BALANCE_TOLERANCE,
+    BATTERY_SYSTEM_SOLPLANET,
+    CONF_SOLPLANET_CONFIG_ENTRY_ID,
+    CONF_SOLPLANET_BATTERY_CAPACITY_KWH,
+    CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+    DEFAULT_SOLPLANET_BATTERY_CAPACITY_KWH,
+    DEFAULT_SOLPLANET_INVERTER_AC_LIMIT_KW,
     BATTERY_SYSTEM_SOLAREDGE,
     BATTERY_SYSTEM_ANKER_SOLIX,
     BATTERY_SYSTEM_CUSTOM,
@@ -1411,6 +1417,7 @@ from .coordinator import (
     SajH2EnergyCoordinator,
     FroniusReservaEnergyCoordinator,
     NeovoltEnergyCoordinator,
+    SolplanetEnergyCoordinator,
     AnkerSolixEnergyCoordinator,
     DemandChargeCoordinator,
     AEMOSensorCoordinator,
@@ -4600,6 +4607,8 @@ def _active_battery_system(
         return BATTERY_SYSTEM_FRONIUS_RESERVA
     if _get_neovolt_entry_ids(merged, hass):
         return BATTERY_SYSTEM_NEOVOLT
+    if _value(CONF_SOLPLANET_CONFIG_ENTRY_ID):
+        return BATTERY_SYSTEM_SOLPLANET
     if _value(CONF_SOLAREDGE_HOST) or _value(CONF_SOLAREDGE_ENTITY_PREFIX):
         return BATTERY_SYSTEM_SOLAREDGE
 
@@ -8080,6 +8089,7 @@ _CALENDAR_ENERGY_SUMMARY_COORDINATORS = (
     ("saj_h2_coordinator", "SAJ H2"),
     ("fronius_reserva_coordinator", "Fronius GEN24 storage"),
     ("neovolt_coordinator", "Neovolt"),
+    ("solplanet_coordinator", "Solplanet"),
     ("solaredge_coordinator", "SolarEdge"),
 )
 
@@ -10039,6 +10049,7 @@ class BatteryHealthView(HomeAssistantView):
             "foxess_coordinator": "foxess",
             "fronius_reserva_coordinator": "fronius_reserva",
             "neovolt_coordinator": "neovolt",
+            "solplanet_coordinator": "solplanet",
             "solaredge_coordinator": "solaredge",
             "anker_solix_coordinator": "anker_solix",
         }
@@ -13089,7 +13100,7 @@ class ConfigView(HomeAssistantView):
 
             if not battery_health:
                 # Fall back to coordinator battery_soh (Sungrow, Sigenergy, GoodWe)
-                for key in ("sungrow_coordinator", "sigenergy_coordinator", "goodwe_coordinator", "alphaess_coordinator", "solax_coordinator", "saj_h2_coordinator", "fronius_reserva_coordinator", "neovolt_coordinator", "solaredge_coordinator"):
+                for key in ("sungrow_coordinator", "sigenergy_coordinator", "goodwe_coordinator", "alphaess_coordinator", "solax_coordinator", "saj_h2_coordinator", "fronius_reserva_coordinator", "neovolt_coordinator", "solplanet_coordinator", "solaredge_coordinator"):
                     coord = entry_data.get(key)
                     if coord and coord.data:
                         soh = coord.data.get("battery_soh")
@@ -22914,6 +22925,7 @@ def _get_ev_display_coordinator(hass, entry):
             "saj_h2_coordinator": "saj_h2",
             "fronius_reserva_coordinator": "fronius_reserva",
             "neovolt_coordinator": "neovolt",
+            "solplanet_coordinator": "solplanet",
             "solaredge_coordinator": "solaredge",
             "anker_solix_coordinator": "anker_solix",
             "amber_smartshift_coordinator": "amber_smartshift",
@@ -23077,7 +23089,7 @@ class EVLoadpointStatusView(HomeAssistantView):
             "foxess_coordinator",
             "goodwe_coordinator", "alphaess_coordinator", "esy_sunhome_coordinator",
             "solax_coordinator", "saj_h2_coordinator", "fronius_reserva_coordinator",
-            "neovolt_coordinator", "solaredge_coordinator", "anker_solix_coordinator",
+            "neovolt_coordinator", "solplanet_coordinator", "solaredge_coordinator", "anker_solix_coordinator",
             "custom_energy_coordinator",
         ):
             coordinator = entry_data.get(key)
@@ -26184,6 +26196,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     is_saj_h2 = active_battery_system == BATTERY_SYSTEM_SAJ_H2
     is_fronius_reserva = active_battery_system == BATTERY_SYSTEM_FRONIUS_RESERVA
     is_neovolt = active_battery_system == BATTERY_SYSTEM_NEOVOLT
+    is_solplanet = active_battery_system == BATTERY_SYSTEM_SOLPLANET
     is_solaredge = active_battery_system == BATTERY_SYSTEM_SOLAREDGE
     is_anker_solix = active_battery_system == BATTERY_SYSTEM_ANKER_SOLIX
     is_amber_smartshift = active_battery_system == "amber_smartshift"
@@ -26255,6 +26268,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     saj_h2_coordinator = None
     fronius_reserva_coordinator = None
     neovolt_coordinator = None
+    solplanet_coordinator = None
     solaredge_coordinator = None
     anker_solix_coordinator = None
     custom_energy_coordinator = None
@@ -26271,6 +26285,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             BATTERY_SYSTEM_SOLAX: CONF_SOLAX_CONFIG_ENTRY_ID,
             BATTERY_SYSTEM_SAJ_H2: CONF_SAJ_CONFIG_ENTRY_ID,
             BATTERY_SYSTEM_FRONIUS_RESERVA: CONF_FRONIUS_RESERVA_CONFIG_ENTRY_ID,
+            BATTERY_SYSTEM_SOLPLANET: CONF_SOLPLANET_CONFIG_ENTRY_ID,
             BATTERY_SYSTEM_ANKER_SOLIX: CONF_ANKER_SOLIX_CONFIG_ENTRY_ID,
         }
         legacy_source_key = legacy_source_keys.get(active_battery_system)
@@ -26882,6 +26897,56 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             soc_balance_tolerance_pct=float(neovolt_soc_balance_tolerance),
             battery_capacities_kwh=list(neovolt_battery_capacities_kwh or []),
         )
+    elif is_solplanet:
+        solplanet_entry_id = source_config_entry_id or _entry_value(
+            CONF_SOLPLANET_CONFIG_ENTRY_ID
+        )
+        if not solplanet_entry_id:
+            raise ConfigEntryNotReady(
+                "No Solplanet integration selected. Open PowerSync settings "
+                "and select the Solplanet integration."
+            )
+        battery_capacity_kwh = _entry_value(
+            CONF_SOLPLANET_BATTERY_CAPACITY_KWH
+        )
+        inverter_ac_limit_kw = _entry_value(
+            CONF_SOLPLANET_INVERTER_AC_LIMIT_KW
+        )
+        if battery_capacity_kwh is None or inverter_ac_limit_kw is None:
+            raise ConfigEntryNotReady(
+                "Solplanet battery settings are missing. Open PowerSync settings "
+                "and save the Solplanet battery configuration."
+            )
+        try:
+            battery_capacity_kwh = float(battery_capacity_kwh)
+            inverter_ac_limit_kw = float(inverter_ac_limit_kw)
+        except (TypeError, ValueError) as err:
+            raise ConfigEntryNotReady(
+                "Solplanet battery settings are invalid. Open PowerSync settings "
+                "and save the Solplanet battery configuration."
+            ) from err
+        if (
+            battery_capacity_kwh <= 0
+            or inverter_ac_limit_kw <= 0
+            or not math.isfinite(battery_capacity_kwh)
+            or not math.isfinite(inverter_ac_limit_kw)
+        ):
+            raise ConfigEntryNotReady(
+                "Solplanet battery settings must be greater than zero. Open "
+                "PowerSync settings and save the Solplanet battery configuration."
+            )
+        _LOGGER.info(
+            "Running in Solplanet mode - bridging via the Solplanet integration"
+        )
+        solplanet_coordinator = SolplanetEnergyCoordinator(
+            hass,
+            solplanet_entry_id=str(solplanet_entry_id),
+            source_entities=canonical_source_entities,
+            battery_capacity_kwh=battery_capacity_kwh,
+            max_charge_kw=inverter_ac_limit_kw,
+            max_discharge_kw=inverter_ac_limit_kw,
+            entry_id=entry.entry_id,
+        )
     elif is_solaredge:
         _LOGGER.info(
             "Running in SolarEdge mode - Tesla credentials not required; "
@@ -27060,7 +27125,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entry_id=entry.entry_id,
             fleet_base_url=entry.data.get(CONF_FLEET_API_BASE_URL),
         )
-
     # Warm the local Powerwall coordinator before Tesla's first cloud refresh.
     # If Tesla live_status returns an empty response during startup, the Tesla
     # coordinator can still publish local LAN telemetry instead of making the
@@ -27093,6 +27157,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             foxess_coordinator, goodwe_coordinator, alphaess_coordinator,
             esy_sunhome_coordinator, solax_coordinator, saj_h2_coordinator,
             fronius_reserva_coordinator, neovolt_coordinator,
+            solplanet_coordinator,
             solaredge_coordinator, anker_solix_coordinator, custom_energy_coordinator,
         ):
             # A dual Sungrow site adds the component on its grid-facing primary
@@ -27261,6 +27326,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
             else:
                 neovolt_coordinator = None
+    if solplanet_coordinator:
+        try:
+            await solplanet_coordinator.async_config_entry_first_refresh()
+            _LOGGER.info("Solplanet coordinator initialized successfully")
+        except Exception as e:
+            if _uses_native_battery_integration(solplanet_coordinator):
+                _LOGGER.warning(
+                    "Solplanet entities are not ready yet; keeping coordinator "
+                    "active so it can retry: %s",
+                    e,
+                )
+            else:
+                solplanet_coordinator = None
     if solaredge_coordinator:
         try:
             await solaredge_coordinator.async_config_entry_first_refresh()
@@ -27314,6 +27392,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         or sigenergy_coordinator or sungrow_coordinator or alphaess_coordinator
         or esy_sunhome_coordinator or solax_coordinator or saj_h2_coordinator
         or fronius_reserva_coordinator or neovolt_coordinator
+        or solplanet_coordinator
         or solaredge_coordinator or anker_solix_coordinator or amber_smartshift_coordinator
         or (custom_energy_coordinator
             if battery_connection_profile.profile_id == "solplanet_ha" else None)
@@ -27378,7 +27457,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     # Tesla AEMO Spike Manager (tariff-based) — only for Tesla
-    if has_tesla_site and not is_amber_smartshift and not is_sigenergy and not is_sungrow and not is_foxess and not is_goodwe and not is_alphaess and not is_esy_sunhome and not is_solax and not is_saj_h2 and not is_fronius_reserva and not is_neovolt and not is_solaredge and not is_anker_solix and (
+    if has_tesla_site and not is_amber_smartshift and not is_sigenergy and not is_sungrow and not is_foxess and not is_goodwe and not is_alphaess and not is_esy_sunhome and not is_solax and not is_saj_h2 and not is_fronius_reserva and not is_neovolt and not is_solplanet and not is_solaredge and not is_anker_solix and (
         (aemo_spike_enabled and not ml_optimization_enabled)
         or await _aemo_spike_restore_required(hass, entry)
     ):
@@ -27415,7 +27494,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await aemo_spike_manager.restore_or_exit()
 
     # Generic AEMO Spike Manager (service-call-based) for non-Tesla systems
-    if aemo_spike_enabled and not ml_optimization_enabled and (is_sigenergy or is_sungrow or is_foxess or is_esy_sunhome or is_solax or is_saj_h2 or is_fronius_reserva or is_neovolt or is_solaredge or is_goodwe or is_alphaess):
+    if aemo_spike_enabled and not ml_optimization_enabled and (is_sigenergy or is_sungrow or is_foxess or is_esy_sunhome or is_solax or is_saj_h2 or is_fronius_reserva or is_neovolt or is_solplanet or is_solaredge or is_goodwe or is_alphaess):
         aemo_region = entry.options.get(
             CONF_AEMO_REGION,
             entry.data.get(CONF_AEMO_REGION)
@@ -27433,6 +27512,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "saj_h2" if is_saj_h2 else
                 "fronius_reserva" if is_fronius_reserva else
                 "neovolt" if is_neovolt else
+                "solplanet" if is_solplanet else
                 "solaredge" if is_solaredge else
                 "esy_sunhome" if is_esy_sunhome else
                 "goodwe" if is_goodwe else
@@ -28089,6 +28169,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "saj_h2_coordinator": saj_h2_coordinator,  # For SAJ H2 (bridges via saj_h2_modbus)
         "fronius_reserva_coordinator": fronius_reserva_coordinator,  # For Fronius GEN24 storage (bridges via fronius_modbus)
         "neovolt_coordinator": neovolt_coordinator,  # For Neovolt / Bytewatt (bridges via Neovolt integration)
+        "solplanet_coordinator": solplanet_coordinator,  # For Solplanet battery telemetry and controls
         "solaredge_coordinator": solaredge_coordinator,  # For SolarEdge Home battery telemetry
         "anker_solix_coordinator": anker_solix_coordinator,  # For Anker Solix X1/HA bridge telemetry and control
         "battery_energy_coordinator": energy_coord_for_demand,  # Active battery coordinator used for startup readiness
@@ -28145,6 +28226,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "is_saj_h2": is_saj_h2,  # Track if SAJ H2 battery system
         "is_fronius_reserva": is_fronius_reserva,  # Track if Fronius GEN24 storage battery system
         "is_neovolt": is_neovolt,  # Track if Neovolt battery system
+        "is_solplanet": is_solplanet,  # Track if Solplanet battery system
         "is_solaredge": is_solaredge,  # Track if SolarEdge battery/curtailment system
         "is_anker_solix": is_anker_solix,  # Track if Anker Solix battery system
         "is_custom_battery": is_custom_battery,  # Track custom external-controller telemetry
@@ -28260,6 +28342,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "saj_h2_coordinator",
                 "fronius_reserva_coordinator",
                 "neovolt_coordinator",
+                "solplanet_coordinator",
                 "solaredge_coordinator",
                 "anker_solix_coordinator",
             ):
@@ -28554,6 +28637,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
             live_status, _configured = site_live_status(entry_data, dt_util.utcnow())
             return live_status
+
         except Exception as e:
             _LOGGER.debug("Error getting cached coordinator live status: %s", e)
         return None
@@ -39657,6 +39741,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
                 _LOGGER.debug(f"Neovolt force discharge hardware refreshed ({duration}min, {power_w}W)")
                 return
+            solplanet_coord = entry_data.get("solplanet_coordinator")
+            if solplanet_coord:
+                discharge_result = await _guarded_force_discharge_write(
+                    lambda guarded_w: solplanet_coord.force_discharge(
+                        duration, power_w=guarded_w
+                    )
+                )
+                if not discharge_result:
+                    raise HomeAssistantError(
+                        "Solplanet force discharge hardware refresh was not confirmed"
+                    )
+                _LOGGER.debug(
+                    "Solplanet force discharge hardware refreshed (%dmin, %sW)",
+                    duration,
+                    power_w,
+                )
+                return
             solaredge_coord = entry_data.get("solaredge_coordinator")
             if solaredge_coord:
                 release_result = await _guarded_force_discharge_write(
@@ -40666,6 +40767,81 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 force_discharge_state["active"] = False
                 _LOGGER.error(f"Error in Anker Solix force discharge: {e}", exc_info=True)
                 hass.async_create_task(_notify_api_error(hass, "Force Discharge Failed", "Anker Solix control error"))
+                return
+
+        if is_solplanet:
+            try:
+                entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+                solplanet_coord = entry_data.get("solplanet_coordinator")
+                if not solplanet_coord:
+                    force_discharge_state["active"] = False
+                    _LOGGER.error("Force discharge: Solplanet coordinator not available")
+                    return
+
+                discharge_result = await solplanet_coord.force_discharge(
+                    duration,
+                    power_w=command_power_w,
+                )
+                if not discharge_result:
+                    force_discharge_state["active"] = False
+                    _LOGGER.error("Solplanet force discharge failed")
+                    return
+
+                force_discharge_state["active"] = True
+                force_discharge_state["source"] = source
+                force_discharge_state["duration"] = duration
+                force_discharge_state["power_w"] = command_power_w
+                force_discharge_state["expires_at"] = (
+                    dt_util.utcnow() + timedelta(minutes=duration)
+                )
+                async_dispatcher_send(hass, f"{DOMAIN}_force_discharge_state", {
+                    "active": True,
+                    "expires_at": force_discharge_state["expires_at"].isoformat(),
+                    "duration": duration,
+                })
+
+                if force_discharge_state.get("cancel_expiry_timer"):
+                    force_discharge_state["cancel_expiry_timer"]()
+
+                async def auto_restore_discharge_solplanet(_now):
+                    if getattr(hass, "data", {}).get("power_sync_license_manager") is not None:
+                        from .licensing.entry_routing import entry_service_data
+                    else:
+                        entry_service_data = lambda _entry_id, data, origin=None: data
+                    if _command_generation[0] != _restore_gen:
+                        return
+                    if force_discharge_state["active"]:
+                        _LOGGER.info("Solplanet force discharge expired, auto-restoring")
+                        await hass.services.async_call(
+                            DOMAIN,
+                            SERVICE_RESTORE_NORMAL,
+                            entry_service_data(
+                                entry.entry_id,
+                                {"source": "force_timer", "_allow_monitoring_restore": True},
+                                call,
+                            ),
+                            blocking=True,
+                        )
+
+                force_discharge_state["cancel_expiry_timer"] = async_track_point_in_utc_time(
+                    hass,
+                    auto_restore_discharge_solplanet,
+                    force_discharge_state["expires_at"],
+                )
+                await persist_force_mode_state()
+                return
+            except Exception as e:
+                force_discharge_state["active"] = False
+                _LOGGER.error(
+                    "Error in Solplanet force discharge: %s",
+                    e,
+                    exc_info=True,
+                )
+                hass.async_create_task(_notify_api_error(
+                    hass,
+                    "Force Discharge Failed",
+                    "Solplanet schedule control error",
+                ))
                 return
 
         tesla_force_discharge_mutated = False
@@ -42642,6 +42818,88 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 hass.async_create_task(_notify_api_error(hass, "Force Charge Failed", "Anker Solix control error"))
                 return
 
+        if is_solplanet:
+            try:
+                entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+                solplanet_coord = entry_data.get("solplanet_coordinator")
+                if not solplanet_coord:
+                    force_charge_state["active"] = False
+                    _LOGGER.error("Force charge: Solplanet coordinator not available")
+                    return
+
+                if force_discharge_state["active"]:
+                    if force_discharge_state.get("cancel_expiry_timer"):
+                        force_discharge_state["cancel_expiry_timer"]()
+                        force_discharge_state["cancel_expiry_timer"] = None
+                    force_discharge_state["active"] = False
+                    force_discharge_state["expires_at"] = None
+
+                charge_result = await solplanet_coord.force_charge(
+                    duration,
+                    power_w=command_power_w,
+                )
+                if not charge_result:
+                    force_charge_state["active"] = False
+                    _LOGGER.error("Solplanet force charge failed")
+                    return
+
+                force_charge_state["active"] = True
+                force_charge_state["source"] = source
+                force_charge_state["duration"] = duration
+                force_charge_state["power_w"] = command_power_w
+                force_charge_state["expires_at"] = (
+                    dt_util.utcnow() + timedelta(minutes=duration)
+                )
+                async_dispatcher_send(hass, f"{DOMAIN}_force_charge_state", {
+                    "active": True,
+                    "expires_at": force_charge_state["expires_at"].isoformat(),
+                    "duration": duration,
+                })
+
+                if force_charge_state.get("cancel_expiry_timer"):
+                    force_charge_state["cancel_expiry_timer"]()
+
+                async def auto_restore_charge_solplanet(_now):
+                    if getattr(hass, "data", {}).get("power_sync_license_manager") is not None:
+                        from .licensing.entry_routing import entry_service_data
+                    else:
+                        entry_service_data = lambda _entry_id, data, origin=None: data
+                    if _command_generation[0] != _restore_gen:
+                        return
+                    if force_charge_state["active"]:
+                        _LOGGER.info("Solplanet force charge expired, auto-restoring")
+                        await hass.services.async_call(
+                            DOMAIN,
+                            SERVICE_RESTORE_NORMAL,
+                            entry_service_data(
+                                entry.entry_id,
+                                {"source": "force_timer", "_allow_monitoring_restore": True},
+                                call,
+                            ),
+                            blocking=True,
+                        )
+
+                force_charge_state["cancel_expiry_timer"] = async_track_point_in_utc_time(
+                    hass,
+                    auto_restore_charge_solplanet,
+                    force_charge_state["expires_at"],
+                )
+                await persist_force_mode_state()
+                return
+            except Exception as e:
+                force_charge_state["active"] = False
+                _LOGGER.error(
+                    "Error in Solplanet force charge: %s",
+                    e,
+                    exc_info=True,
+                )
+                hass.async_create_task(_notify_api_error(
+                    hass,
+                    "Force Charge Failed",
+                    "Solplanet schedule control error",
+                ))
+                return
+
         tesla_force_charge_mutated = False
         try:
             # Get Tesla gateway config
@@ -43546,7 +43804,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # These are mobile-only visual flags; clearing them on user-sourced
         # restores keeps the Controls screen in sync without forcing the
         # optimizer to touch them.
-        if solaredge_restore_coordinator is None and source in ("user", "manual", "unknown", "hold_soc_cleanup"):
+        if (
+            solaredge_restore_coordinator is None
+            and active_battery_system != BATTERY_SYSTEM_SOLPLANET
+            and source in ("user", "manual", "unknown", "hold_soc_cleanup")
+        ):
             if self_consumption_state.get("active"):
                 _clear_self_consumption_state()
             # GoodWe entity restore can report False without raising. Keep its
@@ -43578,11 +43840,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if not monitoring_mode:
                 suppress_notification = True
 
-        # SolarEdge must keep its existing force lifecycle intact until its
+        # SolarEdge and Solplanet keep their force lifecycle intact until their
         # controller confirms the restore. Other integrations retain the
         # historical pre-I/O cancellation rule so queued callbacks cannot race
         # their restore operations.
-        if solaredge_restore_coordinator is None:
+        if (
+            solaredge_restore_coordinator is None
+            and active_battery_system != BATTERY_SYSTEM_SOLPLANET
+        ):
             _cancel_all_force_timers("restore_normal")
             _command_generation[0] += 1
         _restore_generation = _command_generation[0]
@@ -43608,6 +43873,81 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 stage,
             )
             return True
+
+        if active_battery_system == BATTERY_SYSTEM_SOLPLANET:
+            solplanet_restore_coord = entry_data.get("solplanet_coordinator")
+            if not solplanet_restore_coord:
+                return _restore_not_completed("Solplanet coordinator unavailable")
+            try:
+                restored = await solplanet_restore_coord.restore_normal()
+                if _restore_superseded("Solplanet restore"):
+                    return _restore_not_completed("restoration superseded")
+                if not restored:
+                    return _restore_not_completed(
+                        "Solplanet did not confirm normal operation"
+                    )
+
+                _cancel_all_force_timers("confirmed Solplanet restore_normal")
+                _command_generation[0] += 1
+                _restore_generation = _command_generation[0]
+                force_charge_state["active"] = False
+                force_discharge_state["active"] = False
+                for state in (
+                    force_charge_state,
+                    force_discharge_state,
+                    hold_soc_state,
+                    self_consumption_state,
+                ):
+                    if state.get("cancel_expiry_timer"):
+                        state["cancel_expiry_timer"]()
+                    state["cancel_expiry_timer"] = None
+                    state["active"] = False
+                    state["expires_at"] = None
+                force_charge_state["duration"] = None
+                force_discharge_state["duration"] = None
+                persisted = await persist_force_mode_state()
+                if not _restore_current():
+                    return _restore_not_completed("restoration superseded")
+                if not persisted:
+                    return _restore_not_completed("restore state could not be persisted")
+                if not suppress_notification:
+                    try:
+                        from .automations.actions import _send_expo_push
+                        await _send_expo_push(
+                            hass,
+                            "Battery",
+                            "Normal operation restored",
+                        )
+                    except Exception as notify_err:
+                        _LOGGER.debug(
+                            "Could not send Solplanet restore notification: %s",
+                            notify_err,
+                        )
+                    if not _restore_current():
+                        return _restore_not_completed("restoration superseded")
+                async_dispatcher_send(hass, f"{DOMAIN}_force_charge_state", {
+                    "active": False,
+                    "expires_at": None,
+                    "duration": 0,
+                })
+                async_dispatcher_send(hass, f"{DOMAIN}_force_discharge_state", {
+                    "active": False,
+                    "expires_at": None,
+                    "duration": 0,
+                })
+                _LOGGER.info("Solplanet normal operation restored")
+                return (
+                    {"success": True, "error": None}
+                    if confirm_restore or response_requested
+                    else None
+                )
+            except Exception as err:
+                _LOGGER.error(
+                    "Solplanet restore normal failed: %s",
+                    err,
+                    exc_info=True,
+                )
+                return _restore_not_completed("Solplanet restore normal failed")
 
         try:
             restore_retry_count = int(call.data.get("_restore_retry", 0) or 0)
@@ -45492,6 +45832,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             ("saj_h2_coordinator", "saj_h2"),
             ("fronius_reserva_coordinator", "fronius_reserva"),
             ("neovolt_coordinator", "neovolt"),
+            ("solplanet_coordinator", "solplanet"),
             ("solaredge_coordinator", "solaredge"),
             ("anker_solix_coordinator", "anker_solix"),
         ):
@@ -46264,6 +46605,36 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 _LOGGER.error(f"Error setting Neovolt self-consumption: {e}", exc_info=True)
                 return
 
+        if is_solplanet:
+            try:
+                entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+                solplanet_coord = entry_data.get("solplanet_coordinator")
+                if not solplanet_coord:
+                    _LOGGER.error("Self-consumption: Solplanet coordinator not available")
+                    return
+                success = await _guarded_self_consumption_write(
+                    solplanet_coord.restore_normal
+                )
+                if success:
+                    force_charge_state["active"] = False
+                    force_discharge_state["active"] = False
+                    force_charge_state["expires_at"] = None
+                    force_discharge_state["expires_at"] = None
+                    force_charge_state["cancel_expiry_timer"] = None
+                    force_discharge_state["cancel_expiry_timer"] = None
+                    _LOGGER.info("Solplanet normal operation restored")
+                    await persist_force_mode_state()
+                else:
+                    _LOGGER.error("Failed to restore Solplanet normal operation")
+                return
+            except Exception as e:
+                _LOGGER.error(
+                    "Error restoring Solplanet normal operation: %s",
+                    e,
+                    exc_info=True,
+                )
+                return
+
         if is_solaredge_sc:
             return
 
@@ -46837,6 +47208,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             except Exception as e:
                 _LOGGER.error(f"Error setting Neovolt backup reserve: {e}", exc_info=True)
+                response = {"success": False, "error": str(e)}
+        elif is_solplanet:
+            try:
+                entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+                solplanet_coord = entry_data.get("solplanet_coordinator")
+                if not solplanet_coord:
+                    _LOGGER.error("Solplanet coordinator not available for set_backup_reserve")
+                    return _backup_reserve_failure("Solplanet control path not available")
+
+                success = await solplanet_coord.set_backup_reserve(percent)
+                response = _backup_reserve_result(success)
+                if success:
+                    _LOGGER.info("Solplanet backup reserve set to %d%%", percent)
+                else:
+                    _LOGGER.error("Failed to set Solplanet backup reserve")
+            except Exception as e:
+                _LOGGER.error(
+                    "Error setting Solplanet backup reserve: %s",
+                    e,
+                    exc_info=True,
+                )
                 response = {"success": False, "error": str(e)}
         elif bool(
             entry.data.get(CONF_BATTERY_SYSTEM) == BATTERY_SYSTEM_SOLAREDGE
@@ -52240,6 +52632,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             elif is_neovolt:
                 battery_system = "neovolt"
                 energy_coordinator = neovolt_coordinator
+            elif is_solplanet:
+                battery_system = BATTERY_SYSTEM_SOLPLANET
+                energy_coordinator = solplanet_coordinator or custom_energy_coordinator
             elif is_solaredge:
                 battery_system = "solaredge"
                 energy_coordinator = solaredge_coordinator
@@ -53146,6 +53541,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     fronius_reserva_coordinator if is_fronius_reserva else None,
                 ),
                 ("neovolt", neovolt_coordinator if is_neovolt else None),
+                ("solplanet", solplanet_coordinator if is_solplanet else None),
                 ("solaredge", solaredge_coordinator if is_solaredge else None),
                 ("anker_solix", anker_solix_coordinator if is_anker_solix else None),
             )
@@ -55629,6 +56025,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                       "foxess_coordinator", "goodwe_coordinator", "alphaess_coordinator",
                       "solax_coordinator", "saj_h2_coordinator",
                       "fronius_reserva_coordinator", "neovolt_coordinator",
+                      "solplanet_coordinator",
                       "solaredge_coordinator", "anker_solix_coordinator",
                       "custom_energy_coordinator"):
         coord = entry_data.get(coord_key)
@@ -55654,7 +56051,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     for coord_key in ("sigenergy_coordinator", "sungrow_coordinator", "foxess_coordinator",
                       "goodwe_coordinator", "alphaess_coordinator", "esy_sunhome_coordinator",
                       "solax_coordinator", "saj_h2_coordinator", "fronius_reserva_coordinator",
-                      "neovolt_coordinator", "solaredge_coordinator", "anker_solix_coordinator"):
+                      "neovolt_coordinator", "solplanet_coordinator",
+                      "solaredge_coordinator", "anker_solix_coordinator"):
         coord = entry_data.get(coord_key)
         if coord and hasattr(coord, "async_shutdown"):
             try:

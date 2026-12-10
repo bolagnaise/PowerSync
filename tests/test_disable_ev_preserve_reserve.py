@@ -111,6 +111,9 @@ def _tesla_handoff_runtime(opt_module, *, confirmed=True):
         load_power_sync_function(name, namespace)
     # Service handlers route on the brand resolved once during setup.
     namespace["active_battery_system"] = namespace["_active_battery_system"](entry, hass)
+    namespace["is_solplanet"] = (
+        namespace["active_battery_system"] == namespace["BATTERY_SYSTEM_SOLPLANET"]
+    )
     calls = []
 
     async def async_call(domain, service, data, **kwargs):

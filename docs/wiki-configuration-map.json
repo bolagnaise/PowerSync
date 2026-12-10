@@ -9,18 +9,18 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "0accaa663eadc56f285c908b33b202b8780ddac592c135eaceb03fbb955904b1",
-      "const.py": "53561a5c78b610e7c1aba51fb904cf27c4b7ed301d4347648e4768dae947d9a3",
-      "battery_backend/profiles.py": "e58612fa3b9c9d17a2397d9ff266df82f4918e8e2c189dada81ade12c8b35e7a",
-      "battery_backend/discovery.py": "9bc044038e92e518b7fee6b964bab34107ffb4b8e5b943781bf348e6e98a9026",
+      "config_flow.py": "0b3c0bbd2ce902b10a229febff969e5ef874eb3ed466c6a2233654823254cc55",
+      "const.py": "e2fdc243625fa7633d0023fa2867ba7b3ba715ef104b66aa2b5aa92b7514ff58",
+      "battery_backend/profiles.py": "3b97c299bc1c344041d289b09a1cdf7f4d9889c397be449a9b264b761696c80f",
+      "battery_backend/discovery.py": "93d1076c674c458dcfb4a180501e6e86087de5f4c4715b94fee8614783440e79",
       "settings_metadata.py": "ea086d3fd143ef9f696ca091b902a0a02462aa508adb13c761dd185ea9db97ad",
-      "strings.json": "d8041253f894749c632498b2823645a10975f0207b5b66e7dacc26de7321a896",
-      "translations/en.json": "d8041253f894749c632498b2823645a10975f0207b5b66e7dacc26de7321a896",
+      "strings.json": "15f79bb32d78ccc376050190b8aa3e7c389c215e3ddd565867ac378822f0c838",
+      "translations/en.json": "15f79bb32d78ccc376050190b8aa3e7c389c215e3ddd565867ac378822f0c838",
       "services.yaml": "42e471d0285f6473807df5bbd2a694256a2b67b47780da65de3279a7e03d920f",
       "switch.py": "dd6651ab5bb1b3558b468b6bd9422142deb5ff833bb79ed5b4e9d4191499fbe5",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
       "number.py": "40580ccd7a21f43aa78d46c101c83f1da6a6eaf2f178d2ea8e2ecd299da14263",
-      "sensor.py": "d65b2dfe9a4d743fcd5dfb3ca19715873c8f36086a8d50cadf04f8ade4faa07b",
+      "sensor.py": "0ffec337dca71691a03fee1e285d666a1ed6a5a06ba129d086d78eacf4918482",
       "binary_sensor.py": "2a35b3dadb1a63f97f5ec8a1094c470d563717b87cceeb844b252894ccb049ae",
       "button.py": "69368d0dc0f8a1a9e336fed0da117103676670003db81d3360fc24bc0e6123b0",
       "automations/actions.py": "1834713881414e33c486c52af4882ce70e47946e75bbf6a6c5b4759771974785",
@@ -84,6 +84,7 @@
       "PowerSyncConfigFlow.async_step_site_selection",
       "PowerSyncConfigFlow.async_step_solaredge",
       "PowerSyncConfigFlow.async_step_solax_battery",
+      "PowerSyncConfigFlow.async_step_solplanet_battery",
       "PowerSyncConfigFlow.async_step_sungrow",
       "PowerSyncConfigFlow.async_step_tariff_period",
       "PowerSyncConfigFlow.async_step_tariff_season",
@@ -154,6 +155,7 @@
       "PowerSyncOptionsFlow.async_step_solar_accounting",
       "PowerSyncOptionsFlow.async_step_solaredge_connection",
       "PowerSyncOptionsFlow.async_step_solax_battery_options",
+      "PowerSyncOptionsFlow.async_step_solplanet_connection",
       "PowerSyncOptionsFlow.async_step_sungrow_connection",
       "PowerSyncOptionsFlow.async_step_tariff_period_options",
       "PowerSyncOptionsFlow.async_step_tariff_season_options",
@@ -189,6 +191,7 @@
       "solaredge_composite",
       "solaredge_ha_only",
       "solax_ha",
+      "solplanet_control",
       "solplanet_ha",
       "sungrow_direct",
       "sungrow_ha_monitoring",
@@ -505,6 +508,8 @@
       "config.solax_battery.solax_entity_prefix": "Entity prefix override",
       "config.solax_battery.solax_max_charge_current_a": "Max charge current",
       "config.solax_battery.solax_max_discharge_current_a": "Max discharge current",
+      "config.solplanet_battery.solplanet_inverter_ac_limit_kw": "Inverter AC capacity",
+      "config.solplanet_connection.solplanet_inverter_ac_limit_kw": "Inverter AC capacity",
       "config.sungrow.sungrow_connection_type": "Connection type",
       "config.sungrow.sungrow_host": "Inverter IP address",
       "config.sungrow.sungrow_ihomemanager_host": "iHomeManager control IP address (native control only)",
@@ -637,6 +642,7 @@
       "options.curtailment_options.solar_production_grid_connected_entity": "Grid connected sensor (optional for Tesla)",
       "options.curtailment_options.solar_production_import_price_entity": "Retail import price sensor (optional)",
       "options.curtailment_options.solar_production_power_entity": "Controlled solar production power sensor (optional)",
+      "options.curtailment_options.solplanet_meter_device_id": "Solplanet grid meter",
       "options.custom_battery.custom_battery_level_entity": "Battery level sensor",
       "options.custom_battery.custom_battery_power_entity": "Battery power sensor",
       "options.custom_battery.custom_grid_power_entity": "Grid power sensor",
@@ -971,6 +977,7 @@
       "options.solax_battery_options.solax_entity_prefix": "Entity prefix override",
       "options.solax_battery_options.solax_max_charge_current_a": "Max charge current",
       "options.solax_battery_options.solax_max_discharge_current_a": "Max discharge current",
+      "options.solplanet_connection.solplanet_inverter_ac_limit_kw": "Inverter AC capacity",
       "options.sungrow_connection.sungrow_connection_type": "Connection type",
       "options.sungrow_connection.sungrow_host": "Inverter IP address",
       "options.sungrow_connection.sungrow_ihomemanager_host": "iHomeManager control IP address (native control only)",
@@ -1927,6 +1934,20 @@
       "owner": "PowerSyncOptionsFlow.async_step_solar_accounting",
       "pages": [
         "Additional-Solar-Accounting"
+      ],
+      "disposition": "document_current_route"
+    },
+    {
+      "owner": "PowerSyncConfigFlow.async_step_solplanet_battery",
+      "pages": [
+        "Battery-Solplanet"
+      ],
+      "disposition": "document_current_route"
+    },
+    {
+      "owner": "PowerSyncOptionsFlow.async_step_solplanet_connection",
+      "pages": [
+        "Battery-Solplanet"
       ],
       "disposition": "document_current_route"
     }
@@ -8909,6 +8930,36 @@
       "source_line": 12313,
       "group": null,
       "rendering": "optional; blank keeps single-inverter control"
+    },
+    {
+      "scope": "config",
+      "form": "solplanet_battery",
+      "field": "solplanet_inverter_ac_limit_kw",
+      "label": "Inverter AC capacity",
+      "page": "Battery-Solplanet.md",
+      "source_line": 5790,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "curtailment_options",
+      "field": "solplanet_meter_device_id",
+      "label": "Solplanet grid meter",
+      "page": "Curtailment.md",
+      "source_line": 16420,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "solplanet_connection",
+      "field": "solplanet_inverter_ac_limit_kw",
+      "label": "Inverter AC capacity",
+      "page": "Battery-Solplanet.md",
+      "source_line": 12238,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
     }
   ],
   "profiles": [
@@ -9096,6 +9147,12 @@
       "id": "amber_smartshift_native",
       "label": "PowerSync native Amber Smart Shift",
       "page": "Amber-Smart-Shift",
+      "monitoring_only": false
+    },
+    {
+      "id": "solplanet_control",
+      "label": "Solplanet integration — battery control + curtailment",
+      "page": "Battery-Solplanet",
       "monitoring_only": false
     }
   ],
@@ -9320,6 +9377,11 @@
       "menu": "advanced",
       "entry": "solar_accounting",
       "label": "Additional solar accounting"
+    },
+    {
+      "menu": "init",
+      "entry": "solplanet_connection",
+      "label": "Solplanet connection"
     }
   ],
   "compatibility_anchors": {
@@ -12994,6 +13056,22 @@
     },
     "options.zaptec_cloud_options.zaptec_username": {
       "page": "EV-Smart-Charging",
+      "status": "documented"
+    },
+    "config.solplanet_battery.solplanet_inverter_ac_limit_kw": {
+      "page": "Battery-Solplanet",
+      "status": "documented"
+    },
+    "config.solplanet_connection.solplanet_inverter_ac_limit_kw": {
+      "status": "source_text_only",
+      "reason": "Config translation only: the active setup form uses solplanet_battery; solplanet_connection is an options form."
+    },
+    "options.curtailment_options.solplanet_meter_device_id": {
+      "page": "Curtailment",
+      "status": "documented"
+    },
+    "options.solplanet_connection.solplanet_inverter_ac_limit_kw": {
+      "page": "Battery-Solplanet",
       "status": "documented"
     }
   }
