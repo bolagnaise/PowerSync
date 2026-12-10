@@ -528,6 +528,16 @@ def _ct_reading(reading: Any) -> dict[str, float | None] | None:
     return result if any(value is not None for value in result.values()) else None
 
 
+def _ct_channels(readings: Any) -> list[dict[str, Any]]:
+    """CT readings that carry data, tagged with their 1-based channel position."""
+    channels = []
+    for index, reading in enumerate(readings if isinstance(readings, list) else [], start=1):
+        ct = _ct_reading(reading)
+        if ct is not None:
+            channels.append({"channel": index, **ct})
+    return channels
+
+
 def normalize_phase_diagnostics(data: Any) -> dict[str, Any] | None:
     """Per-phase site meter and Powerwall phase readings from a DeviceControllerQuery.
 
@@ -556,19 +566,13 @@ def normalize_phase_diagnostics(data: Any) -> dict[str, Any] | None:
     for meter in ((data.get("teslaRemoteMeter") or {}).get("meters") or []):
         if not isinstance(meter, dict):
             continue
-        cts = [
-            ct for ct in (
-                _ct_reading(reading)
-                for reading in (((meter.get("reading") or {}).get("ctReadings")) or [])
-            )
-            if ct is not None
-        ]
+        cts = _ct_channels((meter.get("reading") or {}).get("ctReadings"))
         if cts:
             remote.append({"din": _masked_din(meter.get("din")), "cts": cts})
     for reading in ((data.get("neurio") or {}).get("readings") or []):
         if not isinstance(reading, dict):
             continue
-        cts = [ct for ct in (_ct_reading(r) for r in (reading.get("dataRead") or [])) if ct is not None]
+        cts = _ct_channels(reading.get("dataRead"))
         if cts:
             remote.append({"serial": _masked_din(reading.get("serial")), "cts": cts})
     if remote:

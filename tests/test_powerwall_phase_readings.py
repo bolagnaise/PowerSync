@@ -51,8 +51,8 @@ def _dcq():
             }},
         }},
         "teslaRemoteMeter": {"meters": [{"din": "1234567-00-A--TG000000001ABC", "reading": {"ctReadings": [
-            {"voltageV": 246.0, "realPowerW": -6000, "reactivePowerVAR": 10, "currentA": 25.0},
             {"voltageV": None, "realPowerW": None},
+            {"voltageV": 246.0, "realPowerW": -6000, "reactivePowerVAR": 10, "currentA": 25.0},
         ]}}]},
         "components": {"msa": [{"serialNumber": "TG9876543210MSA1", "signals": [
             {"name": "METER_Z_CTA_InstRealPower", "value": -5900},
@@ -84,7 +84,7 @@ def test_phase_diagnostics_report_each_gateway_ct_phase():
         "B": {"power_w": 4100, "reactive_var": None, "current_a": None, "voltage_v": None},
     }}]
     assert readings["remote_meters"] == [{"din": "…1ABC", "cts": [
-        {"power_w": -6000, "reactive_var": 10, "current_a": 25.0, "voltage_v": 246.0},
+        {"channel": 2, "power_w": -6000, "reactive_var": 10, "current_a": 25.0, "voltage_v": 246.0},
     ]}]
 
 
@@ -107,57 +107,75 @@ def test_phase_diagnostics_absent_without_phase_data():
     }}}}) is None
 
 
-class _CoordinatorEntity:
-    def __init__(self, coordinator):
-        self.coordinator = coordinator
-        self.writes = 0
+class _SensorEntity:
+    async def async_added_to_hass(self):
+        return None
 
-    @property
-    def available(self):
-        return self.coordinator.last_update_success
-
-    def _handle_coordinator_update(self):
-        self.writes += 1
+    async def async_will_remove_from_hass(self):
+        return None
 
 
-def _sensor_class():
+def _sensor_class(tracked):
     tree = ast.parse((ROOT / "sensor.py").read_text())
-    names = {"_PowerwallLocalSensorBase", "PowerwallPhaseReadingsSensor"}
-    nodes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in names]
+    nodes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PowerwallPhaseReadingsSensor"]
+
+    def track(hass, action, interval):
+        tracked.append((action, interval))
+        return lambda: tracked.clear()
+
     namespace = {
-        "CoordinatorEntity": _CoordinatorEntity,
-        "SensorEntity": type("SensorEntity", (), {}),
+        "SensorEntity": _SensorEntity,
         "ConfigEntry": object,
         "Any": Any,
         "datetime": datetime,
         "timedelta": timedelta,
         "DOMAIN": "power_sync",
         "SensorDeviceClass": SimpleNamespace(TIMESTAMP="timestamp"),
+        "async_track_time_interval": track,
+        "powerwall_device_info": lambda entry_id, hass=None: {"entry": entry_id},
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(ROOT / "sensor.py"), "exec"), namespace)
     return namespace["PowerwallPhaseReadingsSensor"]
 
 
 def test_phase_readings_sensor_publishes_only_new_readings():
+    import asyncio
+
     runtime: dict[str, Any] = {}
-    sensor = _sensor_class()(SimpleNamespace(last_update_success=True), SimpleNamespace(entry_id="entry"))
+    tracked: list = []
+    sensor = _sensor_class(tracked)(SimpleNamespace(entry_id="entry"))
     sensor.hass = SimpleNamespace(data={"power_sync": {"entry": runtime}})
+    writes = []
+    sensor.async_write_ha_state = lambda: writes.append(sensor.native_value)
+    asyncio.run(sensor.async_added_to_hass())
+    check = tracked[0][0]
 
     assert sensor.available is False
-    sensor._handle_coordinator_update()
-    assert sensor.writes == 0
+    check()
+    assert writes == []
 
     readings = BMS.normalize_phase_diagnostics(_dcq())
     runtime["powerwall_phase_diagnostics"] = {**readings, "observed_at": "2026-12-10T12:00:00+00:00"}
-    sensor._handle_coordinator_update()
-    sensor._handle_coordinator_update()
+    check()
+    check()
 
-    assert sensor.writes == 1
+    assert writes == [datetime(2026, 12, 10, 12, tzinfo=timezone.utc)]
     assert sensor.available is True
-    assert sensor.native_value == datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
     attrs = sensor.extra_state_attributes
     assert "observed_at" not in attrs
     assert attrs["gateway_meters"][0]["phases"]["C"]["power_w"] == -4200
+
+    asyncio.run(sensor.async_will_remove_from_hass())
+    assert tracked == []
+
+
+def test_phase_readings_sensor_does_not_need_a_local_coordinator():
+    # Fleet-relay installs have no local coordinator but still run the query.
+    lines = (ROOT / "sensor.py").read_text().splitlines()
+    line = next(l for l in lines if "PowerwallPhaseReadingsSensor(" in l and "entities" in l)
+    paired = next(l for l in lines if "if entry.data.get(CONF_POWERWALL_LOCAL_PAIRED):" in l)
+    assert "local_coord" not in line
+    assert len(line) - len(line.lstrip()) == len(paired) - len(paired.lstrip()) + 4
 
 
 def test_phase_readings_are_stored_from_the_battery_health_query():
