@@ -2932,6 +2932,24 @@ def test_local_v1r_hold_applies_to_optimizer_zero_power_idle_lease():
     asyncio.run(run())
 
 
+def test_automatic_gateway_hold_applies_to_optimizer_zero_power_idle_lease():
+    """Codex review on PR 302: Automatic's hour-long hold also stops 0 W
+    optimiser idle leases, which have no Tariff form."""
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing(tesla_control_method='auto')
+        policy.record_gateway_fault(ns['_local_powerwall_runtime'])
+        idle = {'power_w': 0, 'operation_id': 'idle', 'expires_at': __import__('time').time() + 600,
+                'expected_control_revision': 0}
+        with pytest.raises(RuntimeError, match='Automatic holds local idle leases'):
+            async with ns['_local_powerwall_route_lock']:
+                await ns['_try_local_powerwall_force_locked'](
+                    'charge', call(source='optimizer', power_w=0), 10, 0, fixed_output=idle)
+        client.dispatch_battery_power.assert_not_called()
+        await c.stop()
+    asyncio.run(run())
+
+
 def test_manual_local_command_is_not_held_by_a_recent_gateway_fault():
     async def run():
         from test_powerwall_control_method import policy
