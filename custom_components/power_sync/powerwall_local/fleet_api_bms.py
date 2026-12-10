@@ -585,6 +585,8 @@ def normalize_phase_diagnostics(data: Any) -> dict[str, Any] | None:
         result["meter_aggregates"] = aggregates
 
     islander = ((data.get("esCan") or {}).get("bus") or {}).get("ISLANDER")
+    if isinstance(islander, list):
+        islander = next((unit for unit in islander if isinstance(unit, dict)), None)
     island = (islander or {}).get("ISLAND_AcMeasurements") if isinstance(islander, dict) else None
     if isinstance(island, dict) and island.get("isMIA") is not True:
         voltages = {}
@@ -599,7 +601,32 @@ def normalize_phase_diagnostics(data: Any) -> dict[str, Any] | None:
         if voltages:
             result["gateway_voltages"] = voltages
 
-    detection = data.get("phaseDetection")
+    msa_meters = []
+    for component in (((data.get("components") or {}).get("msa")) or []):
+        if not isinstance(component, dict):
+            continue
+        signals = {
+            signal.get("name"): signal.get("value")
+            for signal in (component.get("signals") or [])
+            if isinstance(signal, dict) and signal.get("name")
+        }
+        phases = {}
+        for phase, ct, voltage in _PHASES:
+            reading = {
+                "power_w": _number_or_none(signals.get(f"METER_Z_{ct}_InstRealPower")),
+                "reactive_var": _number_or_none(signals.get(f"METER_Z_{ct}_InstReactivePower")),
+                "current_a": _number_or_none(signals.get(f"METER_Z_{ct}_I")),
+                "voltage_v": _number_or_none(signals.get(f"METER_Z_{voltage.replace('N', 'G')}")),
+            }
+            if any(value is not None for value in reading.values()):
+                phases[phase] = reading
+        if phases:
+            msa_meters.append({"serial": _masked_din(component.get("serialNumber")), "phases": phases})
+    if msa_meters:
+        result["msa_meters"] = msa_meters
+
+    es_can = data.get("esCan") if isinstance(data.get("esCan"), dict) else {}
+    detection = es_can.get("phaseDetection", data.get("phaseDetection"))
     if isinstance(detection, dict):
         powerwalls = [
             {"din": _masked_din(pw.get("din")), "phase": pw.get("phase"), "progress": pw.get("progress")}

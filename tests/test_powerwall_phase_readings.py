@@ -26,7 +26,7 @@ BMS = _load_fleet_api_bms()
 
 
 def _dcq():
-    return {
+    data = {
         "control": {"meterAggregates": [
             {"location": "SITE", "realPowerW": -14500},
             {"location": "LOAD", "realPowerW": 1200},
@@ -54,11 +54,19 @@ def _dcq():
             {"voltageV": 246.0, "realPowerW": -6000, "reactivePowerVAR": 10, "currentA": 25.0},
             {"voltageV": None, "realPowerW": None},
         ]}}]},
-        "phaseDetection": {"inProgress": False, "lastUpdateTimestamp": "2026-11-01T00:00:00Z", "powerwalls": [
-            {"din": "1707000-11-J--TG123456789XYZ", "progress": 100, "phase": "PHASE_B"},
-            {"din": "1707000-11-J--TG123456789QRS", "progress": 100, "phase": "PHASE_C"},
-        ]},
+        "components": {"msa": [{"serialNumber": "TG9876543210MSA1", "signals": [
+            {"name": "METER_Z_CTA_InstRealPower", "value": -5900},
+            {"name": "METER_Z_CTA_I", "value": 24.0},
+            {"name": "METER_Z_VL1G", "value": 245.5},
+            {"name": "METER_Z_CTB_InstRealPower", "value": 4100},
+        ]}]},
     }
+    # phaseDetection lives under esCan, as DEVICE_CONTROLLER_QUERY requests it.
+    data["esCan"]["phaseDetection"] = {"inProgress": False, "lastUpdateTimestamp": "2026-11-01T00:00:00Z", "powerwalls": [
+        {"din": "1707000-11-J--TG123456789XYZ", "progress": 100, "phase": "PHASE_B"},
+        {"din": "1707000-11-J--TG123456789QRS", "progress": 100, "phase": "PHASE_C"},
+    ]}
+    return data
 
 
 def test_phase_diagnostics_report_each_gateway_ct_phase():
@@ -71,6 +79,10 @@ def test_phase_diagnostics_report_each_gateway_ct_phase():
     }}]
     assert readings["gateway_voltages"]["B"] == {"main_v": 247.2, "load_v": None, "main_hz": None}
     assert readings["meter_aggregates"][0] == {"location": "SITE", "power_w": -14500}
+    assert readings["msa_meters"] == [{"serial": "…MSA1", "phases": {
+        "A": {"power_w": -5900, "reactive_var": None, "current_a": 24.0, "voltage_v": 245.5},
+        "B": {"power_w": 4100, "reactive_var": None, "current_a": None, "voltage_v": None},
+    }}]
     assert readings["remote_meters"] == [{"din": "…1ABC", "cts": [
         {"power_w": -6000, "reactive_var": 10, "current_a": 25.0, "voltage_v": 246.0},
     ]}]
