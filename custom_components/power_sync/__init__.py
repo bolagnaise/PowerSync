@@ -1135,6 +1135,7 @@ from .const import (
     DEFAULT_NEOVOLT_SOC_BALANCE_TOLERANCE,
     BATTERY_SYSTEM_SOLPLANET,
     CONF_SOLPLANET_CONFIG_ENTRY_ID,
+    CONF_SOLPLANET_METER_DEVICE_ID,
     CONF_SOLPLANET_BATTERY_CAPACITY_KWH,
     CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
     DEFAULT_SOLPLANET_BATTERY_CAPACITY_KWH,
@@ -34101,6 +34102,119 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             refresh_prices=refresh_prices,
         )
 
+    solplanet_meter_runtime = None
+    if is_solplanet and battery_connection_profile.profile_id == "solplanet_control" and source_config_entry_id:
+        from .inverters.solplanet_curtailment_runtime import (
+            LazyMeterOwner, SolplanetCurtailmentRuntime,
+        )
+        from .inverters.solplanet_meter_control import (
+            create_solplanet_journal, create_solplanet_meter_ownership,
+        )
+        from .solplanet_meter_curtailment import resolve_solplanet_meter, solplanet_meter_devices
+
+        solplanet_entry_data = hass.data[DOMAIN][entry.entry_id]
+        meter_device_id = _entry_value(CONF_SOLPLANET_METER_DEVICE_ID, "") or ""
+        meter_store_key = f"power_sync.solplanet_meter.{source_config_entry_id}"
+        meter_store = create_solplanet_journal(hass, meter_store_key)
+
+        def _resolve_solplanet_meter_owner():
+            resolved = resolve_solplanet_meter(
+                solplanet_meter_devices(hass, source_config_entry_id), meter_device_id
+            )
+            if resolved is None:
+                raise ValueError("Selected Solplanet meter is unavailable or ambiguous")
+            return create_solplanet_meter_ownership(
+                hass, entry.entry_id, source_config_entry_id, resolved[1], meter_store
+            )
+
+        def _solplanet_meter_allowed():
+            profile = resolve_connection_profile(
+                entry.data, entry.options, BATTERY_SYSTEM_SOLPLANET
+            )
+            enabled, _ = get_effective_solar_curtailment_configuration(entry)
+            current_source = str(
+                _entry_value(CONF_BATTERY_INTEGRATION_CONFIG_ENTRY_ID, "")
+                or _entry_value(CONF_SOLPLANET_CONFIG_ENTRY_ID, "") or ""
+            ).strip()
+            return bool(
+                hass.data.get(DOMAIN, {}).get(entry.entry_id) is solplanet_entry_data
+                and not solplanet_entry_data.get("aemo_dispatch_stopping")
+                and not solplanet_entry_data.get("_monitoring_handoff_active")
+                and not solplanet_entry_data.get("ev_curtailment_override")
+                and _active_battery_system(entry, hass) == BATTERY_SYSTEM_SOLPLANET
+                and profile.profile_id == "solplanet_control"
+                and current_source == source_config_entry_id
+                and (_entry_value(CONF_SOLPLANET_METER_DEVICE_ID, "") or "") == meter_device_id
+                and enabled and _monitoring_mode_allows_curtailment(enabled)
+            )
+
+        def _solplanet_meter_changed(state, uneconomic):
+            solplanet_entry_data["solplanet_curtailment_state"] = state
+            solplanet_entry_data["solplanet_curtail_export_uneconomic"] = uneconomic
+            solplanet_entry_data["solplanet_curtailment_restore_state"] = state != "normal"
+            async_dispatcher_send(hass, f"power_sync_curtailment_updated_{entry.entry_id}")
+
+        solplanet_meter_runtime = SolplanetCurtailmentRuntime(
+            LazyMeterOwner(meter_store, _resolve_solplanet_meter_owner),
+            allowed=_solplanet_meter_allowed,
+            uneconomic=lambda earnings, active: export_earnings_are_uneconomic(
+                earnings, active, entry
+            ),
+            changed=_solplanet_meter_changed,
+        )
+
+        async def _restore_solplanet_meter(stop=False):
+            try:
+                return await solplanet_meter_runtime.restore(stop=stop)
+            except Exception:
+                _LOGGER.exception("Solplanet meter restoration is pending")
+                return False
+
+        solplanet_entry_data["restore_solplanet_curtailment"] = _restore_solplanet_meter
+        await _restore_solplanet_meter()
+
+    async def handle_solplanet_curtailment(feedin_price=None, import_price=None, price_source=None, refresh_prices=False):
+        """Reconcile the Solplanet meter and an independent AC inverter."""
+        entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        entry_data["solplanet_price_epoch"] = entry_data.get("solplanet_price_epoch", 0) + 1
+        price_epoch = entry_data["solplanet_price_epoch"]
+        if solplanet_meter_runtime:
+            solplanet_meter_runtime.invalidate()
+        price_coordinators = (
+            amber_coordinator, localvolts_coordinator, aemo_sensor_coordinator,
+            flow_power_kwatch_coordinator, octopus_coordinator,
+        )
+        if feedin_price is None:
+            if refresh_prices:
+                for price_coord in price_coordinators:
+                    refresh = getattr(price_coord, "async_request_refresh", None)
+                    if callable(refresh):
+                        await refresh()
+            feedin_price, import_price, price_source = get_current_prices_for_curtailment(
+                entry_data, price_coordinators
+            )
+        if entry_data.get("solplanet_price_epoch") != price_epoch:
+            return
+        enabled, _ = get_effective_solar_curtailment_configuration(entry)
+        if enabled:
+            if solplanet_meter_runtime is None:
+                entry_data["solplanet_curtailment_state"] = "unsupported"
+                _LOGGER.warning("Solplanet meter curtailment requires the control profile")
+                async_dispatcher_send(hass, f"power_sync_curtailment_updated_{entry.entry_id}")
+            else:
+                try:
+                    await solplanet_meter_runtime.check(feedin_price)
+                except Exception:
+                    _LOGGER.exception("Solplanet meter curtailment could not be confirmed")
+        if entry.options.get(
+            CONF_AC_INVERTER_CURTAILMENT_ENABLED,
+            entry.data.get(CONF_AC_INVERTER_CURTAILMENT_ENABLED, False),
+        ) and not ac_inverter_is_same_hybrid():
+            await handle_ac_inverter_curtailment_only(
+                feedin_price=feedin_price, import_price=import_price,
+                price_source=price_source,
+            )
+
     async def handle_solar_curtailment_check(call: ServiceCall = None) -> None:
         """
         Check export prices and curtail solar export when earnings are negative.
@@ -34138,6 +34252,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # merely because AC control made the shared eligibility gate true.
         if _ac_only_solar_curtailment_enabled():
             await handle_ac_inverter_curtailment_only(refresh_prices=True)
+            return
+
+        if is_solplanet:
+            await handle_solplanet_curtailment(refresh_prices=True)
             return
 
         # FoxESS uses Modbus-based curtailment, not Tesla API
@@ -34570,6 +34688,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await handle_ac_inverter_curtailment_only(
                 feedin_price=feedin_price,
                 import_price=import_price,
+                price_source="websocket",
+            )
+            return
+
+        if is_solplanet:
+            feedin_price = websocket_data.get('feedIn', {}).get('perKwh') if websocket_data else None
+            import_price = websocket_data.get('general', {}).get('perKwh') if websocket_data else None
+            await handle_solplanet_curtailment(
+                feedin_price=feedin_price, import_price=import_price,
                 price_source="websocket",
             )
             return
@@ -51360,6 +51487,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def auto_curtailment_check(now):
         """Automatically check curtailment if enabled."""
         curtailment_enabled = _effective_solar_curtailment_enabled()
+        if solplanet_meter_runtime and not _solplanet_meter_allowed():
+            if hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("solplanet_curtailment_restore_state"):
+                await _restore_solplanet_meter()
         if not _monitoring_mode_allows_curtailment(curtailment_enabled):
             _LOGGER.info(
                 "[MONITORING] Would run scheduled solar curtailment — blocked by monitoring mode"
@@ -55505,6 +55635,11 @@ class OptimizationAISummaryView(HomeAssistantView):
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    if restore_meter := entry_data.get("restore_solplanet_curtailment"):
+        if not await restore_meter(stop=True):
+            _LOGGER.error("Solplanet meter restore is pending; integration unload withheld")
+            return False
     hass.data.get(DOMAIN, {}).get(entry.entry_id, {})["powerwall_local_dispatch_stopping"] = True
     # Fence disclosure synchronously. Diagnostic disk cleanup waits until the
     # existing hardware/coordinator shutdown has completed below.
@@ -56121,7 +56256,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload config entry."""
-    await async_unload_entry(hass, entry)
+    if not await async_unload_entry(hass, entry):
+        _LOGGER.error("PowerSync reload withheld because unload did not complete")
+        return
     await async_setup_entry(hass, entry)
 
 

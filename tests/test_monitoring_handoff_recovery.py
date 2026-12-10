@@ -104,6 +104,29 @@ def test_monitoring_handoff_enables_with_pending_cleanup_when_service_missing():
         restore_module()
 
 
+def test_monitoring_handoff_retains_unconfirmed_solplanet_meter_restore():
+    monitoring, restore_module = _load_monitoring_module()
+    try:
+        calls = []
+
+        async def restore_meter():
+            calls.append("restore")
+            return False
+
+        data = {"restore_solplanet_curtailment": restore_meter}
+        hass = SimpleNamespace(
+            data={"power_sync": {"entry-1": data}},
+            services=SimpleNamespace(has_service=lambda domain, service: False),
+        )
+        asyncio.run(monitoring.async_prepare_monitoring_handoff(
+            hass, SimpleNamespace(entry_id="entry-1")
+        ))
+        assert calls == ["restore"]
+        assert "Solplanet meter restore is pending" in data["monitoring_restore_pending"]
+    finally:
+        restore_module()
+
+
 def _restore_runtime(monitoring, outcomes):
     """A Tesla-like entry whose restore_normal fails until outcomes run out."""
     data = {"force_charge_state": {"active": True}}

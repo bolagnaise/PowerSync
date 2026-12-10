@@ -8976,6 +8976,10 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         )
         handoff_started = False
         if route_changed and not old_profile.monitoring_only:
+            runtime = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+            restore_meter = runtime.get("restore_solplanet_curtailment")
+            if restore_meter and not await restore_meter(stop=True):
+                return self.async_abort(reason="solplanet_curtailment_restore_pending")
             try:
                 await async_prepare_monitoring_handoff(
                     self.hass,
@@ -16153,9 +16157,8 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         is_tesla = battery_system == BATTERY_SYSTEM_TESLA
         is_solplanet = battery_system == BATTERY_SYSTEM_SOLPLANET
         solplanet_entry_id = self._get_option(
-            CONF_SOLPLANET_CONFIG_ENTRY_ID,
-            self.config_entry.data.get(CONF_SOLPLANET_CONFIG_ENTRY_ID),
-        )
+            CONF_BATTERY_INTEGRATION_CONFIG_ENTRY_ID, ""
+        ) or self._get_option(CONF_SOLPLANET_CONFIG_ENTRY_ID, "")
         solplanet_meters = (
             solplanet_meter_devices(self.hass, solplanet_entry_id)
             if is_solplanet
@@ -16244,12 +16247,15 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 entry_data = self.hass.data.get(DOMAIN, {}).get(
                     self.config_entry.entry_id, {}
                 )
-                if entry_data.get("solplanet_curtailment_restore_state"):
-                    restore = entry_data.get("restore_solplanet_curtailment")
-                    if not callable(restore) or not await restore():
-                        return self.async_abort(
-                            reason="solplanet_curtailment_restore_pending"
-                        )
+                restore = entry_data.get("restore_solplanet_curtailment")
+                if callable(restore) and not await restore(stop=True):
+                    return self.async_abort(
+                        reason="solplanet_curtailment_restore_pending"
+                    )
+                if not callable(restore) and entry_data.get("solplanet_curtailment_restore_state"):
+                    return self.async_abort(
+                        reason="solplanet_curtailment_restore_pending"
+                    )
             was_monitoring_curtailment_enabled = self._get_option(
                 CONF_CURTAILMENT_CONTROL_IN_MONITORING_MODE,
                 DEFAULT_CURTAILMENT_CONTROL_IN_MONITORING_MODE,
@@ -16267,6 +16273,14 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 was_monitoring_curtailment_enabled
                 and not new_monitoring_curtailment_enabled
             ):
+                if is_solplanet:
+                    restore = self.hass.data.get(DOMAIN, {}).get(
+                        self.config_entry.entry_id, {}
+                    ).get("restore_solplanet_curtailment")
+                    if callable(restore) and not await restore(stop=True):
+                        return self.async_abort(
+                            reason="solplanet_curtailment_restore_pending"
+                        )
                 # Relinquish only curtailment state PowerSync owns before the
                 # permission is persisted off. Monitoring Mode remains active
                 # and continues to block every unrelated control path.

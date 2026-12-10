@@ -19,7 +19,12 @@ def solplanet_meter_devices(
     from homeassistant.helpers import device_registry as dr
 
     registry = dr.async_get(hass)
-    runtime = hass.data.get(SOLPLANET_DOMAIN, {}).get(solplanet_entry_id)
+    config_entries = getattr(hass, "config_entries", None)
+    get_entry = getattr(config_entries, "async_get_entry", None)
+    entry = get_entry(solplanet_entry_id) if callable(get_entry) else None
+    runtime = getattr(entry, "runtime_data", None)
+    if runtime is None:
+        runtime = hass.data.get(SOLPLANET_DOMAIN, {}).get(solplanet_entry_id)
     runtime_data = getattr(runtime, "data", None)
     runtime_meters = (
         runtime_data.get("meter", {})
@@ -75,7 +80,7 @@ def zero_export_limit_service_data(device_id: str) -> dict[str, Any]:
         "target": 0,
         "powerDiff": 0,
         "lostTime": 30,
-        "lostPowerMax": 5000,
+        "lostPowerMax": 0,
     }
 
 

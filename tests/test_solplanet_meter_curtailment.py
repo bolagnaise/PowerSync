@@ -93,6 +93,14 @@ def test_discovers_only_meters_from_selected_solplanet_entry(monkeypatch):
     assert solplanet_meter_devices(hass, "selected-entry") == {
         "grid-meter": {"meter_isn": "grid-serial", "name": "Eastron Grid"}
     }
+    runtime = hass.data["solplanet"]["selected-entry"]
+    hass.data = {}
+    hass.config_entries = SimpleNamespace(
+        async_get_entry=lambda entry_id: SimpleNamespace(runtime_data=runtime)
+    )
+    assert solplanet_meter_devices(hass, "selected-entry") == {
+        "grid-meter": {"meter_isn": "grid-serial", "name": "Eastron Grid"}
+    }
 
 
 def test_requires_explicit_selection_when_multiple_meters_exist():
@@ -116,7 +124,7 @@ def test_zero_export_action_matches_solplanet_power_service_fields():
         "target": 0,
         "powerDiff": 0,
         "lostTime": 30,
-        "lostPowerMax": 5000,
+        "lostPowerMax": 0,
     }
 
 
