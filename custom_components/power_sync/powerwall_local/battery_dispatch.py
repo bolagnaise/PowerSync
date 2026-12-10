@@ -518,6 +518,15 @@ class LocalBatteryDispatch:
         return max((max(0.0, -value) for value in (self._last_watts, self._pending_watts)
                     if value is not None), default=0.0)
 
+    def _note_gateway_fault(self, err):
+        """Record a gateway fault before cleanup, which can itself fail."""
+        self.released_for_gateway_fault = is_gateway_fault(err)
+        if self.released_for_gateway_fault and self.gateway_fault is not None:
+            try:
+                self.gateway_fault()
+            except Exception:
+                _LOGGER.exception("Could not record the Powerwall gateway fault")
+
     async def refresh_current_generation(self, expected_generation):
         """Apply the current reservation without replacing owner or deadline."""
         async with self._lock:
@@ -526,7 +535,9 @@ class LocalBatteryDispatch:
                 return None
             try:
                 watts = await self._write_with_limit_retry()
-            except BaseException:
+            except BaseException as err:
+                if isinstance(err, Exception):
+                    self._note_gateway_fault(err)
                 await self._cancel_task()
                 await self._release()
                 raise
@@ -1072,12 +1083,7 @@ class LocalBatteryDispatch:
                 _LOGGER.exception("Powerwall local dispatch renewal stopped; releasing lease: %s", err)
                 self.released_for_telemetry_gap = isinstance(
                     err, (_MissingTelemetryReading, _TelemetryUnreachable))
-                self.released_for_gateway_fault = is_gateway_fault(err)
-                if self.released_for_gateway_fault and self.gateway_fault is not None:
-                    try:
-                        self.gateway_fault()
-                    except Exception:
-                        _LOGGER.exception("Could not record the Powerwall gateway fault")
+                self._note_gateway_fault(err)
             # Retry release only; never renew power after a failed cycle.
             for attempt in range(3):
                 try:

@@ -349,6 +349,23 @@ async def test_pending_battery_charge_draw_survives_uncertain_ack_until_resume()
 
 
 @pytest.mark.asyncio
+async def test_failed_ev_headroom_refresh_records_the_gateway_fault_before_cleanup():
+    """Codex review on PR 302: an unacknowledged EV headroom refresh is a
+    gateway fault too, recorded before cleanup runs."""
+    c, client, _ = controller()
+    cfg = config()
+    c.config = lambda: cfg
+    recorded = Mock()
+    c.gateway_fault = recorded
+    await c.start('charge', 6000, 20, target_basis='grid_import')
+    client.dispatch_battery_power.return_value = False
+    with pytest.raises(module.DispatchCommandFailed):
+        await c.refresh_current_generation(c.charge_generation)
+    recorded.assert_called_once_with()
+    assert c.released_for_gateway_fault and not c.pending
+
+
+@pytest.mark.asyncio
 async def test_borrow_refresh_preserves_exact_generation_owner_target_and_deadline():
     c, client, _ = controller()
     cfg = config()
