@@ -1535,6 +1535,9 @@ def test_failed_grid_target_does_not_enter_tariff_fallback():
         client.resume_battery_operation.assert_awaited()
         assert not c.pending
         assert not ns['_local_powerwall_runtime'].get('powerwall_dispatch_fallback_pending')
+        # Codex review on PR 302: the gateway fault is still recorded.
+        from test_powerwall_control_method import policy
+        assert policy.gateway_fault_active(ns['_local_powerwall_runtime'])
     asyncio.run(run())
 
 

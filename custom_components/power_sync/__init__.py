@@ -38825,7 +38825,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                                     "output_mode": fixed_output.get("output_mode", "fixed")}
                                                    if fixed_output is not None else {}))
             except Exception as err:
-                from .powerwall_local.battery_dispatch import DispatchCommandFailed, GridChargingPermissionError
+                from .powerwall_local.battery_dispatch import (
+                    DispatchCommandFailed, GridChargingPermissionError, is_gateway_fault)
+                # Record first: every branch below raises or falls back, and a
+                # failing gateway must not get the next optimiser command at once.
+                if is_gateway_fault(err):
+                    _note_local_gateway_fault()
                 if fixed_output is not None:
                     raise HomeAssistantError(f"Fixed battery output stopped: {err}") from err
                 if mode == "charge" and source == "optimizer" and isinstance(err, GridChargingPermissionError):
@@ -38833,9 +38838,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     update_native_charge_alert(hass, entry.entry_id, err.reason)
                 if grid_target is not None:
                     raise HomeAssistantError("Grid-import dispatch failed; tariff fallback cannot hold the target") from err
-                from .powerwall_local.battery_dispatch import is_gateway_fault
-                if is_gateway_fault(err):
-                    _note_local_gateway_fault()
                 if isinstance(err, DispatchCommandFailed) and not controller.pending:
                     from .powerwall_local.control_method import control_method
                     if control_method({**entry.data, **entry.options}) == "local":
