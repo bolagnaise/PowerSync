@@ -89,6 +89,7 @@ def test_all_supported_battery_systems_have_registered_profiles():
     assert registered == systems
     assert all(profiles.profiles_for_system(system) for system in systems)
     assert "goodwe_ha_monitoring" in profiles.PROFILE_REGISTRY
+    assert profiles.PROFILE_REGISTRY["solplanet_ha"].upstream_domains == ("solplanet",)
     assert all(
         profile.requires_upstream
         for profile in profiles.PROFILE_REGISTRY.values()
@@ -279,6 +280,8 @@ def test_solplanet_monitoring_discovers_scoped_telemetry(with_load):
     ]
     rows.append(_row("sensor.other_meter_power", "other_meter_power",
                      platform="solplanet", entry_id="other"))
+    rows.append(_row("sensor.tesla_car_state_of_charge", "tesla_car_state_of_charge",
+                     platform="tesla"))
     hass = SimpleNamespace(
         entity_registry=_Registry(rows),
         states=_States({row.entity_id: "1" for row in rows}),
@@ -296,6 +299,40 @@ def test_solplanet_monitoring_discovers_scoped_telemetry(with_load):
     assert canonical["battery_soh"] == "sensor.solplanet_battery_state_of_health"
     assert ("load_power" in canonical) is with_load
     assert "sensor.other_meter_power" not in catalog["entity_ids"]
+    assert "sensor.tesla_car_state_of_charge" not in catalog["entity_ids"]
+    assert canonical["battery_level"] == "sensor.solplanet_battery_state_of_charge"
+
+
+def test_solplanet_inverter_ac_discovery_uses_unique_id_and_selected_source():
+    const, discovery = _load_discovery_module()
+    rows = [
+        _row("sensor.asw010k_sh_al010k5sq25c0654_power",
+             "solplanet_al010k5sq25c0654_pac", platform="solplanet"),
+        _row("sensor.other_power", "solplanet_other_pac",
+             platform="solplanet", entry_id="other"),
+        _row("sensor.solplanet_meter_power", "solplanet_meter_meter_power",
+             platform="solplanet"),
+        _row("sensor.solplanet_pv_power", "solplanet_inverter_ppv",
+             platform="solplanet"),
+        _row("sensor.disabled_inverter", "solplanet_disabled_pac",
+             platform="solplanet", disabled=True),
+        _row("sensor.a_meter", "solplanet_meter_serial_pac", platform="solplanet"),
+        _row("sensor.a_battery", "solplanet_battery_serial_pac", platform="solplanet"),
+        _row("sensor.a_helper", "template_serial_pac", platform="template"),
+    ]
+    hass = SimpleNamespace(
+        entity_registry=_Registry(rows),
+        states=_States({row.entity_id: "1" for row in rows}),
+    )
+    catalog = discovery.discover_battery_sensor_catalog(
+        hass, battery_system=const.BATTERY_SYSTEM_SOLPLANET,
+        profile_id="solplanet_control", allowed_domains=("solplanet",),
+        config_entry_id="selected", display_mode=const.BATTERY_SENSOR_DISPLAY_ALL,
+    )
+    canonical, _ = discovery.discover_canonical_entities(
+        catalog, battery_system=const.BATTERY_SYSTEM_SOLPLANET,
+    )
+    assert canonical["inverter_power"] == "sensor.asw010k_sh_al010k5sq25c0654_power"
 
 
 def test_solplanet_profile_is_read_only():
@@ -307,6 +344,23 @@ def test_solplanet_profile_is_read_only():
     assert profile.monitoring_only
     assert profile.requires_upstream
     assert profile.upstream_domains == ("solplanet",)
+
+
+def test_solplanet_explicit_monitoring_overrides_legacy_control_settings():
+    const, profiles = _load_profile_modules()
+    data = {
+        const.CONF_BATTERY_SYSTEM: const.BATTERY_SYSTEM_SOLPLANET,
+        const.CONF_BATTERY_CONNECTION_PROFILE: "solplanet_ha",
+        const.CONF_SOLPLANET_BATTERY_CAPACITY_KWH: 13.5,
+        const.CONF_SOLPLANET_INVERTER_AC_LIMIT_KW: 5,
+    }
+    assert profiles.resolve_connection_profile(data, {}).profile_id == "solplanet_control"
+    options = {"solplanet_profile_explicit": True}
+    profile = profiles.resolve_connection_profile(data, options)
+    assert profile.profile_id == "solplanet_ha"
+    assert profile.monitoring_only
+    options[const.CONF_BATTERY_CONNECTION_PROFILE] = "solplanet_control"
+    assert profiles.resolve_connection_profile(data, options).profile_id == "solplanet_control"
 
 
 def test_goodwe_entity_profile_accepts_standard_active_power_and_ppv_names():

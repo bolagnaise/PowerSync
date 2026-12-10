@@ -82,6 +82,7 @@ from .tesla_ble_mapping import (
 )
 from .teslemetry_sse import TeslemetryEnergySSEClient
 
+
 _SOLCAST_ESTIMATE_FIELDS = {
     SOLCAST_ESTIMATE: ("pv_estimate", "pv_estimate50"),
     SOLCAST_ESTIMATE10: ("pv_estimate10", "pv_estimate", "pv_estimate50"),
@@ -10018,10 +10019,42 @@ class DiscoveredEntityEnergyCoordinator(
 class SolplanetTelemetryCoordinator(DiscoveredEntityEnergyCoordinator):
     """Read Solplanet telemetry without enabling any battery writes."""
 
+    @staticmethod
+    def _power_unit_supported(unit: str) -> bool:
+        return unit.strip().lower() in {
+            "w", "watt", "watts", "kw", "kilowatt", "kilowatts",
+            "mw", "megawatt", "megawatts",
+        }
+
+    def _set_load_source(self, source: str) -> None:
+        if source == "solar_battery_estimate" and getattr(self, "_load_source", None) != source:
+            _LOGGER.warning(
+                "Solplanet inverter AC or grid power is unavailable or has an unsupported unit; "
+                "estimating load from solar, grid and battery power"
+            )
+        self._load_source = source
+
     def _read_numeric_state(self, key: str) -> tuple[float | None, str]:
         value, unit = super()._read_numeric_state(key)
-        if key != "load_power" or value is not None:
+        if key != "load_power":
             return value, unit
+        if value is not None:
+            self._set_load_source("direct")
+            return value, unit
+        inverter, inverter_unit = super()._read_numeric_state("inverter_power")
+        grid, grid_unit = super()._read_numeric_state("grid_power")
+        if (
+            inverter is not None
+            and grid is not None
+            and self._power_unit_supported(inverter_unit)
+            and self._power_unit_supported(grid_unit)
+        ):
+            inverter_kw = normalize_custom_power_kw(inverter, inverter_unit)
+            grid_kw = normalize_custom_power_kw(grid, grid_unit)
+            if inverter_kw is not None and grid_kw is not None:
+                self._set_load_source("inverter_grid")
+                return max(0.0, inverter_kw + grid_kw), "kW"
+        self._set_load_source("solar_battery_estimate")
         powers = []
         for role in ("solar_power", "grid_power", "battery_power"):
             raw, source_unit = super()._read_numeric_state(role)
@@ -10037,6 +10070,7 @@ class SolplanetTelemetryCoordinator(DiscoveredEntityEnergyCoordinator):
         measured_load, _ = super()._read_numeric_state("load_power")
         data = await super()._async_update_data()
         data["load_power_estimated"] = measured_load is None
+        data["solplanet_load_source"] = self._load_source
         data["raw_home_load_power"] = data["load_power"]
         data["site_load_power"] = data["load_power"]
         data["home_load_basis"] = "includes_ev"
@@ -12524,6 +12558,146 @@ class NeovoltEnergyCoordinator(
 
     async def async_shutdown(self) -> None:
         await self._controller.disconnect()
+
+
+class SolplanetEnergyCoordinator(SolplanetTelemetryCoordinator):
+    """Bridge Solplanet battery telemetry and schedule controls through HA."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        solplanet_entry_id: str,
+        source_entities: dict[str, str],
+        battery_capacity_kwh: float = 51.2,
+        max_charge_kw: float = 5.0,
+        max_discharge_kw: float = 5.0,
+        entry_id: str = "",
+    ) -> None:
+        from .inverters.solplanet import SolplanetBatteryController
+
+        self._controller = SolplanetBatteryController(
+            hass,
+            config_entry_id=solplanet_entry_id,
+            battery_capacity_kwh=battery_capacity_kwh,
+            max_charge_kw=max_charge_kw,
+            max_discharge_kw=max_discharge_kw,
+        )
+        self._validated = False
+        self._control_lock = asyncio.Lock()
+
+        super().__init__(
+            hass,
+            source_entities,
+            entry_id,
+            profile_id="solplanet_control",
+        )
+        self.update_interval = timedelta(seconds=30)
+        self._energy_acc = EnergyAccumulator(hass, "solplanet", entry_id)
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        if not self._validated:
+            try:
+                await self._controller.connect()
+            except ValueError as err:
+                raise UpdateFailed(f"Solplanet control is not ready: {err}") from err
+            self._validated = True
+        data = await super()._async_update_data()
+        data.update({
+            "monitoring_only": False,
+            "solar_power_valid": True,
+            "battery_capacity_kwh": self._controller._battery_capacity_kwh,
+            "battery_max_charge_power_w": self._controller._max_charge_w,
+            "battery_max_discharge_power_w": self._controller._max_discharge_w,
+            "battery_max_charge_power": self._controller._max_charge_w / 1000.0,
+            "battery_max_discharge_power": self._controller._max_discharge_w / 1000.0,
+            "control_available": self.startup_control_ready(),
+            "mode": self._controller._current_mode(),
+        })
+        return data
+
+    def startup_control_ready(self) -> bool:
+        return (
+            getattr(self, "last_update_success", True) is not False
+            and NativeBatteryIntegrationReadinessMixin.startup_control_ready(self)
+        )
+
+    def _native_live_telemetry_ready(self) -> bool:
+        for key in ("battery_level", "battery_power", "grid_power", "solar_power", "load_power"):
+            value, unit = self._read_numeric_state(key)
+            if value is None:
+                return False
+            if key != "battery_level" and not self._power_unit_supported(unit):
+                return False
+        return True
+
+    def _native_control_surface_ready(self) -> bool:
+        return self._validated
+
+    async def force_charge(
+        self, duration_minutes: int, power_w: int, *, bounded: bool = False,
+    ) -> bool:
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet force_charge"):
+                return False
+            return await self._controller.force_charge(
+                duration_minutes, power_w, bounded=bounded
+            )
+
+    async def force_discharge(
+        self, duration_minutes: int, power_w: int, *, bounded: bool = False,
+    ) -> bool:
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet force_discharge"):
+                return False
+            return await self._controller.force_discharge(
+                duration_minutes, power_w, bounded=bounded
+            )
+
+    async def restore_normal(self) -> bool:
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet restore_normal"):
+                return False
+            domain_data = self.hass.data.get(DOMAIN, {})
+            runtime = (
+                domain_data.get(self._entry_id, {})
+                if isinstance(domain_data, dict)
+                else {}
+            )
+            force_state = (
+                runtime.get("force_mode_state")
+                if isinstance(runtime, dict)
+                else None
+            )
+            clear_owned_schedule = (
+                isinstance(force_state, dict)
+                and force_state.get("mode") in {"charge", "discharge"}
+            )
+            return await self._controller.restore_normal(
+                clear_owned_schedule=clear_owned_schedule
+            )
+
+    async def set_backup_mode(self) -> bool:
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet set_backup_mode"):
+                return False
+            return await self._controller.set_backup_mode()
+
+    async def restore_work_mode_from_idle(self) -> bool:
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet restore_work_mode_from_idle"):
+                return False
+            return await self._controller.restore_work_mode_from_idle()
+
+    async def set_backup_reserve(self, percent: int) -> bool:
+        if not self._native_control_allowed("Solplanet set_backup_reserve"):
+            return False
+        return await self._controller.set_backup_reserve(percent)
+
+    async def get_backup_reserve(self) -> int | None:
+        return await self._controller.get_backup_reserve()
+
+    async def async_shutdown(self) -> None:
+        await self._energy_acc.async_flush()
 
 
 class AnkerSolixEnergyCoordinator(

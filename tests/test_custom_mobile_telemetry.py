@@ -7,6 +7,8 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
+import sys
+from types import ModuleType
 from types import SimpleNamespace
 from typing import Any
 
@@ -104,7 +106,7 @@ def _custom_coordinator_class():
     return _custom_coordinator_namespace()["CustomEntityEnergyCoordinator"]
 
 
-def _solplanet_coordinator_class():
+def _solplanet_coordinator_namespace():
     namespace = _custom_coordinator_namespace()
     tree = ast.parse(COORDINATOR_PATH.read_text())
     names = {
@@ -115,7 +117,126 @@ def _solplanet_coordinator_class():
     nodes = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name in names]
     module = ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[]))
     exec(compile(module, str(COORDINATOR_PATH), "exec"), namespace)
-    return namespace["SolplanetTelemetryCoordinator"]
+    return namespace
+
+
+def _solplanet_coordinator_class():
+    return _solplanet_coordinator_namespace()["SolplanetTelemetryCoordinator"]
+
+
+def test_solplanet_control_uses_shared_telemetry_and_live_readiness():
+    namespace = _solplanet_coordinator_namespace()
+    tree = ast.parse(COORDINATOR_PATH.read_text())
+    node = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "SolplanetEnergyCoordinator"
+    )
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(COORDINATOR_PATH), "exec"), namespace)
+    control_cls = namespace["SolplanetEnergyCoordinator"]
+    telemetry_cls = namespace["SolplanetTelemetryCoordinator"]
+    states = {
+        "sensor.soc": _state("72", "%"),
+        "sensor.battery": _state("-2", "kW"),
+        "sensor.grid": _state("500", "W"),
+        "sensor.pv": _state("0.004", "MW"),
+        "sensor.inverter": _state("3", "kW"),
+        "sensor.soh": _state("96", "%"),
+    }
+    entities = {
+        "battery_level": "sensor.soc", "battery_power": "sensor.battery",
+        "grid_power": "sensor.grid", "solar_power": "sensor.pv",
+        "battery_soh": "sensor.soh", "inverter_power": "sensor.inverter",
+    }
+    hass = SimpleNamespace(states=SimpleNamespace(get=states.get))
+    monitoring = telemetry_cls(hass, entities, "entry", profile_id="solplanet_ha")
+    control = control_cls.__new__(control_cls)
+    telemetry_cls.__init__(control, hass, entities, "entry", profile_id="solplanet_control")
+
+    async def connect():
+        return True
+
+    control._controller = SimpleNamespace(
+        connect=connect, _current_mode=lambda: "Self-consumption mode",
+        _battery_capacity_kwh=13.5, _max_charge_w=3200, _max_discharge_w=4500,
+    )
+    control._validated = False
+    monitored = asyncio.run(monitoring._async_update_data())
+    controlled = asyncio.run(control._async_update_data())
+    for key in ("solar_power", "battery_power", "grid_power", "load_power", "battery_level", "battery_soh"):
+        assert controlled[key] == monitored[key]
+    assert controlled["load_power"] == 3.5
+    assert controlled["monitoring_only"] is False
+    assert monitored["monitoring_only"] is True
+    control.data = controlled
+    assert control.startup_control_ready()
+    assert not monitoring.startup_control_ready()
+    control.last_update_success = False
+    assert not control.startup_control_ready()
+    control.last_update_success = True
+    states["sensor.battery"].attributes["unit_of_measurement"] = ""
+    assert not control.startup_control_ready()
+    states["sensor.battery"].attributes["unit_of_measurement"] = "kW"
+    states["sensor.load"] = _state("50", "")
+    control._source_entities["load_power"] = "sensor.load"
+    assert not control.startup_control_ready()
+    states["sensor.load"].attributes["unit_of_measurement"] = "W"
+    assert control.startup_control_ready()
+    states["sensor.battery"].state = "unavailable"
+    assert not control.startup_control_ready()
+    with pytest.raises(_UpdateFailed):
+        asyncio.run(control._async_update_data())
+
+
+def test_solplanet_control_constructor_uses_selected_canonical_entities(monkeypatch):
+    namespace = _solplanet_coordinator_namespace()
+    tree = ast.parse(COORDINATOR_PATH.read_text())
+    node = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "SolplanetEnergyCoordinator"
+    )
+    package = ModuleType("solplanet_shared_test")
+    package.__path__ = []
+    inverters = ModuleType("solplanet_shared_test.inverters")
+    inverters.__path__ = []
+    controller_module = ModuleType("solplanet_shared_test.inverters.solplanet")
+    controller_module.SolplanetBatteryController = lambda *args, **kwargs: SimpleNamespace()
+    for module in (package, inverters, controller_module):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    namespace.update({"__package__": package.__name__, "asyncio": asyncio})
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(COORDINATOR_PATH), "exec"), namespace)
+    selected = {"battery_power": "sensor.selected_battery", "solar_power": "sensor.selected_pv"}
+    coordinator = namespace["SolplanetEnergyCoordinator"](
+        SimpleNamespace(), "source", source_entities=selected, entry_id="entry",
+    )
+    assert coordinator._source_entities == selected
+    assert coordinator.profile_id == "solplanet_control"
+    assert not coordinator.startup_control_ready()
+
+
+def test_solplanet_discharge_uses_requested_power_without_pv_feedback():
+    namespace = _solplanet_coordinator_namespace()
+    tree = ast.parse(COORDINATOR_PATH.read_text())
+    node = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "SolplanetEnergyCoordinator"
+    )
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(COORDINATOR_PATH), "exec"), namespace)
+    control = namespace["SolplanetEnergyCoordinator"].__new__(namespace["SolplanetEnergyCoordinator"])
+    calls = []
+
+    async def force_discharge(duration, power, *, bounded=False):
+        calls.append((duration, power))
+        return True
+
+    control._controller = SimpleNamespace(force_discharge=force_discharge)
+    control._control_lock = asyncio.Lock()
+    control._native_control_allowed = lambda operation: operation == "Solplanet force_discharge"
+    assert asyncio.run(control.force_discharge(60, 8000))
+    assert calls == [(60, 8000)]
+    control._native_control_allowed = lambda _operation: False
+    assert not asyncio.run(control.force_discharge(60, 5000))
+    assert calls == [(60, 8000)]
+    assert not hasattr(control, "_refresh_export_from_live_pv")
 
 
 @pytest.mark.parametrize("load,expected,estimated", [
@@ -148,9 +269,84 @@ def test_solplanet_telemetry_load_and_read_only(load, expected, estimated):
     assert data["battery_soh"] == 96
     assert data["load_power"] == expected
     assert data["load_power_estimated"] is estimated
+    assert data["solplanet_load_source"] == ("solar_battery_estimate" if estimated else "direct")
     assert data["control_available"] is False
     assert not coordinator.startup_control_ready()
+    assert not asyncio.run(coordinator.force_charge(30, 2000))
     assert not asyncio.run(coordinator.force_discharge(30, 2000))
+    assert not asyncio.run(coordinator.restore_normal())
+    assert not asyncio.run(coordinator.set_backup_mode())
+    assert not asyncio.run(coordinator.set_backup_reserve(20))
+    assert not asyncio.run(coordinator.curtail())
+    assert not asyncio.run(coordinator.restore_curtailment())
+
+
+@pytest.mark.parametrize(
+    ("inverter", "inverter_unit", "grid", "grid_unit", "expected"),
+    [
+        ("3000", "W", "500", "W", 3.5),
+        ("3", "kW", "-0.5", "kW", 2.5),
+        ("0.00005", "MW", "50", "W", 0.1),
+        ("-500", "W", "2500", "W", 2.0),
+        ("200", "W", "-500", "W", 0.0),
+        ("unavailable", "W", "500", "W", 2.5),
+        ("50", "", "500", "W", 2.5),
+    ],
+)
+def test_solplanet_load_uses_inverter_ac_and_grid_or_falls_back(
+    inverter, inverter_unit, grid, grid_unit, expected,
+):
+    states = {
+        "sensor.soc": _state("72", "%"),
+        "sensor.battery": _state("-2", "kW"),
+        "sensor.grid": _state(grid, grid_unit),
+        "sensor.pv": _state("4", "kW"),
+        "sensor.inverter": _state(inverter, inverter_unit),
+    }
+    coordinator = _solplanet_coordinator_class()(
+        SimpleNamespace(states=SimpleNamespace(get=states.get)),
+        {"battery_level": "sensor.soc", "battery_power": "sensor.battery",
+         "grid_power": "sensor.grid", "solar_power": "sensor.pv",
+         "inverter_power": "sensor.inverter"},
+        "entry", profile_id="solplanet_ha",
+    )
+    data = asyncio.run(coordinator._async_update_data())
+    assert data["load_power"] == pytest.approx(expected)
+    assert data["load_power_estimated"] is True
+    assert data["solplanet_load_source"] == (
+        "solar_battery_estimate" if inverter in ("unavailable",) or not inverter_unit
+        else "inverter_grid"
+    )
+
+
+def test_solplanet_load_direct_sensor_precedes_inverter_and_inverter_recovers():
+    states = {
+        "sensor.soc": _state("72", "%"),
+        "sensor.battery": _state("-2", "kW"),
+        "sensor.grid": _state("500", "W"),
+        "sensor.pv": _state("4", "kW"),
+        "sensor.inverter": _state("3", "kW"),
+        "sensor.load": _state("1800", "W"),
+    }
+    coordinator = _solplanet_coordinator_class()(
+        SimpleNamespace(states=SimpleNamespace(get=states.get)),
+        {"battery_level": "sensor.soc", "battery_power": "sensor.battery",
+         "grid_power": "sensor.grid", "solar_power": "sensor.pv",
+         "inverter_power": "sensor.inverter", "load_power": "sensor.load"},
+        "entry", profile_id="solplanet_ha",
+    )
+    direct = asyncio.run(coordinator._async_update_data())
+    assert direct["load_power"] == 1.8
+    assert direct["solplanet_load_source"] == "direct"
+    states["sensor.load"].state = "unavailable"
+    states["sensor.inverter"].state = "unavailable"
+    fallback = asyncio.run(coordinator._async_update_data())
+    assert fallback["load_power"] == 2.5
+    assert fallback["solplanet_load_source"] == "solar_battery_estimate"
+    states["sensor.inverter"].state = "3"
+    recovered = asyncio.run(coordinator._async_update_data())
+    assert recovered["load_power"] == 3.5
+    assert recovered["solplanet_load_source"] == "inverter_grid"
 
 
 def test_solplanet_missing_required_power_is_unavailable():

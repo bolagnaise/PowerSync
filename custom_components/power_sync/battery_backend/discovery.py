@@ -257,6 +257,7 @@ def discover_canonical_entities(
     roles = dict(_CANONICAL_ALIASES)
     if battery_system == BATTERY_SYSTEM_SOLPLANET:
         roles["battery_soh"] = ("battery_state_of_health", "state_of_health")
+        roles["inverter_power"] = ("pac",)
     for role, aliases in roles.items():
         if battery_system == BATTERY_SYSTEM_SOLPLANET:
             if role == "grid_power":
@@ -271,6 +272,12 @@ def discover_canonical_entities(
             identity = f"{object_id} {unique_id}"
             grid_marked = any(marker in identity for marker in _GRID_MARKERS)
             for priority, alias in enumerate(aliases):
+                if role == "inverter_power" and (
+                    not unique_id.startswith("solplanet_")
+                    or unique_id.startswith(("solplanet_battery_", "solplanet_meter_"))
+                    or not unique_id.endswith("_pac")
+                ):
+                    continue
                 if not _alias_in_identity(object_id, unique_id, alias):
                     continue
                 if (

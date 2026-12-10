@@ -42,6 +42,10 @@ from .history_migration import (
     preview_history_relink,
 )
 from .curtailment_config import normalize_curtailment_export_threshold_cents
+from .solplanet_meter_curtailment import (
+    resolve_solplanet_meter,
+    solplanet_meter_devices,
+)
 from .solar_production import (
     ENABLED as SOLAR_STOP_ENABLED, ENTITIES as SOLAR_STOP_ENTITIES,
     ALL_PV as SOLAR_STOP_ALL_PV, validate_production_entities,
@@ -139,6 +143,7 @@ from .const import (
     CONF_BATTERY_CONNECTION_PROFILE,
     CONF_BATTERY_INTEGRATION_CONFIG_ENTRY_ID,
     CONF_BATTERY_INTEGRATION_ANCHOR_ENTITY,
+    CONF_SOLPLANET_METER_DEVICE_ID,
     CONF_BATTERY_SENSOR_DISPLAY_MODE,
     BATTERY_SENSOR_DISPLAY_RECOMMENDED,
     BATTERY_SENSOR_DISPLAY_MODES,
@@ -202,6 +207,12 @@ from .const import (
     DEFAULT_NEOVOLT_SURPLUS_BALANCER_MODE,
     DEFAULT_NEOVOLT_SOC_BALANCE_TOLERANCE,
     NEOVOLT_SURPLUS_BALANCER_MODES,
+    CONF_SOLPLANET_CONFIG_ENTRY_ID,
+    CONF_SOLPLANET_PROFILE_EXPLICIT,
+    CONF_SOLPLANET_BATTERY_CAPACITY_KWH,
+    CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+    DEFAULT_SOLPLANET_BATTERY_CAPACITY_KWH,
+    DEFAULT_SOLPLANET_INVERTER_AC_LIMIT_KW,
     CONF_SOLAREDGE_HOST,
     CONF_SOLAREDGE_PORT,
     CONF_SOLAREDGE_SLAVE_ID,
@@ -850,6 +861,7 @@ BATTERY_SYSTEM_CONNECTION_KEYS: dict[str, tuple[str, ...]] = {
         CONF_NEOVOLT_CONFIG_ENTRY_ID,
         CONF_NEOVOLT_CONFIG_ENTRY_IDS,
     ),
+    BATTERY_SYSTEM_SOLPLANET: (CONF_SOLPLANET_CONFIG_ENTRY_ID,),
     BATTERY_SYSTEM_SOLAREDGE: (
         CONF_SOLAREDGE_HOST,
         CONF_SOLAREDGE_PORT,
@@ -2990,6 +3002,8 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
             return await self.async_step_fronius_reserva_battery()
         elif self._selected_battery_system == BATTERY_SYSTEM_NEOVOLT:
             return await self.async_step_neovolt_battery()
+        elif self._selected_battery_system == BATTERY_SYSTEM_SOLPLANET:
+            return await self.async_step_solplanet_battery()
         elif self._selected_battery_system == BATTERY_SYSTEM_SOLAREDGE:
             return await self.async_step_solaredge()
         elif self._selected_battery_system == BATTERY_SYSTEM_ANKER_SOLIX:
@@ -3049,7 +3063,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
 
                 if not errors and (
                     profile.route_kind == "ha_monitoring"
-                    or profile.profile_id in {"goodwe_ha", "solaredge_ha_only"}
+                    or profile.profile_id in {"goodwe_ha", "solaredge_ha_only", "solplanet_control"}
                 ):
                     catalog = discover_battery_sensor_catalog(
                         self.hass,
@@ -3091,6 +3105,8 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                         BATTERY_SENSOR_DISPLAY_RECOMMENDED,
                     ),
                 }
+                if battery_system == BATTERY_SYSTEM_SOLPLANET:
+                    self._battery_profile_data[CONF_SOLPLANET_PROFILE_EXPLICIT] = True
                 if selected_entry_id:
                     self._battery_profile_data[
                         CONF_BATTERY_INTEGRATION_CONFIG_ENTRY_ID
@@ -3224,6 +3240,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
             **getattr(self, "_saj_h2_data", {}),
             **getattr(self, "_fronius_reserva_data", {}),
             **getattr(self, "_neovolt_data", {}),
+            **getattr(self, "_solplanet_data", {}),
             **getattr(self, "_solaredge_data", {}),
             **getattr(self, "_anker_solix_data", {}),
             **getattr(self, "_custom_battery_data", {}),
@@ -5754,6 +5771,86 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
         return self.async_show_form(
             step_id="fronius_reserva_battery",
             data_schema=vol.Schema(schema_fields),
+            errors=errors,
+            description_placeholders=description_placeholders or None,
+        )
+
+    async def async_step_solplanet_battery(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Configure the Solplanet HA bridge and validate its entity set."""
+        solplanet_entries = self.hass.config_entries.async_entries("solplanet")
+        if not solplanet_entries:
+            return self.async_abort(reason="solplanet_not_installed")
+
+        source_entry_id = str(
+            getattr(self, "_battery_profile_data", {}).get(
+                CONF_BATTERY_INTEGRATION_CONFIG_ENTRY_ID, ""
+            )
+        )
+        selected_entry = self.hass.config_entries.async_get_entry(source_entry_id)
+        if selected_entry is None or selected_entry.domain != "solplanet":
+            return self.async_abort(reason="solplanet_not_installed")
+
+        errors: dict[str, str] = {}
+        description_placeholders: dict[str, str] = {}
+        if user_input is not None:
+            inverter_ac_limit_kw = float(
+                user_input.get(
+                    CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+                    DEFAULT_SOLPLANET_INVERTER_AC_LIMIT_KW,
+                )
+            )
+            capacity_kwh = self._ml_options[CONF_OPTIMIZATION_BATTERY_CAPACITY_WH] / 1000
+            max_charge_kw = inverter_ac_limit_kw
+            max_discharge_kw = inverter_ac_limit_kw
+            try:
+                from .inverters.solplanet import SolplanetBatteryController
+
+                await SolplanetBatteryController(
+                    self.hass,
+                    config_entry_id=source_entry_id,
+                    battery_capacity_kwh=capacity_kwh,
+                    max_charge_kw=max_charge_kw,
+                    max_discharge_kw=max_discharge_kw,
+                ).connect()
+                self._solplanet_data = {
+                    CONF_SOLPLANET_CONFIG_ENTRY_ID: source_entry_id,
+                    CONF_SOLPLANET_BATTERY_CAPACITY_KWH: capacity_kwh,
+                    CONF_SOLPLANET_INVERTER_AC_LIMIT_KW: inverter_ac_limit_kw,
+                }
+                return self._create_final_entry()
+            except ValueError as exc:
+                msg = str(exc)
+                if "solplanet_missing_entities:" in msg:
+                    errors["base"] = "solplanet_missing_entities"
+                    description_placeholders["first_missing"] = msg.split(":", 1)[1].split(",")[0]
+                elif "solplanet_schedule_service_unavailable" in msg:
+                    errors["base"] = "solplanet_schedule_service_unavailable"
+                else:
+                    errors["base"] = "solplanet_connect_failed"
+            except Exception as exc:
+                _LOGGER.error("Solplanet battery setup error: %s", exc)
+                errors["base"] = "solplanet_connect_failed"
+
+        return self.async_show_form(
+            step_id="solplanet_battery",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+                        default=DEFAULT_SOLPLANET_INVERTER_AC_LIMIT_KW,
+                    ): NumberSelector(
+                        NumberSelectorConfig(
+                            min=1,
+                            max=250,
+                            step=0.1,
+                            mode=NumberSelectorMode.BOX,
+                            unit_of_measurement="kW",
+                        )
+                    ),
+                }
+            ),
             errors=errors,
             description_placeholders=description_placeholders or None,
         )
@@ -8552,6 +8649,25 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             restore_when_state_lost=True,
         )
 
+        if entry_data.get("solplanet_curtailment_restore_state"):
+            restore = entry_data.get("restore_solplanet_curtailment")
+            if not callable(restore):
+                _LOGGER.error(
+                    "Solplanet meter curtailment is pending but no restore handler is available"
+                )
+            else:
+                try:
+                    success = await restore()
+                except Exception as err:
+                    _LOGGER.error("Solplanet meter curtailment restore failed: %s", err)
+                else:
+                    if not success:
+                        _LOGGER.error("Solplanet meter curtailment restore returned false")
+                    else:
+                        _LOGGER.info(
+                            "Solar curtailment disabled - restored Solplanet meter limit"
+                        )
+
         if entry_data.get("foxess_curtailment_state") == "curtailed":
             fc = entry_data.get("foxess_coordinator")
             controller = getattr(fc, "_controller", fc)
@@ -8840,7 +8956,12 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             self.config_entry.options,
             self._effective_battery_system(),
         )
-        route_changed = any(
+        next_profile = resolve_connection_profile(
+            {**self.config_entry.data, **data_updates},
+            {**self.config_entry.options, **data_updates},
+            self._effective_battery_system(),
+        )
+        route_changed = old_profile.profile_id != next_profile.profile_id or any(
             data_updates.get(key) != self._get_option(key)
             for key in (
                 CONF_BATTERY_CONNECTION_PROFILE,
@@ -8855,6 +8976,10 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         )
         handoff_started = False
         if route_changed and not old_profile.monitoring_only:
+            runtime = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+            restore_meter = runtime.get("restore_solplanet_curtailment")
+            if restore_meter and not await restore_meter(stop=True):
+                return self.async_abort(reason="solplanet_curtailment_restore_pending")
             try:
                 await async_prepare_monitoring_handoff(
                     self.hass,
@@ -9058,6 +9183,14 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             menu_options.append("fronius_reserva_connection")
         elif battery_system == BATTERY_SYSTEM_NEOVOLT:
             menu_options.append("neovolt_connection")
+        elif battery_system == BATTERY_SYSTEM_SOLPLANET:
+            current_profile = resolve_connection_profile(
+                self.config_entry.data,
+                self.config_entry.options,
+                battery_system,
+            )
+            if not current_profile.monitoring_only:
+                menu_options.append("solplanet_connection")
         elif battery_system == BATTERY_SYSTEM_SOLAREDGE:
             menu_options.append("solaredge_connection")
         elif battery_system == BATTERY_SYSTEM_ANKER_SOLIX:
@@ -9568,7 +9701,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
 
                 if not errors and (
                     profile.route_kind == "ha_monitoring"
-                    or profile.profile_id in {"goodwe_ha", "solaredge_ha_only"}
+                    or profile.profile_id in {"goodwe_ha", "solaredge_ha_only", "solplanet_control"}
                 ):
                     catalog = discover_battery_sensor_catalog(
                         self.hass,
@@ -9606,6 +9739,10 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                         BATTERY_SENSOR_DISPLAY_RECOMMENDED,
                     ),
                 }
+                if battery_system == BATTERY_SYSTEM_SOLPLANET:
+                    updates[CONF_SOLPLANET_PROFILE_EXPLICIT] = True
+                    if profile.monitoring_only:
+                        updates[CONF_MONITORING_MODE] = True
                 if selected_entry_id:
                     updates[CONF_BATTERY_INTEGRATION_CONFIG_ENTRY_ID] = selected_entry_id
                 else:
@@ -9659,6 +9796,9 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 if profile.profile_id == "sungrow_ihomemanager_native":
                     self._pending_sungrow_profile_updates = updates
                     return await self.async_step_sungrow_connection()
+                if profile.profile_id == "solplanet_control":
+                    self._pending_solplanet_profile_updates = updates
+                    return await self.async_step_solplanet_connection()
                 return await self._save_connection_profile_and_reload(updates)
 
         schema_fields: dict[Any, Any] = {
@@ -12047,6 +12187,125 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     )
                 ),
             }),
+            errors=errors,
+            description_placeholders=description_placeholders or None,
+        )
+
+    async def async_step_solplanet_connection(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Update Solplanet inverter capacity and derived battery power limits."""
+        from .inverters.solplanet import SolplanetBatteryController
+
+        solplanet_entries = self.hass.config_entries.async_entries("solplanet")
+        if not solplanet_entries:
+            return self.async_abort(reason="solplanet_not_installed")
+
+        errors: dict[str, str] = {}
+        description_placeholders: dict[str, str] = {}
+        if user_input is not None:
+            pending = getattr(self, "_pending_solplanet_profile_updates", {})
+            selected_entry_id = str(
+                pending.get(CONF_BATTERY_INTEGRATION_CONFIG_ENTRY_ID)
+                or self._get_option(
+                    CONF_SOLPLANET_CONFIG_ENTRY_ID,
+                    self.config_entry.data.get(
+                        CONF_BATTERY_INTEGRATION_CONFIG_ENTRY_ID, ""
+                    ),
+                )
+            )
+            stored_capacity_kwh = self._get_option(CONF_SOLPLANET_BATTERY_CAPACITY_KWH)
+            if stored_capacity_kwh is None:
+                stored_capacity_kwh = _stored_wh_to_kwh(
+                    self._get_option(CONF_OPTIMIZATION_BATTERY_CAPACITY_WH),
+                    int(DEFAULT_SOLPLANET_BATTERY_CAPACITY_KWH * 1000),
+                )
+            capacity_kwh = float(stored_capacity_kwh)
+            inverter_ac_limit_kw = float(
+                user_input.get(
+                    CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+                    self._get_option(
+                        CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+                        DEFAULT_SOLPLANET_INVERTER_AC_LIMIT_KW,
+                    ),
+                )
+            )
+            max_charge_kw = inverter_ac_limit_kw
+            max_discharge_kw = inverter_ac_limit_kw
+            try:
+                await SolplanetBatteryController(
+                    self.hass,
+                    config_entry_id=selected_entry_id,
+                    battery_capacity_kwh=capacity_kwh,
+                    max_charge_kw=max_charge_kw,
+                    max_discharge_kw=max_discharge_kw,
+                ).connect()
+                if pending:
+                    return await self._save_connection_profile_and_reload({
+                        **pending,
+                        CONF_SOLPLANET_CONFIG_ENTRY_ID: selected_entry_id,
+                        CONF_SOLPLANET_BATTERY_CAPACITY_KWH: capacity_kwh,
+                        CONF_SOLPLANET_INVERTER_AC_LIMIT_KW: inverter_ac_limit_kw,
+                    })
+                new_data = dict(self.config_entry.data)
+                new_data[CONF_SOLPLANET_CONFIG_ENTRY_ID] = selected_entry_id
+                new_data[CONF_BATTERY_INTEGRATION_CONFIG_ENTRY_ID] = selected_entry_id
+                new_data[CONF_SOLPLANET_BATTERY_CAPACITY_KWH] = capacity_kwh
+                new_data[CONF_SOLPLANET_INVERTER_AC_LIMIT_KW] = inverter_ac_limit_kw
+                new_options = dict(self.config_entry.options)
+                # Options take precedence at setup, so keep any override in step.
+                for key in (
+                    CONF_SOLPLANET_CONFIG_ENTRY_ID,
+                    CONF_BATTERY_INTEGRATION_CONFIG_ENTRY_ID,
+                    CONF_SOLPLANET_BATTERY_CAPACITY_KWH,
+                    CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+                ):
+                    if key in new_options:
+                        new_options[key] = new_data[key]
+                self.hass.config_entries.async_update_entry(
+                    self.config_entry, data=new_data, options=new_options
+                )
+                self._schedule_entry_reload()
+                return self.async_create_entry(
+                    title="", data=new_options
+                )
+            except ValueError as exc:
+                msg = str(exc)
+                if "solplanet_missing_entities:" in msg:
+                    errors["base"] = "solplanet_missing_entities"
+                    description_placeholders["first_missing"] = msg.split(":", 1)[1].split(",")[0]
+                elif "solplanet_schedule_service_unavailable" in msg:
+                    errors["base"] = "solplanet_schedule_service_unavailable"
+                else:
+                    errors["base"] = "solplanet_connect_failed"
+            except Exception as exc:
+                _LOGGER.error("Solplanet battery options error: %s", exc)
+                errors["base"] = "solplanet_connect_failed"
+
+        return self.async_show_form(
+            step_id="solplanet_connection",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+                        default=self._get_option(
+                            CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+                            self.config_entry.data.get(
+                                CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+                                DEFAULT_SOLPLANET_INVERTER_AC_LIMIT_KW,
+                            ),
+                        ),
+                    ): NumberSelector(
+                        NumberSelectorConfig(
+                            min=1,
+                            max=250,
+                            step=0.1,
+                            mode=NumberSelectorMode.BOX,
+                            unit_of_measurement="kW",
+                        )
+                    ),
+                }
+            ),
             errors=errors,
             description_placeholders=description_placeholders or None,
         )
@@ -15905,18 +16164,56 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         is_sigenergy = battery_system == BATTERY_SYSTEM_SIGENERGY
         is_sungrow = battery_system == BATTERY_SYSTEM_SUNGROW
         is_tesla = battery_system == BATTERY_SYSTEM_TESLA
+        is_solplanet = battery_system == BATTERY_SYSTEM_SOLPLANET
+        solplanet_entry_id = self._get_option(
+            CONF_BATTERY_INTEGRATION_CONFIG_ENTRY_ID, ""
+        ) or self._get_option(CONF_SOLPLANET_CONFIG_ENTRY_ID, "")
+        solplanet_meters = (
+            solplanet_meter_devices(self.hass, solplanet_entry_id)
+            if is_solplanet
+            else {}
+        )
 
         errors = {}
         if user_input is not None:
+            if is_solplanet:
+                requested_meter_id = user_input.get(
+                    CONF_SOLPLANET_METER_DEVICE_ID,
+                    self._get_option(CONF_SOLPLANET_METER_DEVICE_ID),
+                )
+                resolved_meter = resolve_solplanet_meter(
+                    solplanet_meters, requested_meter_id
+                )
+                meter_curtailment_enabled = user_input.get(
+                    CONF_BATTERY_CURTAILMENT_ENABLED, False
+                )
+                if (
+                    requested_meter_id
+                    and resolved_meter is None
+                    and meter_curtailment_enabled
+                ):
+                    errors["base"] = "invalid_solplanet_meter"
+                elif (
+                    meter_curtailment_enabled and resolved_meter is None
+                ):
+                    errors["base"] = (
+                        "solplanet_meter_required"
+                        if solplanet_meters
+                        else "solplanet_meter_not_found"
+                    )
+                else:
+                    user_input[CONF_SOLPLANET_METER_DEVICE_ID] = (
+                        resolved_meter[0] if resolved_meter else ""
+                    )
             if user_input.get(SOLAR_STOP_ENABLED, False):
                 error = validate_production_entities(
                     self.hass, user_input.get(SOLAR_STOP_ENTITIES, [])
                 )
-                if error:
+                if error and not errors:
                     errors["base"] = error
-                elif not is_tesla and not user_input.get("solar_production_grid_connected_entity"):
+                elif not errors and not is_tesla and not user_input.get("solar_production_grid_connected_entity"):
                     errors["base"] = "solar_production_grid_status_required"
-                elif not user_input.get(SOLAR_STOP_ENTITIES) and not user_input.get(CONF_AC_INVERTER_CURTAILMENT_ENABLED, False) and not is_sigenergy:
+                elif not errors and not user_input.get(SOLAR_STOP_ENTITIES) and not user_input.get(CONF_AC_INVERTER_CURTAILMENT_ENABLED, False) and not is_sigenergy:
                     errors["base"] = "solar_production_control_required"
             if errors:
                 user_input = None
@@ -15946,6 +16243,30 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             new_curtailment_enabled = user_input.get(
                 CONF_BATTERY_CURTAILMENT_ENABLED, False
             )
+            previous_solplanet_meter_id = self._get_option(
+                CONF_SOLPLANET_METER_DEVICE_ID, ""
+            )
+            new_solplanet_meter_id = user_input.get(
+                CONF_SOLPLANET_METER_DEVICE_ID, ""
+            )
+            if is_solplanet and (
+                (was_curtailment_enabled and not new_curtailment_enabled)
+                or previous_solplanet_meter_id != new_solplanet_meter_id
+            ):
+                entry_data = self.hass.data.get(DOMAIN, {}).get(
+                    self.config_entry.entry_id, {}
+                )
+                restore = entry_data.get("restore_solplanet_curtailment")
+                # Not a permanent stop: the form may still be cancelled. Unload
+                # restores and stops this runtime when the change is saved.
+                if callable(restore) and not await restore():
+                    return self.async_abort(
+                        reason="solplanet_curtailment_restore_pending"
+                    )
+                if not callable(restore) and entry_data.get("solplanet_curtailment_restore_state"):
+                    return self.async_abort(
+                        reason="solplanet_curtailment_restore_pending"
+                    )
             was_monitoring_curtailment_enabled = self._get_option(
                 CONF_CURTAILMENT_CONTROL_IN_MONITORING_MODE,
                 DEFAULT_CURTAILMENT_CONTROL_IN_MONITORING_MODE,
@@ -15963,6 +16284,14 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 was_monitoring_curtailment_enabled
                 and not new_monitoring_curtailment_enabled
             ):
+                if is_solplanet:
+                    restore = self.hass.data.get(DOMAIN, {}).get(
+                        self.config_entry.entry_id, {}
+                    ).get("restore_solplanet_curtailment")
+                    if callable(restore) and not await restore():
+                        return self.async_abort(
+                            reason="solplanet_curtailment_restore_pending"
+                        )
                 # Relinquish only curtailment state PowerSync owns before the
                 # permission is persisted off. Monitoring Mode remains active
                 # and continues to block every unrelated control path.
@@ -15989,6 +16318,10 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     new_monitoring_curtailment_enabled
                 ),
             }
+            if is_solplanet:
+                self._curtailment_options[CONF_SOLPLANET_METER_DEVICE_ID] = (
+                    user_input.get(CONF_SOLPLANET_METER_DEVICE_ID, "")
+                )
 
             # If entered from menu, save curtailment settings and finish
             if getattr(self, "_from_menu", False):
@@ -16114,6 +16447,38 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 ),
             ): BooleanSelector(),
         }
+        if is_solplanet:
+            configured_meter_id = self._get_option(
+                CONF_SOLPLANET_METER_DEVICE_ID, ""
+            )
+            automatic_meter = resolve_solplanet_meter(
+                solplanet_meters, configured_meter_id or None
+            )
+            if automatic_meter is None:
+                automatic_meter = resolve_solplanet_meter(solplanet_meters, None)
+            meter_options = [
+                SelectOptionDict(label=details["name"], value=device_id)
+                for device_id, details in solplanet_meters.items()
+            ]
+            schema_dict[
+                vol.Optional(
+                    CONF_SOLPLANET_METER_DEVICE_ID,
+                    default=(
+                        automatic_meter[0]
+                        if automatic_meter
+                        else (
+                            configured_meter_id
+                            if configured_meter_id in solplanet_meters
+                            else None
+                        )
+                    ),
+                )
+            ] = SelectSelector(
+                SelectSelectorConfig(
+                    options=meter_options,
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            )
 
         schema_dict.update({
             vol.Optional(SOLAR_STOP_ENABLED, default=self._get_option(SOLAR_STOP_ENABLED, False)): BooleanSelector(),

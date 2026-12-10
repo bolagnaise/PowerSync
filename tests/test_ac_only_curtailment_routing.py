@@ -214,6 +214,7 @@ def _build_sigenergy_dispatch(entry, hass, sigenergy_calls, ac_handler):
         "_ac_only_solar_curtailment_enabled": lambda: False,
         "ac_inverter_is_same_hybrid": lambda: False,
         "is_foxess": False,
+        "is_solplanet": False,
         "is_sigenergy": True,
         "handle_sigenergy_curtailment": handle_sigenergy_curtailment,
         "handle_ac_inverter_curtailment_only": ac_handler,

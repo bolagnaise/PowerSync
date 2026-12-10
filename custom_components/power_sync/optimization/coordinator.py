@@ -1316,6 +1316,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if (
             self._scheduled_ev_no_discharge_active
             and getattr(self, "_last_executed_action", None) == "no_discharge"
+            and not self._solplanet_hold_needs_renewal()
         ):
             return True
 
@@ -1344,6 +1345,22 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             reason,
         )
         return True
+
+    def _solplanet_hold_needs_renewal(self) -> bool:
+        """True when a Solplanet zero-power hold slot ends within two intervals."""
+        if self.battery_system != "solplanet":
+            return False
+        expires_at = self._as_utc_datetime(
+            getattr(self, "_solplanet_hold_expires_at", None)
+        )
+        if expires_at is None:
+            return True
+        interval_minutes = max(
+            1, int(getattr(self._config, "interval_minutes", 5) or 5)
+        )
+        return expires_at <= dt_util.utcnow() + timedelta(
+            minutes=2 * interval_minutes
+        )
 
     def _ev_preserve_zero_hold_active(self) -> bool:
         """True while the 0 W EV-preserve hold still owns the Powerwall."""
@@ -1616,6 +1633,37 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "(minimum SOC unchanged)",
                 soc_pct,
             )
+            return True
+
+        # Solplanet's zero-power custom schedule is the hold primitive. Raising
+        # SOC min as well would be redundant and could persist after the
+        # temporary schedule is removed.
+        if self.battery_system == "solplanet":
+            if not self.energy_coordinator or not hasattr(
+                self.energy_coordinator, "set_backup_mode"
+            ):
+                _LOGGER.warning(
+                    "Optimizer: Solplanet IDLE schedule control is unavailable"
+                )
+                return False
+            if await fenced_call(
+                self,
+                lambda: self.energy_coordinator.set_backup_mode(),
+                "set_backup_mode",
+            ) is False:
+                return False
+            _LOGGER.info(
+                "Optimizer: IDLE — Solplanet zero-power schedule hold at %d%% SOC",
+                soc_pct,
+            )
+            from ..inverters.solplanet_slots import solplanet_slot_end
+
+            # The hold is a schedule slot that ends by midnight; remember when
+            # so a held state (such as EV preservation) renews it in time.
+            self._solplanet_hold_expires_at = self._as_utc_datetime(
+                solplanet_slot_end(dt_util.now())
+            )
+            self._idle_hold_reserve = None
             return True
 
         # SAJ H2 holds SOC through its passive AppMode control. It has no
@@ -12106,6 +12154,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 confirmed_expiry = self._as_utc_datetime(confirmed.get("expires_at"))
                 if confirmed_expiry is not None:
                     expires_at = min(expires_at, confirmed_expiry)
+        hardware_expires_at = expires_at
+        if self.battery_system == "solplanet":
+            # A Solplanet slot may be shorter than the planned block; renew it
+            # when the slot actually ends, not when the block does.
+            from ..inverters.solplanet_slots import solplanet_slot_end
+
+            slot_end = self._as_utc_datetime(solplanet_slot_end(dt_util.now()))
+            if slot_end is not None:
+                hardware_expires_at = min(expires_at, slot_end)
         existing_state = getattr(self, "_optimizer_force_state", None)
         started_at = None
         if (
@@ -12118,7 +12175,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "active": True,
             "type": force_type,
             "expires_at": expires_at,
-            "hardware_expires_at": expires_at,
+            "hardware_expires_at": hardware_expires_at,
             "power_w": power_w,
             "grid_export_limit_w": grid_export_limit_w,
             "started_at": started_at or now,
@@ -12456,6 +12513,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # the battery output. Include the solved solar/load contribution
                 # so PV does not displace the planned battery export.
                 requested_w = self._solved_grid_export_power_w(action)
+            elif self.battery_system == "solplanet":
+                try:
+                    requested_w = float(getattr(action, "battery_discharge_w", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    requested_w = 0.0
+                if not math.isfinite(requested_w) or requested_w <= 0:
+                    _LOGGER.warning(
+                        "Optimizer: Solplanet export has no positive finite battery "
+                        "discharge target; commanding 0 W"
+                    )
+                    return 0.0
             else:
                 try:
                     requested_w = float(getattr(action, "power_w", 0.0) or 0.0)
@@ -24713,6 +24781,41 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             data["battery_power_forecast"] = net_kw
 
         return data
+
+    def get_current_solar_forecast_kw(self) -> float | None:
+        """Return the current provider-neutral forecast when its optimizer run is fresh."""
+        forecast = getattr(self, "_last_solar_forecast", None)
+        updated_at = getattr(self, "_last_update_time", None)
+        if not forecast or not isinstance(updated_at, datetime):
+            return None
+        try:
+            current_kw = float(forecast[0])
+            now = dt_util.now()
+            now_utc = (
+                now.replace(tzinfo=timezone.utc)
+                if now.tzinfo is None
+                else now.astimezone(timezone.utc)
+            )
+            updated_utc = (
+                updated_at.replace(tzinfo=timezone.utc)
+                if updated_at.tzinfo is None
+                else updated_at.astimezone(timezone.utc)
+            )
+            age_seconds = (now_utc - updated_utc).total_seconds()
+            interval_minutes = max(
+                1,
+                int(getattr(self._config, "interval_minutes", 5) or 5),
+            )
+        except (TypeError, ValueError, IndexError):
+            return None
+        if (
+            not math.isfinite(current_kw)
+            or current_kw < 0
+            or age_seconds < 0
+            or age_seconds > 2 * interval_minutes * 60
+        ):
+            return None
+        return current_kw
 
     def _reserve_visibility(
         self,

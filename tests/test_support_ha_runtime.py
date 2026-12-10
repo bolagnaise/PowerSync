@@ -670,6 +670,10 @@ def test_diagnostic_cleanup_does_not_delay_existing_hardware_unload():
     tree=ast.parse(source)
     node=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='async_unload_entry')
     awaits=sorted((n for n in ast.walk(node) if isinstance(n,ast.Await)),key=lambda n:n.lineno)
+    close=next(n for n in ast.walk(node) if isinstance(n,ast.Call) and ast.unparse(n.func)=='support_runtime.session.close')
+    assert close.lineno<awaits[0].lineno
+    # The Solplanet meter restore is the only hardware gate allowed before the shared shutdown.
+    if ast.unparse(awaits[0].value)=='restore_meter(stop=True)':awaits=awaits[1:]
     assert ast.unparse(awaits[0].value).startswith('_stop_ev_auto_recovery(')
     assert ast.unparse(awaits[1].value).startswith('_stop_tesla_native_rate(')
     close=next(n for n in ast.walk(node) if isinstance(n,ast.Call) and ast.unparse(n.func)=='support_runtime.session.close')

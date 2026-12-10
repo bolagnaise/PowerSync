@@ -20,6 +20,14 @@ python3.12 scripts/check_wiki_docs.py --wiki /path/to/PowerSync.wiki
 
 The full check validates local pages/images/anchors, preserved public anchors, Home/sidebar reachability, every step destination/exclusion, recorded field labels and all registered profiles/providers. It flags known obsolete setup instructions. It does not visit external sites, contact HA, authenticate to providers or issue controls.
 
+For the pending Solplanet contribution, `docs/wiki/Battery-Solplanet.md` and the
+accompanying `Battery-System-Setup.md`, `Configuration.md`, `Curtailment.md` and
+`EV-Smart-Charging.md` are proposed wiki pages based on wiki commit
+`822fe881cb9bf0cbea315a7f90d495c803df457d`. To validate them together, overlay
+those five files onto a separate wiki checkout and pass that checkout to the
+full check. Reconcile later wiki edits before publishing; these files do not
+automatically update the GitHub wiki.
+
 ## Changing configuration or controls
 
 1. Review the source change against both initial setup and existing-install options. Follow helpers and actual grouping; inspect save/live/reload effects and errors, not only the field declaration.

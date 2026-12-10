@@ -1,11 +1,33 @@
 # Solplanet battery
 
-Install and configure the [Solplanet Home Assistant integration](https://github.com/calvinbui/home-assistant-solplanet) first. Select **Solplanet**, then choose **Solplanet integration — monitoring only** in [Battery connection method & sensors](Connection-Methods). Select the upstream integration entry for the site.
+PowerSync connects through the [Solplanet Home Assistant integration](https://github.com/calvinbui/home-assistant-solplanet). Install and configure it first, then choose either **Solplanet integration — monitoring only** or **Solplanet integration — battery control + curtailment** in [Battery connection method & sensors](Connection-Methods). Both use the same telemetry. The control profile also validates the selected entry's control entities and schedule actions.
 
-Enter the battery's usable capacity in kWh and its maximum charge and discharge powers in kW during Smart Optimization setup. Use the battery's specifications rather than assuming they match the inverter rating. These values are planning inputs, not commands; you can change them later in Smart Optimization settings.
-
-PowerSync discovers battery state of charge and power, PV power and meter power. State of health and grid load power are optional. If grid load power is absent or unavailable, PowerSync estimates site load from solar plus grid import plus battery discharge. Compare the readings and sign conventions with your actual system.
+Both profiles provide battery SOC and power, PV, grid and home-load telemetry. The control profile additionally supports schedule-based battery charge and discharge, backup reserve and optimizer control. The monitoring-only profile does not command the Solplanet battery or meter. Switching from control to monitoring first attempts to restore PowerSync-controlled settings; check any reported pending restoration. When no direct home-load reading is available, PowerSync estimates load from inverter AC power plus grid import (or minus grid export). If inverter power is unavailable or has unrecognized units, it warns and falls back to solar, grid and battery power. The home-load sensor attributes show the selected method and inverter entity. This calculation assumes the inverter reports signed net AC power; verify it during grid charging as well as export. Control is blocked when required telemetry is unavailable or a power reading used for control is not reported in W, kW or MW. Verify readings against the Solplanet integration and measured power before relying on automation.
 
 **Limitation:** This profile is intended for a single battery, inverter and site meter. PowerSync selects telemetry entities from the selected Solplanet integration entry independently; it does not select or aggregate multiple devices or distinguish a main meter from a submeter. If the entry exposes multiple batteries, inverters or meters, including a submeter on a single system, readings may come from different devices or the wrong meter. Do not rely on the resulting site totals or plans without verifying the selected entities against the Solplanet integration.
 
-This connection profile is strictly monitoring-only: PowerSync does not issue Solplanet battery schedule, reserve or meter-control writes. If a required telemetry entity becomes unavailable, the energy update fails rather than inventing a zero value. Verify readings against the upstream integration and measured power before relying on them.
+## Setup and connection settings
+
+For the control profile, choose the inverter's total AC rating during initial setup. For an existing control installation, use **Configure > Solplanet connection**. Switching from monitoring to control opens these settings before the new profile is saved. Monitoring Mode remains enabled after the switch; disable it separately to permit battery control. Saving these settings reloads the PowerSync integration and retains the selected Solplanet entry.
+
+| Field | Meaning and limits |
+| --- | --- |
+| Inverter AC capacity | Total inverter AC rating in kW; also used as the maximum battery charge and discharge power. Default 10 kW; range 1–250 kW in 0.1 kW steps. |
+
+Enter the battery's usable capacity in kWh and its maximum charge and discharge powers in kW during Smart Optimization setup. Use the battery's specifications rather than assuming they match the inverter rating. These values are planning inputs; you can change them later in Smart Optimization settings. Select the integration entry in the shared connection step, not on this settings screen.
+
+## Battery export and solar generation
+
+Solplanet inverters can prioritize battery discharge over PV and curtail PV when output approaches inverter capacity. PowerSync does not adjust battery discharge to reserve inverter capacity for PV. The battery power limit and applicable grid-export and network limits still apply. Check measured PV, battery and grid power on your system.
+
+## Schedules and restoration
+
+The upstream integration must provide **Replace Schedule Day** and **Clear Schedule** actions. Force charge, discharge or a zero-power hold replaces the day's complete slot list with a temporary slot. Slots are limited to 1–4 whole hours and cannot cross midnight. Restoring calls Clear Schedule for all days and selects Self-consumption mode, removing schedule slots from every day. Review existing schedules before using these controls.
+
+## Meter-based curtailment
+
+With the control profile and battery export curtailment enabled, PowerSync uses the selected Solplanet V2 gateway's main meter to request a phase-balanced, absolute 0 W export limit when export earnings fall below the configured threshold. It requests a 0 W communications-loss fallback after 30 seconds. The monitoring-only profile never writes meter settings.
+
+Choose the **Solplanet grid meter** if more than one eligible meter is available; a single eligible meter can be selected automatically. PowerSync records the existing meter settings before changing them and restores them when export becomes economic or control is relinquished. It retains a recovery record after an interrupted or unconfirmed write and will not overwrite settings that have changed externally. If recovery is pending, check the PowerSync logs, meter settings and connectivity before changing control profiles or disabling the integration.
+
+The command and settings readback do not prove physical export has stopped. Firmware behavior and the installed Solplanet integration version can differ; verify actual grid power and the meter's settings on your system, including the communications-loss behavior, before relying on automatic control. Avoid running another automation that changes the same meter while PowerSync owns it.

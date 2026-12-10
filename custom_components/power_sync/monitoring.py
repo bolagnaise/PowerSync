@@ -67,6 +67,13 @@ async def _async_release_control(
     """Try every cleanup step; return the reasons that remain unconfirmed."""
     pending: list[str] = await _async_release_production(entry_data) if production else []
 
+    if restore_meter := entry_data.get("restore_solplanet_curtailment"):
+        try:
+            if not await restore_meter():
+                pending.append("Solplanet meter restore is pending")
+        except Exception as err:  # noqa: BLE001 - keep trying other paths
+            pending.append(f"Solplanet meter restore failed: {err}")
+
     coordinator = entry_data.get("optimization_coordinator")
     execute_lock = getattr(coordinator, "_execute_lock", None)
     lock_acquired = False

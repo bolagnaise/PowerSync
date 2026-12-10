@@ -76,6 +76,91 @@ def _run(coordinator, action):
     asyncio.run(coordinator._execute_optimizer_action(action))
 
 
+def test_solplanet_live_power_changes_do_not_replace_optimizer_schedule(
+    opt_module, clock,
+):
+    energy = SimpleNamespace(data={"solar_power": 4.0, "battery_power": 5.5})
+    battery = _FakeBattery(force_discharge_result=True)
+    coordinator, _, actions, _ = _controller(
+        opt_module, soc=0.9, projected=0.8, battery=battery, slots=6,
+    )
+    coordinator.battery_system = "solplanet"
+    coordinator.energy_coordinator = energy
+    coordinator._config.max_discharge_w = 10000
+    coordinator._supports_target_export_power = lambda: True
+    coordinator._force_discharge_hardware_needs_refresh = lambda _power: False
+    for action in actions:
+        action.power_w = 10000
+        action.battery_discharge_w = 10000
+    coordinator._set_optimizer_force_state("discharge", 30, 10000)
+
+    _run(coordinator, actions[0])
+    assert battery.force_discharge_calls == []
+
+    energy.data["solar_power"] = 2.0
+    _run(coordinator, actions[0])
+    energy.data["solar_power"] = 5.0
+    _run(coordinator, actions[0])
+    assert battery.force_discharge_calls == []
+
+
+def test_solplanet_optimizer_uses_total_battery_discharge_for_command(opt_module, clock):
+    battery = _FakeBattery(force_discharge_result=True)
+    coordinator, _, actions, _ = _controller(
+        opt_module, soc=0.9, projected=0.8, battery=battery, slots=6,
+    )
+    coordinator.battery_system = "solplanet"
+    coordinator._config.max_discharge_w = 10000
+    coordinator._supports_target_export_power = lambda: True
+    actions[0].power_w = 4000
+    actions[0].battery_discharge_w = 5500
+    assert coordinator._export_command_power_w(actions[0]) == 5500
+    _run(coordinator, actions[0])
+    assert battery.force_discharge_calls[0][1] == 5500
+
+
+def test_solplanet_extension_uses_total_battery_discharge(opt_module, clock):
+    battery = _FakeBattery(force_discharge_result=True)
+    coordinator, _, actions, _ = _controller(
+        opt_module, soc=0.9, projected=0.8, battery=battery, slots=6, active=True,
+    )
+    coordinator.battery_system = "solplanet"
+    coordinator._config.max_discharge_w = 10000
+    coordinator._supports_target_export_power = lambda: True
+    coordinator._force_discharge_hardware_needs_refresh = lambda _power: False
+    for action in actions:
+        action.power_w = 4000
+        action.battery_discharge_w = 5500
+    _run(coordinator, actions[0])
+    assert battery.force_discharge_calls[0][1] == 5500
+
+
+@pytest.mark.parametrize(
+    ("battery_limit", "grid_limit", "expected"),
+    [(5000, None, 5000), (10000, 4500, 4500), (10000, 0, 0)],
+)
+def test_solplanet_optimizer_battery_and_grid_caps(
+    opt_module, battery_limit, grid_limit, expected,
+):
+    coordinator, _, actions, _ = _controller(opt_module)
+    coordinator.battery_system = "solplanet"
+    coordinator._supports_target_export_power = lambda: True
+    coordinator._config.max_discharge_w = battery_limit
+    coordinator._config.max_grid_export_w = grid_limit
+    actions[0].power_w = 4000
+    actions[0].battery_discharge_w = 5500
+    assert coordinator._export_command_power_w(actions[0]) == expected
+
+
+@pytest.mark.parametrize("target", [0, None, -1, float("nan"), float("inf")])
+def test_solplanet_invalid_or_zero_discharge_never_defaults_to_maximum(opt_module, target):
+    coordinator, _, actions, _ = _controller(opt_module)
+    coordinator.battery_system = "solplanet"
+    coordinator._supports_target_export_power = lambda: True
+    actions[0].battery_discharge_w = target
+    assert coordinator._export_command_power_w(actions[0]) == 0
+
+
 @pytest.mark.parametrize("active", [False, True])
 def test_live_soc_above_floor_can_be_blocked_by_planned_projection(opt_module, clock, active):
     coordinator, battery, actions, reads = _controller(opt_module, active=active)
@@ -561,3 +646,44 @@ async def test_control_method_change_retires_only_confirmed_optimizer_force(opt_
     finally:
         client.resume_battery_operation.return_value = True
         await local.stop()
+
+
+def test_solplanet_optimizer_force_renews_at_the_real_slot_end(opt_module, clock):
+    coordinator, *_ = _controller(opt_module, soc=0.9, projected=0.8, slots=6)
+    coordinator.battery_system = "solplanet"
+    # 12:00 local: the longest slot ends at 16:00, before a 5-hour block.
+    coordinator._set_optimizer_force_state("discharge", 300, 5000)
+    state = coordinator._optimizer_force_state
+    assert state["expires_at"] == NOW + timedelta(minutes=300)
+    assert state["hardware_expires_at"] == NOW + timedelta(hours=4)
+
+    coordinator._set_optimizer_force_state("discharge", 30, 5000)
+    assert coordinator._optimizer_force_state["hardware_expires_at"] == NOW + timedelta(minutes=30)
+
+
+def test_solplanet_ev_preserve_hold_is_renewed_before_its_slot_ends(opt_module, clock):
+    coordinator, *_ = _controller(opt_module, soc=0.9, projected=0.8)
+    coordinator.battery_system = "solplanet"
+    holds = []
+
+    async def set_backup_mode():
+        holds.append(clock.now)
+        return True
+
+    coordinator.energy_coordinator = SimpleNamespace(set_backup_mode=set_backup_mode)
+    coordinator._hold_powerwall_for_ev_preserve = lambda _reason: asyncio.sleep(0)
+    coordinator._scheduled_ev_no_discharge_active = False
+
+    assert asyncio.run(coordinator._set_scheduled_ev_no_discharge_mode(None, "ev")) is True
+    assert len(holds) == 1
+    coordinator._last_executed_action = "no_discharge"
+
+    # Still hours left on the 12:00-16:00 slot: no rewrite.
+    clock.now = NOW + timedelta(hours=1)
+    assert asyncio.run(coordinator._set_scheduled_ev_no_discharge_mode(None, "ev")) is True
+    assert len(holds) == 1
+
+    # Close to the slot end, the hold is written again.
+    clock.now = NOW + timedelta(hours=3, minutes=55)
+    assert asyncio.run(coordinator._set_scheduled_ev_no_discharge_mode(None, "ev")) is True
+    assert len(holds) == 2

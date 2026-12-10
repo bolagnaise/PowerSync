@@ -129,6 +129,56 @@ def test_failed_goodwe_reserve_write_returns_failure_dictionary(coord):
     assert response["error"]
 
 
+def _solplanet_runner(coord):
+    setup = _setup_entry()
+    handler = _named(setup, "handle_set_backup_reserve")
+    branch = next(
+        node for node in ast.walk(_brand_chain(handler))
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name)
+        and node.test.id == "is_solplanet"
+    )
+    run = ast.parse(
+        "async def _run():\n    response = None\n    pass\n    return response\n"
+    ).body[0]
+    run.body[1:2] = branch.body
+    module = ast.Module(
+        body=[_named(setup, "_backup_reserve_result"),
+              _named(setup, "_backup_reserve_failure"), run],
+        type_ignores=[],
+    )
+    ast.fix_missing_locations(module)
+    entry_data = {"solplanet_coordinator": coord} if coord else {}
+    namespace = {
+        "Any": object,
+        "DOMAIN": "power_sync",
+        "hass": SimpleNamespace(data={"power_sync": {"entry": entry_data}}),
+        "entry": SimpleNamespace(entry_id="entry"),
+        "percent": 20,
+        "_LOGGER": SimpleNamespace(info=lambda *a, **k: None, error=lambda *a, **k: None),
+    }
+    exec(compile(module, str(INIT_PATH), "exec"), namespace)
+    return asyncio.run(namespace["_run"]())
+
+
+@pytest.mark.parametrize(
+    "coord,success",
+    [(_GoodWe(True), True), (_GoodWe(False), False),
+     (_GoodWe(error=RuntimeError("write failed")), False), (None, False)],
+    ids=["accepted", "failed", "exception", "no-coordinator"],
+)
+def test_solplanet_reserve_write_returns_controller_result(coord, success):
+    response = _solplanet_runner(coord)
+
+    assert response["success"] is success
+    if success:
+        assert response["error"] is None
+    else:
+        assert response["error"]
+    if coord is not None:
+        assert coord.calls == [20]
+
+
 def test_every_brand_branch_builds_a_response():
     handler = _named(_setup_entry(), "handle_set_backup_reserve")
     for node in ast.walk(handler):

@@ -1543,6 +1543,7 @@ def test_solar_curtailment_monitoring_mode_explicit_permission_routes_control(
             debug=lambda *args, **kwargs: None,
         ),
         "is_foxess": False,
+        "is_solplanet": False,
         "is_sigenergy": False,
         "is_alphaess": False,
         "is_goodwe": False,

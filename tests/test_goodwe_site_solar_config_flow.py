@@ -196,6 +196,7 @@ class _Entry:
 class _Hass:
     def __init__(self) -> None:
         self.reloads: list[str] = []
+        self.data: dict = {}
         self.config_entries = SimpleNamespace(
             async_update_entry=self._update,
             async_reload=lambda entry_id: entry_id,
@@ -419,6 +420,87 @@ def test_switch_to_solplanet_opens_connection_profile(flow):
     )
     result = asyncio.run(obj._route_to_battery_options("solplanet"))
     assert result["step_id"] == "battery_connection_profile"
+
+
+def test_legacy_solplanet_to_monitoring_performs_handoff_before_saving(flow):
+    entry = _Entry({
+        "battery_system": "solplanet",
+        "battery_connection_profile": "solplanet_ha",
+        "solplanet_battery_capacity_kwh": 13.5,
+        "solplanet_inverter_ac_limit_kw": 5,
+    })
+    events = []
+    obj = flow.bind(
+        "PowerSyncOptionsFlow",
+        ["_save_connection_profile_and_reload"],
+        {
+            "hass": _Hass(), "config_entry": entry,
+            "_effective_battery_system": lambda: "solplanet",
+            "_get_option": lambda key: entry.options.get(key, entry.data.get(key)),
+            "_save_connection_and_reload": lambda updates: events.append(("save", updates)),
+            "async_abort": lambda **kwargs: kwargs,
+        },
+    )
+    env = obj._save_connection_profile_and_reload.__func__.__globals__
+
+    async def handoff(*_args):
+        events.append(("handoff",))
+
+    env["async_prepare_monitoring_handoff"] = handoff
+    env["finish_monitoring_handoff"] = lambda *_args: events.append(("finish",))
+    asyncio.run(obj._save_connection_profile_and_reload({
+        "battery_connection_profile": "solplanet_ha",
+        "solplanet_profile_explicit": True,
+    }))
+    assert [event[0] for event in events] == ["handoff", "save", "finish"]
+
+
+def test_solplanet_control_selection_waits_for_control_configuration(flow):
+    entry = _Entry({"battery_system": "solplanet", "battery_connection_profile": "solplanet_ha"})
+    obj = _options_flow(flow, entry, ["async_step_battery_connection_profile"])
+    source = SimpleNamespace(entry_id="solplanet-entry", domain="solplanet", title="Solplanet")
+    obj.hass.config_entries.async_entries = lambda domain: [source] if domain == "solplanet" else []
+    obj.hass.config_entries.async_get_entry = lambda entry_id: source
+    env = obj.async_step_battery_connection_profile.__func__.__globals__
+    env["discover_battery_sensor_catalog"] = lambda *args, **kwargs: {}
+    env["discover_canonical_entities"] = lambda *args, **kwargs: ({}, [])
+
+    async def control_form():
+        return {"type": "form", "step_id": "solplanet_connection"}
+
+    obj.async_step_solplanet_connection = control_form
+    result = asyncio.run(obj.async_step_battery_connection_profile({
+        "battery_connection_profile": "solplanet_control",
+        "battery_sensor_display_mode": "recommended",
+    }))
+    assert result["step_id"] == "solplanet_connection"
+    assert entry.data["battery_connection_profile"] == "solplanet_ha"
+    assert obj._pending_solplanet_profile_updates["solplanet_profile_explicit"] is True
+    assert obj._pending_solplanet_profile_updates["battery_integration_config_entry_id"] == source.entry_id
+
+
+def test_solplanet_monitoring_selection_persists_explicit_choice(flow):
+    entry = _Entry({
+        "battery_system": "solplanet",
+        "battery_connection_profile": "solplanet_ha",
+        "solplanet_battery_capacity_kwh": 13.5,
+        "solplanet_inverter_ac_limit_kw": 5,
+    })
+    obj = _options_flow(flow, entry, ["async_step_battery_connection_profile"])
+    source = SimpleNamespace(entry_id="solplanet-entry", domain="solplanet", title="Solplanet")
+    obj.hass.config_entries.async_entries = lambda domain: [source] if domain == "solplanet" else []
+    obj.hass.config_entries.async_get_entry = lambda entry_id: source
+    env = obj.async_step_battery_connection_profile.__func__.__globals__
+    env["discover_battery_sensor_catalog"] = lambda *args, **kwargs: {}
+    env["discover_canonical_entities"] = lambda *args, **kwargs: ({}, [])
+    result = asyncio.run(obj.async_step_battery_connection_profile({
+        "battery_connection_profile": "solplanet_ha",
+        "battery_sensor_display_mode": "recommended",
+    }))
+    assert result["type"] == "create_entry"
+    assert entry.options["solplanet_profile_explicit"] is True
+    assert entry.options["monitoring_mode"] is True
+    assert flow.profiles.resolve_connection_profile(entry.data, entry.options).monitoring_only
 
 
 def test_solplanet_setup_saves_source_and_monitoring_profile(flow):
