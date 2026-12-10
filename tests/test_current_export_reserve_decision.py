@@ -659,3 +659,31 @@ def test_solplanet_optimizer_force_renews_at_the_real_slot_end(opt_module, clock
 
     coordinator._set_optimizer_force_state("discharge", 30, 5000)
     assert coordinator._optimizer_force_state["hardware_expires_at"] == NOW + timedelta(minutes=30)
+
+
+def test_solplanet_ev_preserve_hold_is_renewed_before_its_slot_ends(opt_module, clock):
+    coordinator, *_ = _controller(opt_module, soc=0.9, projected=0.8)
+    coordinator.battery_system = "solplanet"
+    holds = []
+
+    async def set_backup_mode():
+        holds.append(clock.now)
+        return True
+
+    coordinator.energy_coordinator = SimpleNamespace(set_backup_mode=set_backup_mode)
+    coordinator._hold_powerwall_for_ev_preserve = lambda _reason: asyncio.sleep(0)
+    coordinator._scheduled_ev_no_discharge_active = False
+
+    assert asyncio.run(coordinator._set_scheduled_ev_no_discharge_mode(None, "ev")) is True
+    assert len(holds) == 1
+    coordinator._last_executed_action = "no_discharge"
+
+    # Still hours left on the 12:00-16:00 slot: no rewrite.
+    clock.now = NOW + timedelta(hours=1)
+    assert asyncio.run(coordinator._set_scheduled_ev_no_discharge_mode(None, "ev")) is True
+    assert len(holds) == 1
+
+    # Close to the slot end, the hold is written again.
+    clock.now = NOW + timedelta(hours=3, minutes=55)
+    assert asyncio.run(coordinator._set_scheduled_ev_no_discharge_mode(None, "ev")) is True
+    assert len(holds) == 2

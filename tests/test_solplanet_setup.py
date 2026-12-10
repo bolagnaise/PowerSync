@@ -377,3 +377,17 @@ def test_optimizer_charge_refresh_has_a_confirmed_solplanet_hardware_path():
     refresh = source.index("solplanet_coord.force_charge(duration, power_w=power_w, bounded=True)")
     assert source.index("Solplanet force charge hardware refresh was not confirmed") > refresh
     assert refresh < source.index("_extend_hardware: no direct coordinator found")
+
+
+@pytest.mark.parametrize("handler,kind", [
+    ("handle_force_charge", "charge"),
+    ("handle_force_discharge", "discharge"),
+])
+def test_refused_solplanet_force_returns_the_inverter_to_normal(handler, kind):
+    tree = ast.parse(INIT_PATH.read_text())
+    node = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == handler)
+    source = ast.unparse(node)
+    failed = source.index(f"Solplanet force {kind} failed")
+    assert source.index(f"_release_failed_solplanet_force(solplanet_coord, '{kind}')", failed) - failed < 200
+    errored = source.index(f"Error in Solplanet force {kind}")
+    assert "_release_failed_solplanet_force(" in source[errored:errored + 400]

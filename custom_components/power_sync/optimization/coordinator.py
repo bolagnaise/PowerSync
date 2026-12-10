@@ -1316,6 +1316,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if (
             self._scheduled_ev_no_discharge_active
             and getattr(self, "_last_executed_action", None) == "no_discharge"
+            and not self._solplanet_hold_needs_renewal()
         ):
             return True
 
@@ -1344,6 +1345,22 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             reason,
         )
         return True
+
+    def _solplanet_hold_needs_renewal(self) -> bool:
+        """True when a Solplanet zero-power hold slot ends within two intervals."""
+        if self.battery_system != "solplanet":
+            return False
+        expires_at = self._as_utc_datetime(
+            getattr(self, "_solplanet_hold_expires_at", None)
+        )
+        if expires_at is None:
+            return True
+        interval_minutes = max(
+            1, int(getattr(self._config, "interval_minutes", 5) or 5)
+        )
+        return expires_at <= dt_util.utcnow() + timedelta(
+            minutes=2 * interval_minutes
+        )
 
     def _ev_preserve_zero_hold_active(self) -> bool:
         """True while the 0 W EV-preserve hold still owns the Powerwall."""
@@ -1638,6 +1655,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.info(
                 "Optimizer: IDLE — Solplanet zero-power schedule hold at %d%% SOC",
                 soc_pct,
+            )
+            from ..inverters.solplanet_slots import solplanet_slot_end
+
+            # The hold is a schedule slot that ends by midnight; remember when
+            # so a held state (such as EV preservation) renews it in time.
+            self._solplanet_hold_expires_at = self._as_utc_datetime(
+                solplanet_slot_end(dt_util.now())
             )
             self._idle_hold_reserve = None
             return True

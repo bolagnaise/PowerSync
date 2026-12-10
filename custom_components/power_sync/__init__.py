@@ -39496,6 +39496,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             automatic=_control_call_source(call) not in ("user", "manual"))
 
     @_track_tesla_settings_control
+    async def _release_failed_solplanet_force(solplanet_coord, kind: str) -> None:
+        """After a refused Solplanet force, leave no earlier schedule running.
+
+        Timers for any previous force were already cancelled and the state is
+        now inactive, so return the inverter to self-consumption to match.
+        """
+        if not solplanet_coord:
+            return
+        try:
+            if not await solplanet_coord.restore_normal():
+                _LOGGER.error(
+                    "Solplanet did not confirm normal operation after a failed force %s",
+                    kind,
+                )
+        except Exception:
+            _LOGGER.exception(
+                "Solplanet restore after a failed force %s raised", kind
+            )
+
     async def handle_force_discharge(call: ServiceCall) -> dict[str, Any] | None:
         """Force discharge mode - switches to autonomous with high export tariff."""
         # Validate manual input before relinquishing ownership or mutating timers.
@@ -40913,6 +40932,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 if not discharge_result:
                     force_discharge_state["active"] = False
                     _LOGGER.error("Solplanet force discharge failed")
+                    await _release_failed_solplanet_force(solplanet_coord, "discharge")
                     return
 
                 force_discharge_state["active"] = True
@@ -40964,6 +40984,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     "Error in Solplanet force discharge: %s",
                     e,
                     exc_info=True,
+                )
+                await _release_failed_solplanet_force(
+                    hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("solplanet_coordinator"),
+                    "discharge",
                 )
                 hass.async_create_task(_notify_api_error(
                     hass,
@@ -42985,6 +43009,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 if not charge_result:
                     force_charge_state["active"] = False
                     _LOGGER.error("Solplanet force charge failed")
+                    await _release_failed_solplanet_force(solplanet_coord, "charge")
                     return
 
                 force_charge_state["active"] = True
@@ -43036,6 +43061,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     "Error in Solplanet force charge: %s",
                     e,
                     exc_info=True,
+                )
+                await _release_failed_solplanet_force(
+                    hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("solplanet_coordinator"),
+                    "charge",
                 )
                 hass.async_create_task(_notify_api_error(
                     hass,
