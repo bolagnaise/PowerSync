@@ -593,3 +593,17 @@ def test_loaded_entry_keeps_remaining_access_and_recovery_gates(blocked_by):
         assert h.client.entries['two']=={'generation':7,'unloaded':True}
         assert not h.client.permits('one') and not h.client.permits('two')
     asyncio.run(run())
+
+
+def test_refresh_reports_trial_system_identifiers():
+    async def run():
+        h=Harness();await h.activate()
+        h.client.trial_systems=lambda:[{"provider":"tesla","id":"1234567"}]
+        async def instance():return "ab"*32
+        h.client.trial_instance=instance
+        await h.client.maintain(force=True)
+        refreshes=[body for path,body in h.calls if path=="/refresh"]
+        assert refreshes and refreshes[-1]["systems"]==[{"provider":"tesla","id":"1234567"}]
+        assert refreshes[-1]["ha_instance"]=="ab"*32
+        assert set(refreshes[-1])=={"installation_id","credential","systems","ha_instance"},"only identifiers, never other settings"
+    asyncio.run(run())

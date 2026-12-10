@@ -58,6 +58,25 @@ class HALicenseManager(LicenseRuntime):
             if written != data:
                 raise OSError("licensing_persistence_not_confirmed")
 
+    def trial_systems(self):
+        try:
+            from ..const import DOMAIN
+            from .trial_identity import trial_system_identities
+            return trial_system_identities({**entry.data, **entry.options}
+                for entry in self.hass.config_entries.async_entries(DOMAIN))
+        except Exception:  # A missing identifier never blocks a licence refresh.
+            _LOGGER.debug("Trial system identifiers unavailable", exc_info=True)
+            return []
+
+    async def trial_instance(self):
+        try:
+            from homeassistant.helpers import instance_id
+            from .trial_identity import hashed_instance_id
+            return hashed_instance_id(await instance_id.async_get(self.hass))
+        except Exception:  # A missing identifier never blocks a licence refresh.
+            _LOGGER.debug("Home Assistant instance ID unavailable", exc_info=True)
+            return None
+
     async def _transport(self, path, body):
         session = async_get_clientsession(self.hass)
         async with session.request("GET" if body is None else "POST", API + path,
