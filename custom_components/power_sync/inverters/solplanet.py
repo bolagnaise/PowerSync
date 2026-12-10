@@ -10,6 +10,8 @@ from typing import Any
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
+from .solplanet_slots import MAX_SLOT_HOURS as _MAX_SLOT_HOURS
+
 _LOGGER = logging.getLogger(__name__)
 
 _ENTITY_SUFFIXES: dict[str, tuple[str, ...]] = {
@@ -21,7 +23,6 @@ _ENTITY_SUFFIXES: dict[str, tuple[str, ...]] = {
 _DAY_NAMES = ("Mon", "Tus", "Wen", "Thu", "Fri", "Sat", "Sun")
 _MODE_SELF_CONSUMPTION = "Self-consumption mode"
 _MODE_CUSTOM = "Custom mode"
-_MAX_SLOT_HOURS = 4
 
 
 class SolplanetBatteryController:
@@ -301,8 +302,14 @@ class SolplanetBatteryController:
 
     @staticmethod
     def _current_slot_start() -> tuple[int, int, int]:
-        """Return the most recent local half-hour boundary."""
+        """Return the most recent local half-hour boundary.
+
+        From 23:30 a whole-hour slot would cross midnight, so the last half
+        hour starts from 23:00 with a one-hour slot instead.
+        """
         now: datetime = dt_util.now()
+        if now.hour == 23:
+            return now.weekday(), 23, 0
         return now.weekday(), now.hour, 30 if now.minute >= 30 else 0
 
     async def restore_normal(self, *, clear_owned_schedule: bool = False) -> bool:

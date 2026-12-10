@@ -51,6 +51,7 @@ def _install_stubs() -> None:
 _install_stubs()
 
 from power_sync.inverters.solplanet import SolplanetBatteryController
+from power_sync.inverters.solplanet_slots import solplanet_slot_end
 
 
 class _FakeState:
@@ -305,10 +306,37 @@ def test_restore_clears_schedule_when_persisted_force_ownership_is_recovered():
 def test_dispatch_that_would_cross_midnight_fails_without_writing():
     hass = _FakeHass()
     controller = _controller(hass)
-    controller._current_slot_start = lambda: (3, 23, 30)
+    controller._current_slot_start = lambda: (3, 22, 30)
 
-    assert asyncio.run(controller.force_charge(60, 3000)) is False
+    assert asyncio.run(controller.force_charge(120, 3000)) is False
     assert hass.services.calls == []
+
+
+def test_last_half_hour_schedules_from_2300_without_crossing_midnight(monkeypatch):
+    import power_sync.inverters.solplanet as solplanet
+
+    monkeypatch.setattr(solplanet.dt_util, "now", lambda: datetime(2026, 11, 19, 23, 40))
+    hass = _FakeHass()
+    controller = _controller(hass)
+
+    assert controller._current_slot_start() == (3, 23, 0)
+    assert asyncio.run(controller.force_charge(5, 3000)) is True
+    assert hass.services.calls[0][2]["slots"][0]["start_hour"] == 23
+    assert hass.services.calls[0][2]["slots"][0]["start_minute"] == 0
+    assert hass.services.calls[0][2]["slots"][0]["duration"] == 1
+
+    hass.services.calls.clear()
+    assert asyncio.run(controller.set_backup_mode()) is True
+    assert hass.services.calls[0][2]["slots"][0]["duration"] == 1
+
+
+@pytest.mark.parametrize("now,end", [
+    (datetime(2026, 11, 19, 14, 52), datetime(2026, 11, 19, 18, 30)),
+    (datetime(2026, 11, 19, 21, 10), datetime(2026, 11, 20, 0, 0)),
+    (datetime(2026, 11, 19, 23, 40), datetime(2026, 11, 20, 0, 0)),
+])
+def test_slot_end_matches_the_longest_slot_the_controller_writes(now, end):
+    assert solplanet_slot_end(now) == end
 
 
 def test_optimizer_block_longer_than_a_slot_dispatches_the_longest_slot():

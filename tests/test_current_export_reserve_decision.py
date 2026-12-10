@@ -646,3 +646,16 @@ async def test_control_method_change_retires_only_confirmed_optimizer_force(opt_
     finally:
         client.resume_battery_operation.return_value = True
         await local.stop()
+
+
+def test_solplanet_optimizer_force_renews_at_the_real_slot_end(opt_module, clock):
+    coordinator, *_ = _controller(opt_module, soc=0.9, projected=0.8, slots=6)
+    coordinator.battery_system = "solplanet"
+    # 12:00 local: the longest slot ends at 16:00, before a 5-hour block.
+    coordinator._set_optimizer_force_state("discharge", 300, 5000)
+    state = coordinator._optimizer_force_state
+    assert state["expires_at"] == NOW + timedelta(minutes=300)
+    assert state["hardware_expires_at"] == NOW + timedelta(hours=4)
+
+    coordinator._set_optimizer_force_state("discharge", 30, 5000)
+    assert coordinator._optimizer_force_state["hardware_expires_at"] == NOW + timedelta(minutes=30)

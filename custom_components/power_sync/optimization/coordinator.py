@@ -12130,6 +12130,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 confirmed_expiry = self._as_utc_datetime(confirmed.get("expires_at"))
                 if confirmed_expiry is not None:
                     expires_at = min(expires_at, confirmed_expiry)
+        hardware_expires_at = expires_at
+        if self.battery_system == "solplanet":
+            # A Solplanet slot may be shorter than the planned block; renew it
+            # when the slot actually ends, not when the block does.
+            from ..inverters.solplanet_slots import solplanet_slot_end
+
+            slot_end = self._as_utc_datetime(solplanet_slot_end(dt_util.now()))
+            if slot_end is not None:
+                hardware_expires_at = min(expires_at, slot_end)
         existing_state = getattr(self, "_optimizer_force_state", None)
         started_at = None
         if (
@@ -12142,7 +12151,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "active": True,
             "type": force_type,
             "expires_at": expires_at,
-            "hardware_expires_at": expires_at,
+            "hardware_expires_at": hardware_expires_at,
             "power_w": power_w,
             "grid_export_limit_w": grid_export_limit_w,
             "started_at": started_at or now,
