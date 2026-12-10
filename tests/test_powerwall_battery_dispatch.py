@@ -533,7 +533,10 @@ def load_routing(monitored=False, paired=True, **options):
               callback=lambda function: function,
               TELEMETRY_GAP_REPLAN_SECONDS=module.TELEMETRY_GAP_REPLAN_SECONDS,
               GATEWAY_FAULT_TARIFF_SECONDS=policy.GATEWAY_FAULT_TARIFF_SECONDS,
-              record_gateway_fault=policy.record_gateway_fault)
+              record_gateway_fault=policy.record_gateway_fault,
+              LOCAL_FAULT_RETRY_SECONDS=policy.LOCAL_FAULT_RETRY_SECONDS,
+              local_retry_held=policy.local_retry_held,
+              persistent_notification=SimpleNamespace(async_create=Mock()))
     replans = []
     def call_later(_hass, delay, action):
         replans.append((delay, action))
@@ -2837,4 +2840,41 @@ def test_unsent_expired_command_does_not_switch_to_tariff_fallback(expired):
         assert not c.pending
         client.resume_battery_operation.assert_awaited_once()
         assert bool(ns['_local_powerwall_runtime'].get('powerwall_dispatch_fallback_pending')) is not expired
+    asyncio.run(run())
+
+
+def test_local_v1r_waits_fifteen_minutes_after_a_gateway_fault_without_tariff():
+    """Ticket 21 (Dec 10): explicit Local V1R keeps its no-Tariff promise but
+    stops handing a gateway that just failed a new optimiser command."""
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing(tesla_control_method='local')
+        runtime = ns['_local_powerwall_runtime']
+        ns['_note_local_gateway_fault']()
+        ns['persistent_notification'].async_create.assert_called_once()
+        assert 'Automatic' in ns['persistent_notification'].async_create.call_args.args[1]
+        assert policy.local_retry_held(runtime)
+        # Local never becomes Tariff, even during the hold.
+        assert policy.runtime_route(runtime, ns['entry'].data, 'discharge', optimizer=True) == 'local'
+        with pytest.raises(RuntimeError, match='retries Local V1R after 15 minutes'):
+            await ns['_try_local_powerwall_force']('discharge', call(source='optimizer'), 15, 2000)
+        client.dispatch_battery_power.assert_not_called()
+        assert not ns['force_discharge_state']['active']
+        # After the hold the optimiser may use Local V1R again.
+        policy.record_gateway_fault(runtime, now=__import__('time').monotonic() - policy.LOCAL_FAULT_RETRY_SECONDS - 1)
+        assert not policy.local_retry_held(runtime)
+        await ns['_try_local_powerwall_force']('discharge', call(source='optimizer'), 15, 2000)
+        client.dispatch_battery_power.assert_awaited()
+        await c.stop()
+    asyncio.run(run())
+
+
+def test_manual_local_command_is_not_held_by_a_recent_gateway_fault():
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing(tesla_control_method='local')
+        policy.record_gateway_fault(ns['_local_powerwall_runtime'])
+        await ns['_try_local_powerwall_force']('discharge', call(source='user', power_w=2000), 15, 2000)
+        client.dispatch_battery_power.assert_awaited()
+        await c.stop()
     asyncio.run(run())

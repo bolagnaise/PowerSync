@@ -22,6 +22,10 @@ LOCAL_EXPORT_MIN_SOC_PERCENT = 20
 # soon as one read succeeds. A tariff episode then keeps its route until it ends.
 GATEWAY_FAULT_TARIFF_SECONDS = 3600
 GATEWAY_FAULT_KEY = "powerwall_local_gateway_fault_until"
+# Explicit Local V1R never falls back to Tariff. After a gateway fault the
+# optimiser waits this long before it sends the gateway another local command.
+LOCAL_FAULT_RETRY_SECONDS = 900
+GATEWAY_FAULT_AT_KEY = "powerwall_local_gateway_fault_at"
 
 
 class ControlTargetKind(str, Enum):
@@ -232,12 +236,21 @@ def record_gateway_fault(runtime, now=None):
     """Hold Automatic on Tariff after the gateway failed during a local action."""
     now = time.monotonic() if now is None else now
     runtime[GATEWAY_FAULT_KEY] = now + GATEWAY_FAULT_TARIFF_SECONDS
+    runtime[GATEWAY_FAULT_AT_KEY] = now
 
 
 def gateway_fault_active(runtime, now=None):
     until = runtime.get(GATEWAY_FAULT_KEY)
     now = time.monotonic() if now is None else now
     return type(until) in (int, float) and math.isfinite(until) and now < until
+
+
+def local_retry_held(runtime, now=None):
+    """True while an optimiser Local V1R start waits out a recent gateway fault."""
+    at = runtime.get(GATEWAY_FAULT_AT_KEY)
+    now = time.monotonic() if now is None else now
+    return (type(at) in (int, float) and math.isfinite(at)
+            and 0 <= now - at < LOCAL_FAULT_RETRY_SECONDS)
 
 
 def runtime_route(runtime, config, direction, *, optimizer=False):

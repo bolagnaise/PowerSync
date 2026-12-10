@@ -37756,12 +37756,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     def _note_local_gateway_fault():
         """Keep Automatic on Tariff for a while after the gateway failed mid-action."""
         from .powerwall_local.control_method import (
-            GATEWAY_FAULT_TARIFF_SECONDS, control_method, record_gateway_fault)
+            GATEWAY_FAULT_TARIFF_SECONDS, LOCAL_FAULT_RETRY_SECONDS, control_method,
+            record_gateway_fault)
         record_gateway_fault(_local_powerwall_runtime)
-        if control_method({**entry.data, **entry.options}) == "auto":
+        method = control_method({**entry.data, **entry.options})
+        if method == "auto":
             _LOGGER.warning(
                 "Powerwall gateway failed during a Local V1R action; Automatic uses Tariff "
                 "for the next %d minutes", GATEWAY_FAULT_TARIFF_SECONDS // 60)
+        elif method == "local":
+            _LOGGER.warning(
+                "Powerwall gateway failed during a Local V1R action; the optimiser waits %d minutes "
+                "before sending another local command", LOCAL_FAULT_RETRY_SECONDS // 60)
+            try:
+                from homeassistant.components import persistent_notification
+                persistent_notification.async_create(
+                    hass,
+                    "Your Powerwall gateway stopped answering during a Local V1R charge or export. "
+                    f"PowerSync waits {LOCAL_FAULT_RETRY_SECONDS // 60} minutes before trying Local V1R "
+                    "again, and Local V1R never falls back to Tariff. If this keeps happening, set "
+                    "Preferred battery control to Automatic: it uses Tariff for an hour after a "
+                    "gateway failure, then returns to Local V1R.",
+                    title="PowerSync: Powerwall gateway not responding",
+                    notification_id=f"power_sync_local_gateway_fault_{entry.entry_id}")
+            except Exception:  # noqa: BLE001 - a notice must never affect control
+                _LOGGER.debug("Could not show the Powerwall gateway notice", exc_info=True)
 
     def _schedule_optimizer_retry_after_telemetry_gap():
         """Re-plan soon after a gateway reading gap ended an optimiser export.
@@ -38698,6 +38717,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if source == "optimizer" and power_w <= 0 and grid_target is None and fixed_output is None:
             raise HomeAssistantError("Optimizer local dispatch requires positive power")
         config = {**entry.data, **entry.options}
+        from .powerwall_local.control_method import control_method, local_retry_held
+        if (source == "optimizer" and fixed_output is None and not pending
+                and control_method(config) == "local" and local_retry_held(_local_powerwall_runtime)):
+            # Explicit Local V1R never becomes Tariff. Give a gateway that just
+            # failed time to recover instead of sending it another command.
+            raise HomeAssistantError(
+                "Powerwall gateway failed during a recent Local V1R action; "
+                "the optimiser retries Local V1R after 15 minutes")
         target = abs(fixed_output["power_w"]) if fixed_output is not None else grid_target if grid_target is not None else power_w or config.get("optimization_max_grid_export_w" if mode == "discharge" else "optimization_max_charge_w", 5000)
         target_basis = ("battery_output" if fixed_output is not None else
                         "grid_import" if grid_target is not None else "grid_export" if mode == "discharge" else "battery")
