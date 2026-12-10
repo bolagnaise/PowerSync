@@ -55636,18 +55636,18 @@ class OptimizationAISummaryView(HomeAssistantView):
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
-    if restore_meter := entry_data.get("restore_solplanet_curtailment"):
-        if not await restore_meter(stop=True):
-            _LOGGER.error("Solplanet meter restore is pending; integration unload withheld")
-            return False
-    hass.data.get(DOMAIN, {}).get(entry.entry_id, {})["powerwall_local_dispatch_stopping"] = True
-    # Fence disclosure synchronously. Diagnostic disk cleanup waits until the
-    # existing hardware/coordinator shutdown has completed below.
+    # Fence disclosure synchronously, before anything awaits. Diagnostic disk
+    # cleanup waits until the existing hardware/coordinator shutdown below.
     try:
         if support_runtime := hass.data.get("power_sync_support", {}).get(entry.entry_id):
             support_runtime.session.close("unloaded")
     except Exception:
         _LOGGER.warning("PowerSync support consent cleanup unavailable")
+    if restore_meter := entry_data.get("restore_solplanet_curtailment"):
+        if not await restore_meter(stop=True):
+            _LOGGER.error("Solplanet meter restore is pending; integration unload withheld")
+            return False
+    hass.data.get(DOMAIN, {}).get(entry.entry_id, {})["powerwall_local_dispatch_stopping"] = True
     from .tesla_ev_auto_recovery import async_stop as _stop_ev_auto_recovery
     await _stop_ev_auto_recovery(hass, entry)
     from .tesla_native_rate import async_stop as _stop_tesla_native_rate

@@ -196,6 +196,7 @@ class _Entry:
 class _Hass:
     def __init__(self) -> None:
         self.reloads: list[str] = []
+        self.data: dict = {}
         self.config_entries = SimpleNamespace(
             async_update_entry=self._update,
             async_reload=lambda entry_id: entry_id,

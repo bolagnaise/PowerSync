@@ -144,6 +144,7 @@ def _install_import_stubs() -> None:
         "AmberUsageCoordinator",
         "TeslaEnergyCoordinator",
         "SigenergyEnergyCoordinator",
+        "SolplanetEnergyCoordinator",
         "SungrowEnergyCoordinator",
         "DualSungrowCoordinator",
         "FoxESSEnergyCoordinator",
