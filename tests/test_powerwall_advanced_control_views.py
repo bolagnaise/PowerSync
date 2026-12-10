@@ -1,6 +1,7 @@
 """Exercise the shipped advanced HTTP and administrator service boundaries."""
 import ast
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -16,7 +17,7 @@ def harness():
     names = {'_advanced_control_entry', 'PowerwallBatteryOutputView', 'PowerwallBatteryOutputStopView', 'PowerwallNativeSiteLimitsView', 'PowerwallBackupPreparationView'}
     tree = ast.Module(body=[n for n in source.body if getattr(n, 'name', None) in names], type_ignores=[])
     context = lambda **kw: SimpleNamespace(**kw)
-    namespace = {'web': web, 'HomeAssistantView': object, 'HomeAssistantError': RuntimeError, 'DOMAIN': 'power_sync', 'Context': context}
+    namespace = {'web': web, 'HomeAssistantView': object, 'HomeAssistantError': RuntimeError, 'DOMAIN': 'power_sync', 'Context': context, '_LOGGER': logging.getLogger('power_sync.test_views')}
     exec(compile(tree, '<advanced-views>', 'exec'), namespace)
     entries = [SimpleNamespace(entry_id=key, domain='power_sync') for key in ('a', 'b')]
     controls = {key: SimpleNamespace(read=AsyncMock(return_value={'site': key}), execute=AsyncMock(return_value={'success': True}), end=AsyncMock(return_value={'success': True})) for key in ('a', 'b')}
@@ -110,3 +111,26 @@ async def test_backup_writes_select_exact_entry_and_preserve_authenticated_conte
     args = controls['b'].execute.await_args.args
     assert args[0] == body and args[1].user_id == 'owner'
     controls['a'].execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_refused_battery_target_returns_and_logs_its_reason(caplog, monkeypatch):
+    """Ticket 172: a refused 4000 W charge left no reason in the log."""
+    import sys
+    from types import ModuleType
+    n, hass, controls = harness()
+    # post() imports BatteryOutputError relative to its package; stub that package.
+    package, module = ModuleType('ps_views_stub'), ModuleType('ps_views_stub.battery_output')
+    package.__path__ = []
+    module.BatteryOutputError = type('BatteryOutputError', (ValueError,), {})
+    monkeypatch.setitem(sys.modules, 'ps_views_stub', package)
+    monkeypatch.setitem(sys.modules, 'ps_views_stub.battery_output', module)
+    n.update(__name__='ps_views_stub.views', __package__='ps_views_stub')
+    reason = 'Fixed battery output stopped: Fixed battery output would exceed the site import limit'
+    controls['a'].dispatch = AsyncMock(side_effect=RuntimeError(reason))
+    view = n['PowerwallBatteryOutputView'](hass)
+    with caplog.at_level(logging.WARNING, logger='power_sync.test_views'):
+        response = await view.post(Request({'entry_id': 'a', 'power_w': -4000}, SimpleNamespace(id='user')))
+    assert response.status == 400
+    assert json.loads(response.text) == {'success': False, 'error': 'battery_output_failed', 'message': reason}
+    assert any(reason in record.getMessage() and 'battery_output_failed' in record.getMessage() for record in caplog.records)

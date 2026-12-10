@@ -605,6 +605,12 @@ function psFriendly(hass, id) {
 
 // One in-flight request per path; results are reused for a short time so
 // several cards can read the optimizer payload without hammering the API.
+// Home Assistant's callApi rejects a non-2xx reply with {error, status_code,
+// body}, not an Error, so the backend's refusal text lives in body.
+function psApiErrorText(error) {
+  const body = error?.body;
+  return (body && typeof body === 'object' ? body.message || body.error : '') || error?.message || '';
+}
 const psApiCache = new Map();
 function psApi(hass, path, ttl = PS_API_TTL_MS, force = false) {
   const now = Date.now();
@@ -3433,7 +3439,7 @@ class PsAdvancedBatteryControls extends HTMLElement {
         if (path === 'battery_dispatch') this._restoreTargetDraft(value, entryId);
         this[field] = value; delete this._errors[path];
       } catch (error) {
-        if (current()) this._errors[path] = error.message || 'Status unavailable';
+        if (current()) this._errors[path] = psApiErrorText(error) || 'Status unavailable';
       } finally {
         if (current()) { this._loading.delete(path); this._render(); }
       }
@@ -3517,7 +3523,7 @@ class PsAdvancedBatteryControls extends HTMLElement {
         }
         this._message = 'Control updated.';
       }
-    } catch (error) { if (isCurrent()) this._message = `${error.message || 'Request unconfirmed'}. Refresh state before another request.`; }
+    } catch (error) { if (isCurrent()) this._message = `${psApiErrorText(error) || 'Request unconfirmed'}. Refresh state before another request.`; }
     finally {
       if (isCurrent() && this._busy) await this._refresh(generation);
       if (isCurrent()) { this._busy = false; this._render(); }

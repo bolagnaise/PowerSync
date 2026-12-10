@@ -1592,6 +1592,8 @@ class PowerwallBatteryOutputView(HomeAssistantView):
             return web.json_response(result)
         except (ValueError, HomeAssistantError) as error:
             code = getattr(error, "code", "battery_output_failed")
+            # The dashboard shows this text too; log it so a refusal is never silent.
+            _LOGGER.warning("Battery target refused (%s): %s", code, error)
             status = 409 if "conflict" in code or "takeover" in code else 400
             return web.json_response({"success": False, "error": code, "message": str(error)}, status=status)
 
