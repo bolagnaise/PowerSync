@@ -131,13 +131,20 @@ class SolplanetBatteryController:
             return None
         return str(state.state)
 
-    async def force_charge(self, duration_minutes: int, power_w: float) -> bool:
-        """Schedule charging at the requested power, capped by the configured maximum."""
+    async def force_charge(
+        self, duration_minutes: int, power_w: float, *, bounded: bool = False,
+    ) -> bool:
+        """Schedule charging at the requested power, capped by the configured maximum.
+
+        ``bounded`` lets an optimizer dispatch take the longest slot that fits;
+        the optimizer renews it each interval. Manual requests must fit whole.
+        """
         charge_limit_w = self.charge_power_limit_w(power_w)
         return await self._set_temporary_schedule(
             "charge",
             duration_minutes,
             charge_power_w=charge_limit_w,
+            bounded=bounded,
         )
 
     def charge_power_limit_w(self, power_w: float) -> int:
@@ -151,13 +158,16 @@ class SolplanetBatteryController:
         self,
         duration_minutes: int,
         power_w: float,
+        *,
+        bounded: bool = False,
     ) -> bool:
-        """Schedule discharge within the requested battery power."""
+        """Schedule discharge within the requested battery power (see force_charge)."""
         discharge_limit_w = self.discharge_power_limit_w(power_w)
         return await self._set_temporary_schedule(
             "discharge",
             duration_minutes,
             discharge_power_w=discharge_limit_w,
+            bounded=bounded,
         )
 
     def discharge_power_limit_w(
@@ -200,6 +210,7 @@ class SolplanetBatteryController:
         *,
         charge_power_w: int | None = None,
         discharge_power_w: int | None = None,
+        bounded: bool = False,
     ) -> bool:
         await self._ensure_entities()
         if duration_minutes <= 0:
@@ -215,13 +226,14 @@ class SolplanetBatteryController:
                 math.ceil((elapsed_since_boundary + duration_minutes) / 60),
             )
             # A slot holds at most _MAX_SLOT_HOURS and cannot cross midnight.
-            # Longer planned blocks get the longest slot that fits; the
-            # optimizer re-dispatches every interval, so the slot rolls on.
+            # An optimizer dispatch (bounded) gets the longest slot that fits
+            # and is renewed every interval. A manual request is not renewed,
+            # so it must fit whole or is rejected below.
             fit_hours = min(
                 _MAX_SLOT_HOURS,
                 (24 * 60 - (start_hour * 60 + start_minute)) // 60,
             )
-            if duration_hours > fit_hours >= 1:
+            if bounded and duration_hours > fit_hours >= 1:
                 _LOGGER.debug(
                     "Solplanet %s request of %d minute(s) bounded to a %d-hour slot",
                     mode,
@@ -229,6 +241,12 @@ class SolplanetBatteryController:
                     fit_hours,
                 )
                 duration_hours = fit_hours
+            if duration_hours > _MAX_SLOT_HOURS:
+                _LOGGER.error(
+                    "Solplanet dispatch duration exceeds the %d-hour schedule-slot limit",
+                    _MAX_SLOT_HOURS,
+                )
+                return False
             if (start_hour * 60) + start_minute + (duration_hours * 60) > 24 * 60:
                 _LOGGER.error(
                     "Solplanet dispatch would cross midnight and cannot be scheduled"

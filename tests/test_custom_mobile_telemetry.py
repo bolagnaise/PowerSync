@@ -224,7 +224,7 @@ def test_solplanet_discharge_uses_requested_power_without_pv_feedback():
     control = namespace["SolplanetEnergyCoordinator"].__new__(namespace["SolplanetEnergyCoordinator"])
     calls = []
 
-    async def force_discharge(duration, power):
+    async def force_discharge(duration, power, *, bounded=False):
         calls.append((duration, power))
         return True
 

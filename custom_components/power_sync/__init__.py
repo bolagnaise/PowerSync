@@ -39872,7 +39872,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if solplanet_coord:
                 discharge_result = await _guarded_force_discharge_write(
                     lambda guarded_w: solplanet_coord.force_discharge(
-                        duration, power_w=guarded_w
+                        duration, power_w=guarded_w, bounded=True
                     )
                 )
                 if not discharge_result:
@@ -40908,6 +40908,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 discharge_result = await solplanet_coord.force_discharge(
                     duration,
                     power_w=command_power_w,
+                    bounded=source == "optimizer",
                 )
                 if not discharge_result:
                     force_discharge_state["active"] = False
@@ -41956,6 +41957,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
                 _LOGGER.debug(f"Neovolt force charge hardware refreshed ({duration}min, {power_w}W)")
                 return
+            solplanet_coord = entry_data.get("solplanet_coordinator")
+            if solplanet_coord:
+                charge_result = await solplanet_coord.force_charge(
+                    duration, power_w=power_w, bounded=True
+                )
+                if not charge_result:
+                    raise HomeAssistantError(
+                        "Solplanet force charge hardware refresh was not confirmed"
+                    )
+                _LOGGER.debug(
+                    "Solplanet force charge hardware refreshed (%dmin, %sW)",
+                    duration,
+                    power_w,
+                )
+                return
             solaredge_coord = entry_data.get("solaredge_coordinator")
             if solaredge_coord:
                 release_result = await _restore_solaredge_curtailment_for_dispatch(
@@ -42964,6 +42980,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 charge_result = await solplanet_coord.force_charge(
                     duration,
                     power_w=command_power_w,
+                    bounded=source == "optimizer",
                 )
                 if not charge_result:
                     force_charge_state["active"] = False

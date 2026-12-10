@@ -348,7 +348,7 @@ def test_optimizer_solplanet_discharge_uses_guarded_hardware_only_path(succeeds)
     else:
         with pytest.raises(HomeAssistantError, match="not confirmed"):
             asyncio.run(namespace["run"](coordinator, 30, 10000))
-    coordinator.force_discharge.assert_awaited_once_with(30, power_w=7500)
+    coordinator.force_discharge.assert_awaited_once_with(30, power_w=7500, bounded=True)
 
 
 def _options_method(name: str) -> ast.AsyncFunctionDef:
@@ -368,3 +368,12 @@ def test_curtailment_options_do_not_permanently_stop_the_meter_before_commit():
     method = _options_method("async_step_curtailment_options")
     calls = [ast.unparse(n) for n in ast.walk(method) if isinstance(n, ast.Call) and ast.unparse(n.func) == "restore"]
     assert calls and all("stop" not in call for call in calls)
+
+
+def test_optimizer_charge_refresh_has_a_confirmed_solplanet_hardware_path():
+    tree = ast.parse(INIT_PATH.read_text())
+    handler = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "handle_force_charge")
+    source = ast.unparse(handler)
+    refresh = source.index("solplanet_coord.force_charge(duration, power_w=power_w, bounded=True)")
+    assert source.index("Solplanet force charge hardware refresh was not confirmed") > refresh
+    assert refresh < source.index("_extend_hardware: no direct coordinator found")

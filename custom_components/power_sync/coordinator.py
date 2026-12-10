@@ -12633,17 +12633,25 @@ class SolplanetEnergyCoordinator(SolplanetTelemetryCoordinator):
     def _native_control_surface_ready(self) -> bool:
         return self._validated
 
-    async def force_charge(self, duration_minutes: int, power_w: int) -> bool:
+    async def force_charge(
+        self, duration_minutes: int, power_w: int, *, bounded: bool = False,
+    ) -> bool:
         async with self._control_lock:
             if not self._native_control_allowed("Solplanet force_charge"):
                 return False
-            return await self._controller.force_charge(duration_minutes, power_w)
+            return await self._controller.force_charge(
+                duration_minutes, power_w, bounded=bounded
+            )
 
-    async def force_discharge(self, duration_minutes: int, power_w: int) -> bool:
+    async def force_discharge(
+        self, duration_minutes: int, power_w: int, *, bounded: bool = False,
+    ) -> bool:
         async with self._control_lock:
             if not self._native_control_allowed("Solplanet force_discharge"):
                 return False
-            return await self._controller.force_discharge(duration_minutes, power_w)
+            return await self._controller.force_discharge(
+                duration_minutes, power_w, bounded=bounded
+            )
 
     async def restore_normal(self) -> bool:
         async with self._control_lock:
