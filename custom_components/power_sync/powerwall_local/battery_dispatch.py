@@ -55,8 +55,16 @@ def is_gateway_fault(err: BaseException) -> bool:
     from .exceptions import PowerwallCommandExpired, PowerwallUnreachableError
     if isinstance(err, PowerwallCommandExpired) or isinstance(err.__cause__, PowerwallCommandExpired):
         return False
-    return isinstance(err, (_MissingTelemetryReading, DispatchCommandFailed,
-                            PowerwallUnreachableError, TimeoutError))
+    faults = (_MissingTelemetryReading, DispatchCommandFailed, PowerwallUnreachableError, TimeoutError)
+    # A failed cleanup can replace the original gateway fault; keep looking
+    # through the exceptions it was raised while handling.
+    seen = set()
+    while err is not None and id(err) not in seen:
+        seen.add(id(err))
+        if isinstance(err, faults):
+            return not isinstance(err.__cause__, PowerwallCommandExpired)
+        err = err.__context__
+    return False
 
 
 class GridChargingPermissionError(ValueError):

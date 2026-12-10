@@ -536,6 +536,7 @@ def load_routing(monitored=False, paired=True, **options):
               record_gateway_fault=policy.record_gateway_fault,
               LOCAL_FAULT_RETRY_SECONDS=policy.LOCAL_FAULT_RETRY_SECONDS,
               local_retry_held=policy.local_retry_held,
+              gateway_fault_active=policy.gateway_fault_active,
               is_gateway_fault=module.is_gateway_fault,
               persistent_notification=SimpleNamespace(async_create=Mock()))
     replans = []
@@ -2908,3 +2909,46 @@ def test_incomplete_readings_during_a_local_start_hold_automatic_on_tariff():
         client.dispatch_battery_power.assert_not_called()
         assert policy.gateway_fault_active(ns['_local_powerwall_runtime'])
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('direction',['charge','discharge'])
+async def test_gateway_fault_hold_suppresses_the_native_startup_pulse(direction):
+    """Codex review on PR 302: the tariff route kept its local startup pulse."""
+    from test_powerwall_control_method import policy
+    ns,c,client,_=load_routing(tesla_control_method='auto',optimization_max_charge_w=20000,optimization_max_discharge_w=20000)
+    runtime=ns['_local_powerwall_runtime']
+    policy.record_gateway_fault(runtime)
+    runtime['battery_route_requested_at']=__import__('time').time()-30
+    runtime['tesla_coordinator']=SimpleNamespace(_site_info_cache={'nameplate_power':20000},
+                                               _site_info_last_fetch=__import__('time').monotonic())
+    native=SimpleNamespace(pending=False,record=None,adapter=SimpleNamespace(guard=AsyncMock(return_value=True)),
+                           start=AsyncMock(return_value={'expires_at':2000}))
+    ns['entry'].options={'tesla_control_method':'auto'}
+    ns['_powerwall_prefers_native_tariff'] = lambda direction='discharge': True
+    ns.update(_native_max_context={'call':None},_get_native_max_charge=AsyncMock(return_value=native),
+        _get_tesla_site_configs=lambda *_:[('site','token','provider')],
+        _create_charge_tariff=lambda minutes:({'code':'charge'},None),
+        _create_discharge_tariff=lambda minutes:({'code':'discharge'},None))
+    result=await ns['_try_local_powerwall_force'](direction,call(source='optimizer',power_w=0),15,20000)
+    assert result['control_path']=='powerwall_native_tariff'
+    assert native.adapter.startup_kick is False
+    client.dispatch_battery_power.assert_not_called()
+
+
+def test_gateway_fault_survives_a_failed_cleanup():
+    """Codex review on PR 302: a failed release replaced the original fault."""
+    try:
+        try:
+            raise module.DispatchCommandFailed('Gateway did not acknowledge local battery dispatch')
+        except module.DispatchCommandFailed:
+            raise ValueError('Powerwall normal operation was not confirmed')
+    except ValueError as err:
+        assert module.is_gateway_fault(err)
+    try:
+        try:
+            raise ValueError('export envelope')
+        except ValueError:
+            raise ValueError('cleanup failed')
+    except ValueError as err:
+        assert not module.is_gateway_fault(err)

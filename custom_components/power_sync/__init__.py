@@ -38538,7 +38538,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _native_max_context.update(call=call, direction=direction, targetless=targetless,
                                        low_soc_export=low_soc_export)
             controller.adapter.direction = direction
-            controller.adapter.startup_kick = large_site and not low_soc_export
+            from .powerwall_local.control_method import gateway_fault_active
+            # A gateway that just failed a local action gets no local startup pulse.
+            controller.adapter.startup_kick = (large_site and not low_soc_export
+                                               and not gateway_fault_active(_local_powerwall_runtime))
             controller.adapter.planning_request = targetless
             # Admission may prepare a tighter export cap under its durable
             # restore owner. The session must verify that cap before granting
