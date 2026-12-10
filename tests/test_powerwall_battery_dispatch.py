@@ -536,6 +536,7 @@ def load_routing(monitored=False, paired=True, **options):
               record_gateway_fault=policy.record_gateway_fault,
               LOCAL_FAULT_RETRY_SECONDS=policy.LOCAL_FAULT_RETRY_SECONDS,
               local_retry_held=policy.local_retry_held,
+              is_gateway_fault=module.is_gateway_fault,
               persistent_notification=SimpleNamespace(async_create=Mock()))
     replans = []
     def call_later(_hass, delay, action):
@@ -2877,4 +2878,30 @@ def test_manual_local_command_is_not_held_by_a_recent_gateway_fault():
         await ns['_try_local_powerwall_force']('discharge', call(source='user', power_w=2000), 15, 2000)
         client.dispatch_battery_power.assert_awaited()
         await c.stop()
+    asyncio.run(run())
+
+
+def test_gateway_fault_classification_covers_reads_and_skips_unsent_commands():
+    """Codex review on PR 302: an incomplete sample during a local start is a
+    gateway fault; a renewal command that expired unsent is not."""
+    expired_type = local_errors.PowerwallCommandExpired
+    assert module.is_gateway_fault(module._MissingTelemetryReading('battery power'))
+    assert module.is_gateway_fault(module.DispatchCommandFailed('transport failed'))
+    assert module.is_gateway_fault(TimeoutError())
+    unsent = module.DispatchCommandFailed('Local battery dispatch transport failed')
+    unsent.__cause__ = expired_type('expired before it was sent')
+    assert not module.is_gateway_fault(unsent)
+    assert not module.is_gateway_fault(ValueError('Local dispatch blocked by network export envelope'))
+
+
+def test_incomplete_readings_during_a_local_start_hold_automatic_on_tariff():
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing()
+        incomplete = snapshot(battery_w=None, load_w=None, grid_w=-2000)
+        _gateway_reads(client, incomplete, incomplete, then=incomplete)
+        with pytest.raises(RuntimeError):
+            await ns['_try_local_powerwall_force']('discharge', call(source='optimizer'), 15, 2000)
+        client.dispatch_battery_power.assert_not_called()
+        assert policy.gateway_fault_active(ns['_local_powerwall_runtime'])
     asyncio.run(run())

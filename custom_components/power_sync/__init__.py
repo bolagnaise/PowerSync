@@ -38833,9 +38833,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     update_native_charge_alert(hass, entry.entry_id, err.reason)
                 if grid_target is not None:
                     raise HomeAssistantError("Grid-import dispatch failed; tariff fallback cannot hold the target") from err
-                from .powerwall_local.exceptions import PowerwallCommandExpired, PowerwallUnreachableError
-                if (isinstance(err, (DispatchCommandFailed, PowerwallUnreachableError, TimeoutError))
-                        and not isinstance(err.__cause__, PowerwallCommandExpired)):
+                from .powerwall_local.battery_dispatch import is_gateway_fault
+                if is_gateway_fault(err):
                     _note_local_gateway_fault()
                 if isinstance(err, DispatchCommandFailed) and not controller.pending:
                     from .powerwall_local.control_method import control_method

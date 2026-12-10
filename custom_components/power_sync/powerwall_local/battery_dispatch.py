@@ -45,6 +45,20 @@ class _MissingTelemetryReading(ValueError):
     """A live gateway SOC or power reading was absent from this sample."""
 
 
+def is_gateway_fault(err: BaseException) -> bool:
+    """The gateway failed a read or a command, not a policy check.
+
+    A missing or unreachable reading, a command the gateway did not take, or a
+    timeout counts. A signed command that expired before it was sent never
+    reached the gateway, so it says nothing about the gateway's health.
+    """
+    from .exceptions import PowerwallCommandExpired, PowerwallUnreachableError
+    if isinstance(err, PowerwallCommandExpired) or isinstance(err.__cause__, PowerwallCommandExpired):
+        return False
+    return isinstance(err, (_MissingTelemetryReading, DispatchCommandFailed,
+                            PowerwallUnreachableError, TimeoutError))
+
+
 class GridChargingPermissionError(ValueError):
     """A charging request was refused by an explicit permission gate."""
 
@@ -1044,8 +1058,7 @@ class LocalBatteryDispatch:
                 _LOGGER.exception("Powerwall local dispatch renewal stopped; releasing lease: %s", err)
                 self.released_for_telemetry_gap = isinstance(
                     err, (_MissingTelemetryReading, _TelemetryUnreachable))
-                self.released_for_gateway_fault = isinstance(
-                    err, (_MissingTelemetryReading, DispatchCommandFailed))
+                self.released_for_gateway_fault = is_gateway_fault(err)
             # Retry release only; never renew power after a failed cycle.
             for attempt in range(3):
                 try:

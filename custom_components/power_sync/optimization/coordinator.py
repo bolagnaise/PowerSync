@@ -4231,6 +4231,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         if runtime.get("powerwall_dispatch_fallback_pending") or not self._powerwall_local_telemetry_fresh():
             return False
+        from ..powerwall_local.control_method import gateway_fault_active
+        if gateway_fault_active(runtime):
+            # A gateway that just failed a local action gets no short local block either.
+            return False
         if direction == "discharge":
             from ..powerwall_local.control_method import optimizer_low_soc_export
             if optimizer_low_soc_export(runtime):
