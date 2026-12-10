@@ -3805,6 +3805,7 @@ class PowerwallPhaseReadingsSensor(SensorEntity):
             self._unsub_interval = None
         await super().async_will_remove_from_hass()
 
+    @callback
     def _check_for_new_readings(self, now=None) -> None:
         # Readings change every few minutes; publish only when a new one lands.
         readings = self._readings

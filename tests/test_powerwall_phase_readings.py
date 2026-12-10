@@ -132,6 +132,7 @@ def _sensor_class(tracked):
         "DOMAIN": "power_sync",
         "SensorDeviceClass": SimpleNamespace(TIMESTAMP="timestamp"),
         "async_track_time_interval": track,
+        "callback": lambda func: setattr(func, "_hass_callback", True) or func,
         "powerwall_device_info": lambda entry_id, hass=None: {"entry": entry_id},
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(ROOT / "sensor.py"), "exec"), namespace)
@@ -149,6 +150,8 @@ def test_phase_readings_sensor_publishes_only_new_readings():
     sensor.async_write_ha_state = lambda: writes.append(sensor.native_value)
     asyncio.run(sensor.async_added_to_hass())
     check = tracked[0][0]
+    # Runs on the event loop: async_write_ha_state is not thread-safe.
+    assert getattr(check, "_hass_callback", False) is True
 
     assert sensor.available is False
     check()
