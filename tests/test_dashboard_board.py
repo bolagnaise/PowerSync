@@ -2763,6 +2763,30 @@ def test_advanced_sections_and_confirmation_survive_independent_refreshes():
     assert all(out.values()), out
 
 
+def test_advanced_target_refusal_shows_the_backend_reason():
+    """Ticket 172: HA's callApi rejects a 400 with {error, status_code, body}, not an Error."""
+    out = _run_board(r'''
+(async () => {
+  const c=new (registry.get('power-sync-advanced-controls'))();c.entryId='entry';
+  const reason='Fixed battery output stopped: Fixed battery output would exceed the site import limit';
+  const output={schema_version:1,control_revision:'rev',capabilities:{battery_output:{supported:true,zero_hold_supported:true,target_soc_supported:true,max_power_w:10000}}};
+  c.hass={callApi:async(method,path)=>{
+    if(method==='POST')throw {error:'Response error: 400',status_code:400,body:{success:false,error:'battery_output_failed',message:reason}};
+    if(path.includes('battery_dispatch'))return output;
+    if(path.includes('native_site_limits'))throw {error:'Response error: 409',status_code:409,body:{success:false,error:'Native site limits are unavailable'}};
+    return {schema_version:1,capabilities:{writable:true}};
+  }};
+  await c._act('refresh');
+  Object.assign(c._draft,{mode:'charge',power_w:'4000',minutes:'60',target_soc:'80'});
+  await c._act('target');await c._act('target');
+  console.log(JSON.stringify({message:c._message,limitsError:c._errors.native_site_limits}));
+})().catch(e=>{console.error(e);process.exitCode=1});
+''')
+    assert out["message"].startswith("Fixed battery output stopped: Fixed battery output would exceed the site import limit.")
+    assert "Request unconfirmed" not in out["message"]
+    assert out["limitsError"] == "Native site limits are unavailable"
+
+
 def test_advanced_controls_start_independent_reads_once_per_entry_on_connection():
     out = _run_board(r'''
 (async () => {
