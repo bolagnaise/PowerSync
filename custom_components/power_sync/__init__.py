@@ -37737,6 +37737,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         runtime["powerwall_local_recovery_pending"] = False
         runtime["optimizer_force_restart_restore_pending"] = False
         controller = _local_powerwall_runtime.get("powerwall_battery_dispatch")
+        if getattr(controller, "released_for_gateway_fault", False):
+            _note_local_gateway_fault()
         retry_optimizer_export = bool(
             getattr(controller, "released_for_telemetry_gap", False)
             and force_discharge_state.get("powerwall_local_dispatch")
@@ -37750,6 +37752,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await persist_force_mode_state()
         if retry_optimizer_export:
             _schedule_optimizer_retry_after_telemetry_gap()
+
+    def _note_local_gateway_fault():
+        """Keep Automatic on Tariff for a while after the gateway failed mid-action."""
+        from .powerwall_local.control_method import (
+            GATEWAY_FAULT_TARIFF_SECONDS, control_method, record_gateway_fault)
+        record_gateway_fault(_local_powerwall_runtime)
+        if control_method({**entry.data, **entry.options}) == "auto":
+            _LOGGER.warning(
+                "Powerwall gateway failed during a Local V1R action; Automatic uses Tariff "
+                "for the next %d minutes", GATEWAY_FAULT_TARIFF_SECONDS // 60)
 
     def _schedule_optimizer_retry_after_telemetry_gap():
         """Re-plan soon after a gateway reading gap ended an optimiser export.
@@ -38794,6 +38806,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     update_native_charge_alert(hass, entry.entry_id, err.reason)
                 if grid_target is not None:
                     raise HomeAssistantError("Grid-import dispatch failed; tariff fallback cannot hold the target") from err
+                from .powerwall_local.exceptions import PowerwallCommandExpired, PowerwallUnreachableError
+                if (isinstance(err, (DispatchCommandFailed, PowerwallUnreachableError, TimeoutError))
+                        and not isinstance(err.__cause__, PowerwallCommandExpired)):
+                    _note_local_gateway_fault()
                 if isinstance(err, DispatchCommandFailed) and not controller.pending:
                     from .powerwall_local.control_method import control_method
                     if control_method({**entry.data, **entry.options}) == "local":

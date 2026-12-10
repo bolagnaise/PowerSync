@@ -103,6 +103,28 @@ def test_auto_keeps_a_native_episode_stable_until_it_finishes():
     assert policy.runtime_route(runtime,config(),"discharge")=="local"
 
 
+@pytest.mark.parametrize('method,expected', [('auto', 'tariff'), ('local', 'local'), ('tariff', 'tariff')])
+def test_gateway_fault_holds_automatic_on_tariff_for_an_hour(method, expected):
+    """Ticket 21 (Dec 10): the gateway failed during a V1R export and Automatic
+    went straight back to Local V1R once a single read succeeded."""
+    runtime={"powerwall_local": {"coordinator": SimpleNamespace(data=snapshot(),last_success_monotonic=time.monotonic())}}
+    before="local" if method=="auto" else method
+    assert policy.runtime_route(runtime,config(tesla_control_method=method),"discharge")==before
+    policy.record_gateway_fault(runtime)
+    for direction in ("discharge", "charge"):
+        assert policy.runtime_route(runtime,config(tesla_control_method=method),direction,optimizer=True)==expected
+    # Explicit Local V1R keeps its promise never to fall back to Tariff.
+    later=time.monotonic()+policy.GATEWAY_FAULT_TARIFF_SECONDS+1
+    assert not policy.gateway_fault_active(runtime, now=later)
+    policy.record_gateway_fault(runtime, now=time.monotonic()-policy.GATEWAY_FAULT_TARIFF_SECONDS-1)
+    assert policy.runtime_route(runtime,config(tesla_control_method=method),"discharge")==before
+
+
+def test_gateway_fault_marker_ignores_invalid_values():
+    for value in (None, "soon", float("nan"), float("inf") * -1):
+        assert not policy.gateway_fault_active({policy.GATEWAY_FAULT_KEY: value})
+
+
 @pytest.mark.parametrize('method', ['local', 'auto'])
 @pytest.mark.parametrize('soc,expected', [(20.01, 'local'), (20, 'tariff'), (19.94, 'tariff')])
 def test_optimizer_low_usable_soc_selects_tariff_without_changing_preference(method, soc, expected):

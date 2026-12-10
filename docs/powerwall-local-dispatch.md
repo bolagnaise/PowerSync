@@ -24,6 +24,8 @@ Amber prices can change every five minutes, so Automatic now decides by window l
 
 Tariff stays in use when gateway telemetry is stale, a tariff fallback is pending, export is at low SOC, or the network export guard is turned on.
 
+In Automatic, a gateway failure during a Local V1R action (a missing or unreachable reading, or a command the gateway did not take) keeps Automatic on Tariff for the next hour. Each new failure restarts the hour, and a Tariff charge or export that started in that hour keeps its route until it finishes. This stops a struggling gateway being handed back a local command the moment one reading succeeds. Explicit Local V1R is unchanged: it still never falls back to Tariff.
+
 During Tariff discharge, Tesla may accept the request to turn grid charging off but omit the setting from its response. PowerSync can verify that grid charging is off directly on the reachable paired gateway before continuing.
 
 Explicit positive kW requests retain local wattage control regardless of this preference. They cannot become unrestricted tariff actions. Local inverter output includes home consumption as well as export, so the same grid-export target may fit the local ceiling at one load and exceed it at another.

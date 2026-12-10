@@ -466,6 +466,9 @@ class LocalBatteryDispatch:
         # The renewal released because a gateway reading was missing or did
         # not connect. A new start must pass every check on fresh telemetry.
         self.released_for_telemetry_gap = False
+        # The renewal released because the gateway failed: a missing reading,
+        # a read that did not connect, or a command it did not take.
+        self.released_for_gateway_fault = False
         self._lease_until = 0.0
         self._telemetry_wait_used = False
         self._renewal_sample = None
@@ -614,6 +617,7 @@ class LocalBatteryDispatch:
             self._output_mode = output_mode
             self.completion_reason = None
             self.released_for_telemetry_gap = False
+            self.released_for_gateway_fault = False
             self._deadline = time.monotonic() + duration_seconds
             if deadline_monotonic is not None:
                 if (target_basis != "battery_output" or type(deadline_monotonic) not in (int, float)
@@ -1040,6 +1044,8 @@ class LocalBatteryDispatch:
                 _LOGGER.exception("Powerwall local dispatch renewal stopped; releasing lease: %s", err)
                 self.released_for_telemetry_gap = isinstance(
                     err, (_MissingTelemetryReading, _TelemetryUnreachable))
+                self.released_for_gateway_fault = isinstance(
+                    err, (_MissingTelemetryReading, DispatchCommandFailed))
             # Retry release only; never renew power after a failed cycle.
             for attempt in range(3):
                 try:

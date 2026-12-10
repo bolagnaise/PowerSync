@@ -17,6 +17,11 @@ LABELS = {"tariff": "Tariff", "local": "Local V1R", "auto": "Automatic"}
 DEFAULT_METHOD = "tariff"
 LOCAL_MAX_W = 10000
 LOCAL_EXPORT_MIN_SOC_PERCENT = 20
+# After the gateway fails during a local action, Automatic stays on Tariff for
+# this long (each new failure restarts it) instead of returning to Local V1R as
+# soon as one read succeeds. A tariff episode then keeps its route until it ends.
+GATEWAY_FAULT_TARIFF_SECONDS = 3600
+GATEWAY_FAULT_KEY = "powerwall_local_gateway_fault_until"
 
 
 class ControlTargetKind(str, Enum):
@@ -223,12 +228,26 @@ def optimizer_low_soc_export(runtime):
             and 0 <= soc <= LOCAL_EXPORT_MIN_SOC_PERCENT)
 
 
+def record_gateway_fault(runtime, now=None):
+    """Hold Automatic on Tariff after the gateway failed during a local action."""
+    now = time.monotonic() if now is None else now
+    runtime[GATEWAY_FAULT_KEY] = now + GATEWAY_FAULT_TARIFF_SECONDS
+
+
+def gateway_fault_active(runtime, now=None):
+    until = runtime.get(GATEWAY_FAULT_KEY)
+    now = time.monotonic() if now is None else now
+    return type(until) in (int, float) and math.isfinite(until) and now < until
+
+
 def runtime_route(runtime, config, direction, *, optimizer=False):
     """Select control; optimizer low-SOC export uses a stable tariff episode."""
     from ..powerwall_host import local_battery_dispatch_configured
     method = control_method(config)
     state = runtime.get(f"force_{direction}_state", {})
     if method == "auto" and state.get("active") and state.get("native_tariff_force"):
+        return "tariff"
+    if method == "auto" and gateway_fault_active(runtime):
         return "tariff"
     if optimizer and direction == "discharge" and (
             (state.get("active") and state.get("source") == "optimizer"

@@ -467,7 +467,7 @@ def load_routing(monitored=False, paired=True, **options):
              '_stop_local_powerwall_dispatch_locked', '_stop_native_max_charge_locked',
              '_set_tesla_control_method', '_restore_local_grid_charging_via_cloud', '_stop_native_max_charge', '_try_native_max_charge', '_try_native_powerwall_force', '_powerwall_prefers_native_tariff',
              '_cloud_tariff_control_requested', '_cloud_tariff_charge_headroom_blocked', '_prepare_cloud_tariff_control', '_native_gateway_unreadable', '_cloud_renewal_while_gateway_unread',
-             '_finish_pending_tesla_restore_before_force', '_schedule_optimizer_retry_after_telemetry_gap',
+             '_finish_pending_tesla_restore_before_force', '_schedule_optimizer_retry_after_telemetry_gap', '_note_local_gateway_fault',
              'handle_force_charge', 'handle_force_discharge', 'persist_force_mode_state', 'restore_force_mode_from_persistence',
              '_local_powerwall_dispatch_config', '_local_powerwall_dispatch_acknowledged', '_local_powerwall_dispatch_failed', '_local_powerwall_generation_current', '_local_powerwall_settings_write_allowed'}
     nodes = [n for n in load_source_nodes(ROOT / 'custom_components/power_sync/__init__.py', names,
@@ -531,7 +531,9 @@ def load_routing(monitored=False, paired=True, **options):
               store=store, _select_restorable_tesla_tariff=lambda value: value,
               tesla_grid_charging_preferences={}, persisted_force_state={}, persisted_pending_restore={},
               callback=lambda function: function,
-              TELEMETRY_GAP_REPLAN_SECONDS=module.TELEMETRY_GAP_REPLAN_SECONDS)
+              TELEMETRY_GAP_REPLAN_SECONDS=module.TELEMETRY_GAP_REPLAN_SECONDS,
+              GATEWAY_FAULT_TARIFF_SECONDS=policy.GATEWAY_FAULT_TARIFF_SECONDS,
+              record_gateway_fault=policy.record_gateway_fault)
     replans = []
     def call_later(_hass, delay, action):
         replans.append((delay, action))
@@ -1038,6 +1040,17 @@ def test_optimizer_export_replans_soon_after_a_reading_gap_release(monkeypatch, 
         client.resume_battery_operation.assert_awaited_once()
         assert not ns['force_discharge_state']['active']
         assert client.dispatch_battery_power.await_count == 1
+        # Ticket 21 (Dec 10): a gateway failure holds Automatic on Tariff, so
+        # the re-plan does not hand the struggling gateway another local command.
+        runtime = ns['_local_powerwall_runtime']
+        from test_powerwall_control_method import policy
+        if case == 'optimizer_refusal':
+            assert not c.released_for_gateway_fault
+            assert not policy.gateway_fault_active(runtime)
+        else:
+            assert c.released_for_gateway_fault
+            assert policy.gateway_fault_active(runtime)
+            assert policy.runtime_route(runtime, ns['entry'].data, 'discharge', optimizer=True) == 'tariff'
         replans = ns['telemetry_gap_replans']
         if case in ('optimizer_gap', 'optimizer_unreachable'):
             assert [delay for delay, _ in replans] == [module.TELEMETRY_GAP_REPLAN_SECONDS]
@@ -1238,8 +1251,18 @@ def test_first_optimizer_fallback_defers_for_targetless_reserve_safe_replan():
         assert not c.pending
         assert saved['force_mode_state'] is None
         client.resume_battery_operation.assert_awaited_once()
-        # Only the next targetless-safeguarded request may enter the legacy
-        # handler. Do not repeatedly retry local with targetless scheduling.
+        from test_powerwall_control_method import policy
+        runtime=ns['_local_powerwall_runtime']
+        # Ticket 21 (Dec 10): Automatic now stays on Tariff after the gateway
+        # failed, so the next optimiser request takes the native tariff route
+        # (absent in this harness) and never sends local watts again.
+        assert policy.gateway_fault_active(runtime)
+        with pytest.raises(RuntimeError,match='Native Powerwall tariff provider is unavailable'):
+            await ns['_try_local_powerwall_force']('discharge',call(source='optimizer'),1,500)
+        assert client.dispatch_battery_power.await_count==1
+        # Once the hold ends, only the next targetless-safeguarded request may
+        # enter the legacy handler. Do not repeatedly retry local.
+        runtime.pop(policy.GATEWAY_FAULT_KEY)
         assert await ns['_try_local_powerwall_force']('discharge',call(source='optimizer'),1,500) is None
         assert client.dispatch_battery_power.await_count==1
     asyncio.run(run())
