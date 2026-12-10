@@ -2874,6 +2874,21 @@ def test_local_v1r_waits_fifteen_minutes_after_a_gateway_fault_without_tariff():
     asyncio.run(run())
 
 
+def test_local_v1r_hold_applies_while_failed_cleanup_remains_pending():
+    """Codex review on PR 302: an unacknowledged start whose cleanup also
+    failed leaves the force state pending; the optimiser must still wait."""
+    async def run():
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing(tesla_control_method='local')
+        policy.record_gateway_fault(ns['_local_powerwall_runtime'])
+        ns['force_discharge_state']['powerwall_local_dispatch'] = True
+        with pytest.raises(RuntimeError, match='retries Local V1R after 15 minutes'):
+            await ns['_try_local_powerwall_force']('discharge', call(source='optimizer'), 15, 2000)
+        client.dispatch_battery_power.assert_not_called()
+        await c.stop()
+    asyncio.run(run())
+
+
 def test_manual_local_command_is_not_held_by_a_recent_gateway_fault():
     async def run():
         from test_powerwall_control_method import policy

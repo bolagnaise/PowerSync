@@ -38721,10 +38721,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise HomeAssistantError("Optimizer local dispatch requires positive power")
         config = {**entry.data, **entry.options}
         from .powerwall_local.control_method import control_method, local_retry_held
-        if (source == "optimizer" and fixed_output is None and not pending
+        if (source == "optimizer" and fixed_output is None
                 and control_method(config) == "local" and local_retry_held(_local_powerwall_runtime)):
             # Explicit Local V1R never becomes Tariff. Give a gateway that just
-            # failed time to recover instead of sending it another command.
+            # failed time to recover instead of sending it another command,
+            # even while the failed action's cleanup is still pending; that
+            # cleanup retries on its own path.
             raise HomeAssistantError(
                 "Powerwall gateway failed during a recent Local V1R action; "
                 "the optimiser retries Local V1R after 15 minutes")
