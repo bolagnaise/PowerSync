@@ -478,3 +478,61 @@ def test_ordinary_api_error_does_not_pause_calls(foxess_api_module):
         asyncio.run(client._request("POST", "/op/test", {}))
     assert not isinstance(excinfo.value, foxess_api_module.FoxESSRateLimitedError)
     assert client.rate_limited_until() == 0.0
+
+
+def _scheduler_raw(max_w=30000, export_unit="W", groups=None):
+    return {
+        "enable": 1,
+        "groups": groups or [],
+        "properties": {
+            "fdpwr": {"unit": "W", "precision": 1, "range": {"min": 0, "max": max_w}},
+            "exportlimit": {"unit": export_unit, "precision": 1, "range": {"min": 0, "max": 100000}},
+        },
+    }
+
+
+def test_force_discharge_sizing_raises_output_under_a_row_export_cap(foxess_api_module):
+    size = foxess_api_module.force_discharge_output_params
+    # fdPwr is total output: house first, rest exported. The row cap holds export.
+    assert size(_scheduler_raw(), 15000) == {"fd_pwr": 29900, "export_limit": 15000}
+    # No unit-qualified row export cap, no maximum, or no headroom: output is the target.
+    assert size(_scheduler_raw(export_unit="kW"), 15000) == {"fd_pwr": 15000.0, "export_limit": None}
+    assert size({"properties": {}}, 15000) == {"fd_pwr": 15000.0, "export_limit": None}
+    assert size(None, 5000) == {"fd_pwr": 5000.0, "export_limit": None}
+    assert size(_scheduler_raw(max_w=15000), 15000) == {"fd_pwr": 15000.0, "export_limit": None}
+
+
+def _discharge_client(foxess_api_module, monkeypatch, keep_cap=True):
+    client = foxess_api_module.FoxESSCloudClient("api-key", "INV123")
+    writes = []
+    state = {"groups": []}
+
+    async def fake_get_scheduler(sn=""):
+        return _scheduler_raw(groups=state["groups"])
+
+    async def fake_set(groups, sn=""):
+        writes.append(groups)
+        stored = [dict(g, extraParam=dict(g["extraParam"])) for g in groups]
+        if not keep_cap:
+            for g in stored:
+                g["extraParam"].pop("exportLimit", None)
+        state["groups"] = stored
+        return {}
+
+    monkeypatch.setattr(client, "get_scheduler", fake_get_scheduler)
+    monkeypatch.setattr(client, "set_scheduler_v3", fake_set)
+    return client, writes
+
+
+def test_force_discharge_keeps_raised_output_only_while_the_cap_holds(foxess_api_module, monkeypatch):
+    client, writes = _discharge_client(foxess_api_module, monkeypatch)
+    asyncio.run(client.force_discharge(10, power_w=15000, target_soc=48, min_soc=48))
+    assert len(writes) == 1
+    extra = writes[0][0]["extraParam"]
+    assert (extra["fdPwr"], extra["exportLimit"]) == (29900.0, 15000.0)
+
+    client, writes = _discharge_client(foxess_api_module, monkeypatch, keep_cap=False)
+    asyncio.run(client.force_discharge(10, power_w=15000, target_soc=48, min_soc=48))
+    assert len(writes) == 2, "an unconfirmed cap falls back to the export target"
+    assert writes[1][0]["extraParam"]["fdPwr"] == 15000.0
+    assert "exportLimit" not in writes[1][0]["extraParam"]
