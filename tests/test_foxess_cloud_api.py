@@ -524,15 +524,29 @@ def _discharge_client(foxess_api_module, monkeypatch, keep_cap=True):
     return client, writes
 
 
-def test_force_discharge_keeps_raised_output_only_while_the_cap_holds(foxess_api_module, monkeypatch):
+def test_force_discharge_raises_output_only_after_the_cap_is_confirmed(foxess_api_module, monkeypatch):
     client, writes = _discharge_client(foxess_api_module, monkeypatch)
     asyncio.run(client.force_discharge(10, power_w=15000, target_soc=48, min_soc=48))
-    assert len(writes) == 1
-    extra = writes[0][0]["extraParam"]
-    assert (extra["fdPwr"], extra["exportLimit"]) == (29900.0, 15000.0)
+    params = [(w[0]["extraParam"]["fdPwr"], w[0]["extraParam"].get("exportLimit")) for w in writes]
+    assert params == [(15000.0, 15000.0), (29900.0, 15000.0)], "cap first at the target, then raise"
 
     client, writes = _discharge_client(foxess_api_module, monkeypatch, keep_cap=False)
     asyncio.run(client.force_discharge(10, power_w=15000, target_soc=48, min_soc=48))
-    assert len(writes) == 2, "an unconfirmed cap falls back to the export target"
-    assert writes[1][0]["extraParam"]["fdPwr"] == 15000.0
-    assert "exportLimit" not in writes[1][0]["extraParam"]
+    assert len(writes) == 1, "an unconfirmed cap never raises output"
+    assert writes[0][0]["extraParam"]["fdPwr"] == 15000.0
+
+
+def test_force_discharge_readback_failure_leaves_the_target_running(foxess_api_module, monkeypatch):
+    client, writes = _discharge_client(foxess_api_module, monkeypatch)
+    reads = {"n": 0}
+    original = client.get_scheduler
+
+    async def failing_second_read(sn=""):
+        reads["n"] += 1
+        if reads["n"] > 1:
+            raise foxess_api_module.FoxESSRateLimitedError("Too many attempts", 40404)
+        return await original(sn)
+
+    monkeypatch.setattr(client, "get_scheduler", failing_second_read)
+    asyncio.run(client.force_discharge(10, power_w=15000, target_soc=48, min_soc=48))
+    assert [w[0]["extraParam"]["fdPwr"] for w in writes] == [15000.0]

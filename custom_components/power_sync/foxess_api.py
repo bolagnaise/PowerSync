@@ -597,11 +597,15 @@ class FoxESSCloudClient:
                 ),
             }
 
-        result = await self.set_scheduler_v3([_group(sizing)])
+        plain = {"fd_pwr": max(0.0, float(power_w)), "export_limit": None}
         if sizing["export_limit"] is None:
-            return result
-        # The raised output is only safe while the row's export cap holds.
-        # If the device did not keep it, write the plain export target.
+            return await self.set_scheduler_v3([_group(plain)])
+        # Establish the row export cap while output is still the plain target,
+        # and raise output only once the device reports that cap. A failed or
+        # rate-limited readback then leaves the safe target running.
+        result = await self.set_scheduler_v3(
+            [_group({"fd_pwr": plain["fd_pwr"], "export_limit": sizing["export_limit"]})]
+        )
         try:
             readback = await self.get_scheduler()
             groups = readback.get("groups") if isinstance(readback, dict) else None
@@ -616,14 +620,12 @@ class FoxESSCloudClient:
         except Exception as err:  # noqa: BLE001 - treat as unconfirmed
             _LOGGER.debug("FoxESS Cloud: discharge export cap readback failed: %s", err)
             held = False
-        if held:
+        if not held:
+            _LOGGER.warning(
+                "FoxESS Cloud: force discharge export cap not confirmed; output stays at the export target"
+            )
             return result
-        _LOGGER.warning(
-            "FoxESS Cloud: force discharge export cap not confirmed; using the export target as output"
-        )
-        return await self.set_scheduler_v3(
-            [_group({"fd_pwr": max(0.0, float(power_w)), "export_limit": None})]
-        )
+        return await self.set_scheduler_v3([_group(sizing)])
 
     async def test_connection(self) -> tuple[bool, str]:
         """Test the connection to FoxESS Cloud API.
