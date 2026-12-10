@@ -12224,7 +12224,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             inverter_ac_limit_kw = float(
                 user_input.get(
                     CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
-                    self.config_entry.data.get(
+                    self._get_option(
                         CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
                         DEFAULT_SOLPLANET_INVERTER_AC_LIMIT_KW,
                     ),
@@ -12253,6 +12253,15 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 new_data[CONF_SOLPLANET_BATTERY_CAPACITY_KWH] = capacity_kwh
                 new_data[CONF_SOLPLANET_INVERTER_AC_LIMIT_KW] = inverter_ac_limit_kw
                 new_options = dict(self.config_entry.options)
+                # Options take precedence at setup, so keep any override in step.
+                for key in (
+                    CONF_SOLPLANET_CONFIG_ENTRY_ID,
+                    CONF_BATTERY_INTEGRATION_CONFIG_ENTRY_ID,
+                    CONF_SOLPLANET_BATTERY_CAPACITY_KWH,
+                    CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+                ):
+                    if key in new_options:
+                        new_options[key] = new_data[key]
                 self.hass.config_entries.async_update_entry(
                     self.config_entry, data=new_data, options=new_options
                 )
@@ -16248,7 +16257,9 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     self.config_entry.entry_id, {}
                 )
                 restore = entry_data.get("restore_solplanet_curtailment")
-                if callable(restore) and not await restore(stop=True):
+                # Not a permanent stop: the form may still be cancelled. Unload
+                # restores and stops this runtime when the change is saved.
+                if callable(restore) and not await restore():
                     return self.async_abort(
                         reason="solplanet_curtailment_restore_pending"
                     )
@@ -16277,7 +16288,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     restore = self.hass.data.get(DOMAIN, {}).get(
                         self.config_entry.entry_id, {}
                     ).get("restore_solplanet_curtailment")
-                    if callable(restore) and not await restore(stop=True):
+                    if callable(restore) and not await restore():
                         return self.async_abort(
                             reason="solplanet_curtailment_restore_pending"
                         )

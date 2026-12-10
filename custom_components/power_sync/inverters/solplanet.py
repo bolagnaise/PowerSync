@@ -214,12 +214,21 @@ class SolplanetBatteryController:
                 1,
                 math.ceil((elapsed_since_boundary + duration_minutes) / 60),
             )
-            if duration_hours > _MAX_SLOT_HOURS:
-                _LOGGER.error(
-                    "Solplanet dispatch duration exceeds the %d-hour schedule-slot limit",
-                    _MAX_SLOT_HOURS,
+            # A slot holds at most _MAX_SLOT_HOURS and cannot cross midnight.
+            # Longer planned blocks get the longest slot that fits; the
+            # optimizer re-dispatches every interval, so the slot rolls on.
+            fit_hours = min(
+                _MAX_SLOT_HOURS,
+                (24 * 60 - (start_hour * 60 + start_minute)) // 60,
+            )
+            if duration_hours > fit_hours >= 1:
+                _LOGGER.debug(
+                    "Solplanet %s request of %d minute(s) bounded to a %d-hour slot",
+                    mode,
+                    duration_minutes,
+                    fit_hours,
                 )
-                return False
+                duration_hours = fit_hours
             if (start_hour * 60) + start_minute + (duration_hours * 60) > 24 * 60:
                 _LOGGER.error(
                     "Solplanet dispatch would cross midnight and cannot be scheduled"

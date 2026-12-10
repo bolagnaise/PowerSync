@@ -349,3 +349,22 @@ def test_optimizer_solplanet_discharge_uses_guarded_hardware_only_path(succeeds)
         with pytest.raises(HomeAssistantError, match="not confirmed"):
             asyncio.run(namespace["run"](coordinator, 30, 10000))
     coordinator.force_discharge.assert_awaited_once_with(30, power_w=7500)
+
+
+def _options_method(name: str) -> ast.AsyncFunctionDef:
+    tree = ast.parse((INIT_PATH.parent / "config_flow.py").read_text())
+    flow = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PowerSyncOptionsFlow")
+    return next(n for n in flow.body if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
+
+
+def test_solplanet_connection_options_keep_option_overrides_in_step():
+    source = ast.unparse(_options_method("async_step_solplanet_connection"))
+    assert "if key in new_options:" in source
+    assert "new_options[key] = new_data[key]" in source
+    assert "CONF_SOLPLANET_INVERTER_AC_LIMIT_KW" in source
+
+
+def test_curtailment_options_do_not_permanently_stop_the_meter_before_commit():
+    method = _options_method("async_step_curtailment_options")
+    calls = [ast.unparse(n) for n in ast.walk(method) if isinstance(n, ast.Call) and ast.unparse(n.func) == "restore"]
+    assert calls and all("stop" not in call for call in calls)

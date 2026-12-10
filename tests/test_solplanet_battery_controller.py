@@ -311,6 +311,19 @@ def test_dispatch_that_would_cross_midnight_fails_without_writing():
     assert hass.services.calls == []
 
 
+def test_planned_block_longer_than_a_slot_dispatches_the_longest_slot():
+    hass = _FakeHass()
+    controller = _controller(hass)
+
+    assert asyncio.run(controller.force_charge(300, 3000)) is True
+    assert hass.services.calls[0][2]["slots"][0]["duration"] == 4
+
+    hass.services.calls.clear()
+    controller._current_slot_start = lambda: (3, 21, 0)
+    assert asyncio.run(controller.force_discharge(300, 3000)) is True
+    assert hass.services.calls[0][2]["slots"][0]["duration"] == 3
+
+
 def test_temporary_slot_replaces_the_day_and_sets_both_power_limits():
     hass = _FakeHass()
     hass.states.get(
