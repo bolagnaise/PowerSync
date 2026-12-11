@@ -36,7 +36,11 @@ from .curtailment_config import (
     get_curtailment_price_thresholds,
     get_effective_solar_curtailment_configuration,
 )
-from .registry_compat import iter_device_entries
+from .registry_compat import (
+    amber_source_active,
+    iter_device_entries,
+    remove_inactive_entry_rows,
+)
 from .tariff_time import tariff_components_for_datetime
 from .const import (
     CONF_POWERWALL_LOCAL_PAIRED,
@@ -265,6 +269,19 @@ from .tesla_alerts import powerwall_alert_attributes, split_powerwall_alerts
 from . import get_current_price_from_tariff_schedule
 
 _LOGGER = logging.getLogger(__name__)
+
+# Sensors only created while prices come from Amber; their registry rows are
+# orphaned (Unavailable) once the entry switches to another provider.
+_AMBER_EXCLUSIVE_SENSOR_KEYS = frozenset(
+    {
+        SENSOR_TYPE_AMBER_FORECAST_ACCURACY,
+        SENSOR_TYPE_AMBER_USAGE_TODAY_COST,
+        SENSOR_TYPE_AMBER_USAGE_YESTERDAY_COST,
+        SENSOR_TYPE_AMBER_USAGE_YESTERDAY_SAVINGS,
+        SENSOR_TYPE_AMBER_USAGE_MONTH_COST,
+        SENSOR_TYPE_AMBER_USAGE_MONTH_SAVINGS,
+    }
+)
 
 _FLOW_POWER_EXCLUSIVE_SENSOR_KEYS = frozenset(
     {
@@ -1995,6 +2012,20 @@ async def async_setup_entry(
         entry,
         electricity_provider,
     )
+    if not amber_source_active(entry):
+        removed_amber = remove_inactive_entry_rows(
+            er.async_get(hass),
+            platform=DOMAIN,
+            entry_id=entry.entry_id,
+            entity_domain="sensor",
+            keys=_AMBER_EXCLUSIVE_SENSOR_KEYS,
+        )
+        if removed_amber:
+            _LOGGER.info(
+                "Removed %d inactive Amber sensor registries: %s",
+                len(removed_amber),
+                ", ".join(removed_amber),
+            )
 
     network_envelope_manager = domain_data.get("network_envelope_manager")
     if network_envelope_manager is not None:
