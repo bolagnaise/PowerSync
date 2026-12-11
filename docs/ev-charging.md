@@ -148,7 +148,7 @@ The same pending-command handling applies when Zaptec uses an associated Tesla v
 
 PowerSync applies current limits to the installation linked to the selected charger in Zaptec. If current control is refused after updating, reconnect Zaptec in PowerSync's Home Assistant integration options to refresh the charger and installation pairing.
 
-An active battery force-charge or force-discharge timer pauses automatic EV evaluations. Quick EV Charge is a manual session and does not inherit Price Level's **Preserve Home Battery** setting.
+A force-discharge timer, or a force charge you started yourself, pauses automatic EV evaluations. The optimiser's own grid charging does not, so Price Level can start the car in the same cheap period. Quick EV Charge is a manual session and does not inherit Price Level's **Preserve Home Battery** setting.
 
 <a id="shared-charger-vehicles"></a>
 

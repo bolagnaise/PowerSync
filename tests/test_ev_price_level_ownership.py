@@ -13533,3 +13533,49 @@ def test_generic_charger_without_soc_warns_once_until_soc_returns(caplog):
         )
         assert asyncio.run(executor._get_vehicle_soc("generic_ev")) == 61
         assert "generic_ev" not in executor._default_soc_warned
+
+
+@pytest.mark.parametrize(
+    ("force_key", "source", "evaluated"),
+    [
+        ("force_charge_state", "optimizer", True),
+        ("force_charge_state", {"scope": "optimizer"}, True),
+        ("force_charge_state", "user", False),
+        ("force_discharge_state", "optimizer", False),
+    ],
+)
+def test_optimizer_grid_charge_does_not_silence_price_level(
+    force_key, source, evaluated,
+):
+    """Ticket 234: Price-Level waited out the optimiser's cheap grid charge.
+
+    The optimiser's own charge and its 0 W full-battery hold run at the prices
+    Price-Level starts on. A user Force Charge and any discharge still pause it.
+    """
+    hass = _FakeHass(price_settings={"opportunity_price_cents": 12})
+    entry = _FakeConfigEntry()
+    hass.data.setdefault("power_sync", {}).setdefault(entry.entry_id, {})[
+        force_key
+    ] = {"active": True, **(source if isinstance(source, dict) else {"source": source})}
+
+    calls = []
+
+    class _PriceLevel:
+        live_status = {}
+
+        async def evaluate_all_vehicles(self, price):
+            calls.append(price)
+            return {}
+
+    previous_scheduled = ev_planner.get_scheduled_charging_executor()
+    previous_price = ev_planner.get_price_level_executor()
+    coordinator = ev_planner.EVChargingModeCoordinator(hass, entry)
+    try:
+        ev_planner.set_scheduled_charging_executor(None)
+        ev_planner.set_price_level_executor(_PriceLevel())
+        asyncio.run(coordinator.evaluate({}, -13.0))
+    finally:
+        ev_planner.set_scheduled_charging_executor(previous_scheduled)
+        ev_planner.set_price_level_executor(previous_price)
+
+    assert calls == ([-13.0] if evaluated else [])

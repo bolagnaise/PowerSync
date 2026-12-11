@@ -15073,7 +15073,14 @@ class EVChargingModeCoordinator:
             entry_data = self.hass.data.get(self._domain, {}).get(self.config_entry.entry_id, {})
             fd_state = entry_data.get("force_discharge_state", {})
             fc_state = entry_data.get("force_charge_state", {})
-            if fd_state.get("active") or fc_state.get("active"):
+            # The optimiser's own grid charge (and its 0 W full-battery hold)
+            # runs at the cheap prices Price-Level waits for; skipping here
+            # kept the car from starting for as long as it lasted (ticket 234).
+            fc_blocks = fc_state.get("active") and "optimizer" not in (
+                str(fc_state.get("source") or "").strip().lower(),
+                str(fc_state.get("scope") or "").strip().lower(),
+            )
+            if fd_state.get("active") or fc_blocks:
                 force_type = "discharge" if fd_state.get("active") else "charge"
                 _LOGGER.debug(
                     "EV Coordinator: skipping — force %s active", force_type
