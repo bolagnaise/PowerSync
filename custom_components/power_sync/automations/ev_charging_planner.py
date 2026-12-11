@@ -15076,9 +15076,9 @@ class EVChargingModeCoordinator:
             # The optimiser's own grid charge (and its 0 W full-battery hold)
             # runs at the cheap prices Price-Level waits for; skipping here
             # kept the car from starting for as long as it lasted (ticket 234).
-            fc_blocks = fc_state.get("active") and "optimizer" not in (
-                str(fc_state.get("source") or "").strip().lower(),
-                str(fc_state.get("scope") or "").strip().lower(),
+            # Check source only: a local dispatch's scope can outlive it.
+            fc_blocks = fc_state.get("active") and (
+                str(fc_state.get("source") or "").strip().lower() != "optimizer"
             )
             if fd_state.get("active") or fc_blocks:
                 force_type = "discharge" if fd_state.get("active") else "charge"

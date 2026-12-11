@@ -13539,7 +13539,7 @@ def test_generic_charger_without_soc_warns_once_until_soc_returns(caplog):
     ("force_key", "source", "evaluated"),
     [
         ("force_charge_state", "optimizer", True),
-        ("force_charge_state", {"scope": "optimizer"}, True),
+        ("force_charge_state", {"source": "user", "scope": "optimizer"}, False),
         ("force_charge_state", "user", False),
         ("force_discharge_state", "optimizer", False),
     ],
