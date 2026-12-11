@@ -24613,10 +24613,14 @@ async def _action_start_ev_charging_dynamic_locked(
     # For solar_surplus mode, skip the immediate notification — a notification will be
     # sent when charging actually starts (after conditions are met) in _dynamic_ev_update
     notify_on_start = params.get("notify_on_start", True)
+    # A deferred Smart Schedule car is held at 0 A with no charge command
+    # sent, so it has not started (ticket 231).
+    held_at_zero = defer_battery_target_start and deferred_observed_amps is None
     if (
         notify_on_start
         and dynamic_mode != "solar_surplus"
         and not adopted_price_level
+        and not held_at_zero
         and not (transport_pending or zaptec_start_pending)
     ):
         try:

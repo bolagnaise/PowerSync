@@ -10673,8 +10673,14 @@ def test_dynamic_start_defers_second_battery_target_vehicle(monkeypatch):
         set_amps_calls.append((vehicle_id, amps))
         return True
 
+    pushes: list[str] = []
+
+    async def fake_push(hass, title, message, **kwargs):
+        pushes.append(message)
+
     monkeypatch.setattr(actions, "_action_start_ev_charging", fake_start)
     monkeypatch.setattr(actions, "_set_vehicle_amps", fake_set_vehicle_amps)
+    monkeypatch.setattr(actions, "_send_expo_push", fake_push)
 
     hass = _Hass([])
     actions._dynamic_ev_state.clear()
@@ -10723,6 +10729,8 @@ def test_dynamic_start_defers_second_battery_target_vehicle(monkeypatch):
     state = actions._dynamic_ev_state["entry-1"]["ble_tesla_yf88"]
     assert state["current_amps"] == 0
     assert state["charging_started"] is False
+    # Ticket 231: a car held at 0 A must not be announced as started.
+    assert pushes == []
 
 
 def test_dynamic_start_does_not_defer_no_grid_import_vehicle(monkeypatch):
