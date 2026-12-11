@@ -1889,3 +1889,108 @@ def test_powersync_copy_paste_auth_url_carries_stable_config_entry_identity():
 
     assert "client_instance_id=ha-entry-instance-01" in auth_url
     assert "client_type=home_assistant" in auth_url
+
+
+def test_powersync_proxy_live_status_is_polled_every_30_seconds(monkeypatch):
+    """Cloud proxy live_status is a billed request: 15 s ticks reuse the last
+    reading and fetch every 30 s; direct Fleet/Teslemetry keep 15 s."""
+    # The module this class was defined in (other test files may re-import
+    # power_sync.coordinator, so don't look it up by name).
+    coordinator_globals = TeslaEnergyCoordinator._async_update_data.__globals__
+
+    clock = [5000.0]
+    monkeypatch.setattr(coordinator_globals["time"], "monotonic", lambda: clock[0])
+    fetches = []
+
+    async def fetch(session, url, *args, **kwargs):
+        fetches.append(url)
+        return {"response": {"solar_power": 0, "grid_power": 1500, "battery_power": 0,
+                             "load_power": 1500, "percentage_charged": 80, "grid_status": "Active"}}
+
+    monkeypatch.setitem(coordinator_globals, "_fetch_with_retry", fetch)
+
+    def run(provider):
+        fetches.clear()
+        coordinator = _new_stream_tesla_coordinator()
+        coordinator.api_provider = provider
+        coordinator._teslemetry_stream_connected = False
+        coordinator._token_getter = None
+        coordinator._get_current_token = lambda: "token"
+        coordinator._tesla_headers = lambda token=None: {}
+        coordinator.session = None
+        coordinator.api_base_url = "https://example.invalid"
+        results = []
+        for _ in range(5):  # ticks at 0, 15, 30, 45, 60 s
+            coordinator.data = asyncio.run(coordinator._async_update_data())
+            results.append(coordinator.data)
+            clock[0] += 15
+        return results
+
+    results = run(TESLA_PROVIDER_POWERSYNC)
+    assert len(fetches) == 3, "PowerSync proxy should be fetched at 0, 30 and 60 s"
+    assert results[1] is results[0], "the in-between tick reuses the last reading"
+    run(TESLA_PROVIDER_TESLEMETRY)
+    assert len(fetches) == 5, "Teslemetry REST keeps the 15 s cadence"
+
+
+def test_powersync_proxy_throttle_skips_additional_solar_sites(monkeypatch):
+    """Additional-solar sites integrate solar every tick, so they are never
+    served a reused snapshot (which would invalidate solar accounting)."""
+    # The module this class was defined in (other test files may re-import
+    # power_sync.coordinator, so don't look it up by name).
+    coordinator_globals = TeslaEnergyCoordinator._async_update_data.__globals__
+
+    fetches = []
+
+    async def fetch(session, url, *args, **kwargs):
+        fetches.append(url)
+        raise UpdateFailed("stop after proving the REST read ran")
+
+    monkeypatch.setitem(coordinator_globals, "_fetch_with_retry", fetch)
+    coordinator = _new_stream_tesla_coordinator()
+    coordinator.api_provider = TESLA_PROVIDER_POWERSYNC
+    coordinator._additional_solar_enabled = True
+    coordinator._powersync_live_status_polled_at = coordinator_globals["time"].monotonic()
+    coordinator._local_powerwall_energy_data = lambda: None
+    coordinator._teslemetry_stream_connected = False
+    coordinator._token_getter = None
+    coordinator._get_current_token = lambda: "token"
+    coordinator._tesla_headers = lambda token=None: {}
+    coordinator.session = None
+    coordinator.api_base_url = "https://example.invalid"
+    coordinator._energy_acc.invalidate_site_solar = lambda data: pytest.fail("must not invalidate")
+    with pytest.raises(UpdateFailed):
+        asyncio.run(coordinator._async_update_data())
+    assert len(fetches) == 1, "a recent poll must not throttle an additional-solar site"
+
+
+def test_powersync_proxy_retries_next_tick_after_a_failed_poll(monkeypatch):
+    """A failed Cloud poll must not be followed by a cached 'success'."""
+    # The module this class was defined in (other test files may re-import
+    # power_sync.coordinator, so don't look it up by name).
+    coordinator_globals = TeslaEnergyCoordinator._async_update_data.__globals__
+
+    clock = [9000.0]
+    monkeypatch.setattr(coordinator_globals["time"], "monotonic", lambda: clock[0])
+    fetches = []
+
+    async def fetch(session, url, *args, **kwargs):
+        fetches.append(url)
+        raise UpdateFailed("proxy unavailable")
+
+    monkeypatch.setitem(coordinator_globals, "_fetch_with_retry", fetch)
+    coordinator = _new_stream_tesla_coordinator()
+    coordinator.api_provider = TESLA_PROVIDER_POWERSYNC
+    coordinator._teslemetry_stream_connected = False
+    coordinator._token_getter = None
+    coordinator._get_current_token = lambda: "token"
+    coordinator._tesla_headers = lambda token=None: {}
+    coordinator._local_powerwall_energy_data = lambda: None
+    coordinator.session = None
+    coordinator.api_base_url = "https://example.invalid"
+    for _ in range(2):
+        with pytest.raises(UpdateFailed):
+            asyncio.run(coordinator._async_update_data())
+        coordinator.last_update_success = False
+        clock[0] += 15
+    assert len(fetches) == 2
