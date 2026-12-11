@@ -163,6 +163,24 @@ async def _tesla_grid_export_write_result(
     return False, "Tesla returned an invalid grid export response"
 
 
+def _native_max_commitment_eligible(
+    status: dict[str, Any], direction: str, source: str, low_soc_export: bool
+) -> bool:
+    """Return whether a native Max episode may carry the optimizer's hold.
+
+    Only a verified optimizer export qualifies. The low-SOC route must release
+    as soon as a fresh plan says so, and native charge keeps its EV headroom
+    lifecycle without the anti-thrash lease.
+    """
+    return bool(
+        direction == "discharge"
+        and source == "optimizer"
+        and status.get("phase") == "active"
+        and status.get("active") is True
+        and not low_soc_export
+    )
+
+
 def _should_sync_sigenergy_static_tariff_on_startup(
     electricity_provider: str,
     battery_system: str,
@@ -38389,15 +38407,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             state = force_charge_state if direction == "charge" else force_discharge_state
             phase = status.get("phase")
             active = phase in ("applying", "active", "restoring", "settling", "restored")
+            source = "user" if _native_max_context["call"] is None else _control_call_source(_native_max_context["call"])
             state.update(active=active, native_tariff_force=bool(phase),
-                source="user" if _native_max_context["call"] is None else _control_call_source(_native_max_context["call"]),
+                source=source,
                 expires_at=datetime.fromtimestamp(status["expires_at"], dt_util.UTC) if phase else None,
                 hardware_expires_at=None, power_w=0, power_target_basis="native_tariff",
                 command_status=("accepted" if status.get("active") else "pending" if phase in ("prepared", "applying")
                                 else "restore_pending" if active else None),
                 startup_kick_w=status.get("startup_kick_w"), handoff_phase=status.get("handoff_phase"),
                 control_route_reason="low_usable_soc_export" if phase and _native_max_context.get("low_soc_export") else None,
-                commitment_eligible=False)
+                commitment_eligible=_native_max_commitment_eligible(
+                    status, direction, source, bool(_native_max_context.get("low_soc_export"))))
             if direction == "charge":
                 state["native_max_charge"] = bool(phase)
             if not phase:
