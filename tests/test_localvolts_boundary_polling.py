@@ -54,6 +54,7 @@ def environment():
         "_localvolts_interval_start",
         "_localvolts_interval_is_current",
         "_localvolts_has_current_prices",
+        "_localvolts_single_end",
         "LocalvoltsPriceCoordinator",
     }
     nodes = [node for node in tree.body if getattr(node, "name", None) in names]
@@ -86,6 +87,9 @@ def environment():
     coordinator.data = None
     coordinator.last_update_success = False
     coordinator.notifications = 0
+    coordinator.hass = SimpleNamespace(
+        async_create_background_task=lambda coro, _name: asyncio.ensure_future(coro),
+    )
     return namespace, coordinator, clock
 
 
@@ -458,10 +462,11 @@ def test_ev_price_recommendation_reads_localvolts_earnings_as_positive():
     assert 'export_price_cents = -price.get("perKwh", -8.0)' in view_source
 
 
-def test_p2p_figures_fetched_once_per_interval_and_dropped_when_stale(environment):
+def test_p2p_figures_never_delay_prices_and_publish_when_they_arrive(environment):
     _, coordinator, clock = environment
     end = BASE + timedelta(minutes=5)
     responses = [[interval(end)], [interval(end)], [interval(end + timedelta(minutes=5))]]
+    release = asyncio.Event()
 
     class Client:
         p2p_calls = 0
@@ -472,6 +477,7 @@ def test_p2p_figures_fetched_once_per_interval_and_dropped_when_stale(environmen
         async def p2p_for_interval(self, _nmi, interval_end):
             Client.p2p_calls += 1
             if interval_end == end:
+                await release.wait()
                 return {"export": {"share": 0.5}}
             raise RuntimeError("v2 unavailable")
 
@@ -479,14 +485,20 @@ def test_p2p_figures_fetched_once_per_interval_and_dropped_when_stale(environmen
 
     async def run():
         clock.now = BASE + timedelta(seconds=20)
-        data = await coordinator._async_update_data()
-        assert data["p2p"]["circuits"]["export"]["share"] == 0.5
-        coordinator.data = data
-        data = await coordinator._async_update_data()
-        assert Client.p2p_calls == 1 and data["p2p"]["interval_end"] == end.isoformat()
-        coordinator.data = data
+        await coordinator.async_refresh()
+        # Prices are published while the P2P request is still outstanding.
+        assert coordinator.data["current"] and coordinator.data["p2p"] == {}
+        assert coordinator.notifications == 0
+        release.set()
+        await coordinator._p2p_task
+        assert coordinator.data["p2p"]["circuits"]["export"]["share"] == 0.5
+        assert coordinator.notifications == 1
+        await coordinator.async_refresh()
+        assert Client.p2p_calls == 1
+        assert coordinator.data["p2p"]["interval_end"] == end.isoformat()
         clock.now = end + timedelta(seconds=20)
-        data = await coordinator._async_update_data()
-        assert data["p2p"] == {} and Client.p2p_calls == 2
-        assert data["current"]
+        await coordinator.async_refresh()
+        await coordinator._p2p_task
+        assert coordinator.data["p2p"] == {} and Client.p2p_calls == 2
+        assert coordinator.data["current"]
     asyncio.run(run())

@@ -2432,6 +2432,17 @@ def _localvolts_has_current_prices(data: Any, now: datetime) -> bool:
     return {"general", "feedIn"} <= channels
 
 
+def _localvolts_single_end(rows: Any) -> str | None:
+    """Return the one interval end shared by ``rows``, if there is exactly one."""
+    if not isinstance(rows, list):
+        return None
+    ends = {row.get("nemTime") for row in rows if isinstance(row, dict)}
+    if len(ends) != 1:
+        return None
+    end = next(iter(ends))
+    return end if isinstance(end, str) else None
+
+
 class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
     """Coordinator to fetch Localvolts electricity price data.
 
@@ -2484,6 +2495,9 @@ class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
             self._boundary_poll_cancel = None
         if self._boundary_poll_task is not None:
             self._boundary_poll_task.cancel()
+        p2p_task = getattr(self, "_p2p_task", None)
+        if p2p_task is not None and not p2p_task.done():
+            p2p_task.cancel()
 
     async def _async_boundary_poll(self, now: datetime) -> None:
         """Refresh at each boundary and retry missing prices for three minutes."""
@@ -2636,7 +2650,7 @@ class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
                 if not current_prices and isinstance(self.data, dict) and self.data.get("current"):
                     _LOGGER.warning("Localvolts current prices expired; prices are unavailable")
             forecast_prices = [row for row in forecast_prices if row["price_available"]]
-            p2p = await self._p2p_for_current(current_prices)
+            p2p = self._p2p_for_current(current_prices)
             _LOGGER.debug(
                 "Localvolts data: %d current entries, %d forecast entries",
                 len(current_prices),
@@ -2655,32 +2669,45 @@ class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
         except Exception as err:
             raise UpdateFailed(f"Error fetching Localvolts data: {err}") from err
 
-    async def _p2p_for_current(self, current_prices: list[dict[str, Any]]) -> dict[str, Any]:
-        """Return P2P figures for the current interval, fetched once per interval.
+    def _p2p_for_current(self, current_prices: list[dict[str, Any]]) -> dict[str, Any]:
+        """Return cached P2P figures for the current interval.
 
         P2P figures are display-only and come from Localvolts' v2 per-circuit
-        rows; a failure never affects prices.
+        rows. They are fetched in the background once per interval and
+        published when they arrive, so a slow or failing v2 endpoint never
+        delays prices or price-triggered optimization.
         """
-        ends = {row.get("nemTime") for row in current_prices if isinstance(row, dict)}
-        if len(ends) != 1:
-            return {}
-        end_value = next(iter(ends))
-        if not isinstance(end_value, str):
+        end_value = _localvolts_single_end(current_prices)
+        if end_value is None:
             return {}
         if getattr(self, "_p2p_attempted_end", None) != end_value:
             self._p2p_attempted_end = end_value
             fetch = getattr(self.client, "p2p_for_interval", None)
             if fetch is not None:
-                try:
-                    end = datetime.fromisoformat(end_value.replace("Z", "+00:00"))
-                    figures = await fetch(self.nmi, end)
-                except Exception as err:  # noqa: BLE001 - optional display data
-                    _LOGGER.debug("Localvolts P2P figures unavailable: %s", err)
-                    figures = {}
-                if figures:
-                    self._p2p_figures = {"interval_end": end_value, "circuits": figures}
+                self._p2p_task = self.hass.async_create_background_task(
+                    self._async_fetch_p2p(end_value, fetch),
+                    "powersync_localvolts_p2p",
+                )
         figures = getattr(self, "_p2p_figures", None) or {}
         return figures if figures.get("interval_end") == end_value else {}
+
+    async def _async_fetch_p2p(self, end_value: str, fetch) -> None:
+        """Fetch one interval's P2P figures and publish them if still current."""
+        try:
+            end = datetime.fromisoformat(end_value.replace("Z", "+00:00"))
+            figures = await fetch(self.nmi, end)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - optional display data
+            _LOGGER.debug("Localvolts P2P figures unavailable: %s", err)
+            return
+        if not figures or self._boundary_poll_stopped:
+            return
+        self._p2p_figures = {"interval_end": end_value, "circuits": figures}
+        data = self.data if isinstance(self.data, dict) else None
+        if data and _localvolts_single_end(data.get("current") or []) == end_value:
+            self.data = {**data, "p2p": self._p2p_figures}
+            self.async_update_listeners()
 
 
 # ============================================================
