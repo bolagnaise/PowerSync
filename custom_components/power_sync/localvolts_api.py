@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import logging
+import math
 from typing import Any
 
 import aiohttp
@@ -75,6 +76,62 @@ def _is_auth_failure(status: int, body: str) -> bool:
         return True
     text = body.lower()
     return status == 500 and ("api key" in text or "partner" in text)
+
+
+def p2p_by_circuit(rows: Any, interval_end: datetime) -> dict[str, dict[str, Any]]:
+    """Return each circuit's peer-to-peer figures for one interval (v2 rows).
+
+    ``proportionP2P`` is the 0-1 share of the interval's volume matched with
+    peers. The matched rate is ``matchedCost / (volume x proportionP2P)``,
+    published in c/kWh, and is absent when nothing matched. A field the API
+    did not report is absent, never zero.
+    """
+    if not isinstance(rows, list):
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        circuit = str(row.get("circuit") or "").strip().lower()
+        end = row.get("intervalEnd")
+        if not circuit or not isinstance(end, str):
+            continue
+        try:
+            parsed = datetime.fromisoformat(end.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo is None or parsed != interval_end:
+            continue
+        share = _finite(row.get("proportionP2P"))
+        if share is None:
+            continue
+        entry: dict[str, Any] = {
+            "share": share,
+            "quality": row.get("quality"),
+            "interval_end": end,
+        }
+        matched_cost = _finite(row.get("matchedCost"))
+        volume = _finite(row.get("volume"))
+        if matched_cost is not None:
+            entry["matched_cost"] = matched_cost
+        if volume is not None:
+            entry["volume_kwh"] = volume
+        if matched_cost is not None and volume and share > 0:
+            entry["matched_rate_c_per_kwh"] = round(
+                matched_cost / (volume * share) * 100, 4,
+            )
+        result[circuit] = entry
+    return result
+
+
+def _finite(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 class LocalvoltsClient:
@@ -159,6 +216,46 @@ class LocalvoltsClient:
         except Exception as err:
             _LOGGER.error("Localvolts API unexpected error: %s", err)
             return []
+
+    async def get_circuit_intervals(
+        self, nmi: str, from_dt: str, to_dt: str,
+    ) -> list[dict[str, Any]]:
+        """Fetch v2 per-circuit interval rows, which carry the P2P fields.
+
+        Optional extra data: every failure is logged at debug and returns [].
+        """
+        url = f"{LOCALVOLTS_API_BASE_URL.rsplit('/v1', 1)[0]}/v2/customer/interval"
+        params = {"NMI": nmi, "from": from_dt, "to": to_dt}
+        try:
+            async with self.session.get(
+                url,
+                headers=self._headers,
+                params=params,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as response:
+                if response.status != 200:
+                    _LOGGER.debug("Localvolts v2 interval error %s", response.status)
+                    return []
+                data = await response.json()
+        except Exception as err:  # noqa: BLE001 - optional data must never fail pricing
+            _LOGGER.debug("Localvolts v2 interval request failed: %s", err)
+            return []
+        if (error := api_error(data)) is not None:
+            _LOGGER.debug("Localvolts v2 interval refused: %s", error[:200])
+            return []
+        return interval_rows(data, nmi)
+
+    async def p2p_for_interval(
+        self, nmi: str, interval_end: datetime,
+    ) -> dict[str, dict[str, Any]]:
+        """Return each circuit's P2P figures for the interval ending ``interval_end``."""
+        start = interval_end - timedelta(minutes=2 * INTERVAL_MINUTES)
+        rows = await self.get_circuit_intervals(
+            nmi,
+            start.astimezone(timezone.utc).strftime(API_TIME_FORMAT),
+            interval_end.astimezone(timezone.utc).strftime(API_TIME_FORMAT),
+        )
+        return p2p_by_circuit(rows, interval_end)
 
     async def validate_credentials(
         self, nmi: str

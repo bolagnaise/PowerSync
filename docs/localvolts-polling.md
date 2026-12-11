@@ -18,3 +18,20 @@ that is an error message, or rows for a different NMI, are not used as prices.
 When a new interval's prices arrive, the optimizer re-plans straight away
 rather than waiting for the next five-minute boundary, so a wholesale spike is
 acted on in the interval it happens.
+
+## Peer-to-peer (P2P) share
+
+Once each interval's prices arrive, PowerSync also reads Localvolts' per-circuit
+figures for that interval and shows them as two sensors:
+`sensor.power_sync_localvolts_p2p_export_share` and
+`sensor.power_sync_localvolts_p2p_import_share`. Each shows the percentage of
+that interval's export or import matched with peers. Its attributes give the
+matched rate in c/kWh, the matched cost, the volume and the interval end. If
+Localvolts doesn't report P2P figures for an interval, the sensors show unknown.
+P2P figures never affect prices.
+
+The optimizer keeps valuing exports at Localvolts' `earningsFlexUp`. That is
+what one more exported kWh earns in the interval, whether it is matched with a
+peer or sold on the spot market. Peer matches are set against estimated
+volumes, so the matched share or rate is not added on top. Adding it would
+count the same earnings twice.
