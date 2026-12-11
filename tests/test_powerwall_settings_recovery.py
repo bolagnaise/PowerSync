@@ -276,6 +276,22 @@ async def test_real_handler_atomic_store_and_both_admission_surfaces_across_rest
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("acknowledgements", [(False, False), (True, False), (False, True)])
+async def test_real_handler_reports_refusal_code_instead_of_unknown_error(acknowledgements):
+    # Ticket 236: resume with the acknowledgement toggles left off showed only "Unknown error".
+    ns, runtime, saved, site, _, call = integrated_fixture()
+    request = accept(await call({"operation": "inspect"}))
+    request["acknowledge"], request["accept_unknown_full_configuration_write"] = acknowledgements
+    with pytest.raises(ns["HomeAssistantError"],
+                       match="unknown_full_configuration_risk_acknowledgement_required") as raised:
+        await call(request)
+    assert not isinstance(raised.value, ValueError)
+    assert isinstance(raised.value.__cause__, m.SettingsRecoveryError)
+    assert runtime["powerwall_settings_pending"] and not ns["_native_limits_allowed"](False)
+    assert saved["tesla_settings_pending"] and not site._effects
+
+
+@pytest.mark.asyncio
 async def test_real_late_receipt_updates_history_without_clearing_new_uncertainty():
     ns, runtime, saved, _, _, call = integrated_fixture()
     old = deepcopy(runtime["powerwall_settings_pending"])
@@ -304,7 +320,7 @@ async def test_real_unverified_save_never_opens_runtime_admission(written):
             await original_save(value)
     ns["store"].async_save = AsyncMock(side_effect=write)
     ns["Store"] = lambda *args, **kwargs: NS(async_load=AsyncMock(return_value={"wrong": "readback"}))
-    with pytest.raises(ValueError, match="persistence unconfirmed"):
+    with pytest.raises(ns["HomeAssistantError"], match="persistence unconfirmed"):
         await call(request)
     assert runtime["powerwall_settings_pending"]
     assert not ns["_local_powerwall_settings_write_allowed"]()
@@ -312,7 +328,7 @@ async def test_real_unverified_save_never_opens_runtime_admission(written):
     assert "powerwall_settings_recovering" not in runtime and not site._effects
     if written:
         assert saved["tesla_settings_pending"] is None and saved["tesla_settings_history"]
-        with pytest.raises(ValueError, match="reload required"):
+        with pytest.raises(ns["HomeAssistantError"], match="reload required"):
             await call({"operation": "inspect"})
     else:
         assert saved["tesla_settings_pending"] and not saved.get("tesla_settings_history")
