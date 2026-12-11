@@ -46,6 +46,9 @@ def vehicle_list(monkeypatch):
     for relative_path, name in (
         ("ev_load.py", "power_sync.ev_load"),
         ("automations/ev_vehicle_capacity.py", "power_sync.automations.ev_vehicle_capacity"),
+        # The view imports this lazily; load it here so the test does not
+        # depend on an earlier test having left it in sys.modules.
+        ("tesla_vehicle_capacity.py", "power_sync.tesla_vehicle_capacity"),
     ):
         spec = importlib.util.spec_from_file_location(name, COMPONENT / relative_path)
         module = importlib.util.module_from_spec(spec)
@@ -53,6 +56,7 @@ def vehicle_list(monkeypatch):
         spec.loader.exec_module(module)
 
     const = types.ModuleType("power_sync.const")
+    const.DOMAIN = "power_sync"
     const.CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH = "generic_charger_battery_capacity_kwh"
     monkeypatch.setitem(sys.modules, const.__name__, const)
     planner = types.ModuleType("power_sync.automations.ev_charging_planner")
