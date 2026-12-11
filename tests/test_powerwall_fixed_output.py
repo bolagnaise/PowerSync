@@ -266,8 +266,38 @@ def test_zero_hold_tolerates_negative_gateway_home_load(mode):
     sample = fixed_snapshot(load=-24.25, solar=0)
     assert module.battery_watts(mode, 0, sample, fixed_config(),
                                 target_basis="battery_output") == 0
-    with pytest.raises(ValueError, match="coherent.*gateway Home Load: -24.25 W"):
-        module.battery_watts(mode, 1800, sample, fixed_config(),
+    if mode == "discharge":
+        with pytest.raises(ValueError, match="coherent.*gateway Home Load: -24.25 W"):
+            module.battery_watts(mode, 1800, sample, fixed_config(),
+                                 target_basis="battery_output")
+
+
+@pytest.mark.parametrize("permission,expected", [(True, -4000), (False, -4000)])
+def test_fixed_charge_tolerates_slightly_negative_gateway_home_load(permission, expected):
+    # Ticket-172: a 4000 W charge with over 6 kW PV was refused because the
+    # gateway reported Home Load -19 W. Charging counts it as zero load, so
+    # site import is overstated and spare solar understated, never the reverse.
+    sample = fixed_snapshot(load=-19, solar=6000, grid_charging_enabled=permission)
+    assert module.battery_watts("charge", 4000, sample, fixed_config(),
+                                target_basis="battery_output") == expected
+    # Without grid charging, spare solar excludes the negative reading.
+    short = fixed_snapshot(load=-19, solar=3000, grid_charging_enabled=False)
+    assert module.battery_watts("charge", 4000, short, fixed_config(),
+                                target_basis="battery_output") == -3000
+    # The import limit still uses zero load, not the negative reading.
+    with pytest.raises(ValueError, match="site import limit"):
+        module.battery_watts("charge", 4000, fixed_snapshot(load=-19, solar=0, grid_charging_enabled=True),
+                             {**fixed_config(), "optimization_max_grid_import_w": 3990}, target_basis="battery_output")
+    # The gateway export limit still sees the raw reading (export 2019 W > 2005 W).
+    with pytest.raises(ValueError, match="site export limit"):
+        module.battery_watts("charge", 4000, fixed_snapshot(load=-19, solar=6000, exported=2.005,
+                             grid_charging_enabled=True), fixed_config(), target_basis="battery_output")
+    assert module.battery_watts("charge", 4000, fixed_snapshot(load=-19, solar=6000, exported=2.02,
+                                grid_charging_enabled=True), fixed_config(),
+                                target_basis="battery_output") == -4000
+    # Fixed discharge still refuses the reading: zero load would understate export.
+    with pytest.raises(ValueError, match="coherent.*gateway Home Load: -19 W"):
+        module.battery_watts("discharge", 1800, sample, fixed_config(),
                              target_basis="battery_output")
 
 

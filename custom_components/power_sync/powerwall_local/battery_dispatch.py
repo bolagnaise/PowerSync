@@ -268,11 +268,18 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict,
     load, solar = _number(snapshot.load_w, "home power"), _number(snapshot.solar_w, "solar power")
     # Signed PV meters include standby consumption. Preserve that draw in
     # the site-flow calculation rather than rejecting it or clamping it away.
-    if load < 0 and (target_w == 0 or output_mode == "up_to"):
+    export_load = load  # a charge keeps the raw reading for its export check
+    if load < 0 and (target_w == 0 or output_mode == "up_to" or mode == "charge"):
         # A 0 W hold commands no battery power whatever the home draws, so a
         # negative gateway reading cannot change it. Count it as zero load,
         # which can only overstate site import in the checks below. An up-to
         # discharge follows home demand, so a negative reading means none.
+        # For a charge, zero load overstates import and shrinks the
+        # spare-solar share; its export check keeps the raw reading so
+        # export is never understated (ticket-172: 4000 W refused at Home
+        # Load -19 W). Fixed discharge still refuses the reading.
+        if not (mode == "charge" and target_w != 0):
+            export_load = 0.0
         load = 0.0
     elif load < 0:
         raise ValueError(
@@ -344,7 +351,7 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict,
     grid = load - solar - watts
     if grid + (reservation if mode == "charge" else 0) > imported + 1e-6:
         raise ValueError("Fixed battery output would exceed the site import limit")
-    if grid < -exported - 1e-6:
+    if min(grid, export_load - solar - watts) < -exported - 1e-6:
         raise ValueError("Fixed battery output would exceed the site export limit or permission")
     return watts
 
