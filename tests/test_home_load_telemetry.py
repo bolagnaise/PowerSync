@@ -1624,7 +1624,7 @@ def _w3rt1e_ev_load_snapshot(scenario: str, now: datetime):
     return aggregate_ev_load(
         [
             EvLoadObservation(
-                "vehicle:lrwyhcek8tc828420", "LRWYHCEK8TC828420", *w3rt1e,
+                "vehicle:5yjtest0000000201", "5YJTEST0000000201", *w3rt1e,
                 EvMeasurementKind.VEHICLE,
             ),
             EvLoadObservation(

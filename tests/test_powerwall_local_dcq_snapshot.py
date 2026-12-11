@@ -1221,7 +1221,7 @@ def test_local_status_api_ignores_asleep_or_offline_restored_charging_car(
     ] = ev_load.aggregate_ev_load(
         [
             ev_load.EvLoadObservation(
-                "vehicle:lrwyhcek8tc828420", "LRWYHCEK8TC828420", *w3rt1e,
+                "vehicle:5yjtest0000000201", "5YJTEST0000000201", *w3rt1e,
                 ev_load.EvMeasurementKind.VEHICLE,
             ),
             ev_load.EvLoadObservation(

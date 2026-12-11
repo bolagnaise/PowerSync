@@ -1580,7 +1580,7 @@ def test_unavailable_ble_power_is_not_rendered_as_an_observed_idle_zero():
 def test_configured_idle_fleet_vehicle_survives_ble_bridge_coalescing():
     """A sleeping configured Fleet car is not hidden by another car's BLE bridge."""
     primary_vin = "5YJTEST0000000001"
-    secondary_vin = "LRWYHCEK3PC907291"
+    secondary_vin = "5YJTEST0000000102"
 
     loadpoints = build_loadpoint_status(
         {},

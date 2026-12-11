@@ -5160,7 +5160,7 @@ def test_scheduled_tesla_start_targets_single_plugged_home_vehicle(
     fake_actions,
 ):
     first_vin = "XP7YHCEL7TB811704"
-    second_vin = "LRWYHCEKXTC687964"
+    second_vin = "5YJTEST0000000301"
     fake_actions._dynamic_ev_state = {}
     fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
 
@@ -5197,7 +5197,7 @@ def test_scheduled_tesla_start_targets_all_plugged_home_vehicles(
     fake_actions,
 ):
     first_vin = "XP7YHCEL7TB811704"
-    second_vin = "LRWYHCEKXTC687964"
+    second_vin = "5YJTEST0000000301"
     fake_actions._dynamic_ev_state = {}
     fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
 
@@ -5229,7 +5229,7 @@ def test_scheduled_coordinator_starts_second_tesla_when_first_already_charging(
     fake_actions,
 ):
     first_vin = "XP7YHCEL7TB811704"
-    second_vin = "LRWYHCEKXTC687964"
+    second_vin = "5YJTEST0000000301"
     fake_actions._dynamic_ev_state = {}
     fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
 
@@ -5585,7 +5585,7 @@ def test_scheduled_does_not_yield_an_ambiguous_default_loadpoint(monkeypatch, fa
 
 def test_scheduled_yields_to_active_second_tesla_outside_window(monkeypatch, fake_actions):
     first_vin = "XP7YHCEL7TB811704"
-    second_vin = "LRWYHCEKXTC687964"
+    second_vin = "5YJTEST0000000301"
     fake_actions._dynamic_ev_state = {}
     fake_actions._action_stop_ev_charging_dynamic = AsyncMock(return_value=True)
 
@@ -5654,7 +5654,7 @@ def test_scheduled_yields_to_active_second_tesla_outside_window(monkeypatch, fak
 
 def test_unspecified_ev_location_prefers_home_vehicle(monkeypatch):
     first_vin = "XP7YHCEL7TB811704"
-    second_vin = "LRWYHCEKXTC687964"
+    second_vin = "5YJTEST0000000301"
     hass = _FakeHass(
         states={
             "device_tracker.tesla_flinn_location": "not_home",
@@ -5701,7 +5701,7 @@ def test_unspecified_ev_location_prefers_home_vehicle(monkeypatch):
     [
         ("device_tracker.location", None),
         ("device_tracker.location_2", None),
-        ("device_tracker.betty", "LRWYHCEKXTC687964-location"),
+        ("device_tracker.betty", "5YJTEST0000000301-location"),
     ],
 )
 @pytest.mark.parametrize(
@@ -5712,7 +5712,7 @@ def test_location_tracker_without_car_name_prefix_is_read(
     monkeypatch, tracker_id, unique_id, reported, expected
 ):
     """Ticket 231: an away car with ``device_tracker.location`` was stopped."""
-    vin = "LRWYHCEKXTC687964"
+    vin = "5YJTEST0000000301"
     # A route tracker is the destination, never where the car is.
     hass = _FakeHass(states={tracker_id: reported, "device_tracker.route": "home"})
     hass.device_registry = SimpleNamespace(devices={
@@ -5819,7 +5819,7 @@ def test_exact_vin_location_prefers_newer_report_and_keeps_away_on_conflict(
 
 def test_unspecified_ev_plug_state_checks_later_home_vehicle(monkeypatch):
     first_vin = "XP7YHCEL7TB811704"
-    second_vin = "LRWYHCEKXTC687964"
+    second_vin = "5YJTEST0000000301"
     hass = _FakeHass(
         states={
             "binary_sensor.tesla_flinn_charge_cable": "off",
@@ -5914,7 +5914,7 @@ def _paired_ble_plug_entry(first_vin: str, second_vin: str):
 
 def test_mapped_ble_plug_state_wins_over_stale_fleet_row(monkeypatch):
     first_vin = "XP7YHCEL7TB811704"
-    second_vin = "LRWYHCEKXTC687964"
+    second_vin = "5YJTEST0000000301"
     hass = _paired_ble_plug_hass(
         {
             "binary_sensor.tesla_yf88_charge_flap": "on",
@@ -5948,7 +5948,7 @@ def test_plug_detection_uses_fresh_exact_wall_connector_unplug_readback(
     monkeypatch, sensor_age, local_state, same_vin, newer_cable, expect_plugged,
 ):
     first_vin = "XP7YHCEL7TB811704"
-    second_vin = "LRWYHCEKXTC687964"
+    second_vin = "5YJTEST0000000301"
     cable = "binary_sensor.tesla_yf88_charge_cable"
     local = "binary_sensor.tesla_wall_connector_vehicle_connected"
     fleet = "sensor.wall_connector_vehicle"
@@ -6030,7 +6030,7 @@ def test_plug_detection_uses_fresh_exact_wall_connector_unplug_readback(
 def test_solar_start_veto_when_tesla_clears_connector_vin_before_cable_off(
     monkeypatch, transition, veto,
 ):
-    vin = "LRWYHCEKXTC687964"
+    vin = "5YJTEST0000000301"
     other_vin = "XP7YHCEL7TB811704"
     local = "binary_sensor.tesla_wall_connector_vehicle_connected"
     fleet = "sensor.wall_connector_vehicle"
@@ -6129,7 +6129,7 @@ def test_solar_start_veto_when_tesla_clears_connector_vin_before_cable_off(
 
 def test_unavailable_mapped_ble_falls_back_to_fleet_plug_state(monkeypatch):
     first_vin = "XP7YHCEL7TB811704"
-    second_vin = "LRWYHCEKXTC687964"
+    second_vin = "5YJTEST0000000301"
     hass = _paired_ble_plug_hass(
         {
             "binary_sensor.tesla_yf88_charge_flap": "unavailable",
@@ -6153,7 +6153,7 @@ def test_unavailable_mapped_ble_falls_back_to_fleet_plug_state(monkeypatch):
 
 def test_mapped_ble_plug_state_does_not_borrow_another_vehicle(monkeypatch):
     first_vin = "XP7YHCEL7TB811704"
-    second_vin = "LRWYHCEKXTC687964"
+    second_vin = "5YJTEST0000000301"
     hass = _paired_ble_plug_hass(
         {
             "binary_sensor.tesla_flinn_charge_flap": "off",
@@ -6184,7 +6184,7 @@ def test_external_scheduled_guard_does_not_report_away_vehicle_when_home_vehicle
     fake_actions,
 ):
     first_vin = "XP7YHCEL7TB811704"
-    second_vin = "LRWYHCEKXTC687964"
+    second_vin = "5YJTEST0000000301"
     fake_actions._dynamic_ev_state = {}
     hass = _FakeHass()
 
@@ -6215,7 +6215,7 @@ def test_scheduled_external_owner_is_retained_while_tesla_state_is_stale(
     monkeypatch,
     fake_actions,
 ):
-    second_vin = "LRWYHCEKXTC687964"
+    second_vin = "5YJTEST0000000301"
     fake_actions._dynamic_ev_state = {}
     fake_actions._action_stop_ev_charging_dynamic = AsyncMock(return_value=True)
 
@@ -7177,7 +7177,7 @@ def test_auto_schedule_owned_stop_suppression_is_per_vehicle(
     monkeypatch,
     fake_actions,
 ):
-    second_vin = "LRWYHCEKXTC687964"
+    second_vin = "5YJTEST0000000301"
     fake_actions._action_stop_ev_charging_dynamic = AsyncMock(return_value=True)
     physical_probe = AsyncMock(return_value=True)
     monkeypatch.setattr(ev_planner, "is_ev_actively_charging", physical_probe)
@@ -10250,7 +10250,7 @@ def test_mixed_tesla_ble_keeps_second_configured_vehicle_actionable(
 
 def test_solar_surplus_skips_unplugged_priority_vehicle(monkeypatch):
     plugged_vin = "XP7YGCEL7NB001704"
-    unplugged_vin = "LRWYHCEKXTC687964"
+    unplugged_vin = "5YJTEST0000000301"
 
     async def plugged_in(_hass, _entry, *, vehicle_vin):
         return vehicle_vin == plugged_vin
@@ -10314,7 +10314,7 @@ def test_solar_surplus_leaves_a_car_smart_schedule_is_charging(monkeypatch, fake
     claimed the car at 0 A between Smart Schedule start retries. Each takeover
     needed a Stop the sleeping car could not confirm, which then blocked Smart
     Schedule's Start, so the car never charged in the 0c window."""
-    smart_vin = "LRWYHCEK8TC828420"
+    smart_vin = "5YJTEST0000000201"
     other_vin = "XP7YGCEL7NB001704"
 
     async def plugged_in(_hass, _entry, *, vehicle_vin):
@@ -10358,7 +10358,7 @@ def test_solar_ceiling_lookup_ignores_disabled_and_unconfigured_vehicles():
 def test_solar_surplus_skips_complete_tesla_before_opening_a_session(
     monkeypatch, fake_actions, at_charge_ceiling,
 ):
-    complete_vin = "LRWYHCEKXTC687964"
+    complete_vin = "5YJTEST0000000301"
     eligible_vin = "XP7YGCEL7NB001704"
 
     async def plugged_in(_hass, _entry, *, vehicle_vin):
@@ -10393,7 +10393,7 @@ def test_solar_surplus_skips_complete_tesla_before_opening_a_session(
 def test_solar_surplus_skips_away_vehicle_even_when_remote_charge_looks_plugged(
     monkeypatch,
 ):
-    away_vin = "LRWYHCEKXTC687964"
+    away_vin = "5YJTEST0000000301"
     home_vin = "XP7YGCEL7NB001704"
     plugged_checks = []
 
@@ -11099,7 +11099,7 @@ def test_epex_cost_optimized_accumulates_distinct_final_slots(monkeypatch):
 def scheduled_reconciliation(monkeypatch, fake_actions):
     from power_sync.automations import ev_ownership as ownership
     hass, entry = _FakeHass(), _FakeConfigEntry()
-    vins = ["XP7YHCEL7TB811704", "LRWYHCEKXTC687964"]
+    vins = ["XP7YHCEL7TB811704", "5YJTEST0000000301"]
     hass.data["power_sync"]["entry-1"]["automation_store"]._data["scheduled_charging"] = {
         "enabled": True, "start_time": "12:00", "end_time": "14:00",
         "max_price_cents": 80, "preserve_home_battery": True,
@@ -12653,7 +12653,7 @@ def test_scheduled_guard_names_powersync_unconfirmed_stop_not_external(
     stop_settling,
 ):
     """Ticket #183: PowerSync's own stop-settling lease is not an external session."""
-    vin = "LRWYHCEKXTC687964"
+    vin = "5YJTEST0000000301"
     fake_actions._dynamic_ev_state = {}
     hass = _FakeHass()
     _set_external_policy(hass, vin)
@@ -13246,7 +13246,7 @@ def test_plan_capacity_uses_phase_load_management_margin_during_battery_overlap(
 
 # --- Away release uses current location evidence (real planner -> reservation) ---
 
-_AWAY_VIN = "LRWYHCEK3PC907290"
+_AWAY_VIN = "5YJTEST0000000101"
 
 
 def _away_release_site(monkeypatch, tracker_state, *, reported_age=timedelta(0), extra_states=None):
