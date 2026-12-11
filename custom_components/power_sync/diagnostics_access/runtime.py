@@ -12,6 +12,21 @@ from . import wire
 
 DATA = "power_sync_diagnostics_access"
 
+# Polling cadence. Each authority call is a billed Worker request, a Durable
+# Object request and several SQLite row writes, so an idle grant must not poll
+# every LOOP_SECONDS forever. A grant polls fast while it is being used and for
+# ACTIVE_WINDOW_SECONDS after its last work, otherwise every IDLE_POLL_SECONDS.
+# IDLE_POLL_SECONDS stays well inside the client's 40 s read wait and the
+# authority's 45 s page lifetime, so a first read after a quiet spell still
+# lands; later reads in that session are fast again.
+LOOP_SECONDS = 2
+IDLE_POLL_SECONDS = 15
+ACTIVE_WINDOW_SECONDS = 120
+# The authority grants a 90 s lease per heartbeat. Renew only once less than
+# this much remains, which leaves at least two idle polls of margin.
+HEARTBEAT_MARGIN_SECONDS = 50
+FAILURE_BACKOFF_MAX_SECONDS = 120
+
 
 class AccessRuntime:
     def __init__(self, hass, store, session, backend):
@@ -27,6 +42,32 @@ class AccessRuntime:
         self.save_lock = asyncio.Lock()
         self.last_error = None
         self.capture_task = None
+        # In-memory only (never persisted): grant id -> monotonic due times.
+        self.next_poll = {}
+        self.busy_until = {}
+        self.failures = {}
+
+    def poll_due(self, grant_id, now):
+        return now >= self.next_poll.get(grant_id, 0)
+
+    def schedule(self, grant_id, worked, now):
+        if worked:
+            self.busy_until[grant_id] = now + ACTIVE_WINDOW_SECONDS
+        busy = now < self.busy_until.get(grant_id, 0)
+        self.next_poll[grant_id] = now + (LOOP_SECONDS if busy else IDLE_POLL_SECONDS)
+
+    def back_off(self, grant_id, now):
+        # A grant that keeps failing (expired, revoked elsewhere, network down)
+        # retries at 2, 4, 8 ... up to FAILURE_BACKOFF_MAX_SECONDS, not every loop.
+        failures = self.failures.get(grant_id, 0) + 1
+        self.failures[grant_id] = failures
+        self.next_poll[grant_id] = now + min(FAILURE_BACKOFF_MAX_SECONDS, LOOP_SECONDS * 2 ** (failures - 1))
+
+    async def renew_lease(self, grant):
+        if grant.get("lease", 0) - time.time() >= HEARTBEAT_MARGIN_SECONDS:
+            return
+        result = await self.boot_command(grant, {"type": "heartbeat"})
+        grant["lease"] = result["expires_at"]
 
     async def load(self):
         value = await self.store.async_load() or {}
@@ -244,11 +285,11 @@ class AccessRuntime:
             raise
 
     async def poll(self, grant):
-        result = await self.boot_command(grant, {"type": "heartbeat"})
-        grant["lease"] = result["expires_at"]
+        """Serve one queued read. Returns True when a read was served."""
+        await self.renew_lease(grant)
         page = await self.boot_command(grant, {"type": "poll", "permit": secrets.token_hex(32)})
         if page.get("status") == "idle":
-            return
+            return False
         from ..ha_read.reader import ReadContext
         binding = page["binding"]
         def allowed(context, operation):
@@ -269,6 +310,7 @@ class AccessRuntime:
         text=wire.json_bytes(result).decode()
         await self.boot_command(grant, {"type": "stage", "id": page["id"], "permit": page["permit"],
             "result": text, "result_digest": wire.secret_hash(text)})
+        return True
 
     async def revoke(self, grant_id=None):
         self.reviews.clear()
@@ -337,17 +379,27 @@ class AccessRuntime:
                     for grant in list(self.grants.values()):
                         if grant.get("revoking"):
                             continue
+                        now = time.monotonic()
+                        if not self.poll_due(grant["id"], now):
+                            continue
+                        worked = False
                         try:
                             await self.approve(grant)
                             if not grant.get("active"):
                                 if await self.boot(grant) is False:
+                                    # The previous boot's lease is still live;
+                                    # check again later rather than every loop.
+                                    self.next_poll[grant["id"]] = now + IDLE_POLL_SECONDS
                                     continue
+                                # A fresh connection is usually followed by use.
+                                worked = True
                             if grant["ceiling"]["kind"] == "ha_read":
-                                await self.poll(grant)
+                                worked = await self.poll(grant) or worked
                             else:
-                                result = await self.boot_command(grant, {"type": "heartbeat"})
-                                grant["lease"] = result["expires_at"]
+                                await self.renew_lease(grant)
                                 job = await self.command(grant, {"type": "job_poll"}, "boot")
+                                if job.get("state") == "ready":
+                                    worked = True
                                 if job.get("state") == "ready" and (self.capture_task is None or self.capture_task.done()):
                                     from .private_capture import FreshCapture
                                     async def capture_job(g=grant, j=job):
@@ -358,6 +410,13 @@ class AccessRuntime:
                             # Independent owner-approved grants must be able to
                             # connect even if an older grant needs replacement.
                             connection_failed = True
+                            self.back_off(grant["id"], now)
+                        else:
+                            self.failures.pop(grant["id"], None)
+                            self.schedule(grant["id"], worked, now)
+                    # A grant waiting out its failure back-off is still failing.
+                    if any(key in self.failures for key in self.grants):
+                        connection_failed = True
                     if connection_failed:
                         self.last_error = "connection_unconfirmed"
                 if not connection_failed and not self.root_pending and not any(grant.get("revoking") for grant in self.grants.values()):
@@ -366,7 +425,7 @@ class AccessRuntime:
                 raise
             except Exception:
                 self.last_error = "connection_unconfirmed"
-            await asyncio.sleep(2)
+            await asyncio.sleep(LOOP_SECONDS)
 
     def status(self):
         return {"identity": {"root": self.identity["root"], "public_key": self.identity["public"]} if self.identity else None,
