@@ -9139,7 +9139,11 @@ async def _tesla_ha_command_entity(hass, entry, params, operation):
         # Stop. Recover the previously pinned native entity only when its
         # exact provider/config/device/VIN binding is still current; a stale
         # route must never fall through to an arbitrary matching vehicle.
-        if route.get("reason") == "route_identity_changed":
+        # Live 2026-12-11: an unknown native Start (``native_recovery``) left
+        # a car charging all evening. The generic lookup picked the car's other
+        # provider's switch, the journal refused it as a different producer,
+        # and no Stop was ever sent. Stop through the unresolved producer.
+        if route.get("reason") in ("route_identity_changed", "native_recovery"):
             entity_id = route.get("entity_id")
             binding = (
                 _tesla_native_binding(hass, entity_id, vehicle)
@@ -9168,6 +9172,9 @@ async def _tesla_ha_command_entity(hass, entry, params, operation):
                     for key in current_identity
                 }
             ):
+                if entity_id.startswith("switch."):
+                    # The verified producer's own Charge switch is the Stop.
+                    return entity_id
                 return native_command_entity(hass, entity_id, operation)
             return None
     pattern = {

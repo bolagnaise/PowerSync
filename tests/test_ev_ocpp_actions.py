@@ -3061,6 +3061,59 @@ def test_tesla_stop_accepts_numbered_teslemetry_charge_switch(monkeypatch):
     ]
 
 
+def test_native_recovery_stop_uses_unresolved_producer_not_other_provider(monkeypatch):
+    """Live 2026-12-11: an unknown native Start must not strand the Stop.
+
+    The car has a Tesla Fleet and a Teslemetry device. Its unresolved Start was
+    on Teslemetry; the generic lookup chose the Fleet switch, the journal
+    refused that different producer, and no Stop was sent all evening.
+    """
+    from power_sync import tesla_ev_recovery
+
+    vin = "5YJTEST0000000001"
+    pinned = "switch.car_charge_2"
+    other = "switch.car_charge"
+    hass = _Hass([_State(pinned, "on"), _State(other, "on")])
+    _install_native_ha_writer(hass, vin, other, platform="tesla_fleet")
+    _install_native_ha_writer(hass, vin, pinned, platform="teslemetry")
+    # Both providers publish the same VIN-derived unique ID.
+    for entity_id in (other, pinned):
+        hass.entity_registry.entities[entity_id].unique_id = (
+            f"{vin}-charge_state_user_charge_enable_request"
+        )
+    identity = {
+        key: getattr(hass.entity_registry.entities[pinned], key, None)
+        for key in (
+            "entity_id", "platform", "config_entry_id", "device_id",
+            "unique_id", "disabled_by",
+        )
+    }
+    route = {
+        "kind": "blocked",
+        "vehicle_id": vin,
+        "reason": "native_recovery",
+        "prefix": None,
+        "entity_id": pinned,
+        "entity_identity": identity,
+    }
+    monkeypatch.setattr(tesla_ev_recovery, "get_vehicle_route", lambda *_args: route)
+    entry = _tesla_entry()
+    params = {"vehicle_vin": vin}
+
+    assert asyncio.run(
+        actions._tesla_ha_command_entity(hass, entry, params, "stop")
+    ) == pinned
+    # Positive work stays held until the recovery settles.
+    assert asyncio.run(
+        actions._tesla_ha_command_entity(hass, entry, params, "start")
+    ) is None
+    # A rebound producer fails closed instead of picking another provider.
+    hass.entity_registry.entities[pinned].unique_id = "rebound-producer"
+    assert asyncio.run(
+        actions._tesla_ha_command_entity(hass, entry, params, "stop")
+    ) is None
+
+
 def test_cleanup_only_native_route_retries_exact_unavailable_stop(monkeypatch):
     """A retained exact route may retry Stop while its HA state is unavailable."""
     from power_sync import tesla_ev_recovery
