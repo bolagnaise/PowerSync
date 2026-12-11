@@ -444,3 +444,15 @@ def test_settled_price_sync_runs_for_localvolts_without_a_stored_schedule():
         if isinstance(operand, ast.UnaryOp) and isinstance(operand.operand, ast.Name)
     }
     assert "localvolts_coordinator" in skipped_without
+
+
+def test_ev_price_recommendation_reads_localvolts_earnings_as_positive():
+    """Amber-format feedIn rows are negative when earning; the recommendation wants earnings."""
+    source = SETUP_SOURCE.read_text()
+    tree = ast.parse(source)
+    view = next(node for node in tree.body
+                if isinstance(node, ast.ClassDef) and node.name == "PriceRecommendationView")
+    view_source = ast.get_source_segment(source, view)
+    assert 'electricity_provider in ("amber", "flow_power", "localvolts")' in view_source
+    assert '"localvolts_coordinator"' in view_source
+    assert 'export_price_cents = -price.get("perKwh", -8.0)' in view_source

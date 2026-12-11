@@ -23789,8 +23789,9 @@ class PriceRecommendationView(HomeAssistantView):
                                 import_price_cents = price.get("perKwh", 30.0)
                                 price_source = electricity_provider
                             elif channel == "feedIn":
-                                # feedIn is negative when you earn (Amber format)
-                                export_price_cents = price.get("perKwh", -8.0)
+                                # feedIn is negative when you earn (Amber format);
+                                # the recommendation expects positive earnings.
+                                export_price_cents = -price.get("perKwh", -8.0)
                                 price_source = electricity_provider
 
                         _LOGGER.debug(f"Using {electricity_provider} coordinator prices: import={import_price_cents}c, export={export_price_cents}c")
