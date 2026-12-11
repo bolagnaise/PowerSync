@@ -428,3 +428,19 @@ def test_stop_cancels_timer_and_inflight_poll(environment):
         assert cancelled == [True]
         assert coordinator._boundary_poll_task is None
     asyncio.run(run())
+
+
+def test_settled_price_sync_runs_for_localvolts_without_a_stored_schedule():
+    """A Localvolts-only entry has no Amber/AEMO coordinator; its sync must still run."""
+    tree = ast.parse(SETUP_SOURCE.read_text())
+    check = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "handle_sync_rest_api_check"
+    )
+    guard = next(node for node in check.body if isinstance(node, ast.If))
+    skipped_without = {
+        operand.operand.id
+        for operand in guard.test.values
+        if isinstance(operand, ast.UnaryOp) and isinstance(operand.operand, ast.Name)
+    }
+    assert "localvolts_coordinator" in skipped_without

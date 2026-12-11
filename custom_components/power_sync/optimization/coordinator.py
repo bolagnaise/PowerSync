@@ -6605,6 +6605,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "AmberPriceCoordinator",
             "AEMOPriceCoordinator",
             "FlowPowerKWatchPriceCoordinator",
+            # Localvolts publish each 5-minute price ~10-40 s after the
+            # boundary solve, so without a re-solve a spike interval was
+            # only seen once it had already ended.
+            "LocalvoltsPriceCoordinator",
         ]
 
         if coordinator_name == "OctopusPriceCoordinator" and self._is_octopus_dynamic_tariff():
@@ -12022,6 +12026,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "AmberPriceCoordinator",
             "AEMOPriceCoordinator",
             "FlowPowerKWatchPriceCoordinator",
+            "LocalvoltsPriceCoordinator",
         }
 
     @staticmethod
