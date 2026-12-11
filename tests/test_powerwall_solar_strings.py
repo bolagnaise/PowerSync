@@ -40,6 +40,7 @@ def test_solar_string_v1r_path_uses_local_ttl_and_skips_loopback():
     assert "data=signed_local" in method_source
     assert "not is_loopback_host(local_ip)" in method_source
     assert "_sign_in_thread, 300" in method_source
+    assert "if not allow_cloud or not fleet_token" in method_source
     assert "_b64.b64encode(signed_cloud)" in method_source
 
 
@@ -57,7 +58,7 @@ def _make_spaced_poll(fetch_result, clock):
     factory = ast.parse("def make_poll():\n    solar_strings_in_progress = False\n    solar_strings_next_fleet = 0.0\n    solar_strings_seen = False\n    return _poll_powerwall_solar_strings").body[0]
     factory.body.insert(2, poll)
     results = fetch_result if isinstance(fetch_result, list) else None
-    fetch = AsyncMock(side_effect=(lambda _entry: results.pop(0) if len(results) > 1 else results[0]) if results else (lambda _entry: fetch_result))
+    fetch = AsyncMock(side_effect=(lambda _entry, **_kw: results.pop(0) if len(results) > 1 else results[0]) if results else (lambda _entry, **_kw: fetch_result))
     namespace = {
         "DOMAIN": "power_sync",
         "CONF_POWERWALL_LOCAL_PAIRED": "paired",
@@ -106,7 +107,7 @@ async def test_slow_string_poll_yields_to_fresh_local_scan(local_scan, local_arr
     local_payload = {"source": "pw3_components"}
     fallback_payload = {"source": "legacy_pvac"}
 
-    async def fetch(_entry):
+    async def fetch(_entry, **_kw):
         if local_arrives_during_fallback:
             entry_data["powerwall_local_solar_scan"] = 100.1
             entry_data["solar_string_diagnostics"] = local_payload
@@ -268,3 +269,19 @@ async def test_site_with_strings_keeps_short_spacing_through_standby():
         await poll()
         clock[0] += 30
     assert fetch.await_count == 3, "available, standby, standby: every 2 min, not hourly"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reachable, allow_cloud", [(True, False), (False, True), (None, True)])
+async def test_lan_reachable_site_never_uses_the_cloud_relay_for_strings(reachable, allow_cloud):
+    """A paired site whose LAN gateway answers meter polls must not fall back to
+    the billed Cloud proxy when one string read misses (Dec 2026: 36 V1R sites
+    were sending device_command through the proxy)."""
+    clock = [1000.0]
+    poll, fetch = _make_spaced_poll(None, clock)
+    entry_data = poll.__globals__["hass"].data["power_sync"]["entry"]
+    if reachable is not None:
+        entry_data["powerwall_local"] = {"coordinator": SimpleNamespace(reachable=reachable)}
+    await poll()
+    fetch.assert_awaited_once()
+    assert fetch.await_args.kwargs == {"allow_cloud": allow_cloud}

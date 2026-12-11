@@ -74,8 +74,16 @@ _LOGGER = logging.getLogger(__name__)
 POWERWALL_LOCAL_SNAPSHOT_TIMEOUT = 15.0
 POWERWALL_LOCAL_DIAGNOSTICS_INTERVAL = 300.0
 POWERWALL_LOCAL_DIAGNOSTICS_TIMEOUT = 15.0
-POWERWALL_COMPONENTS_TIMEOUT = 1.5
+# Components run in the background, off the meter path. The read includes RSA
+# signing in a worker thread plus the gateway's answer; 1.5 s timed out on
+# ordinary gateways and HA hosts, so the string scan went stale and the Fleet
+# fallback kept running.
+POWERWALL_COMPONENTS_TIMEOUT = 5.0
 POWERWALL_COMPONENTS_RETRY_INTERVAL = 30
+# A meter scan this slow means the gateway is struggling; skip the extra
+# component read. A normal signed DCQ + config read can take over 2 s, so the
+# 2 s poll interval is too tight a limit (it starved PW3 string scans).
+POWERWALL_COMPONENTS_SLOW_SCAN_SECONDS = 5.0
 # Component readings feed diagnostics only. Reading them on every 2s meter poll
 # added a third signed V1R request per poll, so refresh them on a slower cadence.
 POWERWALL_COMPONENTS_INTERVAL = 30.0
@@ -337,9 +345,11 @@ class PowerwallLocalCoordinator(DataUpdateCoordinator[PowerwallSnapshot | None])
             version == PowerwallVersion.PW2
             or now < getattr(self, "_v1r_components_retry_at", 0.0)
             or (snap.observed_monotonic is not None
-                and now - snap.observed_monotonic >= POWERWALL_LOCAL_POLL_INTERVAL)
+                and now - snap.observed_monotonic >= POWERWALL_COMPONENTS_SLOW_SCAN_SECONDS)
         ):
-            self._publish_legacy_solar_strings(dcq, scanned_at)
+            self._publish_legacy_solar_strings(
+                dcq, scanned_at, mark_empty=version == PowerwallVersion.PW2,
+            )
             return
         if now < getattr(self, "_v1r_components_next_at", 0.0):
             # Keep the last component readings until the next slow refresh.
@@ -386,25 +396,73 @@ class PowerwallLocalCoordinator(DataUpdateCoordinator[PowerwallSnapshot | None])
         from .fleet_api_bms import normalize_pw3_components_strings
 
         readings = normalize_pw3_components_strings({"components": components})
-        if readings is None:
-            self._publish_legacy_solar_strings(dcq, dcq_scanned_at)
-        else:
+        if readings is not None:
             self._publish_solar_strings(readings, scanned_at)
+        elif not self._publish_legacy_solar_strings(dcq, dcq_scanned_at) and has_components:
+            # The gateway answered: no active strings (PV_Standby at night, or
+            # no DC solar). Report that locally, as the Fleet fallback would,
+            # so the fallback does not keep re-reading it.
+            self._publish_no_solar_strings(scanned_at)
 
     def _publish_legacy_solar_strings(
-        self, dcq: dict[str, Any] | None, scanned_at: str,
-    ) -> None:
+        self, dcq: dict[str, Any] | None, scanned_at: str, *, mark_empty: bool = False,
+    ) -> bool:
+        """Publish PVAC strings from a DCQ; return True when strings were published.
+
+        ``mark_empty`` (PW2): a DCQ with no PVAC strings is still a fresh local
+        answer, so stamp the scan without replacing the last readings. That
+        stops the Fleet fallback for Powerwall 2 sites without Powerwall+ DC
+        solar and rides out a PVAC block missing from one poll.
+        """
         from .fleet_api_bms import normalize_legacy_pvac_strings
 
         if not isinstance(dcq, dict):
-            return
+            return False
         readings = normalize_legacy_pvac_strings(dcq)
         if readings is not None:
             self._publish_solar_strings(readings, scanned_at)
+            return True
+        entry_data = self._owned_entry_data() if mark_empty else None
+        if entry_data is not None:
+            entry_data["powerwall_local_solar_scan"] = time.monotonic()
+        return False
 
-    def _publish_solar_strings(self, readings: dict[str, Any], scanned_at: str) -> None:
+    def _owned_entry_data(self) -> dict[str, Any] | None:
         entry_data = self.hass.data.get(DOMAIN, {}).get(self._entry_id)
         if entry_data is None or (entry_data.get("powerwall_local") or {}).get("coordinator") is not self:
+            return None
+        return entry_data
+
+    def _publish_no_solar_strings(self, scanned_at: str) -> None:
+        entry_data = self._owned_entry_data()
+        if entry_data is None:
+            return
+        entry_data["powerwall_local_solar_scan"] = time.monotonic()
+        current = entry_data.get("solar_string_diagnostics")
+        if (
+            isinstance(current, dict)
+            and current.get("available") is False
+            and current.get("transport_source") == "ha_local_tedapi"
+        ):
+            return
+        diagnostics = {
+            "success": True,
+            "available": False,
+            "brand": "tesla",
+            "source": None,
+            "transport_source": "ha_local_tedapi",
+            "strings": [],
+            "groups": [],
+            "last_scan": scanned_at,
+        }
+        entry_data["solar_string_diagnostics"] = diagnostics
+        async_dispatcher_send(
+            self.hass, f"{DOMAIN}_solar_strings_update_{self._entry_id}", diagnostics,
+        )
+
+    def _publish_solar_strings(self, readings: dict[str, Any], scanned_at: str) -> None:
+        entry_data = self._owned_entry_data()
+        if entry_data is None:
             return
         diagnostics = {
             **readings,

@@ -10728,8 +10728,12 @@ class BatteryHealthView(HomeAssistantView):
         )
         return response
 
-    async def _try_fleet_api_solar_strings_fetch(self, entry) -> dict | None:
-        """Fetch Powerwall DC string diagnostics via signed TEDAPI queries."""
+    async def _try_fleet_api_solar_strings_fetch(self, entry, *, allow_cloud: bool = True) -> dict | None:
+        """Fetch Powerwall DC string diagnostics via signed TEDAPI queries.
+
+        ``allow_cloud=False`` reads the LAN gateway only and never falls back
+        to the billed Fleet relay.
+        """
         import base64 as _b64
         import aiohttp as _aio
 
@@ -10822,7 +10826,7 @@ class BatteryHealthView(HomeAssistantView):
                 except Exception as err:
                     _LOGGER.debug("fleet_api_solar_strings: local %s unreachable: %s", log_label, err)
 
-            if not fleet_token or not fleet_base or not fleet_site_id:
+            if not allow_cloud or not fleet_token or not fleet_base or not fleet_site_id:
                 return None, None
 
             try:
@@ -50474,10 +50478,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if time.monotonic() < solar_strings_next_fleet:
                 return
 
+            # While the LAN gateway answers meter polls, a missed string read is
+            # local and transient: retry it on the LAN, never via the billed
+            # Cloud proxy. Only sites without a working LAN path use the relay.
+            local_coordinator = (entry_data.get("powerwall_local") or {}).get("coordinator")
+            allow_cloud = not getattr(local_coordinator, "reachable", False)
+
             solar_strings_in_progress = True
             solar_strings_next_fleet = time.monotonic() + POWERWALL_FLEET_STRINGS_RETRY_SECONDS
             try:
-                payload = await battery_health_view._try_fleet_api_solar_strings_fetch(entry)
+                payload = await battery_health_view._try_fleet_api_solar_strings_fetch(
+                    entry, allow_cloud=allow_cloud,
+                )
                 if payload:
                     if payload.get("available"):
                         solar_strings_seen = True
