@@ -24908,6 +24908,13 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     from .notification_preferences import NotificationSettingsView, async_get_notification_preferences
 
     _register_powerwall_journal_action(hass)
+    try:
+        from .ha_security_notice import async_check_core_security
+
+        async_check_core_security(hass)
+    except Exception:
+        # A diagnostic notice must never block PowerSync startup.
+        _LOGGER.debug("Could not check Home Assistant security notice", exc_info=True)
     await async_get_notification_preferences(hass)
     hass.http.register_view(NotificationSettingsView(hass))
 
