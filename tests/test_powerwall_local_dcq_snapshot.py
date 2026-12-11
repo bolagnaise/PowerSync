@@ -1582,6 +1582,94 @@ async def test_legacy_dcq_is_reused_when_pw3_components_are_unavailable(monkeypa
         await coord.async_shutdown()
 
 
+@pytest.mark.asyncio
+async def test_normal_signed_scan_latency_still_refreshes_pw3_components(monkeypatch):
+    """A 3 s signed DCQ + config read is normal; it must not starve the string
+    scan (that left V1R sites falling back to the Fleet relay)."""
+    from unittest.mock import AsyncMock, Mock
+
+    assert coordinator_mod.POWERWALL_COMPONENTS_TIMEOUT >= 5
+    snapshot = client_mod._snapshot_from_dcq(_sample_dcq(), None)
+    snapshot.observed_monotonic = coordinator_mod.time.monotonic() - 3
+    client = SimpleNamespace(
+        version=client_mod.PowerwallVersion.PW3, local_access_enabled=True,
+        get_snapshot=AsyncMock(return_value=snapshot),
+        get_pw3_components=AsyncMock(return_value={}),
+    )
+    monkeypatch.setattr(coordinator_mod, "async_dispatcher_send", Mock())
+    coord, _ = _local_telemetry_coordinator(monkeypatch, client)
+    try:
+        await coord._async_update_data()
+        await coord._v1r_components_task
+        client.get_pw3_components.assert_awaited_once()
+    finally:
+        await coord.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pw3_standby_strings_are_a_fresh_local_scan(monkeypatch):
+    """PV_Standby (night) is a valid local answer: stamp the scan and report no
+    strings once, so the Fleet fallback does not re-read it."""
+    from unittest.mock import AsyncMock, Mock
+
+    standby = {"components": {"pch": [{"signals": [
+        {"name": "PCH_PvState_A", "textValue": "PV_Standby"},
+        {"name": "PCH_PvVoltageA", "value": 14.2},
+        {"name": "PCH_PvCurrentA", "value": 0},
+    ]}]}}
+    client = SimpleNamespace(
+        version=client_mod.PowerwallVersion.PW3, local_access_enabled=True,
+        get_snapshot=AsyncMock(side_effect=lambda: client_mod._snapshot_from_dcq(_sample_dcq(), None)),
+        get_pw3_components=AsyncMock(return_value=standby),
+    )
+    dispatch = Mock()
+    monkeypatch.setattr(coordinator_mod, "async_dispatcher_send", dispatch)
+    coord, entry_data = _local_telemetry_coordinator(monkeypatch, client)
+    entry_data["solar_string_diagnostics"] = {"available": True, "strings": [1]}
+    try:
+        await coord._async_update_data()
+        await coord._v1r_components_task
+        first_scan = entry_data["powerwall_local_solar_scan"]
+        published = entry_data["solar_string_diagnostics"]
+        assert published["available"] is False
+        assert published["strings"] == []
+        assert published["transport_source"] == "ha_local_tedapi"
+        dispatch.assert_called_once()
+
+        coord._v1r_components_next_at = 0.0
+        await coord._async_update_data()
+        await coord._v1r_components_task
+        assert entry_data["powerwall_local_solar_scan"] >= first_scan
+        assert entry_data["solar_string_diagnostics"] is published
+        dispatch.assert_called_once()
+    finally:
+        await coord.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pw2_dcq_without_pvac_stamps_local_scan_and_keeps_readings(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    client = SimpleNamespace(
+        version=client_mod.PowerwallVersion.PW2, local_access_enabled=True,
+        get_snapshot=AsyncMock(side_effect=lambda: client_mod._snapshot_from_dcq(_sample_dcq(), None)),
+        get_pw3_components=AsyncMock(),
+    )
+    dispatch = Mock()
+    monkeypatch.setattr(coordinator_mod, "async_dispatcher_send", dispatch)
+    coord, entry_data = _local_telemetry_coordinator(monkeypatch, client)
+    previous = {"available": True, "strings": [1]}
+    entry_data["solar_string_diagnostics"] = previous
+    try:
+        await coord._async_update_data()
+        assert entry_data["powerwall_local_solar_scan"] is not None
+        assert entry_data["solar_string_diagnostics"] is previous
+        dispatch.assert_not_called()
+        client.get_pw3_components.assert_not_awaited()
+    finally:
+        await coord.async_shutdown()
+
+
 def _refused_discharge_snapshot(**changes):
     """Owner site 2026-11-27 20:05: force discharge accepted, battery held."""
     snap = _calibration_snapshot(True, _LINGERING_REQUEST_ALERTS)
