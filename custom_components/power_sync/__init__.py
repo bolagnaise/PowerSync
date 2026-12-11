@@ -23775,10 +23775,15 @@ class PriceRecommendationView(HomeAssistantView):
                 self._config_entry.data.get(CONF_ELECTRICITY_PROVIDER, "amber")
             )
 
-            if electricity_provider in ("amber", "flow_power"):
-                # Amber/Flow Power: Read from coordinator data
+            if electricity_provider in ("amber", "flow_power", "localvolts"):
+                # Amber/Flow Power/Localvolts: Read from coordinator data
+                # (Localvolts rows use the same Amber-compatible shape).
                 try:
-                    amber_coordinator = entry_data.get("amber_coordinator")
+                    amber_coordinator = entry_data.get(
+                        "localvolts_coordinator"
+                        if electricity_provider == "localvolts"
+                        else "amber_coordinator"
+                    )
                     if amber_coordinator and amber_coordinator.data:
                         current_prices = amber_coordinator.data.get("current", [])
                         for price in current_prices:
@@ -23788,8 +23793,9 @@ class PriceRecommendationView(HomeAssistantView):
                                 import_price_cents = price.get("perKwh", 30.0)
                                 price_source = electricity_provider
                             elif channel == "feedIn":
-                                # feedIn is negative when you earn (Amber format)
-                                export_price_cents = price.get("perKwh", -8.0)
+                                # feedIn is negative when you earn (Amber format);
+                                # the recommendation expects positive earnings.
+                                export_price_cents = -price.get("perKwh", -8.0)
                                 price_source = electricity_provider
 
                         _LOGGER.debug(f"Using {electricity_provider} coordinator prices: import={import_price_cents}c, export={export_price_cents}c")
@@ -30073,6 +30079,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             and not aemo_sensor_coordinator
             and not flow_power_kwatch_coordinator
             and not octopus_coordinator
+            and not localvolts_coordinator
             and not _static_tou_tariff_schedule_for_sync()
         ):
             _LOGGER.debug("TOU sync skipped - no price coordinator available (AEMO spike-only mode)")
@@ -45546,7 +45553,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # AEMO VPP is spike detection on top of the user's normal tariff, so it
             # must restore the saved tariff instead of calling sync_tou_schedule
             # (which intentionally skips aemo_vpp).
-            dynamic_providers = ("amber", "flow_power", "octopus")
+            dynamic_providers = ("amber", "flow_power", "octopus", "localvolts")
 
             def _restorable_for_provider(tariff: Any) -> Any:
                 # Ticket 236: after a switch from Amber to AGL the gateway

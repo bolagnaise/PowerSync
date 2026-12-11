@@ -286,6 +286,10 @@ class FlowPowerKWatchPriceCoordinator(AEMOPriceCoordinator):
     pass
 
 
+class LocalvoltsPriceCoordinator(AEMOPriceCoordinator):
+    pass
+
+
 def test_native_price_boundaries_are_preserved_for_optimizer_slots(opt_module):
     coordinator_class = opt_module.OptimizationCoordinator
     entry = {
@@ -2081,6 +2085,27 @@ def test_flow_power_kwatch_attaches_dynamic_price_listener(opt_module):
 
     assert coordinator._is_dynamic_pricing is True
     assert coordinator.price_coordinator.listener_added is True
+
+
+def test_localvolts_attaches_dynamic_price_listener(opt_module):
+    """A Localvolts price lands after the boundary solve; it must trigger a re-solve."""
+    coordinator = object.__new__(opt_module.OptimizationCoordinator)
+    coordinator.hass = SimpleNamespace(data={"power_sync": {"entry-1": {}}})
+    coordinator.entry_id = "entry-1"
+    coordinator._entry = SimpleNamespace(
+        data={},
+        options={"electricity_provider": "localvolts"},
+    )
+    coordinator.price_coordinator = LocalvoltsPriceCoordinator()
+    coordinator._price_listener_unsub = None
+    coordinator._octopus_gate_listener_unsub = None
+    coordinator._is_dynamic_pricing = False
+
+    asyncio.run(coordinator._setup_price_listener())
+
+    assert coordinator._is_dynamic_pricing is True
+    assert coordinator.price_coordinator.listener_added is True
+    assert coordinator._price_update_generation_key() == ("2026-05-03T08:30:00+00:00",)
 
 
 def test_flow_power_optimizer_uses_v2_pea_formula(opt_module, monkeypatch):

@@ -6,6 +6,7 @@ import/export prices.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any
 
@@ -14,6 +15,66 @@ import aiohttp
 from .const import LOCALVOLTS_API_BASE_URL
 
 _LOGGER = logging.getLogger(__name__)
+
+# Without ``from``/``to`` the interval endpoint is not documented to return
+# any forecast, and every other Localvolts client (and PowerSync Cloud)
+# requests an explicit window. Ask for the interval in progress through the
+# next 24 hours, the forward limit Localvolts accept on their interval API.
+FORECAST_HORIZON = timedelta(hours=24)
+INTERVAL_MINUTES = 5
+API_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def interval_window(now: datetime, horizon: timedelta = FORECAST_HORIZON) -> tuple[str, str]:
+    """Return the ``from``/``to`` strings covering the current interval onward."""
+    now = now.astimezone(timezone.utc)
+    start = now.replace(
+        minute=now.minute - now.minute % INTERVAL_MINUTES, second=0, microsecond=0,
+    ) - timedelta(minutes=INTERVAL_MINUTES)
+    return start.strftime(API_TIME_FORMAT), (now + horizon).strftime(API_TIME_FORMAT)
+
+
+def api_error(payload: Any) -> str | None:
+    """Return the API's complaint when an HTTP 200 body is an error, not data.
+
+    Localvolts report a bad request as ``[{"error": "..."}]`` with status 200.
+    """
+    if isinstance(payload, dict) and payload.get("error"):
+        return str(payload["error"]).strip()
+    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+        error = payload[0].get("error")
+        if error:
+            return str(error).strip()
+    return None
+
+
+def interval_rows(payload: Any, nmi: str) -> list[dict[str, Any]]:
+    """Return the interval rows for ``nmi`` from a response body.
+
+    Rows labelled with another NMI are dropped, so a key authorised for
+    several meters never mixes their prices.
+    """
+    rows = payload.get("intervals") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        return []
+    wanted = str(nmi).strip()
+    result = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row_nmi = row.get("NMI", row.get("nmi"))
+        if wanted not in ("", "*") and row_nmi not in (None, "") and str(row_nmi).strip() != wanted:
+            continue
+        result.append(row)
+    return result
+
+
+def _is_auth_failure(status: int, body: str) -> bool:
+    """Localvolts send bad keys and partner IDs as HTTP 500 with a text reason."""
+    if status in (401, 403):
+        return True
+    text = body.lower()
+    return status == 500 and ("api key" in text or "partner" in text)
 
 
 class LocalvoltsClient:
@@ -54,13 +115,16 @@ class LocalvoltsClient:
 
         Args:
             nmi: National Meter Identifier (or * for all authorized NMIs)
-            from_dt: Optional start datetime (ISO 8601)
+            from_dt: Optional start datetime (ISO 8601). With neither bound
+                given, the current interval through the next 24 hours.
             to_dt: Optional end datetime (ISO 8601)
 
         Returns:
             List of interval dicts with keys like costsFlexUp, earningsFlexUp,
             intervalEnd, quality, etc.
         """
+        if from_dt is None and to_dt is None:
+            from_dt, to_dt = interval_window(datetime.now(timezone.utc))
         params: dict[str, str] = {"NMI": nmi}
         if from_dt:
             params["from"] = from_dt
@@ -78,12 +142,10 @@ class LocalvoltsClient:
             ) as response:
                 if response.status == 200:
                     data = await response.json()
-                    if isinstance(data, list):
-                        return data
-                    # Some endpoints wrap the list
-                    if isinstance(data, dict) and "intervals" in data:
-                        return data["intervals"]
-                    return data if isinstance(data, list) else []
+                    if (error := api_error(data)) is not None:
+                        _LOGGER.error("Localvolts API refused the request: %s", error[:200])
+                        return []
+                    return interval_rows(data, nmi)
 
                 error_text = await response.text()
                 _LOGGER.error(
@@ -110,7 +172,8 @@ class LocalvoltsClient:
             Dict with 'success' bool and optional 'error' string.
         """
         url = f"{LOCALVOLTS_API_BASE_URL}/customer/interval"
-        params: dict[str, str] = {"NMI": nmi}
+        from_dt, to_dt = interval_window(datetime.now(timezone.utc))
+        params: dict[str, str] = {"NMI": nmi, "from": from_dt, "to": to_dt}
 
         try:
             async with self.session.get(
@@ -121,24 +184,21 @@ class LocalvoltsClient:
             ) as response:
                 if response.status == 200:
                     data = await response.json()
-                    # Check we got valid data back
-                    if isinstance(data, list) and len(data) > 0:
+                    if (error := api_error(data)) is not None:
+                        _LOGGER.error("Localvolts rejected the NMI lookup: %s", error[:200])
+                        return {"success": False, "error": "localvolts_no_data"}
+                    if interval_rows(data, nmi):
                         return {"success": True}
-                    if isinstance(data, dict) and data.get("intervals"):
-                        return {"success": True}
-                    return {"success": False, "error": "no_data"}
-                elif response.status == 401:
+                    return {"success": False, "error": "localvolts_no_data"}
+                error_text = await response.text()
+                if _is_auth_failure(response.status, error_text):
                     return {"success": False, "error": "invalid_auth"}
-                elif response.status == 403:
-                    return {"success": False, "error": "invalid_auth"}
-                else:
-                    error_text = await response.text()
-                    _LOGGER.error(
-                        "Localvolts validation error %s: %s",
-                        response.status,
-                        error_text[:200],
-                    )
-                    return {"success": False, "error": "cannot_connect"}
+                _LOGGER.error(
+                    "Localvolts validation error %s: %s",
+                    response.status,
+                    error_text[:200],
+                )
+                return {"success": False, "error": "cannot_connect"}
 
         except aiohttp.ClientError:
             return {"success": False, "error": "cannot_connect"}

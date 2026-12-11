@@ -428,3 +428,31 @@ def test_stop_cancels_timer_and_inflight_poll(environment):
         assert cancelled == [True]
         assert coordinator._boundary_poll_task is None
     asyncio.run(run())
+
+
+def test_settled_price_sync_runs_for_localvolts_without_a_stored_schedule():
+    """A Localvolts-only entry has no Amber/AEMO coordinator; its sync must still run."""
+    tree = ast.parse(SETUP_SOURCE.read_text())
+    check = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "handle_sync_rest_api_check"
+    )
+    guard = next(node for node in check.body if isinstance(node, ast.If))
+    skipped_without = {
+        operand.operand.id
+        for operand in guard.test.values
+        if isinstance(operand, ast.UnaryOp) and isinstance(operand.operand, ast.Name)
+    }
+    assert "localvolts_coordinator" in skipped_without
+
+
+def test_ev_price_recommendation_reads_localvolts_earnings_as_positive():
+    """Amber-format feedIn rows are negative when earning; the recommendation wants earnings."""
+    source = SETUP_SOURCE.read_text()
+    tree = ast.parse(source)
+    view = next(node for node in tree.body
+                if isinstance(node, ast.ClassDef) and node.name == "PriceRecommendationView")
+    view_source = ast.get_source_segment(source, view)
+    assert 'electricity_provider in ("amber", "flow_power", "localvolts")' in view_source
+    assert '"localvolts_coordinator"' in view_source
+    assert 'export_price_cents = -price.get("perKwh", -8.0)' in view_source

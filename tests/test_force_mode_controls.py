@@ -859,14 +859,14 @@ def test_tesla_stale_charge_restore_requires_confirmed_no_state_cleanup():
     assert "return_response=True" in wrapper_source
 
 
-def test_restore_normal_treats_octopus_as_dynamic_sync_provider():
+def test_restore_normal_treats_octopus_and_localvolts_as_dynamic_sync_providers():
     source = INIT_PATH.read_text()
     tree = ast.parse(source)
     restore = _find_function(tree, "handle_restore_normal")
     restore_source = ast.get_source_segment(source, restore)
 
     assert restore_source is not None
-    assert 'dynamic_providers = ("amber", "flow_power", "octopus")' in restore_source
+    assert 'dynamic_providers = ("amber", "flow_power", "octopus", "localvolts")' in restore_source
 
 
 def test_tesla_tou_upload_waits_for_site_info_readback():
@@ -2109,7 +2109,7 @@ def test_aemo_vpp_restore_uses_saved_tariff_not_dynamic_sync():
             for target in node.targets
         )
     ]
-    assert dynamic_assignments == ['dynamic_providers = ("amber", "flow_power", "octopus")']
+    assert dynamic_assignments == ['dynamic_providers = ("amber", "flow_power", "octopus", "localvolts")']
     assert (
         'if electricity_provider in ("agl", "globird", "aemo_vpp"):'
         in function_source
