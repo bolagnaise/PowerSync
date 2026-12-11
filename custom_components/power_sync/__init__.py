@@ -39650,6 +39650,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         try:
             async with asyncio.timeout(30):
                 return await _settings_recovery_control.execute(dict(call.data), actor=user.id)
+        except SettingsRecoveryError as err:
+            # A bare ValueError reaches the HA UI only as "Unknown error".
+            raise HomeAssistantError(f"Local settings recovery refused: {err} ({err.code})") from err
         finally:
             tasks.discard(task)
 
