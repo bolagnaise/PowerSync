@@ -668,7 +668,7 @@ def _w3rt1e_and_live_charging_hass(status: str, *, restored_at, now) -> _Hass:
         {
             "device-w3rt1e": SimpleNamespace(
                 id="device-w3rt1e", name="W3RT1E",
-                identifiers={("tesla_fleet", "LRWYHCEK8TC828420")},
+                identifiers={("tesla_fleet", "5YJTEST0000000201")},
             ),
             "device-second": SimpleNamespace(
                 id="device-second", name="SECOND EV",
@@ -715,7 +715,7 @@ def test_asleep_or_offline_restored_charging_does_not_blank_home_load(
             power_sync._get_ev_load_observations(hass, _Entry(), vehicles)
         )
     }
-    w3rt1e = observations["vehicle:lrwyhcek8tc828420"]
+    w3rt1e = observations["vehicle:5yjtest0000000201"]
     live = observations["vehicle:5yjtest0000000001"]
     snapshot = ev_load.aggregate_ev_load(observations.values(), at=now)
     home = ev_load.normalize_home_load(
@@ -731,7 +731,7 @@ def test_asleep_or_offline_restored_charging_does_not_blank_home_load(
         assert home.non_ev_home_load_kw == 3.0
         assert power_sync._get_ev_vehicle_status(hass, _Entry())["ev_power_kw"] == 7.0
     else:
-        assert snapshot.unavailable_active_keys == ("vehicle:lrwyhcek8tc828420",)
+        assert snapshot.unavailable_active_keys == ("vehicle:5yjtest0000000201",)
         assert home.non_ev_home_load_kw is None
 
 
@@ -5776,19 +5776,19 @@ def _dual_registered_devices():
             id="device-fleet",
             name="TESSY",
             name_by_user=None,
-            identifiers={("tesla_fleet", "LRWYHCEK3PC907290")},
+            identifiers={("tesla_fleet", "5YJTEST0000000101")},
         ),
         "device-teslemetry": SimpleNamespace(
             id="device-teslemetry",
             name="TESSY",
             name_by_user=None,
-            identifiers={("teslemetry", "LRWYHCEK3PC907290")},
+            identifiers={("teslemetry", "5YJTEST0000000101")},
         ),
         "device-second-car": SimpleNamespace(
             id="device-second-car",
             name="W3RT1E",
             name_by_user=None,
-            identifiers={("tesla_fleet", "LRWYHCEK8TC828420")},
+            identifiers={("tesla_fleet", "5YJTEST0000000201")},
         ),
         "device-powerwall": SimpleNamespace(
             id="device-powerwall",
@@ -5817,7 +5817,7 @@ def test_one_car_registered_by_two_integrations_is_one_vehicle():
     )
 
     vins = sorted(vehicle["vin"] for vehicle in vehicles)
-    assert vins == ["LRWYHCEK3PC907290", "LRWYHCEK8TC828420"]
+    assert vins == ["5YJTEST0000000101", "5YJTEST0000000201"]
 
 
 def test_a_powerwall_never_supplies_an_ev_battery_level():
@@ -5854,7 +5854,7 @@ def test_a_powerwall_never_supplies_an_ev_battery_level():
     executor.config_entry = _Entry()
     executor._domain = "power_sync"
 
-    soc = asyncio.run(executor._get_ev_soc("LRWYHCEK3PC907290"))
+    soc = asyncio.run(executor._get_ev_soc("5YJTEST0000000101"))
 
     assert soc != 37, "the home battery's SoC was returned as the car's"
     assert soc is None

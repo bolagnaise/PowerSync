@@ -3013,7 +3013,7 @@ def test_tesla_grid_export_respects_explicit_non_tesla_option():
 
 
 def test_tesla_stop_accepts_numbered_teslemetry_charge_switch(monkeypatch):
-    vin = "LRWYHCEKXTC687964"
+    vin = "5YJTEST0000000301"
     device = SimpleNamespace(
         id="device-yf88",
         name="",
@@ -3118,7 +3118,7 @@ def test_cleanup_only_native_route_retries_exact_unavailable_stop(monkeypatch):
     """A retained exact route may retry Stop while its HA state is unavailable."""
     from power_sync import tesla_ev_recovery
 
-    vin = "LRWYHCEKXTC687964"
+    vin = "5YJTEST0000000301"
     entity_id = "switch.charge_2"
     device = SimpleNamespace(
         id="device-yf88",
@@ -4142,7 +4142,7 @@ def _free_and_metered_tesla_hass(
     *, fleet_switch: str = "on", teslemetry_switch: str = "off"
 ):
     """Owner layout 2026-12-01: one car exposed by Teslemetry and Tesla Fleet."""
-    vin = "LRWYHCEK3PC907290"
+    vin = "5YJTEST0000000101"
     # Teslemetry registered first and is the healthier device, so neither the
     # registry order nor the health score can be what selects Fleet.
     metered = SimpleNamespace(id="teslemetry-device", identifiers={("teslemetry", vin)})
@@ -9668,7 +9668,7 @@ def _charging_smart_schedule_session_for_boost(monkeypatch, *, physically_chargi
     from power_sync import tesla_ev_recovery
     from power_sync.automations import ev_ownership
 
-    vehicle_id = "LRWYTEST8TC828420"
+    vehicle_id = "5YJTEST0000000202"
     charging_entity = "sensor.test_tesla_charging"
     current_entity = "sensor.test_tesla_charger_current"
     entry = _Entry()
@@ -16107,7 +16107,7 @@ def test_automation_stop_context_routes_to_charging_ble_tesla():
         "fleet-b": SimpleNamespace(
             id="fleet-b",
             name="Tesla YF88",
-            identifiers={("teslemetry", "LRWYHCEKXTC687964")},
+            identifiers={("teslemetry", "5YJTEST0000000301")},
         ),
     }
     hass = _Hass(
@@ -23698,7 +23698,7 @@ def test_ev_can_take_power_needs_power_and_a_usable_route(monkeypatch, scenario,
     ha_state = "no_power" if scenario in {"ha_no_power", "fresh_bridge_over_ha"} else "charging"
     if scenario == "ha_no_power":
         monkeypatch.setattr(actions, "_resolve_ble_prefix_for_vehicle", lambda *a: "")
-    assert actions._ev_can_take_power(hass, entry, "LRWYHCEK8TC828420", {}, ha_state) is expected
+    assert actions._ev_can_take_power(hass, entry, "5YJTEST0000000201", {}, ha_state) is expected
 
 
 def test_solar_split_reserves_draw_of_excluded_car(monkeypatch):
@@ -23852,9 +23852,9 @@ def test_ble_equal_limit_with_a_recent_reply_is_still_written_and_confirmed(monk
 
 
 @pytest.mark.parametrize(("vehicles", "vehicle", "independent"), [
-    (("LRWYHCEK3PC907290",), "LRWYHCEK8TC828420", True),
-    (("LRWYHCEK3PC907290",), "LRWYHCEK3PC907290", False),
-    (("ble_teslable",), "LRWYHCEK8TC828420", False),
+    (("5YJTEST0000000101",), "5YJTEST0000000201", True),
+    (("5YJTEST0000000101",), "5YJTEST0000000101", False),
+    (("ble_teslable",), "5YJTEST0000000201", False),
 ])
 def test_other_car_stop_neither_waits_for_nor_interrupts_a_bridge_recovery(vehicles, vehicle, independent):
     """Live 2026-12-01: W3RT1E's commands aborted every TESSY bridge recovery.
@@ -23900,7 +23900,7 @@ def test_tesla_zero_rate_stop_carries_the_caller_reason(monkeypatch):
 
     monkeypatch.setattr(actions, "_action_stop_ev_charging", fake_stop)
     result = asyncio.run(actions._set_vehicle_amps_unchecked(
-        _Hass([]), _Entry(), "LRWYHCEK3PC907290", 0,
+        _Hass([]), _Entry(), "5YJTEST0000000101", 0,
         {"charger_type": "tesla", "_amps_zero_reason": "Solar Surplus: test reason"},
     ))
 
