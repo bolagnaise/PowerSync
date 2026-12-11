@@ -1958,3 +1958,33 @@ def test_powersync_proxy_throttle_skips_additional_solar_sites(monkeypatch):
     with pytest.raises(UpdateFailed):
         asyncio.run(coordinator._async_update_data())
     assert len(fetches) == 1, "a recent poll must not throttle an additional-solar site"
+
+
+def test_powersync_proxy_retries_next_tick_after_a_failed_poll(monkeypatch):
+    """A failed Cloud poll must not be followed by a cached 'success'."""
+    import power_sync.coordinator as coordinator_module
+
+    clock = [9000.0]
+    monkeypatch.setattr(coordinator_module.time, "monotonic", lambda: clock[0])
+    fetches = []
+
+    async def fetch(session, url, *args, **kwargs):
+        fetches.append(url)
+        raise UpdateFailed("proxy unavailable")
+
+    monkeypatch.setattr(coordinator_module, "_fetch_with_retry", fetch)
+    coordinator = _new_stream_tesla_coordinator()
+    coordinator.api_provider = TESLA_PROVIDER_POWERSYNC
+    coordinator._teslemetry_stream_connected = False
+    coordinator._token_getter = None
+    coordinator._get_current_token = lambda: "token"
+    coordinator._tesla_headers = lambda token=None: {}
+    coordinator._local_powerwall_energy_data = lambda: None
+    coordinator.session = None
+    coordinator.api_base_url = "https://example.invalid"
+    for _ in range(2):
+        with pytest.raises(UpdateFailed):
+            asyncio.run(coordinator._async_update_data())
+        coordinator.last_update_success = False
+        clock[0] += 15
+    assert len(fetches) == 2

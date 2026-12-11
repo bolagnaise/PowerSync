@@ -50453,9 +50453,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # them out: every 2 min while strings come back, hourly for a site that
         # reports no strings, 10 min after a failed read.
         solar_strings_next_fleet = 0.0
+        # "No strings" also covers PW3 strings in PV_Standby (night), so only a
+        # site that has never reported strings waits an hour between reads.
+        solar_strings_seen = False
 
         async def _poll_powerwall_solar_strings(now=None) -> None:
-            nonlocal solar_strings_in_progress, solar_strings_next_fleet
+            nonlocal solar_strings_in_progress, solar_strings_next_fleet, solar_strings_seen
             if solar_strings_in_progress:
                 _LOGGER.debug("Skipping overlapping Powerwall solar string poll for %s", entry.entry_id)
                 return
@@ -50476,9 +50479,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             try:
                 payload = await battery_health_view._try_fleet_api_solar_strings_fetch(entry)
                 if payload:
+                    if payload.get("available"):
+                        solar_strings_seen = True
                     solar_strings_next_fleet = time.monotonic() + (
                         POWERWALL_FLEET_STRINGS_INTERVAL_SECONDS
-                        if payload.get("available")
+                        if payload.get("available") or solar_strings_seen
                         else POWERWALL_FLEET_STRINGS_UNAVAILABLE_SECONDS
                     )
                 if (

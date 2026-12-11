@@ -54,9 +54,10 @@ def _make_spaced_poll(fetch_result, clock):
     tree = ast.parse(INIT_PATH.read_text())
     poll = next(node for node in ast.walk(tree)
                 if isinstance(node, ast.AsyncFunctionDef) and node.name == "_poll_powerwall_solar_strings")
-    factory = ast.parse("def make_poll():\n    solar_strings_in_progress = False\n    solar_strings_next_fleet = 0.0\n    return _poll_powerwall_solar_strings").body[0]
+    factory = ast.parse("def make_poll():\n    solar_strings_in_progress = False\n    solar_strings_next_fleet = 0.0\n    solar_strings_seen = False\n    return _poll_powerwall_solar_strings").body[0]
     factory.body.insert(2, poll)
-    fetch = AsyncMock(side_effect=lambda _entry: fetch_result)
+    results = fetch_result if isinstance(fetch_result, list) else None
+    fetch = AsyncMock(side_effect=(lambda _entry: results.pop(0) if len(results) > 1 else results[0]) if results else (lambda _entry: fetch_result))
     namespace = {
         "DOMAIN": "power_sync",
         "CONF_POWERWALL_LOCAL_PAIRED": "paired",
@@ -99,7 +100,7 @@ async def test_slow_string_poll_yields_to_fresh_local_scan(local_scan, local_arr
     tree = ast.parse(INIT_PATH.read_text())
     poll = next(node for node in ast.walk(tree)
                 if isinstance(node, ast.AsyncFunctionDef) and node.name == "_poll_powerwall_solar_strings")
-    factory = ast.parse("def make_poll():\n    solar_strings_in_progress = False\n    solar_strings_next_fleet = 0.0\n    return _poll_powerwall_solar_strings").body[0]
+    factory = ast.parse("def make_poll():\n    solar_strings_in_progress = False\n    solar_strings_next_fleet = 0.0\n    solar_strings_seen = False\n    return _poll_powerwall_solar_strings").body[0]
     factory.body.insert(1, poll)
     entry_data = {"powerwall_local_solar_scan": local_scan}
     local_payload = {"source": "pw3_components"}
@@ -254,3 +255,16 @@ def test_legacy_pvac_strings_use_pvs_connected_flags():
     assert diagnostics["strings"][0]["voltage_v"] == 360.5
     assert diagnostics["strings"][0]["current_a"] == 4.2
     assert diagnostics["strings"][0]["connected"] is True
+
+
+@pytest.mark.asyncio
+async def test_site_with_strings_keeps_short_spacing_through_standby():
+    """PV_Standby at night reads as no strings; a site known to have strings
+    must not wait an hour once production resumes."""
+    clock = [1000.0]
+    poll, fetch = _make_spaced_poll(
+        [{"available": True, "strings": [1]}, {"available": False, "strings": []}], clock)
+    for _ in range(int(240 / 30) + 1):
+        await poll()
+        clock[0] += 30
+    assert fetch.await_count == 3, "available, standby, standby: every 2 min, not hourly"

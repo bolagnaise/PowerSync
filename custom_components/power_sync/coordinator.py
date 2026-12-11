@@ -3930,6 +3930,9 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
                 # Additional-solar sites recompose and integrate solar on every
                 # tick; reusing a snapshot there would break that accounting.
                 and getattr(self, "_additional_solar_enabled", False) is not True
+                # Only reuse a reading after a successful poll: a failed one
+                # retries next tick rather than looking healthy again.
+                and getattr(self, "last_update_success", True) is True
             ):
                 return self.data
             if self.api_provider == TESLA_PROVIDER_POWERSYNC:
