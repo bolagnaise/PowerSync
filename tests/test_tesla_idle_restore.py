@@ -26,6 +26,7 @@ def restore_probe():
     tree = ast.parse((component / "__init__.py").read_text())
     names = {
         "_iter_tariff_strings", "_is_powersync_force_tariff",
+        "_is_powersync_dynamic_price_tariff",
         "_select_restorable_tesla_tariff", "_track_tesla_settings_control",
         "_local_powerwall_generation_current", "handle_restore_normal",
     }
@@ -337,6 +338,39 @@ def test_retained_legacy_periods_restore_as_v2_without_changing_baseline(
     assert posted["sell_tariff"]["energy_charges"] == baseline["sell_tariff"]["energy_charges"]
     assert baseline == before
     assert probe.ns["hass"].data["power_sync"]["test"]["pending_tesla_restore"]
+
+
+@pytest.mark.parametrize("provider", ["agl", "globird", "other"])
+@pytest.mark.parametrize("where", ["episode", "per_site", "cache"])
+def test_static_provider_restores_configured_tariff_not_old_dynamic_snapshot(
+    restore_probe, provider, where,
+):
+    """Ticket 236: switched from Amber to AGL, then a force charge ended.
+
+    The gateway still held PowerSync's Amber upload, so the episode baseline
+    and the cache were a stale Amber price snapshot. Restore the configured
+    tariff instead.
+    """
+    probe = restore_probe
+    amber = {"code": "POWER_SYNC:AMBER", "name": "Amber Electric (PowerSync)"}
+    probe.ns["entry"].options["electricity_provider"] = provider
+    probe.ns["_cached_restorable_tesla_tariff"] = lambda: amber if where == "cache" else None
+    probe.ns["force_charge_state"]["active"] = True
+    if where == "episode":
+        probe.ns["force_charge_state"]["saved_tariff"] = amber
+    elif where == "per_site":
+        probe.ns["force_charge_state"]["saved_states"] = {"site": {"saved_tariff": amber}}
+    probe.run()
+    assert probe.calls == [probe.custom]
+
+
+def test_static_provider_keeps_its_own_static_tou_baseline(restore_probe):
+    probe = restore_probe
+    baseline = {"code": "POWER_SYNC:STATIC_TOU", "name": "AGL (PowerSync)"}
+    probe.ns["entry"].options["electricity_provider"] = "agl"
+    probe.ns["force_charge_state"].update(active=True, saved_tariff=baseline)
+    probe.run()
+    assert probe.calls == [baseline]
 
 
 def test_explicit_recovery_can_fall_back_to_cached_tariff(restore_probe):
