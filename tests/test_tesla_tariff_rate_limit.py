@@ -139,6 +139,10 @@ def _sparse_restore_tariff(period):
     {"fromDayOfWeek": 5, "toDayOfWeek": 6, "toHour": 7},
     {"fromDayOfWeek": 0, "toDayOfWeek": 0, "fromHour": 22, "toHour": 7},
     {"fromDayOfWeek": 1, "toDayOfWeek": 5, "fromHour": 21, "toHour": 0},
+    # Ticket 236: PowerSync's own PERIOD_00_00 (00:00-00:30) reads back with
+    # both hours omitted. Restoring it as 00:00-24:30 made Tesla reject it.
+    {"toDayOfWeek": 6, "toMinute": 30},
+    {"toDayOfWeek": 6, "fromMinute": 15, "toMinute": 45},
 ])
 def test_sparse_restore_expands_time_defaults_without_changing_schedule(restore_helpers, period):
     select, tariff_time, valid_range = restore_helpers

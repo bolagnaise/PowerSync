@@ -696,6 +696,12 @@ def _select_restorable_tesla_tariff(*tariffs: Any) -> dict[str, Any] | None:
                         if isinstance(periods, list):
                             for period in periods:
                                 if isinstance(period, dict):
+                                    if "toHour" not in period and period.get("toMinute") not in (None, 0):
+                                        # Hour 0 was dropped from an end such
+                                        # as 00:30 (PowerSync's own first
+                                        # half-hour slot). Defaulting to 24
+                                        # made 24:30, which Tesla rejects.
+                                        period["toHour"] = 0
                                     for field, default in defaults.items():
                                         period.setdefault(field, default)
                     _repair_widened_sunday_periods(season["tou_periods"])

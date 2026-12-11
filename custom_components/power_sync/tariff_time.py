@@ -23,8 +23,13 @@ def _day_range(start: int, end: int) -> set[int]:
 
 
 def _time_minutes(period: Mapping[str, Any], prefix: str, fallback_hour: int) -> int:
-    hour = int(period.get(f"{prefix}Hour", fallback_hour) or 0)
     minute = int(period.get(f"{prefix}Minute", 0) or 0)
+    if f"{prefix}Hour" in period:
+        hour = int(period[f"{prefix}Hour"] or 0)
+    else:
+        # Tesla drops zero values: an absent hour beside a non-zero minute
+        # (00:30) is hour 0, not the whole-hour fallback (24:30).
+        hour = 0 if minute else fallback_hour
     return min(24 * 60, max(0, hour * 60 + minute))
 
 
