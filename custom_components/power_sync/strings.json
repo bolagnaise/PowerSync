@@ -3353,6 +3353,10 @@
     }
   },
   "issues": {
+    "home_assistant_orjson_update": {
+      "title": "Update Home Assistant to 2026.12.2 or newer",
+      "description": "This Home Assistant is version {version}. Versions before 2026.12.2 use orjson, a JSON library with unpatched security flaws that can let crafted data run code or change what Home Assistant reads. PowerSync and every other integration share it.\n\nGo to **Settings**, open the three-dot menu at the top right, select **Check for updates**, then install Home Assistant Core 2026.12.2 or newer. Create a backup first.\n\nThis notice clears after Home Assistant restarts on a fixed version."
+    },
     "tesla_ble_bridge_update": {
       "title": "Update the Tesla BLE bridge “{prefix}”",
       "description": "The Tesla BLE bridge **{prefix}** runs firmware that doesn’t report your car’s charging limit, and its charging-amps maximum is {amps_max} A. Home Assistant refuses any charging current above that maximum, so Boost, Solar Surplus and Smart Schedule can never charge faster over Bluetooth, even if your car and charger allow more.\n\nUpdate the bridge to the PowerSync bridge firmware v2.12.1870 or newer, with `charging_amps_max` set to `\"48\"`. Keep its device name, keys and pairing. The car then applies its own limit, and PowerSync reads it.\n\nFollow [Update your Tesla BLE bridge]({guide}).\n\nThis notice clears automatically once the bridge reports the car’s charging limit."
