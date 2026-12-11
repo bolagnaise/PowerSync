@@ -1412,7 +1412,16 @@ MIN_TWAP_SAMPLES = 12            # Minimum samples (~1 hour) before using dynami
 UPDATE_INTERVAL_PRICES = timedelta(minutes=5)  # Amber updates every 5 minutes
 UPDATE_INTERVAL_ENERGY = timedelta(seconds=15)  # Tesla energy data every 15 seconds
 TESLA_SITE_INFO_CACHE_TTL_SECONDS = 6 * 60 * 60
-TESLA_SITE_INFO_CONTROL_MAX_AGE_SECONDS = 60
+# How stale Tesla site_info may be before a control entity refreshes it. Only
+# catches changes made outside PowerSync (Tesla app); our own writes refresh
+# site_info straight away. Each refresh is a billed Cloud proxy call.
+TESLA_SITE_INFO_CONTROL_MAX_AGE_SECONDS = 5 * 60
+# Powerwall solar string Fleet relay fallback (used only while the local scan
+# is stale): normal spacing, spacing for sites with no strings, and after a
+# failed read.
+POWERWALL_FLEET_STRINGS_INTERVAL_SECONDS = 2 * 60
+POWERWALL_FLEET_STRINGS_UNAVAILABLE_SECONDS = 60 * 60
+POWERWALL_FLEET_STRINGS_RETRY_SECONDS = 10 * 60
 TESLA_SITE_INFO_RETRY_SECONDS = 5 * 60
 # How recently the local Powerwall coordinator must have ticked for its data
 # to be trusted by number.py/select.py/sensor.py's local-prefer overrides and

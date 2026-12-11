@@ -43,6 +43,55 @@ def test_solar_string_v1r_path_uses_local_ttl_and_skips_loopback():
     assert "_b64.b64encode(signed_cloud)" in method_source
 
 
+FLEET_SPACING = {
+    "POWERWALL_FLEET_STRINGS_INTERVAL_SECONDS": 120,
+    "POWERWALL_FLEET_STRINGS_UNAVAILABLE_SECONDS": 3600,
+    "POWERWALL_FLEET_STRINGS_RETRY_SECONDS": 600,
+}
+
+
+def _make_spaced_poll(fetch_result, clock):
+    tree = ast.parse(INIT_PATH.read_text())
+    poll = next(node for node in ast.walk(tree)
+                if isinstance(node, ast.AsyncFunctionDef) and node.name == "_poll_powerwall_solar_strings")
+    factory = ast.parse("def make_poll():\n    solar_strings_in_progress = False\n    solar_strings_next_fleet = 0.0\n    return _poll_powerwall_solar_strings").body[0]
+    factory.body.insert(2, poll)
+    fetch = AsyncMock(side_effect=lambda _entry: fetch_result)
+    namespace = {
+        "DOMAIN": "power_sync",
+        "CONF_POWERWALL_LOCAL_PAIRED": "paired",
+        "POWERWALL_LOCAL_STRING_MAX_AGE": 6,
+        "hass": SimpleNamespace(data={"power_sync": {"entry": {"powerwall_local_solar_scan": None}}}),
+        "entry": SimpleNamespace(entry_id="entry", data={"paired": True}),
+        "time": SimpleNamespace(monotonic=lambda: clock[0]),
+        "battery_health_view": SimpleNamespace(_try_fleet_api_solar_strings_fetch=fetch),
+        "async_dispatcher_send": Mock(),
+        "_LOGGER": Mock(),
+        **FLEET_SPACING,
+    }
+    exec(compile(ast.Module(body=[factory], type_ignores=[]), str(INIT_PATH), "exec"), namespace)
+    return namespace["make_poll"](), fetch
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result, spacing", [
+    ({"available": True, "strings": [1]}, 120),
+    ({"available": False, "strings": []}, 3600),
+    (None, 600),
+])
+async def test_fleet_string_fallback_is_spaced_not_every_30s(result, spacing):
+    """Each Fleet fallback is a billed Cloud proxy call; the 30 s timer must not
+    send one every tick."""
+    clock = [1000.0]
+    poll, fetch = _make_spaced_poll(result, clock)
+    calls = 0
+    for _ in range(int(2 * spacing / 30) + 1):
+        await poll()
+        clock[0] += 30
+    calls = fetch.await_count
+    assert calls == 3, f"expected 3 Fleet reads over {2 * spacing}s, got {calls}"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("local_scan", [None, 75.0, 98.0])
 @pytest.mark.parametrize("local_arrives_during_fallback", [False, True])
@@ -50,7 +99,7 @@ async def test_slow_string_poll_yields_to_fresh_local_scan(local_scan, local_arr
     tree = ast.parse(INIT_PATH.read_text())
     poll = next(node for node in ast.walk(tree)
                 if isinstance(node, ast.AsyncFunctionDef) and node.name == "_poll_powerwall_solar_strings")
-    factory = ast.parse("def make_poll():\n    solar_strings_in_progress = False\n    return _poll_powerwall_solar_strings").body[0]
+    factory = ast.parse("def make_poll():\n    solar_strings_in_progress = False\n    solar_strings_next_fleet = 0.0\n    return _poll_powerwall_solar_strings").body[0]
     factory.body.insert(1, poll)
     entry_data = {"powerwall_local_solar_scan": local_scan}
     local_payload = {"source": "pw3_components"}
@@ -74,6 +123,7 @@ async def test_slow_string_poll_yields_to_fresh_local_scan(local_scan, local_arr
         "battery_health_view": SimpleNamespace(_try_fleet_api_solar_strings_fetch=poll_fetch),
         "async_dispatcher_send": publish,
         "_LOGGER": Mock(),
+        **FLEET_SPACING,
     }
     exec(compile(ast.Module(body=[factory], type_ignores=[]), str(INIT_PATH), "exec"), namespace)
 

@@ -884,6 +884,9 @@ from homeassistant.components.http import HomeAssistantView
 from aiohttp import web
 
 from .const import (
+    POWERWALL_FLEET_STRINGS_INTERVAL_SECONDS,
+    POWERWALL_FLEET_STRINGS_RETRY_SECONDS,
+    POWERWALL_FLEET_STRINGS_UNAVAILABLE_SECONDS,
     DOMAIN,
     CONF_AMBER_API_TOKEN,
     CONF_AMBER_SITE_ID,
@@ -10877,23 +10880,31 @@ class BatteryHealthView(HomeAssistantView):
                 return None, None
             return data, "ha_fleet_api_relay" if data else None
 
-        data, transport_source = await _read_query(
-            build_pw3_components_query_envelope,
-            "pw3_components",
-        )
-        saw_response = data is not None
-        last_transport_source = transport_source if data is not None else None
-        diagnostics = normalize_pw3_components_strings(data) if data else None
-
-        if diagnostics is None:
-            data, transport_source = await _read_query(
-                build_device_controller_query_envelope,
-                "legacy_pvac",
-            )
-            saw_response = saw_response or data is not None
+        # Each query is a billed Fleet relay call. Once a site has answered one
+        # query shape, ask that one first and skip the other while it works.
+        queries = [
+            ("pw3_components", build_pw3_components_query_envelope, normalize_pw3_components_strings),
+            ("legacy_pvac", build_device_controller_query_envelope, normalize_legacy_pvac_strings),
+        ]
+        known_kinds = self.__dict__.setdefault("_solar_string_query_kind", {})
+        preferred = known_kinds.get(entry.entry_id)
+        if preferred == "legacy_pvac":
+            queries.reverse()
+        saw_response = False
+        last_transport_source = None
+        diagnostics = None
+        transport_source = None
+        for label, envelope_builder, normalize in queries:
+            data, transport_source = await _read_query(envelope_builder, label)
             if data is not None:
+                saw_response = True
                 last_transport_source = transport_source
-            diagnostics = normalize_legacy_pvac_strings(data) if data else None
+            diagnostics = normalize(data) if data else None
+            if diagnostics is not None:
+                known_kinds[entry.entry_id] = label
+                break
+        if diagnostics is None:
+            known_kinds.pop(entry.entry_id, None)
 
         if diagnostics is None:
             if saw_response:
@@ -50437,9 +50448,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         from .powerwall_local.coordinator import POWERWALL_LOCAL_STRING_MAX_AGE
 
         solar_strings_in_progress = False
+        # The 30 s timer only checks whether the local scan is fresh (no
+        # network). Fleet relay fallbacks are billed Cloud proxy calls, so space
+        # them out: every 2 min while strings come back, hourly for a site that
+        # reports no strings, 10 min after a failed read.
+        solar_strings_next_fleet = 0.0
 
         async def _poll_powerwall_solar_strings(now=None) -> None:
-            nonlocal solar_strings_in_progress
+            nonlocal solar_strings_in_progress, solar_strings_next_fleet
             if solar_strings_in_progress:
                 _LOGGER.debug("Skipping overlapping Powerwall solar string poll for %s", entry.entry_id)
                 return
@@ -50452,10 +50468,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             local_scan = entry_data.get("powerwall_local_solar_scan")
             if local_scan is not None and time.monotonic() - local_scan < POWERWALL_LOCAL_STRING_MAX_AGE:
                 return
+            if time.monotonic() < solar_strings_next_fleet:
+                return
 
             solar_strings_in_progress = True
+            solar_strings_next_fleet = time.monotonic() + POWERWALL_FLEET_STRINGS_RETRY_SECONDS
             try:
                 payload = await battery_health_view._try_fleet_api_solar_strings_fetch(entry)
+                if payload:
+                    solar_strings_next_fleet = time.monotonic() + (
+                        POWERWALL_FLEET_STRINGS_INTERVAL_SECONDS
+                        if payload.get("available")
+                        else POWERWALL_FLEET_STRINGS_UNAVAILABLE_SECONDS
+                    )
                 if (
                     not payload
                     or hass.data.get(DOMAIN, {}).get(entry.entry_id) is not entry_data
