@@ -13,9 +13,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, PublicFormat, NoEncryption
 
 ORIGIN = "https://diagnostics.powersync.cc"
-PURPOSES = frozenset({"client", "installation", "boot", "authority", "runner"})
+# "enrollment" signs only the owner's reply to a support sign-up code.
+PURPOSES = frozenset({"client", "installation", "boot", "authority", "runner", "enrollment"})
 MAX_PAYLOAD = 300 * 1024
 ID = re.compile(r"^[a-f0-9]{32,64}$")
+SNOWFLAKE = re.compile(r"^[0-9]{15,22}$")
 
 
 class WireError(ValueError):
