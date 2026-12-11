@@ -2013,6 +2013,53 @@ def _site_vehicle_candidates(vehicles: list[dict]) -> list[dict]:
     return candidates
 
 
+def _wall_connector_record_device_ids(device_registry: Any, record: dict) -> set[str]:
+    """Return HA device IDs for the Wall Connector a site record describes.
+
+    Native Tesla site records identify a connector by DIN or serial. Tesla HA
+    integrations register the same connector with that serial (Fleet API and
+    Teslemetry use the DIN's trailing serial). Resolving that exact identity
+    lets a generic charger configured on the connector's own HA device join
+    the native record as one meter instead of being summed twice (#237).
+    """
+    keys: set[str] = set()
+    for field in ("din", "wall_connector_id", "serial_number"):
+        value = str(record.get(field) or "").strip().upper()
+        if not value:
+            continue
+        keys.add(value)
+        if field == "din" and "-" in value:
+            tail = value.rsplit("-", 1)[-1]
+            if tail:
+                keys.add(tail)
+    if not keys:
+        return set()
+    tesla_domains = {*TESLA_INTEGRATIONS, "tesla_wall_connector"}
+    devices = getattr(device_registry, "devices", None) or {}
+    try:
+        candidates = list(devices.values())
+    except Exception:
+        return set()
+    matched: set[str] = set()
+    for device in candidates:
+        identifiers = getattr(device, "identifiers", None) or ()
+        tesla_values = {
+            str(value or "").strip().upper()
+            for identifier in identifiers
+            if isinstance(identifier, (tuple, list)) and len(identifier) >= 2
+            and identifier[0] in tesla_domains
+            for value in identifier[1:]
+        }
+        if not tesla_values:
+            continue
+        serial = str(getattr(device, "serial_number", "") or "").strip().upper()
+        if (serial and serial in keys) or tesla_values.intersection(keys):
+            device_id = getattr(device, "id", None)
+            if device_id:
+                matched.add(device_id)
+    return matched
+
+
 def _apply_wall_connector_observation(
     vehicles: list[dict],
     wc_power_kw: float,
@@ -3617,7 +3664,7 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
                     or wc_index
                 ),
                 wc_observed_at,
-                set(),
+                _wall_connector_record_device_ids(device_registry, wc),
             ))
 
         # ``ev_power`` is the site's calculated EV total, which can originate

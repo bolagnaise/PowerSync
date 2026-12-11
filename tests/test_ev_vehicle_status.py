@@ -4084,6 +4084,99 @@ def test_generic_and_native_wall_connector_distinct_devices_remain_separate():
     ]
 
 
+def _site_wall_connector_with_generic_meter(power_sync, generic_device: str):
+    """#237: one car on one Wall Connector, also configured as a generic charger."""
+    from homeassistant.util import dt as dt_util
+
+    generic_power = "sensor.garage_wall_connector_power"
+    entry = SimpleNamespace(
+        entry_id="entry-1",
+        data={},
+        options={
+            "generic_charger_enabled": True,
+            "generic_charger_power_entity": generic_power,
+        },
+    )
+    hass = _Hass(
+        [_State(generic_power, "7.37", {"unit_of_measurement": "kW"})],
+        {generic_power: _entity(generic_power, generic_device)},
+        {
+            "wc-device": SimpleNamespace(
+                id="wc-device", name="Wall Connector",
+                serial_number="PGT12345678",
+                identifiers={("teslemetry", "1529455-02-D--PGT12345678")},
+            ),
+            "other-device": SimpleNamespace(
+                id="other-device", name="Generic charger",
+                serial_number="OTHER1",
+                identifiers={("generic_meter", "OTHER1")},
+            ),
+        },
+    )
+    hass.data["power_sync"]["entry-1"]["tesla_coordinator"] = SimpleNamespace(data={
+        "last_update": dt_util.utcnow(),
+        "wall_connectors_raw": [{
+            "din": "1529455-02-D--PGT12345678",
+            "vin": "5YJTEST0000000001",
+            "wall_connector_state": 2,
+            "wall_connector_power": 7330,
+        }],
+    })
+    return hass, entry
+
+
+def test_site_wall_connector_record_joins_generic_meter_on_same_device():
+    """A VIN-bearing site record must not add a second loadpoint for one meter."""
+    power_sync = _power_sync_module()
+    hass, entry = _site_wall_connector_with_generic_meter(power_sync, "wc-device")
+
+    vehicles = power_sync._get_ev_vehicles_status(hass, entry)
+
+    assert [(vehicle["vehicle_id"], vehicle["ev_power_kw"]) for vehicle in vehicles] == [
+        ("generic_ev", 7.33),
+    ]
+
+
+def test_site_wall_connector_record_stays_separate_from_unrelated_generic_meter():
+    """Without a shared device the connector remains an independent load."""
+    power_sync = _power_sync_module()
+    hass, entry = _site_wall_connector_with_generic_meter(power_sync, "other-device")
+
+    vehicles = power_sync._get_ev_vehicles_status(hass, entry)
+
+    assert [(vehicle["vehicle_id"], vehicle["ev_power_kw"]) for vehicle in vehicles] == [
+        ("generic_ev", 7.37),
+        ("wall_connector_1529455-02-D--PGT12345678", 7.33),
+    ]
+
+
+def test_wall_connector_record_device_ids_match_exact_tesla_serial_only():
+    power_sync = _power_sync_module()
+    registry = SimpleNamespace(devices={
+        "local": SimpleNamespace(
+            id="local", serial_number="pgt12345678",
+            identifiers={("tesla_wall_connector", "pgt12345678")},
+        ),
+        "fleet": SimpleNamespace(
+            id="fleet", serial_number=None,
+            identifiers={("tesla_fleet", "1529455-02-D--PGT12345678")},
+        ),
+        "foreign": SimpleNamespace(
+            id="foreign", serial_number="PGT12345678",
+            identifiers={("other_brand", "PGT12345678")},
+        ),
+        "near": SimpleNamespace(
+            id="near", serial_number="PGT1234567",
+            identifiers={("teslemetry", "PGT1234567")},
+        ),
+    })
+
+    assert power_sync._wall_connector_record_device_ids(
+        registry, {"din": "1529455-02-D--PGT12345678"}
+    ) == {"local", "fleet"}
+    assert power_sync._wall_connector_record_device_ids(registry, {}) == set()
+
+
 def test_aggregate_ev_status_uses_generic_charger_fallback_soc():
     power_sync = _power_sync_module()
     entry = SimpleNamespace(
