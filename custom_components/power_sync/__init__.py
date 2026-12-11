@@ -591,6 +591,19 @@ def _is_powersync_force_tariff(tariff: Any) -> bool:
     )
 
 
+def _is_powersync_dynamic_price_tariff(tariff: Any) -> bool:
+    """Return True for a tariff PowerSync built from a dynamic price feed.
+
+    Those uploads (code ``POWER_SYNC:AMBER`` and similar) carry the prices of
+    the half-hour they were sent. A configured static tariff uses
+    ``POWER_SYNC:STATIC_TOU`` and is not included.
+    """
+    if not isinstance(tariff, dict):
+        return False
+    code = str(tariff.get("code", "")).strip().upper()
+    return code.startswith("POWER_SYNC:") and code != "POWER_SYNC:STATIC_TOU"
+
+
 def _select_restorable_tesla_tariff(*tariffs: Any) -> dict[str, Any] | None:
     """Return the first tariff that is safe to use as a normal restore tariff."""
 
@@ -45443,17 +45456,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 if electricity_provider in ("other", "tou_only")
                 else (cached_tariff, configured_tariff)
             )
-            saved_tariff = _select_restorable_tesla_tariff(
-                force_discharge_state.get("saved_tariff"),
-                force_charge_state.get("saved_tariff"),
-                *fallback_tariffs,
-            )
 
             # Dynamic pricing providers should sync fresh prices, not restore stale saved tariff.
             # AEMO VPP is spike detection on top of the user's normal tariff, so it
             # must restore the saved tariff instead of calling sync_tou_schedule
             # (which intentionally skips aemo_vpp).
             dynamic_providers = ("amber", "flow_power", "octopus")
+
+            def _restorable_for_provider(tariff: Any) -> Any:
+                # Ticket 236: after a switch from Amber to AGL the gateway
+                # still held PowerSync's Amber upload, so the episode baseline
+                # and the cache were a day-old Amber price snapshot. That is
+                # not the user's tariff under a static provider; use the
+                # configured tariff instead. With nothing configured, the old
+                # snapshot still beats staying on a force tariff.
+                if (
+                    electricity_provider not in dynamic_providers
+                    and configured_tariff is not None
+                    and _is_powersync_dynamic_price_tariff(tariff)
+                ):
+                    return None
+                return tariff
+
+            saved_tariff = _select_restorable_tesla_tariff(
+                _restorable_for_provider(force_discharge_state.get("saved_tariff")),
+                _restorable_for_provider(force_charge_state.get("saved_tariff")),
+                *(_restorable_for_provider(t) for t in fallback_tariffs),
+            )
             if electricity_provider in dynamic_providers:
                 # Dynamic pricing users - trigger a fresh sync to get current prices
                 # (sync handler already loops over all site_ids)
@@ -45492,12 +45521,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 charge_saved = force_charge_state.get("saved_states") or {}
                 for site_id, current_token, provider in site_configs:
                     site_tariff = _select_restorable_tesla_tariff(
-                        discharge_saved.get(site_id, {}).get("saved_tariff") or
-                        None,
-                        charge_saved.get(site_id, {}).get("saved_tariff") or
-                        None,
+                        _restorable_for_provider(
+                            discharge_saved.get(site_id, {}).get("saved_tariff") or None
+                        ),
+                        _restorable_for_provider(
+                            charge_saved.get(site_id, {}).get("saved_tariff") or None
+                        ),
                         saved_tariff,  # Fall back to global saved tariff
-                        _cached_restorable_tesla_tariff(),
+                        _restorable_for_provider(_cached_restorable_tesla_tariff()),
                         _configured_restorable_tesla_tariff(),
                     )
                     if site_tariff:
