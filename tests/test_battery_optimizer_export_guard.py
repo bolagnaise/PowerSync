@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import ast
 import json
+import logging
 import sys
 import textwrap
 import types
@@ -6088,6 +6089,73 @@ def test_projection_failure_retains_plan_and_accurate_provenance(
     assert data["status"] == calls[0].status
     assert data["mode_projection_failure_status"] == status
     assert data["mode_projection_failure_message"] == message
+
+
+def test_projection_failure_logs_replayable_failed_pass_inputs(
+    battery_optimizer_module, monkeypatch, caplog,
+):
+    """Ticket 410: a failed pass logs the inputs HiGHS rejected, once, at DEBUG."""
+    module = battery_optimizer_module
+    if not module.HIGHS_AVAILABLE:
+        pytest.skip("highspy unavailable")
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=10_000, max_charge_w=7_000, max_discharge_w=5_000,
+        backup_reserve=0.20, hardware_reserve=0.05,
+        interval_minutes=60, horizon_hours=2, efficiency=1.0, terminal_weight=0.0,
+    )
+    real_solve = module._solve_lp_highs
+    calls = []
+
+    def fail_later(*args, **kwargs):
+        if calls:
+            calls.append(None)
+            return module._HighsResult(None, False, "Infeasible", 8, None)
+        solved = real_solve(*args, **kwargs)
+        calls.append(solved)
+        return solved
+
+    monkeypatch.setattr(module, "_solve_lp_highs", fail_later)
+
+    def solve():
+        return optimizer._solve_lp(
+            2, [0.4, 0.1], [0.15, 0.05], [0, 7], [1, 0], 0.4,
+            "cost", 0.0, allow_battery_export=[False, False],
+            allow_grid_charge=False,
+            cost_neutral_earnings_cap=1.25,
+            cost_neutral_slots=[True, False],
+        )
+
+    prefix = "Optimizer command-mode projection failure inputs: "
+    caplog.set_level(logging.INFO, logger=module._LOGGER.name)
+    solve()
+    assert not [r for r in caplog.records if r.getMessage().startswith(prefix)]
+
+    calls.clear()
+    caplog.clear()
+    caplog.set_level(logging.DEBUG, logger=module._LOGGER.name)
+    result = solve()
+    assert result.lp_stats["fallback_reason"] == (
+        "mode_projection_infeasible_projected_highs"
+    )
+    messages = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith(prefix)
+    ]
+    assert len(messages) == 1 and "\n" not in messages[0]
+    record = json.loads(messages[0][len(prefix):])
+    assert record["schema"] == "powersync_mode_projection_failure_v1"
+    assert record["pass"] == 2 and record["status"] == 8
+    assert record["soc_0"] == pytest.approx(0.4)
+    assert record["solar_kw"] == [0.0, 7.0] and record["load_kw"] == [1.0, 0.0]
+    assert record["battery"]["capacity_kwh"] == pytest.approx(10.0)
+    assert record["cost_neutral"]["earnings_cap"] == pytest.approx(1.25)
+    assert record["cost_neutral"]["slots"] == [[0, 1, True], [1, 2, False]]
+    # The rejected command modes cover every slot, and the previous pass that
+    # produced them is included so the failed pass can be rebuilt offline.
+    assert record["mode_runs"][0][0] == 0 and record["mode_runs"][-1][1] == 2
+    assert len(record["previous_pass"]["soc"]) == 2
+    assert record["previous_pass"]["soc"] == pytest.approx(
+        [action.soc for action in result.schedule.actions], abs=1e-4
+    )
 
 
 @pytest.mark.parametrize("status", [13, 14])

@@ -16,6 +16,7 @@ self-consumption behavior.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import time
@@ -3649,6 +3650,144 @@ class BatteryOptimizer:
                 )
         return modes, required_self_use_kw
 
+    def _mode_projection_failure_record(
+        self,
+        *,
+        pass_number: int,
+        failure_status: Any,
+        failure_message: str,
+        previous: OptimizerResult,
+        mode_slots: list[str | None] | None,
+        required_self_use_kw: list[float] | None,
+        projected_deadline_soc_limit: float | None,
+        soc_0: float,
+        solar: list[float],
+        load: list[float],
+        disable_idle: bool,
+        allow_grid_charge: bool,
+        cost_neutral_earnings_cap: float | None,
+        cost_neutral_slots: list[bool] | None,
+        cost_neutral_forecast_import_cost: float,
+        cost_neutral_fixed_cost_allowance: float | None,
+        cost_neutral_plan: CostNeutralPlan | None,
+        schedule_timestamps: list[datetime] | None,
+    ) -> str:
+        """Return one JSON line describing a failed command-mode pass.
+
+        The solve diagnostic records prices and the committed plan, but not the
+        forecasts, battery state and command constraints the failed pass was
+        given, so a support log could not show why HiGHS rejected it.
+        """
+
+        def _num(value: Any, digits: int = 4) -> float | None:
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return None
+            return round(number, digits) if math.isfinite(number) else None
+
+        def _runs(values: list[Any] | None) -> list[list[Any]]:
+            runs: list[list[Any]] = []
+            for idx, value in enumerate(values or []):
+                if runs and runs[-1][2] == value:
+                    runs[-1][1] = idx + 1
+                else:
+                    runs.append([idx, idx + 1, value])
+            return runs
+
+        actions = list(previous.schedule.actions or [])
+        record: dict[str, Any] = {
+            "schema": "powersync_mode_projection_failure_v1",
+            "pass": pass_number,
+            "status": failure_status,
+            "message": failure_message,
+            "start": (
+                schedule_timestamps[0].isoformat() if schedule_timestamps else None
+            ),
+            "interval_minutes": self.interval_minutes,
+            "soc_0": _num(soc_0, 6),
+            "battery": {
+                "capacity_kwh": _num(self.capacity_kwh),
+                "max_charge_kw": _num(self.max_charge_kw),
+                "max_discharge_kw": _num(self.max_discharge_kw),
+                "max_grid_import_kw": _num(self.max_grid_import_kw),
+                "max_battery_export_kw": _num(self.max_battery_export_kw),
+                "backup_reserve": _num(self.backup_reserve),
+                "hardware_reserve": _num(self.hardware_reserve),
+                "charge_efficiency": _num(self.charge_efficiency),
+                "discharge_efficiency": _num(self.discharge_efficiency),
+            },
+            "pre_window": {
+                "slot": self.pre_window_slot,
+                "soc_target": _num(self.pre_window_soc_target),
+                "effective_target": _num(
+                    previous.lp_stats.get("pre_window_effective_target")
+                ),
+                "projected_deadline_soc_limit": _num(projected_deadline_soc_limit),
+            },
+            "soc_targets": sorted(
+                [slot, _num(floor), _num(ceiling)]
+                for slot, (floor, ceiling) in (self._soc_target_bounds or {}).items()
+            ),
+            "disable_idle": bool(disable_idle),
+            "allow_grid_charge": bool(allow_grid_charge),
+            "grid_export_limits_kw": _runs([
+                None if limit is None else _num(float(limit) / 1000.0)
+                for limit in (self._active_grid_export_limits_w or [])
+            ]),
+            "cost_neutral": {
+                "earnings_cap": _num(cost_neutral_earnings_cap),
+                "slots": _runs([bool(slot) for slot in cost_neutral_slots or []]),
+                "forecast_import_cost": _num(cost_neutral_forecast_import_cost),
+                "fixed_cost_allowance": _num(cost_neutral_fixed_cost_allowance),
+                "earnings_caps_by_day": (
+                    {
+                        str(day): _num(value)
+                        for day, value in cost_neutral_plan.earnings_caps_by_day.items()
+                    }
+                    if cost_neutral_plan is not None
+                    else None
+                ),
+                "forecast_import_costs_by_day": (
+                    {
+                        str(day): _num(value)
+                        for day, value in (
+                            cost_neutral_plan.forecast_import_costs_by_day.items()
+                        )
+                    }
+                    if cost_neutral_plan is not None
+                    else None
+                ),
+                "fixed_cost_allowances_by_day": (
+                    {
+                        str(day): _num(value)
+                        for day, value in (
+                            cost_neutral_plan.fixed_cost_allowances_by_day.items()
+                        )
+                    }
+                    if cost_neutral_plan is not None
+                    else None
+                ),
+            },
+            "mode_runs": _runs(list(mode_slots or [])),
+            "required_self_use_kw": [
+                [idx, _num(value)]
+                for idx, value in enumerate(required_self_use_kw or [])
+                if value and value > 0.0
+            ],
+            "solar_kw": [_num(value, 3) for value in solar],
+            "load_kw": [_num(value, 3) for value in load],
+            "previous_pass": {
+                "soc": [_num(action.soc, 5) for action in actions],
+                "charge_w": [_num(action.battery_charge_w, 1) for action in actions],
+                "discharge_w": [
+                    _num(action.battery_discharge_w, 1) for action in actions
+                ],
+                "lp_status": previous.lp_stats.get("status"),
+            },
+        }
+        return json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
+
     @staticmethod
     def _mode_constraints_match(
         left_modes: list[str],
@@ -4135,6 +4274,38 @@ class BatteryOptimizer:
                             )
                             deadline_limit_plan = last_result
                             continue
+                        if _LOGGER.isEnabledFor(logging.DEBUG):
+                            _LOGGER.debug(
+                                "Optimizer command-mode projection failure inputs: %s",
+                                self._mode_projection_failure_record(
+                                    pass_number=iteration + 1,
+                                    failure_status=failure_status,
+                                    failure_message=failure_message,
+                                    previous=last_result,
+                                    mode_slots=mode_slots,
+                                    required_self_use_kw=required_self_use_kw,
+                                    projected_deadline_soc_limit=(
+                                        projected_deadline_soc_limit
+                                    ),
+                                    soc_0=soc_0,
+                                    solar=solar,
+                                    load=load,
+                                    disable_idle=disable_idle,
+                                    allow_grid_charge=allow_grid_charge,
+                                    cost_neutral_earnings_cap=(
+                                        cost_neutral_earnings_cap
+                                    ),
+                                    cost_neutral_slots=cost_neutral_slots,
+                                    cost_neutral_forecast_import_cost=(
+                                        cost_neutral_forecast_import_cost
+                                    ),
+                                    cost_neutral_fixed_cost_allowance=(
+                                        cost_neutral_fixed_cost_allowance
+                                    ),
+                                    cost_neutral_plan=cost_neutral_plan,
+                                    schedule_timestamps=schedule_timestamps,
+                                ),
+                            )
                         _LOGGER.warning(
                             "Optimizer command-mode projection failed on pass %d "
                             "(%s); using the previous physically projected HiGHS plan",
