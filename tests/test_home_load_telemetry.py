@@ -1889,3 +1889,43 @@ def test_powersync_copy_paste_auth_url_carries_stable_config_entry_identity():
 
     assert "client_instance_id=ha-entry-instance-01" in auth_url
     assert "client_type=home_assistant" in auth_url
+
+
+def test_powersync_proxy_live_status_is_polled_every_30_seconds(monkeypatch):
+    """Cloud proxy live_status is a billed request: 15 s ticks reuse the last
+    reading and fetch every 30 s; direct Fleet/Teslemetry keep 15 s."""
+    import power_sync.coordinator as coordinator_module
+
+    clock = [5000.0]
+    monkeypatch.setattr(coordinator_module.time, "monotonic", lambda: clock[0])
+    fetches = []
+
+    async def fetch(session, url, *args, **kwargs):
+        fetches.append(url)
+        return {"response": {"solar_power": 0, "grid_power": 1500, "battery_power": 0,
+                             "load_power": 1500, "percentage_charged": 80, "grid_status": "Active"}}
+
+    monkeypatch.setattr(coordinator_module, "_fetch_with_retry", fetch)
+
+    def run(provider):
+        fetches.clear()
+        coordinator = _new_stream_tesla_coordinator()
+        coordinator.api_provider = provider
+        coordinator._teslemetry_stream_connected = False
+        coordinator._token_getter = None
+        coordinator._get_current_token = lambda: "token"
+        coordinator._tesla_headers = lambda token=None: {}
+        coordinator.session = None
+        coordinator.api_base_url = "https://example.invalid"
+        results = []
+        for _ in range(5):  # ticks at 0, 15, 30, 45, 60 s
+            coordinator.data = asyncio.run(coordinator._async_update_data())
+            results.append(coordinator.data)
+            clock[0] += 15
+        return results
+
+    results = run(TESLA_PROVIDER_POWERSYNC)
+    assert len(fetches) == 3, "PowerSync proxy should be fetched at 0, 30 and 60 s"
+    assert results[1] is results[0], "the in-between tick reuses the last reading"
+    run(TESLA_PROVIDER_TESLEMETRY)
+    assert len(fetches) == 5, "Teslemetry REST keeps the 15 s cadence"

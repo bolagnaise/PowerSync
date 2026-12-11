@@ -1870,6 +1870,11 @@ class SensitiveDataFilter(logging.Filter):
 
 
 _LOGGER = logging.getLogger(__name__)
+
+# live_status through the PowerSync Cloud proxy (billed per request) is fetched
+# at most this often; 15 s ticks in between reuse the last reading, so it is
+# polled every 30 s (Ben, 2026-12-11).
+POWERSYNC_PROXY_LIVE_STATUS_MIN_INTERVAL_SECONDS = 25
 _LOGGER.addFilter(SensitiveDataFilter())
 
 # Highest Sungrow max-charge setting (33046) that is a solar-export hold rather
@@ -3912,6 +3917,22 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
                 raise UpdateFailed(
                     "Tesla token temporarily unavailable — will retry next poll"
                 )
+            # Each live_status through the PowerSync Cloud proxy is a billed
+            # Worker request; poll it every 30 s (Ben, 2026-12-11) rather
+            # than every 15 s tick. Direct Fleet API and Teslemetry keep 15 s.
+            last_cloud_poll = getattr(self, "_powersync_live_status_polled_at", None)
+            if (
+                self.api_provider == TESLA_PROVIDER_POWERSYNC
+                and getattr(self, "data", None)
+                and last_cloud_poll is not None
+                and 0 <= time.monotonic() - last_cloud_poll
+                < POWERSYNC_PROXY_LIVE_STATUS_MIN_INTERVAL_SECONDS
+            ):
+                if getattr(self, "_additional_solar_enabled", False) is True:
+                    return self._energy_acc.invalidate_site_solar(self.data)
+                return self.data
+            if self.api_provider == TESLA_PROVIDER_POWERSYNC:
+                self._powersync_live_status_polled_at = time.monotonic()
 
         try:
             if stream_live_status is not None:
