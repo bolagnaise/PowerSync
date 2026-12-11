@@ -3927,9 +3927,10 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
                 and last_cloud_poll is not None
                 and 0 <= time.monotonic() - last_cloud_poll
                 < POWERSYNC_PROXY_LIVE_STATUS_MIN_INTERVAL_SECONDS
+                # Additional-solar sites recompose and integrate solar on every
+                # tick; reusing a snapshot there would break that accounting.
+                and getattr(self, "_additional_solar_enabled", False) is not True
             ):
-                if getattr(self, "_additional_solar_enabled", False) is True:
-                    return self._energy_acc.invalidate_site_solar(self.data)
                 return self.data
             if self.api_provider == TESLA_PROVIDER_POWERSYNC:
                 self._powersync_live_status_polled_at = time.monotonic()

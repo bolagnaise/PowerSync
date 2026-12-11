@@ -1929,3 +1929,32 @@ def test_powersync_proxy_live_status_is_polled_every_30_seconds(monkeypatch):
     assert results[1] is results[0], "the in-between tick reuses the last reading"
     run(TESLA_PROVIDER_TESLEMETRY)
     assert len(fetches) == 5, "Teslemetry REST keeps the 15 s cadence"
+
+
+def test_powersync_proxy_throttle_skips_additional_solar_sites(monkeypatch):
+    """Additional-solar sites integrate solar every tick, so they are never
+    served a reused snapshot (which would invalidate solar accounting)."""
+    import power_sync.coordinator as coordinator_module
+
+    fetches = []
+
+    async def fetch(session, url, *args, **kwargs):
+        fetches.append(url)
+        raise UpdateFailed("stop after proving the REST read ran")
+
+    monkeypatch.setattr(coordinator_module, "_fetch_with_retry", fetch)
+    coordinator = _new_stream_tesla_coordinator()
+    coordinator.api_provider = TESLA_PROVIDER_POWERSYNC
+    coordinator._additional_solar_enabled = True
+    coordinator._powersync_live_status_polled_at = coordinator_module.time.monotonic()
+    coordinator._local_powerwall_energy_data = lambda: None
+    coordinator._teslemetry_stream_connected = False
+    coordinator._token_getter = None
+    coordinator._get_current_token = lambda: "token"
+    coordinator._tesla_headers = lambda token=None: {}
+    coordinator.session = None
+    coordinator.api_base_url = "https://example.invalid"
+    coordinator._energy_acc.invalidate_site_solar = lambda data: pytest.fail("must not invalidate")
+    with pytest.raises(UpdateFailed):
+        asyncio.run(coordinator._async_update_data())
+    assert len(fetches) == 1, "a recent poll must not throttle an additional-solar site"
