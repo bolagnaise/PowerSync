@@ -31,7 +31,7 @@ class PowerSyncSupportCard extends HTMLElement {
     const { recorder_bytes, dropped_records, audit, access_receipt, ...status } = this._status || {};
     const diagnostics = this._diagnostics && { ...this._diagnostics,
       grants: (this._diagnostics.grants || []).map(({ activity, ...grant }) => grant) };
-    return JSON.stringify([this._entry, status, diagnostics, this._ongoing, this._review, this._message, this._refreshError, this._diagnosticsError, this._adminAccess]);
+    return JSON.stringify([this._entry, status, diagnostics, this._ongoing, this._review, this._message, this._refreshError, this._diagnosticsError, this._adminAccess, this._enrollmentReply]);
   }
   async load(background = false) {
     if (!this._hass?.user?.is_admin) { this.render(); return; }
@@ -123,6 +123,7 @@ class PowerSyncSupportCard extends HTMLElement {
     try {
       const result = await (ongoing ? this.diagnosticsApi(action, data) : this.api(action, data));
       if (ongoing && action === 'review') { this._review = result; this._ongoingInvitation = ''; }
+      else if (ongoing && action === 'enrollment_proof') { this._enrollmentReply = result; this._enrollmentCode = ''; }
       else if (ongoing) { this._diagnostics = result; this._review = undefined; }
       else if (action === 'bundle') {
         const blob = new Blob([JSON.stringify(result, null, 2)], { type: 'application/json' });
@@ -139,6 +140,7 @@ class PowerSyncSupportCard extends HTMLElement {
         invitation_expired: 'This invitation has expired. Ask support for a fresh ongoing-support invitation and keep your current setup identity.',
         invitation_already_added: 'This invitation is already saved on this installation. Refresh status to check its connection.',
         revocation_pending: 'Ongoing access revocation is awaiting confirmation. Keep the current setup and tell support; revocation must finish before another invitation can be reviewed.',
+        enrollment_code_invalid: 'The sign-up code could not be read. Paste the complete sign-up code (it starts with pse1.) from your private ticket.',
         diagnostics_persistence_unconfirmed: 'Home Assistant could not confirm that support state was saved. Check available storage and the Home Assistant log before retrying.',
       };
       const unverified = new Set(['remote_request_denied', 'signature_denied', 'binding_denied', 'payload_changed', 'invalid_envelope']);
@@ -149,7 +151,7 @@ class PowerSyncSupportCard extends HTMLElement {
       // A confirmation consumes its challenge, including uncertain responses.
       if (ongoing && action === 'confirm') this._review = undefined;
       this._busy = false;
-      if (ongoing && action === 'review') this.render(); else await this.load();
+      if (ongoing && (action === 'review' || action === 'enrollment_proof')) this.render(); else await this.load();
     }
   }
   renderOngoingSetup(step, invitation, { button, field, details, checkbox }) {
@@ -174,6 +176,7 @@ class PowerSyncSupportCard extends HTMLElement {
       }, setup, '', true);
       const copyStatus = this.node('small', '', setup);
       copyStatus.setAttribute('role', 'status');
+      this.renderEnrollmentProof(setup, { button, field });
     } else {
       setup.open = true;
       button('Create setup identity', () => this.run('identity', {}, true), setup, '', true);
@@ -211,6 +214,29 @@ class PowerSyncSupportCard extends HTMLElement {
       approve.disabled = true;
       consent.onchange = () => { approve.disabled = !consent.checked || this._busy || this._review !== reviewed; };
     }
+  }
+  // Support replies to the setup identity with a one-time sign-up code. Only
+  // this Home Assistant can sign it, so a copied identity cannot start a
+  // sign-up for someone else's system. Signing grants no access.
+  renderEnrollmentProof(setup, { button, field }) {
+    this.node('p', 'When support replies with a sign-up code, paste it here and post the signed reply back in the same ticket.', setup);
+    const code = field('Support sign-up code', 'input', setup);
+    code.type = 'text'; code.autocomplete = 'off'; code.spellcheck = false; code.maxLength = 1500;
+    code.value = this._enrollmentCode || '';
+    const sign = button('Create signed reply', () => this.run('enrollment_proof', { code: code.value.trim() }, true), setup, '', true);
+    code.oninput = () => { this._enrollmentCode = code.value; sign.disabled = this._busy || !code.value.trim().startsWith('pse1.'); };
+    sign.disabled = this._busy || !code.value.trim().startsWith('pse1.');
+    const result = this._enrollmentReply;
+    if (!result?.reply) return;
+    this.node('p', `Signed reply for ticket ${result.ticket}. Post it only in that ticket, your own private support ticket.`, setup);
+    const reply = field('Signed sign-up reply', 'textarea', setup);
+    reply.value = result.reply; reply.readOnly = true; reply.rows = 4; reply.spellcheck = false;
+    const status = this.node('small', '', setup);
+    button('Copy signed reply', async () => {
+      try { await navigator.clipboard.writeText(reply.value); status.textContent = 'Signed reply copied.'; }
+      catch { reply.focus(); reply.select(); status.textContent = 'Signed reply selected. Copy it and paste it into your private ticket.'; }
+    }, setup, '', true);
+    status.setAttribute('role', 'status');
   }
   renderOngoingAccess(box, button) {
     const state = this._diagnostics;

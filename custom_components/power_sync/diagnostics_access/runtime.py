@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import re
 import secrets
 import time
 from contextlib import suppress
@@ -59,6 +60,32 @@ class AccessRuntime:
             self.identity = {"private": private, "public": public, "root": wire.key_id(public)}
             await self.save()
         return {"root": self.identity["root"], "public_key": self.identity["public"]}
+
+    async def prove_enrollment(self, code):
+        """Sign the support listener's sign-up code with the installation key.
+
+        Copying the public setup identity is not enough to start a support
+        sign-up: the support service also needs this reply, which only this
+        Home Assistant can produce. The reply is bound to one ticket and one
+        sign-up request, so it cannot be reused for another ticket.
+        """
+        if self.root_pending:
+            raise wire.WireError("revocation_pending")
+        if not self.identity:
+            raise wire.WireError("enrollment_code_invalid")
+        try:
+            if type(code) is not str or not code.startswith("pse1."):
+                raise wire.WireError("enrollment_code_invalid")
+            value = wire.loads(wire.unb64(code.strip()[5:], maximum=1024), maximum=1024)
+        except wire.WireError:
+            raise wire.WireError("enrollment_code_invalid") from None
+        if (set(value) != {"request_id", "ticket"} or type(value["request_id"]) is not str
+                or not re.fullmatch(r"[a-f0-9]{64}", value["request_id"])
+                or type(value["ticket"]) is not str or not wire.SNOWFLAKE.fullmatch(value["ticket"])):
+            raise wire.WireError("enrollment_code_invalid")
+        payload = {"type": "enrollment_proof", "request_id": value["request_id"], "ticket": value["ticket"]}
+        packet = wire.packet(self.identity["private"], "enrollment", self.identity["root"], value["request_id"], payload)
+        return {"ticket": value["ticket"], "reply": "psp1." + wire.b64(wire.json_bytes(packet))}
 
     async def post(self, route, value):
         async with self.session.post(wire.ORIGIN + route, data=wire.json_bytes(value),
