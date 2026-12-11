@@ -1894,10 +1894,12 @@ def test_powersync_copy_paste_auth_url_carries_stable_config_entry_identity():
 def test_powersync_proxy_live_status_is_polled_every_30_seconds(monkeypatch):
     """Cloud proxy live_status is a billed request: 15 s ticks reuse the last
     reading and fetch every 30 s; direct Fleet/Teslemetry keep 15 s."""
-    import power_sync.coordinator as coordinator_module
+    # The module this class was defined in (other test files may re-import
+    # power_sync.coordinator, so don't look it up by name).
+    coordinator_globals = TeslaEnergyCoordinator._async_update_data.__globals__
 
     clock = [5000.0]
-    monkeypatch.setattr(coordinator_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(coordinator_globals["time"], "monotonic", lambda: clock[0])
     fetches = []
 
     async def fetch(session, url, *args, **kwargs):
@@ -1905,7 +1907,7 @@ def test_powersync_proxy_live_status_is_polled_every_30_seconds(monkeypatch):
         return {"response": {"solar_power": 0, "grid_power": 1500, "battery_power": 0,
                              "load_power": 1500, "percentage_charged": 80, "grid_status": "Active"}}
 
-    monkeypatch.setattr(coordinator_module, "_fetch_with_retry", fetch)
+    monkeypatch.setitem(coordinator_globals, "_fetch_with_retry", fetch)
 
     def run(provider):
         fetches.clear()
@@ -1934,7 +1936,9 @@ def test_powersync_proxy_live_status_is_polled_every_30_seconds(monkeypatch):
 def test_powersync_proxy_throttle_skips_additional_solar_sites(monkeypatch):
     """Additional-solar sites integrate solar every tick, so they are never
     served a reused snapshot (which would invalidate solar accounting)."""
-    import power_sync.coordinator as coordinator_module
+    # The module this class was defined in (other test files may re-import
+    # power_sync.coordinator, so don't look it up by name).
+    coordinator_globals = TeslaEnergyCoordinator._async_update_data.__globals__
 
     fetches = []
 
@@ -1942,11 +1946,11 @@ def test_powersync_proxy_throttle_skips_additional_solar_sites(monkeypatch):
         fetches.append(url)
         raise UpdateFailed("stop after proving the REST read ran")
 
-    monkeypatch.setattr(coordinator_module, "_fetch_with_retry", fetch)
+    monkeypatch.setitem(coordinator_globals, "_fetch_with_retry", fetch)
     coordinator = _new_stream_tesla_coordinator()
     coordinator.api_provider = TESLA_PROVIDER_POWERSYNC
     coordinator._additional_solar_enabled = True
-    coordinator._powersync_live_status_polled_at = coordinator_module.time.monotonic()
+    coordinator._powersync_live_status_polled_at = coordinator_globals["time"].monotonic()
     coordinator._local_powerwall_energy_data = lambda: None
     coordinator._teslemetry_stream_connected = False
     coordinator._token_getter = None
@@ -1962,17 +1966,19 @@ def test_powersync_proxy_throttle_skips_additional_solar_sites(monkeypatch):
 
 def test_powersync_proxy_retries_next_tick_after_a_failed_poll(monkeypatch):
     """A failed Cloud poll must not be followed by a cached 'success'."""
-    import power_sync.coordinator as coordinator_module
+    # The module this class was defined in (other test files may re-import
+    # power_sync.coordinator, so don't look it up by name).
+    coordinator_globals = TeslaEnergyCoordinator._async_update_data.__globals__
 
     clock = [9000.0]
-    monkeypatch.setattr(coordinator_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(coordinator_globals["time"], "monotonic", lambda: clock[0])
     fetches = []
 
     async def fetch(session, url, *args, **kwargs):
         fetches.append(url)
         raise UpdateFailed("proxy unavailable")
 
-    monkeypatch.setattr(coordinator_module, "_fetch_with_retry", fetch)
+    monkeypatch.setitem(coordinator_globals, "_fetch_with_retry", fetch)
     coordinator = _new_stream_tesla_coordinator()
     coordinator.api_provider = TESLA_PROVIDER_POWERSYNC
     coordinator._teslemetry_stream_connected = False
