@@ -456,3 +456,37 @@ def test_ev_price_recommendation_reads_localvolts_earnings_as_positive():
     assert 'electricity_provider in ("amber", "flow_power", "localvolts")' in view_source
     assert '"localvolts_coordinator"' in view_source
     assert 'export_price_cents = -price.get("perKwh", -8.0)' in view_source
+
+
+def test_p2p_figures_fetched_once_per_interval_and_dropped_when_stale(environment):
+    _, coordinator, clock = environment
+    end = BASE + timedelta(minutes=5)
+    responses = [[interval(end)], [interval(end)], [interval(end + timedelta(minutes=5))]]
+
+    class Client:
+        p2p_calls = 0
+
+        async def get_intervals(self, _nmi):
+            return responses.pop(0)
+
+        async def p2p_for_interval(self, _nmi, interval_end):
+            Client.p2p_calls += 1
+            if interval_end == end:
+                return {"export": {"share": 0.5}}
+            raise RuntimeError("v2 unavailable")
+
+    coordinator.client = Client()
+
+    async def run():
+        clock.now = BASE + timedelta(seconds=20)
+        data = await coordinator._async_update_data()
+        assert data["p2p"]["circuits"]["export"]["share"] == 0.5
+        coordinator.data = data
+        data = await coordinator._async_update_data()
+        assert Client.p2p_calls == 1 and data["p2p"]["interval_end"] == end.isoformat()
+        coordinator.data = data
+        clock.now = end + timedelta(seconds=20)
+        data = await coordinator._async_update_data()
+        assert data["p2p"] == {} and Client.p2p_calls == 2
+        assert data["current"]
+    asyncio.run(run())

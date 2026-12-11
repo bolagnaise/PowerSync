@@ -2061,6 +2061,10 @@ async def async_setup_entry(
                     entry=entry,
                 )
             )
+        entities.extend(
+            LocalvoltsP2PSensor(localvolts_coordinator, entry, circuit)
+            for circuit in ("export", "import")
+        )
     elif octopus_coordinator:
         _LOGGER.info("Adding Octopus price sensors (import and export)")
         entities.append(OctopusSourceSensor(octopus_coordinator, entry))
@@ -4471,6 +4475,52 @@ class OctopusSourceSensor(CoordinatorEntity, SensorEntity):
     def extra_state_attributes(self):
         data = self.coordinator.data or {}
         return {"source": data.get("source"), "revision": data.get("revision"), **data.get("octopus", {})}
+
+
+class LocalvoltsP2PSensor(CoordinatorEntity, SensorEntity):
+    """Share of this interval's export or import matched peer-to-peer on Localvolts.
+
+    Display only. The optimizer prices exports at Localvolts' marginal
+    earningsFlexUp, which is what one more exported kWh earns; peer matches are
+    set against estimated volumes, so the matched share is not a price signal.
+    """
+
+    _attr_has_entity_name = True
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:account-switch"
+    _attr_suggested_display_precision = 1
+
+    def __init__(self, coordinator, entry, circuit: str) -> None:
+        super().__init__(coordinator)
+        self._entry = entry
+        self._circuit = circuit
+        self._attr_name = f"Localvolts P2P {circuit} share"
+        self._attr_unique_id = f"{entry.entry_id}_localvolts_p2p_{circuit}_share"
+        self._attr_suggested_object_id = f"power_sync_localvolts_p2p_{circuit}_share"
+
+    @property
+    def device_info(self):
+        return family_device_info(self._entry.entry_id, SENSOR_FAMILY_PRICING)
+
+    def _figures(self) -> dict:
+        p2p = (self.coordinator.data or {}).get("p2p") or {}
+        circuits = p2p.get("circuits") if isinstance(p2p, dict) else None
+        return circuits.get(self._circuit) or {} if isinstance(circuits, dict) else {}
+
+    @property
+    def native_value(self):
+        share = self._figures().get("share")
+        return round(share * 100, 4) if isinstance(share, (int, float)) else None
+
+    @property
+    def extra_state_attributes(self):
+        figures = self._figures()
+        return {
+            key: figures[key]
+            for key in ("matched_rate_c_per_kwh", "matched_cost", "volume_kwh", "quality", "interval_end")
+            if key in figures
+        }
 
 
 class SavingSessionSensor(CoordinatorEntity, SensorEntity):

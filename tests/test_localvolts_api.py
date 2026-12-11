@@ -110,3 +110,32 @@ def test_validation_reports_wrong_nmi_and_bad_key(api):
     assert asyncio.run(api.LocalvoltsClient(ok, "k", "p").validate_credentials("4102000000")) == {
         "success": True,
     }
+
+
+def test_p2p_figures_per_circuit_for_the_interval(api):
+    end = datetime(2026, 12, 11, 21, 10, tzinfo=timezone.utc)
+    rows = [
+        {"circuit": "Export", "intervalEnd": "2026-12-11T21:10:00Z", "quality": "Exp",
+         "proportionP2P": 0.25, "matchedCost": 0.02, "volume": 0.8},
+        {"circuit": "Import", "intervalEnd": "2026-12-11T21:10:00Z", "quality": "Exp",
+         "proportionP2P": 0, "matchedCost": 0, "volume": 0.1},
+        {"circuit": "Export", "intervalEnd": "2026-12-11T21:15:00Z", "proportionP2P": 0.9},
+        {"circuit": "Solar", "intervalEnd": "2026-12-11T21:10:00Z"},
+    ]
+    figures = api.p2p_by_circuit(rows, end)
+    assert set(figures) == {"export", "import"}
+    assert figures["export"]["share"] == 0.25
+    assert figures["export"]["matched_rate_c_per_kwh"] == 10.0
+    assert "matched_rate_c_per_kwh" not in figures["import"]
+    assert api.p2p_by_circuit([{"error": "x"}], end) == {}
+
+
+def test_p2p_request_is_optional_and_never_raises(api):
+    end = datetime(2026, 12, 11, 21, 10, tzinfo=timezone.utc)
+    failing = FakeSession(500, "boom")
+    assert asyncio.run(api.LocalvoltsClient(failing, "k", "p").p2p_for_interval("4102000000", end)) == {}
+    ok = FakeSession(200, [{"NMI": "4102000000", "circuit": "Export",
+                            "intervalEnd": "2026-12-11T21:10:00Z", "proportionP2P": 1}])
+    figures = asyncio.run(api.LocalvoltsClient(ok, "k", "p").p2p_for_interval("4102000000", end))
+    assert figures["export"]["share"] == 1
+    assert ok.params["from"] == "2026-12-11T21:00:00Z" and ok.params["to"] == "2026-12-11T21:10:00Z"

@@ -2636,6 +2636,7 @@ class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
                 if not current_prices and isinstance(self.data, dict) and self.data.get("current"):
                     _LOGGER.warning("Localvolts current prices expired; prices are unavailable")
             forecast_prices = [row for row in forecast_prices if row["price_available"]]
+            p2p = await self._p2p_for_current(current_prices)
             _LOGGER.debug(
                 "Localvolts data: %d current entries, %d forecast entries",
                 len(current_prices),
@@ -2645,6 +2646,7 @@ class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
             return {
                 "current": current_prices,
                 "forecast": forecast_prices,
+                "p2p": p2p,
                 "last_update": dt_util.utcnow(),
             }
 
@@ -2652,6 +2654,33 @@ class LocalvoltsPriceCoordinator(DataUpdateCoordinator):
             raise
         except Exception as err:
             raise UpdateFailed(f"Error fetching Localvolts data: {err}") from err
+
+    async def _p2p_for_current(self, current_prices: list[dict[str, Any]]) -> dict[str, Any]:
+        """Return P2P figures for the current interval, fetched once per interval.
+
+        P2P figures are display-only and come from Localvolts' v2 per-circuit
+        rows; a failure never affects prices.
+        """
+        ends = {row.get("nemTime") for row in current_prices if isinstance(row, dict)}
+        if len(ends) != 1:
+            return {}
+        end_value = next(iter(ends))
+        if not isinstance(end_value, str):
+            return {}
+        if getattr(self, "_p2p_attempted_end", None) != end_value:
+            self._p2p_attempted_end = end_value
+            fetch = getattr(self.client, "p2p_for_interval", None)
+            if fetch is not None:
+                try:
+                    end = datetime.fromisoformat(end_value.replace("Z", "+00:00"))
+                    figures = await fetch(self.nmi, end)
+                except Exception as err:  # noqa: BLE001 - optional display data
+                    _LOGGER.debug("Localvolts P2P figures unavailable: %s", err)
+                    figures = {}
+                if figures:
+                    self._p2p_figures = {"interval_end": end_value, "circuits": figures}
+        figures = getattr(self, "_p2p_figures", None) or {}
+        return figures if figures.get("interval_end") == end_value else {}
 
 
 # ============================================================
