@@ -40,6 +40,7 @@ class DiagnosticsView(HomeAssistantView):
         "invitation_expired", "invitation_already_added", "revocation_pending",
         "diagnostics_persistence_unconfirmed", "remote_request_denied",
         "signature_denied", "binding_denied", "payload_changed", "invalid_envelope",
+        "enrollment_code_invalid",
     })
 
     def __init__(self, hass):
@@ -72,6 +73,8 @@ class DiagnosticsView(HomeAssistantView):
             action = value.get("action")
             if action == "identity":
                 result = await runtime.setup_identity()
+            elif action == "enrollment_proof":
+                result = await runtime.prove_enrollment(value.get("code"))
             elif action == "review":
                 result = await runtime.review(user.id, value.get("code"), value.get("authority_key"))
             elif action == "confirm":

@@ -44,6 +44,7 @@ vm.runInContext(fs.readFileSync(process.argv[1]+'/power-sync-support.js','utf8')
      if(reviewFailure)throw {body:{error:'diagnostics_request_denied',reason:reviewFailure},message:'CANARY_PRIVATE_ERROR'};
      return {combined:true,challenge:'reviewed-both',descriptors:scopes.map(ceiling=>({ceiling,disclosure:'Signed <b>disclosure</b>'}))};
    }
+   if(value?.action==='enrollment_proof'){assert.equal(value.code,'pse1.code');return {ticket:'123456789012345678',reply:'psp1.signed'};}
    if(value?.action==='confirm')state.grants=scopes.map((ceiling,index)=>({id:'grant-'+index,approval_set:'one-approval',ceiling,status:'connected'}));
    return state;
  }};
@@ -69,6 +70,14 @@ vm.runInContext(fs.readFileSync(process.argv[1]+'/power-sync-support.js','utf8')
  await button('Copy setup identity').onclick();
  assert.ok(identity.focused&&identity.selected,'clipboard failure selects the setup identity for manual copy');
  assert.equal(calls.length,before,'copying the identity makes no support requests');
+ assert.ok(button('Create signed reply').disabled,'no sign-up code, nothing to sign');
+ field('Support sign-up code').value='pse1.code';field('Support sign-up code').oninput();
+ await button('Create signed reply').onclick();
+ assert.equal(calls.at(-1).value.action,'enrollment_proof');
+ assert.equal(field('Signed sign-up reply').value,'psp1.signed');
+ assert.ok(nodes().some(node=>node.tag==='p'&&node.textContent.includes('ticket 123456789012345678')),'the ticket being confirmed is shown');
+ assert.ok(state.grants.length===0,'signing a sign-up code grants nothing');
+ calls.length=before;
  assert.ok(button('Review invitation').disabled);
  const enterInvitation=()=>{
    field('Support invitation').value='bundle';field('Support invitation').oninput();

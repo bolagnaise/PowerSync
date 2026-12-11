@@ -110,9 +110,15 @@ access; current permission is checked with the authority.
 2. In the administrator's **Support** card, select **Allow ongoing support**.
    Under **Ongoing support setup**, create a setup identity. Creating this
    identity and selecting the option grant no access.
-3. Send the setup identity in your private ticket. Support automatically prepares
-   an invitation; no manual support-owner verification is needed.
-4. Paste the invitation into **Support invitation** and enter the authority
+3. Send the setup identity in your private ticket. Support replies with a
+   sign-up code (it starts with `pse1.`).
+4. Paste the sign-up code into **Support sign-up code** and select **Create
+   signed reply**, then post the signed reply back in the same ticket. Only your Home Assistant can create
+   this reply, so someone who copies your setup identity cannot start a sign-up
+   for your system. Signing the code grants no access. Support then
+   automatically prepares an invitation; no manual support-owner verification
+   is needed.
+5. Paste the invitation into **Support invitation** and enter the authority
    public key supplied through the verified support process. Select **Review
    invitation**, review the purposes, application, operator and disclosure, then
    check the approval box and choose **Enable ongoing access** if you agree.

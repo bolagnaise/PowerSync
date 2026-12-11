@@ -1,6 +1,5 @@
 <!-- release: v2.12.2078 -->
-## Tesla: Stop reaches the car while an earlier command is being checked
 
-When a Tesla Fleet or Teslemetry start command got no reply, PowerSync holds that car's controls until it can confirm what happened. On cars that appear in both Tesla Fleet and Teslemetry, a Stop sent during that hold could go to the other integration's charge switch, where PowerSync's own safety check refused it. The car then kept charging when the plan said to wait, with PowerSync logging "stop was not confirmed" every 30 seconds.
+## Ongoing support sign-up now asks for a signed reply
 
-A Stop now goes through the same integration and charge switch as the unanswered command, so the car stops. Starts, amps and limit changes still wait until the earlier command is cleared up. Update through HACS and restart Home Assistant.
+When you set up ongoing support, support now answers your setup identity with a one-time sign-up code. In the Support card, under Ongoing support setup, paste it into **Support sign-up code**, choose **Create signed reply**, and post the reply back in the same private ticket. Only your Home Assistant can create that reply, so someone who copies your setup identity can no longer start a sign-up for your system. Signing the code grants no access; you still review and approve the invitation as before. Update through HACS and restart Home Assistant before setting up ongoing support.
