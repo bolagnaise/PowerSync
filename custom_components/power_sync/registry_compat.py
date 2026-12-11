@@ -62,3 +62,54 @@ def device_parent_info(
             return {"via_device_id": parent_id}
 
     return {"via_device": parent_identifier}
+
+
+def amber_source_active(entry: Any) -> bool:
+    """Whether the entry still takes prices from Amber.
+
+    Entries without a stored provider predate the setting and are Amber.
+    """
+    def _get(key: str, default: Any) -> Any:
+        options = getattr(entry, "options", None) or {}
+        data = getattr(entry, "data", None) or {}
+        return options.get(key, data.get(key, default))
+
+    provider = _get("electricity_provider", "amber")
+    if provider == "amber":
+        return True
+    return provider == "flow_power" and _get("flow_power_price_source", "amber") == "amber"
+
+
+def remove_inactive_entry_rows(
+    entity_registry: Any,
+    *,
+    platform: str,
+    entry_id: str,
+    entity_domain: str,
+    keys: Iterable[str],
+) -> list[str]:
+    """Remove this entry's registry rows whose unique-ID key is in ``keys``.
+
+    Only rows owned by ``platform`` and ``entry_id`` in ``entity_domain`` are
+    touched, and the unique ID must be ``<entry_id>_<key>`` or
+    ``<platform>_<entry_id>_<key>`` exactly.
+    """
+    wanted = set(keys)
+    prefixes = (f"{entry_id}_", f"{platform}_{entry_id}_")
+    removed: list[str] = []
+    for entity in list(entity_registry.entities.values()):
+        if (
+            getattr(entity, "platform", None) != platform
+            or getattr(entity, "config_entry_id", None) != entry_id
+            or not str(entity.entity_id).startswith(f"{entity_domain}.")
+        ):
+            continue
+        unique_id = str(getattr(entity, "unique_id", "") or "")
+        key = next(
+            (unique_id[len(p):] for p in prefixes if unique_id.startswith(p)),
+            None,
+        )
+        if key in wanted:
+            entity_registry.async_remove(entity.entity_id)
+            removed.append(entity.entity_id)
+    return removed
