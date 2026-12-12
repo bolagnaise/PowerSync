@@ -333,21 +333,12 @@ class SharedRateBudget:
         return site in self.armed_sites or any(entry.get("site") == site and entry.get("sessions")
                                              for entry in self.entries.values())
 
-    def blocks_cloud_tariff_charge(self, site, import_cap_w=None):
+    def blocks_cloud_tariff_charge(self, site):
         """Whether cloud tariff control cannot accommodate this site's EV demand."""
-        return bool(self.cloud_tariff_charge_block_reasons(site, import_cap_w))
+        return bool(self.cloud_tariff_charge_block_reasons(site))
 
-    def cloud_tariff_charge_block_reasons(self, site, import_cap_w=None):
-        """Name each check that refuses cloud tariff charging (diagnostics only).
-
-        EV demand is reserved only to keep the site under an import limit.
-        ``import_cap_w`` of ``math.inf`` means the gateway and PowerSync both
-        report none, so there is no headroom for a tariff charge to take
-        (ticket 240: a stopped car's booking blocked grid charging for hours
-        on a site with no limit). ``None`` (unknown) keeps every check.
-        """
-        if import_cap_w == math.inf:
-            return []
+    def cloud_tariff_charge_block_reasons(self, site):
+        """Name each check that refuses cloud tariff charging (diagnostics only)."""
         reasons = []
         if self.site_armed(site):
             reasons.append("native EV rate control is armed")

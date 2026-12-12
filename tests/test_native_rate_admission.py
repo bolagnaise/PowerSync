@@ -6,6 +6,7 @@ import importlib
 from pathlib import Path
 import sys
 import math
+import time
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -106,6 +107,9 @@ def test_site_import_unlimited_only_for_explicit_no_limit_site(admission, case, 
     a = admission
     info = a.snapshot.raw['config']['site_info']
     info['max_site_meter_power_ac'] = 1e9
+    # A current config read from a reachable gateway.
+    a.local.reachable = True
+    a.snapshot.config_observed_monotonic = time.monotonic()
     a.runtime['automation_store'] = SimpleNamespace(_data={})
     if case == 'home_power_mains_limit':
         a.runtime['automation_store']._data['home_power_settings'] = {'max_grid_import_amps': 63}
@@ -1722,54 +1726,31 @@ async def test_away_release_waits_for_an_in_flight_command(admission, monkeypatc
     assert VIN not in a.budget.managed
 
 
-@pytest.mark.parametrize('gateway, configured, expected', [
-    (1e9, None, math.inf),       # gateway sentinel and no PowerSync limit: none
-    (1e9, 0, math.inf),          # 0 in PowerSync means unset
-    (1e9, 9000, 9000),           # PowerSync's Maximum grid import applies
-    (15, None, 15000),           # gateway limit applies
-    (15, 9000, 9000),            # the lower of the two
-    ('missing', None, None),     # gateway does not report the field: unknown
-])
-def test_site_import_cap_w_reports_none_unknown_and_finite_limits(admission, gateway, configured, expected):
-    """Ticket 240: cloud tariff charging needs to know a site has no import limit."""
-    a = admission
-    info = a.snapshot.raw['config']['site_info']
-    if gateway == 'missing':
-        info.pop('max_site_meter_power_ac')
-    else:
-        info['max_site_meter_power_ac'] = gateway
-    if configured is not None:
-        a.entry.options = {'optimization_max_grid_import_w': configured}
-    assert a.m.site_import_cap_w(a.entry, a.runtime) == expected
-    assert a.m._site_evidence(a.hass, a.entry, a.runtime, VIN, {})['cap_w'] == expected
-
-
-def test_site_import_cap_w_is_unknown_without_gateway_reading(admission):
-    a = admission
-    a.runtime['powerwall_local'] = {}
-    assert a.m.site_import_cap_w(a.entry, a.runtime) is None
-
-
 def test_site_import_cap_w_treats_failed_config_read_as_unknown(admission):
     """The local client keeps a DCQ snapshot with ``config: None`` when config.json fails."""
     a = admission
     a.snapshot.raw['config'] = None
     assert a.m.site_import_cap_w(a.entry, a.runtime) is None
+    a.runtime['automation_store'] = SimpleNamespace(_data={})
+    assert a.m.site_import_unlimited(a.entry, a.runtime) is False
 
 
 @pytest.mark.parametrize('reachable, age, expected', [
-    (True, 2, math.inf),     # current config read: explicit no-limit counts
-    (True, 120, None),       # config kept through an outage is not current
-    (False, 2, None),        # failing gateway: keep the refusal
-    (True, None, None),      # no config provenance stamp
+    (True, 2, True),       # current config read: explicit no-limit counts
+    (True, 120, False),    # config kept through an outage is not current
+    (False, 2, False),     # failing gateway: keep the refusal
+    (True, None, False),   # no config provenance stamp
 ])
-def test_site_import_cap_w_requires_current_gateway_config_when_asked(
+def test_site_import_unlimited_requires_current_gateway_config(
         admission, monkeypatch, reachable, age, expected):
+    """Codex on #317: a no-limit reading kept through a gateway outage must not
+    exempt cloud tariff charging from the EV headroom refusal."""
     a = admission
     a.snapshot.raw['config']['site_info']['max_site_meter_power_ac'] = 1e9
+    a.runtime['automation_store'] = SimpleNamespace(_data={})
     monkeypatch.setattr(a.m.time, 'monotonic', lambda: 1000.0)
     a.local.reachable = reachable
     a.snapshot.config_observed_monotonic = None if age is None else 1000.0 - age
-    assert a.m.site_import_cap_w(a.entry, a.runtime, require_current_config=True) == expected
-    # Admission evidence keeps its own freshness checks and is unchanged.
+    assert a.m.site_import_unlimited(a.entry, a.runtime) is expected
+    # EV admission evidence keeps its own freshness checks and is unchanged.
     assert a.m.site_import_cap_w(a.entry, a.runtime) == math.inf

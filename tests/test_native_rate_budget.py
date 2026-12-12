@@ -649,13 +649,6 @@ async def test_retained_reservation_logs_why_it_is_kept_and_when_it_releases(cap
         'managed EV reservation retained for ...0183']
     assert budget.cloud_tariff_charge_block_reasons('other') == []
     assert budget.blocks_cloud_tariff_charge('site') is True
-    # Ticket 240: with no import limit anywhere there is no headroom to
-    # protect, so a retained booking does not refuse tariff charging. An
-    # unknown or finite limit keeps the refusal.
-    assert budget.cloud_tariff_charge_block_reasons('site', math.inf) == []
-    assert budget.blocks_cloud_tariff_charge('site', math.inf) is False
-    assert budget.blocks_cloud_tariff_charge('site', None) is True
-    assert budget.blocks_cloud_tariff_charge('site', 9000) is True
 
     def stopped(at, **changes):
         sample = dict(identity='provider:car', amps=20, vehicle_at=at, meter_at=at,
