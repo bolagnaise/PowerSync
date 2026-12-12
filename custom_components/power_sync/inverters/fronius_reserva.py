@@ -688,6 +688,7 @@ class FroniusReservaBatteryController:
         entity_id = self._entity_map.get(key)
         if not entity_id:
             raise ValueError(f"fronius_reserva_missing_entity:{self._expected_entity_hint(key) or key}")
+        option = self._resolve_select_option(entity_id, option)
         _LOGGER.debug("Fronius GEN24 storage: selecting %s = %s", entity_id, option)
         await self.hass.services.async_call(
             "select",
@@ -695,6 +696,30 @@ class FroniusReservaBatteryController:
             {"entity_id": entity_id, "option": option},
             blocking=True,
         )
+
+    @staticmethod
+    def _option_token(value: object) -> str:
+        return "_".join(str(value).strip().lower().replace("-", " ").split())
+
+    def _resolve_select_option(self, entity_id: str, option: str) -> str:
+        """Map a mode label onto the option the select entity actually offers.
+
+        fronius_modbus 1.4.0 turned its select options into translation keys
+        (``discharge_to_grid``, ``manual``) while older releases used labels
+        (``Discharge to Grid``, ``Manual``). Home Assistant rejects an option
+        that is not in the entity's list, so match by normalized spelling.
+        """
+        state = self.hass.states.get(entity_id)
+        options = (getattr(state, "attributes", None) or {}).get("options") if state else None
+        if not isinstance(options, (list, tuple)) or not options:
+            return option
+        if option in options:
+            return option
+        wanted = self._option_token(option)
+        for candidate in options:
+            if self._option_token(candidate) == wanted:
+                return str(candidate)
+        return option
 
     async def _set_number(self, key: str, value: int | float) -> None:
         entity_id = self._entity_map.get(key)

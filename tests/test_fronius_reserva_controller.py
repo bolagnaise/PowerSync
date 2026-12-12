@@ -736,3 +736,97 @@ def test_missing_export_soft_limit_never_blocks_setup():
 
     assert asyncio.run(controller.connect())
     assert "export_soft_limit" not in controller._entity_map
+
+
+_KEYED_STORAGE_OPTIONS = [
+    "auto",
+    "pv_charge_limit",
+    "discharge_limit",
+    "pv_charge_and_discharge_limit",
+    "charge_from_grid",
+    "discharge_to_grid",
+    "block_discharging",
+    "block_charging",
+]
+
+
+class _OptionValidatingServices(_FakeServices):
+    """Reject options the select does not offer, as Home Assistant does."""
+
+    async def async_call(self, domain: str, service: str, data: dict, blocking: bool = True):
+        if domain == "select" and service == "select_option":
+            state = self._states.get(data["entity_id"])
+            options = state.attributes.get("options") or []
+            if data["option"] not in options:
+                raise ValueError(f"Option {data['option']} is not valid for {data['entity_id']}")
+            self.calls.append((domain, service, dict(data)))
+            state.state = str(data["option"])
+            return
+        await super().async_call(domain, service, data, blocking)
+
+
+def _keyed_option_hass() -> _FakeHass:
+    """fronius_modbus >= 1.4.0 exposes translation keys as select options."""
+    states = _reserva_states()
+    for state in states:
+        if state.entity_id == "select.reserva_battery_api_mode":
+            state.state = "auto"
+            state.attributes = {"options": ["auto", "manual"]}
+        elif state.entity_id == "select.reserva_storage_control_mode_2":
+            state.state = "auto"
+            state.attributes = {"options": list(_KEYED_STORAGE_OPTIONS)}
+    hass = _FakeHass(states)
+    hass.services = _OptionValidatingServices(hass.states)
+    return hass
+
+
+def test_force_discharge_uses_translation_key_options_from_fronius_modbus_1_4():
+    hass = _keyed_option_hass()
+    controller = _controller(hass)
+
+    assert asyncio.run(controller.force_discharge(duration_minutes=30, power_w=4300))
+    assert hass.services.calls == [
+        (
+            "select",
+            "select_option",
+            {"entity_id": "select.reserva_battery_api_mode", "option": "manual"},
+        ),
+        (
+            "select",
+            "select_option",
+            {"entity_id": "select.reserva_storage_control_mode_2", "option": "discharge_to_grid"},
+        ),
+        (
+            "number",
+            "set_value",
+            {"entity_id": "number.reserva_grid_discharge_power_2", "value": 4300},
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_mode"),
+    [
+        ("force_charge", "charge_from_grid"),
+        ("set_idle", "pv_charge_and_discharge_limit"),
+        ("block_charging", "block_charging"),
+        ("block_discharging", "block_discharging"),
+        ("restore_normal", "auto"),
+    ],
+)
+def test_mode_commands_use_translation_key_options(command, expected_mode):
+    hass = _keyed_option_hass()
+    controller = _controller(hass)
+    method = getattr(controller, command)
+    if command == "force_charge":
+        result = asyncio.run(method(duration_minutes=30, power_w=3000))
+    else:
+        result = asyncio.run(method())
+
+    assert result
+    storage_calls = [
+        data["option"]
+        for domain, _service, data in hass.services.calls
+        if domain == "select" and data["entity_id"] == "select.reserva_storage_control_mode_2"
+    ]
+    assert storage_calls == [expected_mode]
