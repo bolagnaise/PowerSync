@@ -1033,10 +1033,12 @@ class LocalBatteryDispatch:
             except Exception as err:
                 raise DispatchCommandFailed("Local battery dispatch transport failed") from err
             if not accepted:
+                failure = DispatchCommandFailed("Gateway did not acknowledge local battery dispatch")
                 if self._permission_refused("power"):
                     # Refused outright, so this request can never run.
                     self._lease_possible_until = previous_lease_bound
-                raise DispatchCommandFailed("Gateway did not acknowledge local battery dispatch")
+                    failure.permission_refused = True
+                raise failure
             self._last_watts = watts
             self._pending_watts = None
             # The gateway runs this command until at least this time.

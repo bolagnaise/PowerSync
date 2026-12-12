@@ -1085,3 +1085,52 @@ async def test_preference_change_finishes_pending_cloud_restore_after_local_stop
         client.dispatch_battery_power.assert_awaited_once()
     else:
         client.dispatch_battery_power.assert_not_awaited()
+
+
+@pytest.mark.parametrize('method', ['auto', 'local'])
+def test_permission_refusal_holds_local_control_for_a_day(method):
+    """Firmware 27.2.0 refuses every local command ("operation 1770 not
+    granted"). Hold local control for a day, not the transient-fault window."""
+    runtime={"powerwall_local": {"coordinator": SimpleNamespace(data=snapshot(),last_success_monotonic=time.monotonic())}}
+    now=time.monotonic()
+    policy.record_gateway_fault(runtime, now=now, refused=True)
+    after_transient=now+policy.GATEWAY_FAULT_TARIFF_SECONDS+1
+    assert policy.gateway_fault_active(runtime, now=after_transient)
+    assert policy.local_retry_held(runtime, now=after_transient)
+    if method == "auto":
+        assert policy.runtime_route(runtime,config(tesla_control_method=method),"charge")=="tariff"
+    after_day=now+policy.LOCAL_REFUSED_SECONDS+1
+    assert not policy.gateway_fault_active(runtime, now=after_day)
+    assert not policy.local_retry_held(runtime, now=after_day)
+
+
+def test_accepted_local_command_clears_the_refusal():
+    runtime={}
+    policy.record_gateway_fault(runtime, refused=True)
+    assert policy.local_refusal_active(runtime)
+    assert policy.clear_local_refusal(runtime)
+    assert not policy.local_refusal_active(runtime)
+    assert not policy.clear_local_refusal(runtime)
+
+
+def test_transient_fault_does_not_hold_local_control_for_a_day():
+    runtime={}
+    now=time.monotonic()
+    policy.record_gateway_fault(runtime, now=now)
+    assert not policy.local_refusal_active(runtime, now=now)
+    later=now+policy.GATEWAY_FAULT_TARIFF_SECONDS+1
+    assert not policy.gateway_fault_active(runtime, now=later)
+
+
+def test_permission_refusal_is_found_through_the_exception_chain():
+    refused=RuntimeError("Gateway did not acknowledge local battery dispatch")
+    refused.permission_refused=True
+    try:
+        try:
+            raise refused
+        except RuntimeError as inner:
+            raise ValueError("cleanup failed") from inner
+    except ValueError as outer:
+        assert policy.is_permission_refusal(outer)
+    assert not policy.is_permission_refusal(RuntimeError("timeout"))
+    assert not policy.is_permission_refusal(None)

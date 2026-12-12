@@ -26,6 +26,12 @@ GATEWAY_FAULT_KEY = "powerwall_local_gateway_fault_until"
 # optimiser waits this long before it sends the gateway another local command.
 LOCAL_FAULT_RETRY_SECONDS = 900
 GATEWAY_FAULT_AT_KEY = "powerwall_local_gateway_fault_at"
+# A gateway that refuses local battery commands as not permitted (firmware
+# 27.2.0: "operation 1770 not granted") will refuse the next one too. Hold
+# local commands for a day instead of retrying every 15-60 minutes, then try
+# again so a firmware change that restores permission is picked up.
+LOCAL_REFUSED_SECONDS = 86400
+LOCAL_REFUSED_UNTIL_KEY = "powerwall_local_dispatch_refused_until"
 
 
 class ControlTargetKind(str, Enum):
@@ -232,25 +238,55 @@ def optimizer_low_soc_export(runtime):
             and 0 <= soc <= LOCAL_EXPORT_MIN_SOC_PERCENT)
 
 
-def record_gateway_fault(runtime, now=None):
-    """Hold Automatic on Tariff after the gateway failed during a local action."""
+def record_gateway_fault(runtime, now=None, *, refused=False):
+    """Hold Automatic on Tariff after the gateway failed during a local action.
+
+    ``refused``: the gateway refused the command as not permitted, so the
+    hold lasts ``LOCAL_REFUSED_SECONDS`` instead of the transient-fault window.
+    """
     now = time.monotonic() if now is None else now
     runtime[GATEWAY_FAULT_KEY] = now + GATEWAY_FAULT_TARIFF_SECONDS
     runtime[GATEWAY_FAULT_AT_KEY] = now
+    if refused:
+        runtime[LOCAL_REFUSED_UNTIL_KEY] = now + LOCAL_REFUSED_SECONDS
+
+
+def clear_local_refusal(runtime):
+    """A local command was accepted: the gateway permits local control again."""
+    return runtime.pop(LOCAL_REFUSED_UNTIL_KEY, None) is not None
+
+
+def local_refusal_active(runtime, now=None):
+    until = runtime.get(LOCAL_REFUSED_UNTIL_KEY)
+    now = time.monotonic() if now is None else now
+    return type(until) in (int, float) and math.isfinite(until) and now < until
 
 
 def gateway_fault_active(runtime, now=None):
     until = runtime.get(GATEWAY_FAULT_KEY)
     now = time.monotonic() if now is None else now
-    return type(until) in (int, float) and math.isfinite(until) and now < until
+    return ((type(until) in (int, float) and math.isfinite(until) and now < until)
+            or local_refusal_active(runtime, now))
 
 
 def local_retry_held(runtime, now=None):
     """True while an optimiser Local V1R start waits out a recent gateway fault."""
     at = runtime.get(GATEWAY_FAULT_AT_KEY)
     now = time.monotonic() if now is None else now
-    return (type(at) in (int, float) and math.isfinite(at)
-            and 0 <= now - at < LOCAL_FAULT_RETRY_SECONDS)
+    return ((type(at) in (int, float) and math.isfinite(at)
+             and 0 <= now - at < LOCAL_FAULT_RETRY_SECONDS)
+            or local_refusal_active(runtime, now))
+
+
+def is_permission_refusal(err):
+    """True when a local dispatch failure was the gateway refusing it as not permitted."""
+    seen = set()
+    while err is not None and id(err) not in seen:
+        seen.add(id(err))
+        if getattr(err, "permission_refused", False) is True:
+            return True
+        err = err.__cause__ or err.__context__
+    return False
 
 
 def runtime_route(runtime, config, direction, *, optimizer=False):
