@@ -1708,3 +1708,28 @@ def test_site_import_cap_w_is_unknown_without_gateway_reading(admission):
     a = admission
     a.runtime['powerwall_local'] = {}
     assert a.m.site_import_cap_w(a.entry, a.runtime) is None
+
+
+def test_site_import_cap_w_treats_failed_config_read_as_unknown(admission):
+    """The local client keeps a DCQ snapshot with ``config: None`` when config.json fails."""
+    a = admission
+    a.snapshot.raw['config'] = None
+    assert a.m.site_import_cap_w(a.entry, a.runtime) is None
+
+
+@pytest.mark.parametrize('reachable, age, expected', [
+    (True, 2, math.inf),     # current config read: explicit no-limit counts
+    (True, 120, None),       # config kept through an outage is not current
+    (False, 2, None),        # failing gateway: keep the refusal
+    (True, None, None),      # no config provenance stamp
+])
+def test_site_import_cap_w_requires_current_gateway_config_when_asked(
+        admission, monkeypatch, reachable, age, expected):
+    a = admission
+    a.snapshot.raw['config']['site_info']['max_site_meter_power_ac'] = 1e9
+    monkeypatch.setattr(a.m.time, 'monotonic', lambda: 1000.0)
+    a.local.reachable = reachable
+    a.snapshot.config_observed_monotonic = None if age is None else 1000.0 - age
+    assert a.m.site_import_cap_w(a.entry, a.runtime, require_current_config=True) == expected
+    # Admission evidence keeps its own freshness checks and is unchanged.
+    assert a.m.site_import_cap_w(a.entry, a.runtime) == math.inf

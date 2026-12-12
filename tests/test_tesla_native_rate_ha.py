@@ -230,10 +230,10 @@ async def test_disabling_last_native_rate_vehicle_releases_tariff_charge_guard(
         # Ticket 240: a site with no import limit (gateway and PowerSync both
         # unset) has no headroom to protect, so the retained demand no longer
         # refuses cloud tariff charging. A finite limit still refuses it.
-        ns['site_import_cap_w'] = lambda _entry, _runtime: 9000
+        ns['site_import_cap_w'] = lambda _entry, _runtime, **_kw: 9000
         with pytest.raises(RuntimeError, match='shared EV headroom'):
             await ns['_prepare_cloud_tariff_control']('charge', call(power_w=0))
-        ns['site_import_cap_w'] = lambda _entry, _runtime: math.inf
+        ns['site_import_cap_w'] = lambda _entry, _runtime, **_kw: math.inf
         assert await ns['_cloud_tariff_charge_headroom_blocked'](0) is False
         assert await ns['_prepare_cloud_tariff_control']('charge', call(power_w=0))
     else:

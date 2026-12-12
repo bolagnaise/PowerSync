@@ -38643,11 +38643,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return False
 
     def _site_import_cap_w():
-        """Known site import limit; ``None`` when it cannot be read."""
+        """Known site import limit; ``None`` when it cannot be read currently."""
         from .native_rate_admission import site_import_cap_w
         try:
-            return site_import_cap_w(entry, _local_powerwall_runtime)
-        except (ValueError, TypeError) as err:
+            return site_import_cap_w(entry, _local_powerwall_runtime, require_current_config=True)
+        except (ValueError, TypeError, AttributeError) as err:
             _LOGGER.debug("Site import limit unreadable for cloud tariff charging: %s", err)
             return None
 

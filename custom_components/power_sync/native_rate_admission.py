@@ -307,18 +307,30 @@ def _current_setting(hass, registry, registration, entity_id, operation, *, max_
     return max(candidates, key=lambda s: float(s.state)) if candidates else None
 
 
-def site_import_cap_w(entry, runtime):
+def site_import_cap_w(entry, runtime, *, require_current_config=False):
     """Site import limit in watts: ``None`` unknown, ``math.inf`` explicitly none.
 
     The paired gateway's site-meter limit, PowerSync's Maximum grid import and
-    any recorded PowerSync site cap all count; the lowest applies.
+    any recorded PowerSync site cap all count; the lowest applies. A gateway
+    snapshot whose config read failed carries no limit evidence. With
+    ``require_current_config``, only a reachable gateway whose config was read
+    within the local control age limit counts, so a reading kept through an
+    outage cannot report an obsolete "no limit".
     """
     from .powerwall_local.battery_dispatch import site_grid_limits_w
     local = (runtime.get("powerwall_local") or {}).get("coordinator")
     snapshot = getattr(local, "data", None)
+    if snapshot is not None and require_current_config:
+        from .const import TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS as config_max_age_s
+        observed = getattr(snapshot, "config_observed_monotonic", None)
+        if (getattr(local, "reachable", False) is not True
+                or type(observed) not in (int, float) or not math.isfinite(observed)
+                or not 0 <= time.monotonic() - observed <= config_max_age_s):
+            snapshot = None
     cap = None
     if snapshot is not None:
-        info = (getattr(snapshot, "raw", {}) or {}).get("config", {}).get("site_info", {})
+        config = (getattr(snapshot, "raw", None) or {}).get("config")
+        info = config.get("site_info") if isinstance(config, dict) else None
         if isinstance(info, dict) and info.get("max_site_meter_power_ac") is not None:
             cap = site_grid_limits_w(snapshot)[0]
             configured = {**entry.data, **entry.options}.get("optimization_max_grid_import_w")

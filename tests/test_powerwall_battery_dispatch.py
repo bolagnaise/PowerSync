@@ -557,7 +557,7 @@ def load_routing(monitored=False, paired=True, **options):
               is_gateway_fault=module.is_gateway_fault,
               persistent_notification=SimpleNamespace(async_create=Mock()),
               # Unknown limit by default; tests override this to model a site.
-              site_import_cap_w=lambda _entry, _runtime: None)
+              site_import_cap_w=lambda _entry, _runtime, **_kw: None)
     replans = []
     def call_later(_hass, delay, action):
         replans.append((delay, action))
