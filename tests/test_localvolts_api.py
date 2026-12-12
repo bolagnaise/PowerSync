@@ -42,13 +42,18 @@ class FakeResponse:
 
 
 class FakeSession:
-    def __init__(self, status, body):
-        self.response = FakeResponse(status, body)
+    """Answers each GET with the next (status, body); the last one repeats."""
+
+    def __init__(self, status, body, *more):
+        self.responses = [(status, body), *more]
         self.params = None
+        self.calls = []
 
     def get(self, url, headers=None, params=None, timeout=None):
         self.params = params
-        return self.response
+        self.calls.append(dict(params or {}))
+        status, body = self.responses[min(len(self.calls), len(self.responses)) - 1]
+        return FakeResponse(status, body)
 
 
 def row(end, nmi="4102000000", quality="Fcst"):
@@ -56,9 +61,9 @@ def row(end, nmi="4102000000", quality="Fcst"):
             "costsFlexUp": 20.0, "earningsFlexUp": 5.0}
 
 
-def test_window_covers_current_interval_through_next_24_hours(api):
-    now = datetime(2026, 12, 11, 21, 7, 42, tzinfo=timezone.utc)
-    assert api.interval_window(now) == ("2026-12-11T21:00:00Z", "2026-12-12T21:07:42Z")
+def test_window_runs_from_now_to_just_under_24_hours(api):
+    now = datetime(2026, 12, 11, 21, 7, 42, 500, tzinfo=timezone.utc)
+    assert api.interval_window(now) == ("2026-12-11T21:07:42Z", "2026-12-12T21:02:42Z")
 
 
 def test_get_intervals_requests_forecast_window_by_default(api):
@@ -72,7 +77,7 @@ def test_get_intervals_requests_forecast_window_by_default(api):
     assert set(session.params) == {"NMI", "from", "to"}
     start = datetime.fromisoformat(session.params["from"].replace("Z", "+00:00"))
     end = datetime.fromisoformat(session.params["to"].replace("Z", "+00:00"))
-    assert (end - start).total_seconds() >= 24 * 3600
+    assert 23 * 3600 < (end - start).total_seconds() < 24 * 3600
 
 
 def test_error_body_with_http_200_is_not_price_data(api):
@@ -93,11 +98,38 @@ def test_rows_for_other_meters_are_dropped(api):
     assert len(api.interval_rows({"intervals": body}, "*")) == 3
 
 
+def test_single_meter_response_is_kept_whatever_its_nmi_label(api):
+    """Regression (v2.12.2083/2084): rows labelled differently from the typed NMI were dropped."""
+    labelled = [row("2026-12-11T21:10:00Z", nmi="41020000001"), row("2026-12-11T21:15:00Z", nmi="41020000001")]
+    assert len(api.interval_rows(labelled, "4102000000")) == 2
+    assert len(api.interval_rows([row("2026-12-11T21:10:00Z", nmi="NCCC1234")], " ncccxyz ")) == 1
+    two_meters = labelled + [row("2026-12-11T21:10:00Z", nmi="6305000000")]
+    assert len(api.interval_rows(two_meters, "4102000000")) == 2
+
+
+def test_window_refused_or_empty_falls_back_to_unwindowed_request(api):
+    """Regression (v2.12.2083/2084): a refused window left the integration with no prices."""
+    current = [row("2026-12-11T21:10:00Z", quality="Exp")]
+    for first in ((200, [{"error": "Invalid date range"}]), (200, [])):
+        session = FakeSession(*first, (200, current))
+        rows = asyncio.run(api.LocalvoltsClient(session, "k", "p").get_intervals("4102000000"))
+        assert rows == current
+        assert set(session.calls[0]) == {"NMI", "from", "to"} and session.calls[1] == {"NMI": "4102000000"}
+        validation = FakeSession(*first, (200, current))
+        assert asyncio.run(
+            api.LocalvoltsClient(validation, "k", "p").validate_credentials("4102000000")
+        ) == {"success": True}
+    explicit = FakeSession(200, [])
+    asyncio.run(api.LocalvoltsClient(explicit, "k", "p").get_intervals("4102000000", "a", "b"))
+    assert len(explicit.calls) == 1
+
+
 def test_validation_reports_wrong_nmi_and_bad_key(api):
-    other = FakeSession(200, [row("2026-12-11T21:10:00Z", nmi="OTHER")])
-    assert asyncio.run(api.LocalvoltsClient(other, "k", "p").validate_credentials("4102000000")) == {
+    empty = FakeSession(200, [])
+    assert asyncio.run(api.LocalvoltsClient(empty, "k", "p").validate_credentials("4102000000")) == {
         "success": False, "error": "localvolts_no_data",
     }
+    assert len(empty.calls) == 2
     bad_key = FakeSession(500, "Invalid API Key (partner: 1234)")
     assert asyncio.run(api.LocalvoltsClient(bad_key, "k", "p").validate_credentials("4102000000")) == {
         "success": False, "error": "invalid_auth",

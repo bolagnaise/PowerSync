@@ -27,12 +27,15 @@ API_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def interval_window(now: datetime, horizon: timedelta = FORECAST_HORIZON) -> tuple[str, str]:
-    """Return the ``from``/``to`` strings covering the current interval onward."""
-    now = now.astimezone(timezone.utc)
-    start = now.replace(
-        minute=now.minute - now.minute % INTERVAL_MINUTES, second=0, microsecond=0,
-    ) - timedelta(minutes=INTERVAL_MINUTES)
-    return start.strftime(API_TIME_FORMAT), (now + horizon).strftime(API_TIME_FORMAT)
+    """Return ``from``/``to`` strings from now to just under ``horizon`` ahead.
+
+    Matches the window long-running community clients use (``from`` = now,
+    ``to`` = now + 24 h - 5 min), which Localvolts answer with the interval
+    in progress and the forecast. The span stays under the API's 24 h limit.
+    """
+    now = now.astimezone(timezone.utc).replace(microsecond=0)
+    to = now + horizon - timedelta(minutes=INTERVAL_MINUTES)
+    return now.strftime(API_TIME_FORMAT), to.strftime(API_TIME_FORMAT)
 
 
 def api_error(payload: Any) -> str | None:
@@ -49,25 +52,39 @@ def api_error(payload: Any) -> str | None:
     return None
 
 
+def _normal_nmi(value: Any) -> str:
+    return str(value or "").strip().upper()
+
+
+def _same_nmi(row_nmi: str, wanted: str) -> bool:
+    """Match NMIs, allowing one side to carry the 11th checksum digit."""
+    if row_nmi == wanted:
+        return True
+    shorter, longer = sorted((row_nmi, wanted), key=len)
+    return len(shorter) == 10 and len(longer) == 11 and longer.startswith(shorter)
+
+
 def interval_rows(payload: Any, nmi: str) -> list[dict[str, Any]]:
     """Return the interval rows for ``nmi`` from a response body.
 
-    Rows labelled with another NMI are dropped, so a key authorised for
-    several meters never mixes their prices.
+    When a key can see several meters, rows labelled with another NMI are
+    dropped so their prices never mix. A response for a single meter is
+    always kept: the request already named the NMI, and Localvolts may label
+    rows differently from how the NMI was typed (e.g. with its checksum digit).
     """
     rows = payload.get("intervals") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         return []
-    wanted = str(nmi).strip()
-    result = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        row_nmi = row.get("NMI", row.get("nmi"))
-        if wanted not in ("", "*") and row_nmi not in (None, "") and str(row_nmi).strip() != wanted:
-            continue
-        result.append(row)
-    return result
+    rows = [row for row in rows if isinstance(row, dict)]
+    wanted = _normal_nmi(nmi)
+    labels = {_normal_nmi(row.get("NMI", row.get("nmi"))) for row in rows} - {""}
+    if wanted in ("", "*") or len(labels) <= 1:
+        return rows
+    return [
+        row for row in rows
+        if not _normal_nmi(row.get("NMI", row.get("nmi")))
+        or _same_nmi(_normal_nmi(row.get("NMI", row.get("nmi"))), wanted)
+    ]
 
 
 def _is_auth_failure(status: int, body: str) -> bool:
@@ -173,49 +190,69 @@ class LocalvoltsClient:
         Args:
             nmi: National Meter Identifier (or * for all authorized NMIs)
             from_dt: Optional start datetime (ISO 8601). With neither bound
-                given, the current interval through the next 24 hours.
+                given, the current interval through the next 24 hours; if
+                Localvolts refuse or return nothing for that window, the
+                request is repeated without one.
             to_dt: Optional end datetime (ISO 8601)
 
         Returns:
             List of interval dicts with keys like costsFlexUp, earningsFlexUp,
             intervalEnd, quality, etc.
         """
-        if from_dt is None and to_dt is None:
+        default_window = from_dt is None and to_dt is None
+        if default_window:
             from_dt, to_dt = interval_window(datetime.now(timezone.utc))
         params: dict[str, str] = {"NMI": nmi}
         if from_dt:
             params["from"] = from_dt
         if to_dt:
             params["to"] = to_dt
+        status, data = await self._get_interval_body(params, timeout=30)
+        if status != 200:
+            return []
+        error = api_error(data)
+        rows = [] if error is not None else interval_rows(data, nmi)
+        if rows or not default_window:
+            if error is not None:
+                _LOGGER.error("Localvolts API refused the request: %s", error[:200])
+            return rows
+        _LOGGER.warning(
+            "Localvolts returned no prices for the forecast window (%s); "
+            "retrying without a window",
+            (error or "empty response")[:200],
+        )
+        status, data = await self._get_interval_body({"NMI": nmi}, timeout=30)
+        if status != 200:
+            return []
+        if (error := api_error(data)) is not None:
+            _LOGGER.error("Localvolts API refused the request: %s", error[:200])
+            return []
+        return interval_rows(data, nmi)
 
+    async def _get_interval_body(
+        self, params: dict[str, str], *, timeout: float,
+    ) -> tuple[int | None, Any]:
+        """GET /customer/interval; return (status, JSON body) or (status, text)."""
         url = f"{LOCALVOLTS_API_BASE_URL}/customer/interval"
-
         try:
             async with self.session.get(
                 url,
                 headers=self._headers,
                 params=params,
-                timeout=aiohttp.ClientTimeout(total=30),
+                timeout=aiohttp.ClientTimeout(total=timeout),
             ) as response:
                 if response.status == 200:
-                    data = await response.json()
-                    if (error := api_error(data)) is not None:
-                        _LOGGER.error("Localvolts API refused the request: %s", error[:200])
-                        return []
-                    return interval_rows(data, nmi)
-
+                    return 200, await response.json()
                 error_text = await response.text()
                 _LOGGER.error(
                     "Localvolts API error %s: %s", response.status, error_text[:200]
                 )
-                return []
-
+                return response.status, error_text
         except aiohttp.ClientError as err:
             _LOGGER.error("Localvolts API network error: %s", err)
-            return []
         except Exception as err:
             _LOGGER.error("Localvolts API unexpected error: %s", err)
-            return []
+        return None, None
 
     async def get_circuit_intervals(
         self, nmi: str, from_dt: str, to_dt: str,
@@ -268,37 +305,26 @@ class LocalvoltsClient:
         Returns:
             Dict with 'success' bool and optional 'error' string.
         """
-        url = f"{LOCALVOLTS_API_BASE_URL}/customer/interval"
         from_dt, to_dt = interval_window(datetime.now(timezone.utc))
-        params: dict[str, str] = {"NMI": nmi, "from": from_dt, "to": to_dt}
-
-        try:
-            async with self.session.get(
-                url,
-                headers=self._headers,
-                params=params,
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    if (error := api_error(data)) is not None:
-                        _LOGGER.error("Localvolts rejected the NMI lookup: %s", error[:200])
-                        return {"success": False, "error": "localvolts_no_data"}
-                    if interval_rows(data, nmi):
-                        return {"success": True}
-                    return {"success": False, "error": "localvolts_no_data"}
-                error_text = await response.text()
-                if _is_auth_failure(response.status, error_text):
-                    return {"success": False, "error": "invalid_auth"}
-                _LOGGER.error(
-                    "Localvolts validation error %s: %s",
-                    response.status,
-                    error_text[:200],
-                )
+        last_error = "localvolts_no_data"
+        for params in (
+            {"NMI": nmi, "from": from_dt, "to": to_dt},
+            {"NMI": nmi},
+        ):
+            try:
+                status, data = await self._get_interval_body(params, timeout=15)
+            except Exception as err:  # pragma: no cover - _get_interval_body catches
+                _LOGGER.exception("Unexpected error validating Localvolts credentials: %s", err)
+                return {"success": False, "error": "unknown"}
+            if status is None:
                 return {"success": False, "error": "cannot_connect"}
-
-        except aiohttp.ClientError:
-            return {"success": False, "error": "cannot_connect"}
-        except Exception as err:
-            _LOGGER.exception("Unexpected error validating Localvolts credentials: %s", err)
-            return {"success": False, "error": "unknown"}
+            if status != 200:
+                if _is_auth_failure(status, data if isinstance(data, str) else ""):
+                    return {"success": False, "error": "invalid_auth"}
+                return {"success": False, "error": "cannot_connect"}
+            if (error := api_error(data)) is not None:
+                _LOGGER.error("Localvolts rejected the NMI lookup: %s", error[:200])
+                continue
+            if interval_rows(data, nmi):
+                return {"success": True}
+        return {"success": False, "error": last_error}
