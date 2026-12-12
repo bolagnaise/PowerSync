@@ -3671,6 +3671,7 @@ class BatteryOptimizer:
         cost_neutral_fixed_cost_allowance: float | None,
         cost_neutral_plan: CostNeutralPlan | None,
         schedule_timestamps: list[datetime] | None,
+        solve_inputs: dict[str, Any] | None = None,
     ) -> str:
         """Return one JSON line describing a failed command-mode pass.
 
@@ -3697,7 +3698,7 @@ class BatteryOptimizer:
 
         actions = list(previous.schedule.actions or [])
         record: dict[str, Any] = {
-            "schema": "powersync_mode_projection_failure_v1",
+            "schema": "powersync_mode_projection_failure_v2",
             "pass": pass_number,
             "status": failure_status,
             "message": failure_message,
@@ -3784,9 +3785,176 @@ class BatteryOptimizer:
                     _num(action.battery_discharge_w, 1) for action in actions
                 ],
                 "lp_status": previous.lp_stats.get("status"),
+                "ev_charge_w": {
+                    str(vehicle): [_num(value, 1) for value in series]
+                    for vehicle, series in (
+                        previous.ev_charge_by_vehicle_w or {}
+                    ).items()
+                },
             },
         }
+        if solve_inputs is not None:
+            record["solve_inputs"] = solve_inputs
         return json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
+
+    def _mode_projection_solve_inputs(
+        self,
+        *,
+        n: int,
+        import_prices: list[float],
+        export_prices: list[float],
+        cost_function: str,
+        acquisition_cost_kwh: float,
+        allow_battery_export: list[bool] | None,
+        block_battery_charge: list[bool] | None,
+        grid_charge_allowed: list[bool] | None,
+        export_bonus_prices: list[float] | None,
+        export_bonus_cap_kwh: float | None,
+        import_bonus_prices: list[float] | None,
+        import_bonus_cap_kwh: float | None,
+        terminal_weight_override: float | None,
+        priority_export_slots: list[bool] | None,
+        cost_neutral_account_for_planned_imports: bool | dict[str, bool],
+        cost_neutral_plan: CostNeutralPlan | None,
+        profit_max_solar_export_slots: list[bool] | None,
+        manual_control_slots: list[str | None] | None,
+        required_charge_kw: list[float] | None,
+        required_discharge_kw: list[float] | None,
+        ev_plan: EVChargePlan | None,
+        price_valid_slots: list[bool] | None,
+    ) -> dict[str, Any]:
+        """Return the remaining solve inputs a failed pass needs for replay.
+
+        Ticket 410: the v1 record omitted prices, the EV plan and the other
+        per-slot policy inputs, so a failed pass with a plugged-in car could
+        not be rebuilt (the replayed model was a third of the logged size).
+        """
+
+        def _num(value: Any, digits: int = 4) -> float | None:
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return None
+            return round(number, digits) if math.isfinite(number) else None
+
+        def _runs(values: Any, digits: int = 4) -> list[list[Any]] | None:
+            if values is None:
+                return None
+            runs: list[list[Any]] = []
+            for idx, value in enumerate(list(values)[:n]):
+                if isinstance(value, bool) or value is None or isinstance(value, str):
+                    item = value
+                else:
+                    item = _num(value, digits)
+                if runs and runs[-1][2] == item:
+                    runs[-1][1] = idx + 1
+                else:
+                    runs.append([idx, idx + 1, item])
+            return runs
+
+        ev_record: Any = None
+        if ev_plan is not None:
+            ev_record = {}
+            for name in EVChargePlan.__dataclass_fields__:
+                value = getattr(ev_plan, name)
+                if name == "deadline_requirements":
+                    ev_record[name] = [
+                        [int(slot), _num(kwh)] for slot, kwh in value
+                    ]
+                elif isinstance(value, tuple):
+                    ev_record[name] = _runs(value)
+                elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                    ev_record[name] = _num(value)
+                else:
+                    ev_record[name] = value
+        plan_record: Any = None
+        if cost_neutral_plan is not None:
+            plan_record = {
+                "day_ids": _runs(cost_neutral_plan.day_ids),
+                "current_day": cost_neutral_plan.current_day,
+                "timezone": cost_neutral_plan.timezone,
+                "forecast_natural_export_earnings_by_day": {
+                    str(day): _num(value)
+                    for day, value in (
+                        cost_neutral_plan.forecast_natural_export_earnings_by_day
+                        or {}
+                    ).items()
+                },
+                "settlement_import_prices": [
+                    _num(value, 5)
+                    for value in cost_neutral_plan.settlement_import_prices
+                ],
+                "settlement_export_prices": [
+                    _num(value, 5)
+                    for value in cost_neutral_plan.settlement_export_prices
+                ],
+            }
+        return {
+            "cost_function": cost_function,
+            "import_prices": [_num(value, 5) for value in import_prices[:n]],
+            "export_prices": [_num(value, 5) for value in export_prices[:n]],
+            "acquisition_cost_kwh": _num(acquisition_cost_kwh, 6),
+            "allow_battery_export": _runs(allow_battery_export),
+            "block_battery_charge": _runs(block_battery_charge),
+            "grid_charge_allowed": _runs(grid_charge_allowed),
+            "export_bonus_prices": _runs(export_bonus_prices, 5),
+            "export_bonus_cap_kwh": _num(export_bonus_cap_kwh),
+            "import_bonus_prices": _runs(import_bonus_prices, 5),
+            "import_bonus_cap_kwh": _num(import_bonus_cap_kwh),
+            "terminal_weight_override": _num(terminal_weight_override),
+            "priority_export_slots": _runs(priority_export_slots),
+            "cost_neutral_account_for_planned_imports": (
+                cost_neutral_account_for_planned_imports
+            ),
+            "cost_neutral_plan": plan_record,
+            "profit_max_solar_export_slots": _runs(profit_max_solar_export_slots),
+            "manual_control_slots": _runs(manual_control_slots),
+            "required_charge_kw": _runs(required_charge_kw),
+            "required_discharge_kw": _runs(required_discharge_kw),
+            "price_valid_slots": _runs(price_valid_slots),
+            "grid_only_slots": _runs(
+                [self._grid_only_at(slot) for slot in range(n)]
+            ),
+            "ev_plan": ev_record,
+            "optimizer": {
+                "max_grid_export_kw": _num(
+                    None
+                    if self.max_grid_export_w is None
+                    else self.max_grid_export_w / 1000.0
+                ),
+                "grid_charge_soc_cap": _num(self.grid_charge_soc_cap),
+                "terminal_weight": _num(self.terminal_weight),
+                "use_per_kwh_terminal": bool(self.use_per_kwh_terminal),
+                "target_charge_power_supported": bool(
+                    self.target_charge_power_supported
+                ),
+                "prevent_simultaneous_grid_flow": bool(
+                    self._prevent_simultaneous_grid_flow
+                ),
+                "pre_window_solar_credit_factor": _num(
+                    self.pre_window_solar_credit_factor
+                ),
+                "pre_window_solar_buffer_soc": _num(
+                    self.pre_window_solar_buffer_soc
+                ),
+                "pre_window_solar_error_margin_kwh": _num(
+                    self.pre_window_solar_error_margin_kwh
+                ),
+                "pre_window_solar_learning_confidence": _num(
+                    self.pre_window_solar_learning_confidence
+                ),
+                "quota_import_group_ids": _runs(self._quota_import_group_ids),
+                "quota_export_group_ids": _runs(self._quota_export_group_ids),
+                "quota_import_caps_by_group": {
+                    str(key): _num(value)
+                    for key, value in self._quota_import_caps_by_group.items()
+                },
+                "quota_export_caps_by_group": {
+                    str(key): _num(value)
+                    for key, value in self._quota_export_caps_by_group.items()
+                },
+            },
+        }
 
     @staticmethod
     def _mode_constraints_match(
@@ -4304,6 +4472,36 @@ class BatteryOptimizer:
                                     ),
                                     cost_neutral_plan=cost_neutral_plan,
                                     schedule_timestamps=schedule_timestamps,
+                                    solve_inputs=self._mode_projection_solve_inputs(
+                                        n=n,
+                                        import_prices=import_prices,
+                                        export_prices=export_prices,
+                                        cost_function=cost_function,
+                                        acquisition_cost_kwh=acquisition_cost_kwh,
+                                        allow_battery_export=allow_battery_export,
+                                        block_battery_charge=block_battery_charge,
+                                        grid_charge_allowed=grid_charge_allowed,
+                                        export_bonus_prices=export_bonus_prices,
+                                        export_bonus_cap_kwh=export_bonus_cap_kwh,
+                                        import_bonus_prices=import_bonus_prices,
+                                        import_bonus_cap_kwh=import_bonus_cap_kwh,
+                                        terminal_weight_override=(
+                                            terminal_weight_override
+                                        ),
+                                        priority_export_slots=priority_export_slots,
+                                        cost_neutral_account_for_planned_imports=(
+                                            cost_neutral_account_for_planned_imports
+                                        ),
+                                        cost_neutral_plan=cost_neutral_plan,
+                                        profit_max_solar_export_slots=(
+                                            profit_max_solar_export_slots
+                                        ),
+                                        manual_control_slots=fixed_manual_modes,
+                                        required_charge_kw=fixed_manual_charge,
+                                        required_discharge_kw=fixed_manual_discharge,
+                                        ev_plan=ev_plan,
+                                        price_valid_slots=price_valid_slots,
+                                    ),
                                 ),
                             )
                         _LOGGER.warning(

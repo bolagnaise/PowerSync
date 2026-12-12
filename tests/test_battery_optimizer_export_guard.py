@@ -6142,7 +6142,7 @@ def test_projection_failure_logs_replayable_failed_pass_inputs(
     ]
     assert len(messages) == 1 and "\n" not in messages[0]
     record = json.loads(messages[0][len(prefix):])
-    assert record["schema"] == "powersync_mode_projection_failure_v1"
+    assert record["schema"] == "powersync_mode_projection_failure_v2"
     assert record["pass"] == 2 and record["status"] == 8
     assert record["soc_0"] == pytest.approx(0.4)
     assert record["solar_kw"] == [0.0, 7.0] and record["load_kw"] == [1.0, 0.0]
@@ -6156,6 +6156,73 @@ def test_projection_failure_logs_replayable_failed_pass_inputs(
     assert record["previous_pass"]["soc"] == pytest.approx(
         [action.soc for action in result.schedule.actions], abs=1e-4
     )
+    # v2: prices and the remaining policy inputs ride along, so the pass
+    # can be rebuilt without the matching solve diagnostic.
+    inputs = record["solve_inputs"]
+    assert inputs["import_prices"] == pytest.approx([0.4, 0.1])
+    assert inputs["export_prices"] == pytest.approx([0.15, 0.05])
+    assert inputs["allow_battery_export"] == [[0, 2, False]]
+    assert inputs["ev_plan"] is None
+
+
+def test_projection_failure_record_includes_ev_plan_for_replay(
+    battery_optimizer_module, monkeypatch, caplog,
+):
+    """Ticket 410: a plugged-in car's plan was missing, so the pass could not be rebuilt."""
+    module = battery_optimizer_module
+    if not module.HIGHS_AVAILABLE:
+        pytest.skip("highspy unavailable")
+    ev_module = sys.modules["power_sync.optimization.ev_load_plan"]
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=10_000, max_charge_w=7_000, max_discharge_w=5_000,
+        backup_reserve=0.20, hardware_reserve=0.05,
+        interval_minutes=60, horizon_hours=3, efficiency=1.0, terminal_weight=0.0,
+    )
+    real_solve = module._solve_lp_highs
+    calls = []
+
+    def fail_later(*args, **kwargs):
+        if calls:
+            return module._HighsResult(None, False, "Infeasible", 8, None)
+        solved = real_solve(*args, **kwargs)
+        calls.append(solved)
+        return solved
+
+    monkeypatch.setattr(module, "_solve_lp_highs", fail_later)
+    plan = ev_module.normalize_ev_charge_plan(
+        ev_module.EVChargePlan(
+            vehicle_id="car", max_power_kw=(0.0, 7.0, 7.0),
+            energy_needed_kwh=4.0,
+        ),
+        3,
+    )
+    caplog.set_level(logging.DEBUG, logger=module._LOGGER.name)
+    result = optimizer._solve_lp(
+        3, [0.4, 0.1, 0.3], [0.15, 0.05, 0.1], [0, 7, 0], [1, 0, 1], 0.6,
+        "cost", 0.0, allow_battery_export=[False, False, False],
+        cost_neutral_earnings_cap=1.25,
+        cost_neutral_slots=[True, True, True],
+        ev_plan=plan,
+    )
+    assert result.lp_stats["fallback_reason"] == (
+        "mode_projection_infeasible_projected_highs"
+    )
+    prefix = "Optimizer command-mode projection failure inputs: "
+    messages = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith(prefix)
+    ]
+    assert len(messages) == 1 and "\n" not in messages[0]
+    record = json.loads(messages[0][len(prefix):])
+    ev = record["solve_inputs"]["ev_plan"]
+    assert ev["vehicle_id"] == "car"
+    assert ev["energy_needed_kwh"] == pytest.approx(4.0)
+    assert ev["max_power_kw"] == [[0, 1, 0.0], [1, 3, 7.0]]
+    # The previous pass's car draw is needed to rebuild required self-use.
+    previous_ev = record["previous_pass"]["ev_charge_w"]
+    assert set(previous_ev) == set(result.ev_charge_by_vehicle_w)
+    for vehicle, series in result.ev_charge_by_vehicle_w.items():
+        assert previous_ev[vehicle] == pytest.approx(series, abs=0.1)
+    assert record["solve_inputs"]["import_prices"] == pytest.approx([0.4, 0.1, 0.3])
 
 
 @pytest.mark.parametrize("status", [13, 14])
