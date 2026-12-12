@@ -6225,6 +6225,107 @@ def test_projection_failure_record_includes_ev_plan_for_replay(
     assert record["solve_inputs"]["import_prices"] == pytest.approx([0.4, 0.1, 0.3])
 
 
+def test_projection_failure_record_accepts_per_vehicle_ev_plan_list(
+    battery_optimizer_module, monkeypatch, caplog,
+):
+    """Ticket 410: the coordinator hands the LP a list of per-vehicle plans.
+
+    Building the DEBUG failure record from that list raised
+    "'list' object has no attribute 'vehicle_id'", which aborted the whole
+    Cost Neutral solve to a self-consumption hold instead of keeping the
+    previous projected HiGHS plan.
+    """
+    module = battery_optimizer_module
+    if not module.HIGHS_AVAILABLE:
+        pytest.skip("highspy unavailable")
+    ev_module = sys.modules["power_sync.optimization.ev_load_plan"]
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=10_000, max_charge_w=7_000, max_discharge_w=5_000,
+        backup_reserve=0.20, hardware_reserve=0.05,
+        interval_minutes=60, horizon_hours=3, efficiency=1.0, terminal_weight=0.0,
+    )
+    real_solve = module._solve_lp_highs
+    calls = []
+
+    def fail_later(*args, **kwargs):
+        if calls:
+            return module._HighsResult(None, False, "Infeasible", 8, None)
+        solved = real_solve(*args, **kwargs)
+        calls.append(solved)
+        return solved
+
+    monkeypatch.setattr(module, "_solve_lp_highs", fail_later)
+    plans = [
+        ev_module.normalize_ev_charge_plan(
+            ev_module.EVChargePlan(
+                vehicle_id="car", max_power_kw=(0.0, 7.0, 7.0),
+                energy_needed_kwh=4.0,
+            ),
+            3,
+        )
+    ]
+    caplog.set_level(logging.DEBUG, logger=module._LOGGER.name)
+    result = optimizer._solve_lp(
+        3, [0.4, 0.1, 0.3], [0.15, 0.05, 0.1], [0, 7, 0], [1, 0, 1], 0.6,
+        "cost", 0.0, allow_battery_export=[False, False, False],
+        cost_neutral_earnings_cap=1.25,
+        cost_neutral_slots=[True, True, True],
+        ev_plan=plans,
+    )
+    assert result.lp_stats["fallback_reason"] == (
+        "mode_projection_infeasible_projected_highs"
+    )
+    prefix = "Optimizer command-mode projection failure inputs: "
+    messages = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith(prefix)
+    ]
+    assert len(messages) == 1
+    record = json.loads(messages[0][len(prefix):])
+    ev = record["solve_inputs"]["ev_plan"]
+    assert isinstance(ev, list) and len(ev) == 1
+    assert ev[0]["vehicle_id"] == "car"
+    assert ev[0]["max_power_kw"] == [[0, 1, 0.0], [1, 3, 7.0]]
+
+
+def test_projection_failure_record_error_keeps_previous_plan(
+    battery_optimizer_module, monkeypatch, caplog,
+):
+    """A DEBUG record that cannot be built must not abort the solve."""
+    module = battery_optimizer_module
+    if not module.HIGHS_AVAILABLE:
+        pytest.skip("highspy unavailable")
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=10_000, max_charge_w=7_000, max_discharge_w=5_000,
+        backup_reserve=0.20, hardware_reserve=0.05,
+        interval_minutes=60, horizon_hours=2, efficiency=1.0, terminal_weight=0.0,
+    )
+    real_solve = module._solve_lp_highs
+    calls = []
+
+    def fail_later(*args, **kwargs):
+        if calls:
+            return module._HighsResult(None, False, "Infeasible", 8, None)
+        solved = real_solve(*args, **kwargs)
+        calls.append(solved)
+        return solved
+
+    def broken(*_args, **_kwargs):
+        raise AttributeError("boom")
+
+    monkeypatch.setattr(module, "_solve_lp_highs", fail_later)
+    monkeypatch.setattr(optimizer, "_mode_projection_solve_inputs", broken)
+    caplog.set_level(logging.DEBUG, logger=module._LOGGER.name)
+    result = optimizer._solve_lp(
+        2, [0.4, 0.1], [0.15, 0.05], [0, 7], [1, 0], 0.4,
+        "cost", 0.0, allow_battery_export=[False, False],
+        cost_neutral_earnings_cap=1.25,
+        cost_neutral_slots=[True, True],
+    )
+    assert result.lp_stats["fallback_reason"] == (
+        "mode_projection_infeasible_projected_highs"
+    )
+
+
 @pytest.mark.parametrize("status", [13, 14])
 def test_primary_limit_without_incumbent_returns_labeled_greedy_plan(
     battery_optimizer_module, monkeypatch, status,

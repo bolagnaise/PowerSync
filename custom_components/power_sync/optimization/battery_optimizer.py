@@ -3857,21 +3857,30 @@ class BatteryOptimizer:
                     runs.append([idx, idx + 1, item])
             return runs
 
-        ev_record: Any = None
-        if ev_plan is not None:
-            ev_record = {}
+        def _ev_plan_record(single: EVChargePlan) -> dict[str, Any]:
+            record: dict[str, Any] = {}
             for name in EVChargePlan.__dataclass_fields__:
-                value = getattr(ev_plan, name)
+                value = getattr(single, name)
                 if name == "deadline_requirements":
-                    ev_record[name] = [
+                    record[name] = [
                         [int(slot), _num(kwh)] for slot, kwh in value
                     ]
                 elif isinstance(value, tuple):
-                    ev_record[name] = _runs(value)
+                    record[name] = _runs(value)
                 elif isinstance(value, (int, float)) and not isinstance(value, bool):
-                    ev_record[name] = _num(value)
+                    record[name] = _num(value)
                 else:
-                    ev_record[name] = value
+                    record[name] = value
+            return record
+
+        # The coordinator hands the LP one plan per vehicle as a list.
+        ev_record: Any = None
+        if isinstance(ev_plan, (list, tuple)):
+            ev_record = [
+                _ev_plan_record(single) for single in ev_plan if single is not None
+            ]
+        elif ev_plan is not None:
+            ev_record = _ev_plan_record(ev_plan)
         plan_record: Any = None
         if cost_neutral_plan is not None:
             plan_record = {
@@ -4448,67 +4457,75 @@ class BatteryOptimizer:
                             deadline_limit_plan = last_result
                             continue
                         if _LOGGER.isEnabledFor(logging.DEBUG):
-                            _LOGGER.debug(
-                                "Optimizer command-mode projection failure inputs: %s",
-                                self._mode_projection_failure_record(
-                                    pass_number=iteration + 1,
-                                    failure_status=failure_status,
-                                    failure_message=failure_message,
-                                    previous=last_result,
-                                    mode_slots=mode_slots,
-                                    required_self_use_kw=required_self_use_kw,
-                                    projected_deadline_soc_limit=(
-                                        projected_deadline_soc_limit
-                                    ),
-                                    soc_0=soc_0,
-                                    solar=solar,
-                                    load=load,
-                                    disable_idle=disable_idle,
-                                    allow_grid_charge=allow_grid_charge,
-                                    cost_neutral_earnings_cap=(
-                                        cost_neutral_earnings_cap
-                                    ),
-                                    cost_neutral_slots=cost_neutral_slots,
-                                    cost_neutral_forecast_import_cost=(
-                                        cost_neutral_forecast_import_cost
-                                    ),
-                                    cost_neutral_fixed_cost_allowance=(
-                                        cost_neutral_fixed_cost_allowance
-                                    ),
-                                    cost_neutral_plan=cost_neutral_plan,
-                                    schedule_timestamps=schedule_timestamps,
-                                    solve_inputs=self._mode_projection_solve_inputs(
-                                        n=n,
-                                        import_prices=import_prices,
-                                        export_prices=export_prices,
-                                        cost_function=cost_function,
-                                        acquisition_cost_kwh=acquisition_cost_kwh,
-                                        allow_battery_export=allow_battery_export,
-                                        block_battery_charge=block_battery_charge,
-                                        grid_charge_allowed=grid_charge_allowed,
-                                        export_bonus_prices=export_bonus_prices,
-                                        export_bonus_cap_kwh=export_bonus_cap_kwh,
-                                        import_bonus_prices=import_bonus_prices,
-                                        import_bonus_cap_kwh=import_bonus_cap_kwh,
-                                        terminal_weight_override=(
-                                            terminal_weight_override
+                            # A diagnostic must never abort the solve it describes.
+                            try:
+                                _LOGGER.debug(
+                                    "Optimizer command-mode projection failure inputs: %s",
+                                    self._mode_projection_failure_record(
+                                        pass_number=iteration + 1,
+                                        failure_status=failure_status,
+                                        failure_message=failure_message,
+                                        previous=last_result,
+                                        mode_slots=mode_slots,
+                                        required_self_use_kw=required_self_use_kw,
+                                        projected_deadline_soc_limit=(
+                                            projected_deadline_soc_limit
                                         ),
-                                        priority_export_slots=priority_export_slots,
-                                        cost_neutral_account_for_planned_imports=(
-                                            cost_neutral_account_for_planned_imports
+                                        soc_0=soc_0,
+                                        solar=solar,
+                                        load=load,
+                                        disable_idle=disable_idle,
+                                        allow_grid_charge=allow_grid_charge,
+                                        cost_neutral_earnings_cap=(
+                                            cost_neutral_earnings_cap
+                                        ),
+                                        cost_neutral_slots=cost_neutral_slots,
+                                        cost_neutral_forecast_import_cost=(
+                                            cost_neutral_forecast_import_cost
+                                        ),
+                                        cost_neutral_fixed_cost_allowance=(
+                                            cost_neutral_fixed_cost_allowance
                                         ),
                                         cost_neutral_plan=cost_neutral_plan,
-                                        profit_max_solar_export_slots=(
-                                            profit_max_solar_export_slots
+                                        schedule_timestamps=schedule_timestamps,
+                                        solve_inputs=self._mode_projection_solve_inputs(
+                                            n=n,
+                                            import_prices=import_prices,
+                                            export_prices=export_prices,
+                                            cost_function=cost_function,
+                                            acquisition_cost_kwh=acquisition_cost_kwh,
+                                            allow_battery_export=allow_battery_export,
+                                            block_battery_charge=block_battery_charge,
+                                            grid_charge_allowed=grid_charge_allowed,
+                                            export_bonus_prices=export_bonus_prices,
+                                            export_bonus_cap_kwh=export_bonus_cap_kwh,
+                                            import_bonus_prices=import_bonus_prices,
+                                            import_bonus_cap_kwh=import_bonus_cap_kwh,
+                                            terminal_weight_override=(
+                                                terminal_weight_override
+                                            ),
+                                            priority_export_slots=priority_export_slots,
+                                            cost_neutral_account_for_planned_imports=(
+                                                cost_neutral_account_for_planned_imports
+                                            ),
+                                            cost_neutral_plan=cost_neutral_plan,
+                                            profit_max_solar_export_slots=(
+                                                profit_max_solar_export_slots
+                                            ),
+                                            manual_control_slots=fixed_manual_modes,
+                                            required_charge_kw=fixed_manual_charge,
+                                            required_discharge_kw=fixed_manual_discharge,
+                                            ev_plan=ev_plan,
+                                            price_valid_slots=price_valid_slots,
                                         ),
-                                        manual_control_slots=fixed_manual_modes,
-                                        required_charge_kw=fixed_manual_charge,
-                                        required_discharge_kw=fixed_manual_discharge,
-                                        ev_plan=ev_plan,
-                                        price_valid_slots=price_valid_slots,
                                     ),
-                                ),
-                            )
+                                )
+                            except Exception as err:  # noqa: BLE001
+                                _LOGGER.debug(
+                                    "Optimizer command-mode projection failure inputs "
+                                    "unavailable: %s",
+                                    err,
+                                )
                         _LOGGER.warning(
                             "Optimizer command-mode projection failed on pass %d "
                             "(%s); using the previous physically projected HiGHS plan",
