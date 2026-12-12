@@ -500,7 +500,7 @@ def load_routing(monitored=False, paired=True, **options):
                          hardware_expires_at=None, power_w=0)
     charge, discharge = state(), state()
     runtime = {}
-    hass = SimpleNamespace(data={'power_sync': {'entry': runtime}})
+    hass = SimpleNamespace(data={'power_sync': {'entry': runtime}}, async_create_task=lambda coro, *_a: coro)
     data = dict(tesla_control_method='auto', battery_system='tesla', powerwall_local_paired=paired, powerwall_local_ip='192.168.1.10', **config())
     data.update(options)
     entry = SimpleNamespace(entry_id='entry', data=data, options={})
@@ -553,13 +553,14 @@ def load_routing(monitored=False, paired=True, **options):
               GATEWAY_FAULT_TARIFF_SECONDS=policy.GATEWAY_FAULT_TARIFF_SECONDS,
               record_gateway_fault=policy.record_gateway_fault,
               LOCAL_FAULT_RETRY_SECONDS=policy.LOCAL_FAULT_RETRY_SECONDS,
-              local_retry_held=policy.local_retry_held,
+              local_retry_held=policy.local_retry_held, local_refusal_active=policy.local_refusal_active, gateway_firmware=policy.gateway_firmware,
               gateway_fault_active=policy.gateway_fault_active,
               is_gateway_fault=module.is_gateway_fault,
               is_permission_refusal=policy.is_permission_refusal,
               LOCAL_REFUSED_SECONDS=policy.LOCAL_REFUSED_SECONDS,
               clear_local_refusal=policy.clear_local_refusal,
               async_raise_refusal_notice=Mock(), async_clear_refusal_notice=Mock(),
+              async_record_refusal=Mock(), async_forget_refusal=AsyncMock(),
               persistent_notification=SimpleNamespace(async_create=Mock()))
     replans = []
     def call_later(_hass, delay, action):
@@ -3202,6 +3203,8 @@ def test_permission_denied_local_dispatch_holds_local_for_a_day_and_explains():
         await ns['_try_local_powerwall_force']('charge', call(source='user'), 15, 500)
         assert policy.LOCAL_REFUSED_UNTIL_KEY not in runtime
         ns['async_clear_refusal_notice'].assert_called_once()
+        ns['async_record_refusal'].assert_called_once()
+        ns['async_forget_refusal'].assert_awaited_once()
     asyncio.run(run())
 
 
@@ -3235,6 +3238,18 @@ def test_permission_refusal_during_renewal_holds_local_for_a_day():
     ns2['async_raise_refusal_notice'].assert_not_called()
 
 
+def test_refused_gateway_fails_fixed_watt_requests_without_sending():
+    """Exact watts have no Tariff form, and the gateway would refuse them."""
+    from test_powerwall_control_method import policy
+    async def run():
+        ns, c, client, _saved = load_routing(tesla_control_method='local')
+        policy.arm_local_refusal(ns['_local_powerwall_runtime'], None)
+        with pytest.raises(Exception, match='firmware refuses local battery control'):
+            await ns['_try_local_powerwall_force']('charge', call(source='user', power_w=500), 15, 500)
+        client.dispatch_battery_power.assert_not_called()
+    asyncio.run(run())
+
+
 def test_transient_local_dispatch_failure_does_not_raise_the_refusal_notice():
     from test_powerwall_control_method import policy
     async def run():
@@ -3249,14 +3264,15 @@ def test_transient_local_dispatch_failure_does_not_raise_the_refusal_notice():
     asyncio.run(run())
 
 
-def test_permission_denied_dispatch_is_marked_as_a_refusal():
+@pytest.mark.parametrize('code', [7, 12])
+def test_permission_denied_dispatch_is_marked_as_a_refusal(code):
     """Firmware 27.2.0: the failure tells the caller the gateway refused the
     command as not permitted, so it can hold local control instead of retrying."""
     control_method = load_power_sync_submodule(
         "powerwall_local.control_method", package="_pw_dispatch_test")
     async def run():
         c, client, _events = controller()
-        _refuse_all_local_dispatch(client)
+        _refuse_all_local_dispatch(client, code=code)
         with pytest.raises(module.DispatchCommandFailed) as raised:
             await c.start('discharge', 5000, 120)
         assert module.is_gateway_fault(raised.value)
