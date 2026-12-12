@@ -553,7 +553,7 @@ def load_routing(monitored=False, paired=True, **options):
               GATEWAY_FAULT_TARIFF_SECONDS=policy.GATEWAY_FAULT_TARIFF_SECONDS,
               record_gateway_fault=policy.record_gateway_fault,
               LOCAL_FAULT_RETRY_SECONDS=policy.LOCAL_FAULT_RETRY_SECONDS,
-              local_retry_held=policy.local_retry_held,
+              local_retry_held=policy.local_retry_held, local_refusal_active=policy.local_refusal_active, gateway_firmware=policy.gateway_firmware,
               gateway_fault_active=policy.gateway_fault_active,
               is_gateway_fault=module.is_gateway_fault,
               is_permission_refusal=policy.is_permission_refusal,
@@ -3235,6 +3235,18 @@ def test_permission_refusal_during_renewal_holds_local_for_a_day():
     ns2['async_raise_refusal_notice'].assert_not_called()
 
 
+def test_refused_gateway_fails_fixed_watt_requests_without_sending():
+    """Exact watts have no Tariff form, and the gateway would refuse them."""
+    from test_powerwall_control_method import policy
+    async def run():
+        ns, c, client, _saved = load_routing(tesla_control_method='local')
+        policy.arm_local_refusal(ns['_local_powerwall_runtime'], None)
+        with pytest.raises(Exception, match='firmware refuses local battery control'):
+            await ns['_try_local_powerwall_force']('charge', call(source='user', power_w=500), 15, 500)
+        client.dispatch_battery_power.assert_not_called()
+    asyncio.run(run())
+
+
 def test_transient_local_dispatch_failure_does_not_raise_the_refusal_notice():
     from test_powerwall_control_method import policy
     async def run():
@@ -3249,14 +3261,15 @@ def test_transient_local_dispatch_failure_does_not_raise_the_refusal_notice():
     asyncio.run(run())
 
 
-def test_permission_denied_dispatch_is_marked_as_a_refusal():
+@pytest.mark.parametrize('code', [7, 12])
+def test_permission_denied_dispatch_is_marked_as_a_refusal(code):
     """Firmware 27.2.0: the failure tells the caller the gateway refused the
     command as not permitted, so it can hold local control instead of retrying."""
     control_method = load_power_sync_submodule(
         "powerwall_local.control_method", package="_pw_dispatch_test")
     async def run():
         c, client, _events = controller()
-        _refuse_all_local_dispatch(client)
+        _refuse_all_local_dispatch(client, code=code)
         with pytest.raises(module.DispatchCommandFailed) as raised:
             await c.start('discharge', 5000, 120)
         assert module.is_gateway_fault(raised.value)

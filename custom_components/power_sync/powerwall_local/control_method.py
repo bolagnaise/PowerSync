@@ -28,10 +28,12 @@ LOCAL_FAULT_RETRY_SECONDS = 900
 GATEWAY_FAULT_AT_KEY = "powerwall_local_gateway_fault_at"
 # A gateway that refuses local battery commands as not permitted (firmware
 # 27.2.0: "operation 1770 not granted") will refuse the next one too. Hold
-# local commands for a day instead of retrying every 15-60 minutes, then try
-# again so a firmware change that restores permission is picked up.
+# local commands until the gateway firmware changes, since only a firmware
+# update can restore permission. When the firmware version is unknown, hold
+# for a day and then try again.
 LOCAL_REFUSED_SECONDS = 86400
 LOCAL_REFUSED_UNTIL_KEY = "powerwall_local_dispatch_refused_until"
+LOCAL_REFUSED_FIRMWARE_KEY = "powerwall_local_dispatch_refused_firmware"
 
 
 class ControlTargetKind(str, Enum):
@@ -238,28 +240,64 @@ def optimizer_low_soc_export(runtime):
             and 0 <= soc <= LOCAL_EXPORT_MIN_SOC_PERCENT)
 
 
+def gateway_firmware(runtime):
+    """Gateway firmware version from the local Common API diagnostics, or None."""
+    local = runtime.get("powerwall_local") if isinstance(runtime, dict) else None
+    coordinator = local.get("coordinator") if isinstance(local, dict) else None
+    diagnostics = getattr(coordinator, "_v1r_diagnostics", None)
+    info = diagnostics.get("system_info") if isinstance(diagnostics, dict) else None
+    version = info.get("firmware_version") if isinstance(info, dict) else None
+    if not isinstance(version, str):
+        return None
+    return version.strip() or None
+
+
 def record_gateway_fault(runtime, now=None, *, refused=False):
     """Hold Automatic on Tariff after the gateway failed during a local action.
 
-    ``refused``: the gateway refused the command as not permitted, so the
-    hold lasts ``LOCAL_REFUSED_SECONDS`` instead of the transient-fault window.
+    ``refused``: the gateway refused the command as not permitted, so local
+    control is held until the gateway firmware changes (see
+    ``local_refusal_active``).
     """
     now = time.monotonic() if now is None else now
     runtime[GATEWAY_FAULT_KEY] = now + GATEWAY_FAULT_TARIFF_SECONDS
     runtime[GATEWAY_FAULT_AT_KEY] = now
     if refused:
-        runtime[LOCAL_REFUSED_UNTIL_KEY] = now + LOCAL_REFUSED_SECONDS
+        arm_local_refusal(runtime, gateway_firmware(runtime), now)
+
+
+def arm_local_refusal(runtime, firmware, now=None):
+    """Hold local control for the firmware that refused it (or a day if unknown)."""
+    now = time.monotonic() if now is None else now
+    runtime[LOCAL_REFUSED_UNTIL_KEY] = now + LOCAL_REFUSED_SECONDS
+    if isinstance(firmware, str) and firmware.strip():
+        runtime[LOCAL_REFUSED_FIRMWARE_KEY] = firmware.strip()
+    else:
+        runtime.pop(LOCAL_REFUSED_FIRMWARE_KEY, None)
 
 
 def clear_local_refusal(runtime):
     """A local command was accepted: the gateway permits local control again."""
+    runtime.pop(LOCAL_REFUSED_FIRMWARE_KEY, None)
     return runtime.pop(LOCAL_REFUSED_UNTIL_KEY, None) is not None
 
 
 def local_refusal_active(runtime, now=None):
+    """True while the gateway is known to refuse local battery commands.
+
+    With the refusing firmware recorded, the hold lasts until the gateway
+    reports a different firmware (an unreadable version keeps it). Without
+    it, the hold expires after ``LOCAL_REFUSED_SECONDS``.
+    """
     until = runtime.get(LOCAL_REFUSED_UNTIL_KEY)
+    if type(until) not in (int, float) or not math.isfinite(until):
+        return False
+    refused_on = runtime.get(LOCAL_REFUSED_FIRMWARE_KEY)
+    if isinstance(refused_on, str) and refused_on:
+        current = gateway_firmware(runtime)
+        return current is None or current == refused_on
     now = time.monotonic() if now is None else now
-    return type(until) in (int, float) and math.isfinite(until) and now < until
+    return now < until
 
 
 def gateway_fault_active(runtime, now=None):

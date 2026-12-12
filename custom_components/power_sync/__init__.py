@@ -38092,23 +38092,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         """Keep Automatic on Tariff for a while after the gateway failed mid-action.
 
         ``refused``: the gateway refused the command as not permitted
-        (firmware 27.2.0). Hold local commands for a day and say why.
+        (firmware 27.2.0). Hold local commands until the firmware changes and
+        say why.
         """
         from .powerwall_local.control_method import (
             GATEWAY_FAULT_TARIFF_SECONDS, LOCAL_FAULT_RETRY_SECONDS, LOCAL_REFUSED_SECONDS,
-            control_method, record_gateway_fault)
+            control_method, gateway_firmware, record_gateway_fault)
         record_gateway_fault(_local_powerwall_runtime, refused=refused)
         method = control_method({**entry.data, **entry.options})
         if refused:
+            firmware = gateway_firmware(_local_powerwall_runtime)
             _LOGGER.warning(
-                "Powerwall gateway refused local battery control as not permitted; %s "
-                "for the next %d hours, then tries Local V1R again",
+                "Powerwall gateway refused local battery control as not permitted; %s %s",
                 "Automatic uses Tariff" if method == "auto" else
                 "the optimiser sends no local commands" if method == "local" else
-                "PowerSync uses Tariff", LOCAL_REFUSED_SECONDS // 3600)
+                "PowerSync uses Tariff",
+                f"until the gateway firmware changes from {firmware}" if firmware else
+                f"for the next {LOCAL_REFUSED_SECONDS // 3600} hours, then tries Local V1R again")
             try:
                 from .powerwall_local.refusal_notice import async_raise_refusal_notice
-                async_raise_refusal_notice(hass, entry.entry_id, method)
+                async_raise_refusal_notice(hass, entry.entry_id, method, firmware)
             except Exception:  # noqa: BLE001 - a notice must never affect control
                 _LOGGER.debug("Could not show the local control refusal notice", exc_info=True)
             return
@@ -38133,6 +38136,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     notification_id=f"power_sync_local_gateway_fault_{entry.entry_id}")
             except Exception:  # noqa: BLE001 - a notice must never affect control
                 _LOGGER.debug("Could not show the Powerwall gateway notice", exc_info=True)
+
+    def _restore_local_refusal():
+        """Re-arm a local-control refusal recorded before a restart."""
+        try:
+            from .powerwall_local.refusal_notice import refused_firmware
+            firmware = refused_firmware(hass, entry.entry_id)
+        except Exception:  # noqa: BLE001 - a notice must never affect control
+            _LOGGER.debug("Could not read the local control refusal notice", exc_info=True)
+            return
+        if firmware is not None:
+            from .powerwall_local.control_method import arm_local_refusal
+            arm_local_refusal(_local_powerwall_runtime, firmware)
+
+    _restore_local_refusal()
 
     def _schedule_optimizer_retry_after_telemetry_gap():
         """Re-plan soon after a gateway reading gap ended an optimiser export.
@@ -39105,6 +39122,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise HomeAssistantError(
                 "Powerwall gateway failed during a recent Local V1R action; "
                 "the optimiser retries Local V1R after 15 minutes")
+        from .powerwall_local.control_method import local_refusal_active
+        if local_refusal_active(_local_powerwall_runtime):
+            # The gateway refuses local battery commands (firmware 27.2.0) and
+            # will refuse this one too. Exact watts have no Tariff form: a
+            # full-rate Tariff charge could exceed a grid-import limit.
+            raise HomeAssistantError(
+                "Powerwall firmware refuses local battery control, so battery power, export "
+                "and grid-import targets are unavailable until the firmware changes")
         target = abs(fixed_output["power_w"]) if fixed_output is not None else grid_target if grid_target is not None else power_w or config.get("optimization_max_grid_export_w" if mode == "discharge" else "optimization_max_charge_w", 5000)
         target_basis = ("battery_output" if fixed_output is not None else
                         "grid_import" if grid_target is not None else "grid_export" if mode == "discharge" else "battery")

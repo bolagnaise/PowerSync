@@ -87,6 +87,8 @@ DISPATCH_SIGNATURE_TTL_SECONDS = 12
 _LEASE_BOUND_MARGIN_SECONDS = 3
 # google.rpc PERMISSION_DENIED: the gateway refused the request outright.
 _GATEWAY_PERMISSION_DENIED = 7
+# google.rpc UNIMPLEMENTED: a firmware without the command refuses it for good too.
+_GATEWAY_UNIMPLEMENTED = 12
 RENEW_SECONDS = 10
 TELEMETRY_MAX_AGE_SECONDS = 5
 # Shortest pause before re-reading after a renewal skipped an incomplete sample.
@@ -589,7 +591,7 @@ class LocalBatteryDispatch:
         """The gateway explicitly refused this exact request as not permitted."""
         refusal = getattr(self.client, "last_dispatch_refusal", None)
         return (isinstance(refusal, dict) and refusal.get("operation") == operation
-                and refusal.get("code") == _GATEWAY_PERMISSION_DENIED)
+                and refusal.get("code") in (_GATEWAY_PERMISSION_DENIED, _GATEWAY_UNIMPLEMENTED))
 
     def _device_discharge_limit(self) -> float:
         return self._device_limit("discharge")
