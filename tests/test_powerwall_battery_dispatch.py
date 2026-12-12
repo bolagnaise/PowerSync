@@ -500,7 +500,7 @@ def load_routing(monitored=False, paired=True, **options):
                          hardware_expires_at=None, power_w=0)
     charge, discharge = state(), state()
     runtime = {}
-    hass = SimpleNamespace(data={'power_sync': {'entry': runtime}})
+    hass = SimpleNamespace(data={'power_sync': {'entry': runtime}}, async_create_task=lambda coro, *_a: coro)
     data = dict(tesla_control_method='auto', battery_system='tesla', powerwall_local_paired=paired, powerwall_local_ip='192.168.1.10', **config())
     data.update(options)
     entry = SimpleNamespace(entry_id='entry', data=data, options={})
@@ -560,6 +560,7 @@ def load_routing(monitored=False, paired=True, **options):
               LOCAL_REFUSED_SECONDS=policy.LOCAL_REFUSED_SECONDS,
               clear_local_refusal=policy.clear_local_refusal,
               async_raise_refusal_notice=Mock(), async_clear_refusal_notice=Mock(),
+              async_record_refusal=Mock(), async_forget_refusal=AsyncMock(),
               persistent_notification=SimpleNamespace(async_create=Mock()))
     replans = []
     def call_later(_hass, delay, action):
@@ -3202,6 +3203,8 @@ def test_permission_denied_local_dispatch_holds_local_for_a_day_and_explains():
         await ns['_try_local_powerwall_force']('charge', call(source='user'), 15, 500)
         assert policy.LOCAL_REFUSED_UNTIL_KEY not in runtime
         ns['async_clear_refusal_notice'].assert_called_once()
+        ns['async_record_refusal'].assert_called_once()
+        ns['async_forget_refusal'].assert_awaited_once()
     asyncio.run(run())
 
 

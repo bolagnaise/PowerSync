@@ -19,9 +19,9 @@ def issue_id(entry_id: str) -> str:
 def async_raise_refusal_notice(hass, entry_id: str, method: str, firmware: str | None = None) -> None:
     """Show why local control stopped; ``method`` is the Preferred battery control.
 
-    The notice is persistent and records the refusing firmware, so the hold
-    survives a restart (``refused_firmware``). On Local V1R it offers to
-    switch Preferred battery control to Automatic.
+    The notice is persistent. The hold itself is recorded separately
+    (``async_record_refusal``). On Local V1R the notice offers to switch
+    Preferred battery control to Automatic.
     """
     from homeassistant.helpers import issue_registry as ir
 
@@ -38,20 +38,45 @@ def async_raise_refusal_notice(hass, entry_id: str, method: str, firmware: str |
     )
 
 
-def refused_firmware(hass, entry_id: str) -> str | None:
-    """Firmware recorded by a refusal notice from before a restart.
+STORE_KEY = f"{DOMAIN}.local_control_refusal"
 
-    Returns "" when a notice exists without a firmware version, and None when
-    there is no notice.
+
+def _store(hass):
+    from homeassistant.helpers.storage import Store
+
+    return Store(hass, 1, STORE_KEY)
+
+
+async def async_load_refusal(hass, entry_id: str) -> str | None:
+    """Firmware that refused local control before a restart.
+
+    Returns "" for a refusal recorded without a firmware version, and None
+    when no refusal is recorded. Kept apart from the Repairs issue, which the
+    Switch to Automatic fix deletes.
     """
-    from homeassistant.helpers import issue_registry as ir
-
-    issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id(entry_id))
-    if issue is None:
+    data = await _store(hass).async_load()
+    record = data.get(entry_id) if isinstance(data, dict) else None
+    if not isinstance(record, dict):
         return None
-    data = getattr(issue, "data", None)
-    firmware = data.get("firmware") if isinstance(data, dict) else None
+    firmware = record.get("firmware")
     return firmware if isinstance(firmware, str) else ""
+
+
+async def async_record_refusal(hass, entry_id: str, firmware: str | None) -> None:
+    store = _store(hass)
+    data = await store.async_load()
+    data = dict(data) if isinstance(data, dict) else {}
+    data[entry_id] = {"firmware": firmware or ""}
+    await store.async_save(data)
+
+
+async def async_forget_refusal(hass, entry_id: str) -> None:
+    store = _store(hass)
+    data = await store.async_load()
+    if isinstance(data, dict) and entry_id in data:
+        data = dict(data)
+        data.pop(entry_id)
+        await store.async_save(data)
 
 
 def async_clear_refusal_notice(hass, entry_id: str) -> None:

@@ -38110,8 +38110,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 f"until the gateway firmware changes from {firmware}" if firmware else
                 f"for the next {LOCAL_REFUSED_SECONDS // 3600} hours, then tries Local V1R again")
             try:
-                from .powerwall_local.refusal_notice import async_raise_refusal_notice
+                from .powerwall_local.refusal_notice import (
+                    async_raise_refusal_notice, async_record_refusal)
                 async_raise_refusal_notice(hass, entry.entry_id, method, firmware)
+                # Kept across restarts so the hold is not re-learned with a failed command.
+                hass.async_create_task(async_record_refusal(hass, entry.entry_id, firmware))
             except Exception:  # noqa: BLE001 - a notice must never affect control
                 _LOGGER.debug("Could not show the local control refusal notice", exc_info=True)
             return
@@ -38137,19 +38140,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             except Exception:  # noqa: BLE001 - a notice must never affect control
                 _LOGGER.debug("Could not show the Powerwall gateway notice", exc_info=True)
 
-    def _restore_local_refusal():
+    async def _restore_local_refusal():
         """Re-arm a local-control refusal recorded before a restart."""
         try:
-            from .powerwall_local.refusal_notice import refused_firmware
-            firmware = refused_firmware(hass, entry.entry_id)
+            from .powerwall_local.refusal_notice import async_load_refusal
+            firmware = await async_load_refusal(hass, entry.entry_id)
         except Exception:  # noqa: BLE001 - a notice must never affect control
-            _LOGGER.debug("Could not read the local control refusal notice", exc_info=True)
+            _LOGGER.debug("Could not read the recorded local control refusal", exc_info=True)
             return
         if firmware is not None:
             from .powerwall_local.control_method import arm_local_refusal
             arm_local_refusal(_local_powerwall_runtime, firmware)
 
-    _restore_local_refusal()
+    await _restore_local_refusal()
 
     def _schedule_optimizer_retry_after_telemetry_gap():
         """Re-plan soon after a gateway reading gap ended an optimiser export.
@@ -39310,10 +39313,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 update_native_charge_alert(hass, entry.entry_id, None)
             state["command_status"] = "accepted"
             from .powerwall_local.control_method import clear_local_refusal
-            from .powerwall_local.refusal_notice import async_clear_refusal_notice
-            clear_local_refusal(_local_powerwall_runtime)
-            # The notice outlives a reload that drops the runtime hold, so an
-            # accepted command always clears it (a no-op when none is raised).
+            from .powerwall_local.refusal_notice import async_clear_refusal_notice, async_forget_refusal
+            if clear_local_refusal(_local_powerwall_runtime):
+                # The gateway accepts local commands again (new firmware).
+                try:
+                    await async_forget_refusal(hass, entry.entry_id)
+                except Exception:  # noqa: BLE001 - the record must never affect control
+                    _LOGGER.debug("Could not forget the local control refusal", exc_info=True)
+            # An accepted command always clears the notice (a no-op when none is raised).
             async_clear_refusal_notice(hass, entry.entry_id)
             state["gateway_discharge_limit_w"] = result.get("gateway_discharge_limit_w")
             state["gateway_charge_limit_w"] = result.get("gateway_charge_limit_w")

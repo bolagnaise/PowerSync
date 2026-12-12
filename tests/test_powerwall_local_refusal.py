@@ -78,9 +78,7 @@ def notice(monkeypatch):
 
     registry = SimpleNamespace(
         IssueSeverity=SimpleNamespace(WARNING="warning"),
-        async_create_issue=create, async_delete_issue=delete,
-        async_get=lambda hass: SimpleNamespace(
-            async_get_issue=lambda domain, issue_id: issues.get(issue_id)))
+        async_create_issue=create, async_delete_issue=delete)
     monkeypatch.setitem(sys.modules, "homeassistant.helpers.issue_registry", registry)
     monkeypatch.setitem(sys.modules, "homeassistant.helpers", SimpleNamespace(issue_registry=registry))
     return module, calls
@@ -101,22 +99,45 @@ def test_notice_records_the_firmware_and_offers_automatic_on_local(notice, metho
     assert kwargs["data"] == {"entry_id": "entry1", "firmware": "27.2.0"}
 
 
-def test_refusal_survives_a_restart_through_the_notice(notice):
+def test_refusal_survives_a_restart_and_the_switch_to_automatic(notice, monkeypatch):
+    """The hold is stored apart from the notice, which the fix deletes."""
     module, _ = notice
+    saved = {}
+
+    class Store:
+        def __init__(self, hass, version, key):
+            self.key = key
+
+        async def async_load(self):
+            return saved.get(self.key)
+
+        async def async_save(self, data):
+            saved[self.key] = data
+
+    storage = SimpleNamespace(Store=Store)
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.storage", storage)
+    sys.modules["homeassistant.helpers"].storage = storage
     hass = object()
-    assert module.refused_firmware(hass, "entry1") is None
-    module.async_raise_refusal_notice(hass, "entry1", "auto", "27.2.0")
-    firmware = module.refused_firmware(hass, "entry1")
-    assert firmware == "27.2.0"
-    # After the restart the runtime is fresh; the notice re-arms the hold.
-    runtime = _runtime("27.2.0")
-    policy.arm_local_refusal(runtime, firmware, now=0)
-    assert policy.local_refusal_active(runtime, now=10 * policy.LOCAL_REFUSED_SECONDS)
-    # A notice without a firmware version re-arms the one-day hold.
-    module.async_raise_refusal_notice(hass, "entry2", "auto", None)
-    assert module.refused_firmware(hass, "entry2") == ""
-    module.async_clear_refusal_notice(hass, "entry1")
-    assert module.refused_firmware(hass, "entry1") is None
+
+    async def run():
+        assert await module.async_load_refusal(hass, "entry1") is None
+        module.async_raise_refusal_notice(hass, "entry1", "local", "27.2.0")
+        await module.async_record_refusal(hass, "entry1", "27.2.0")
+        await module.async_record_refusal(hass, "entry2", None)
+        # The Switch to Automatic fix deletes the notice; the record stays.
+        module.async_clear_refusal_notice(hass, "entry1")
+        firmware = await module.async_load_refusal(hass, "entry1")
+        assert firmware == "27.2.0"
+        assert await module.async_load_refusal(hass, "entry2") == ""
+        # After the restart the runtime is fresh; the record re-arms the hold.
+        runtime = _runtime("27.2.0")
+        policy.arm_local_refusal(runtime, firmware, now=0)
+        assert policy.local_refusal_active(runtime, now=10 * policy.LOCAL_REFUSED_SECONDS)
+        await module.async_forget_refusal(hass, "entry1")
+        assert await module.async_load_refusal(hass, "entry1") is None
+        assert await module.async_load_refusal(hass, "entry2") == ""
+
+    asyncio.run(run())
 
 
 @pytest.fixture
