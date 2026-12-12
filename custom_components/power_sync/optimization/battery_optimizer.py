@@ -87,6 +87,11 @@ NO_IDLE_CHARGE_EXPANSION_PASSES = 3
 NO_IDLE_EV_CHARGE_PREFERENCE_PER_KWH = 1e-3
 MODE_PROJECTION_DEADLINE_TOLERANCE_SOC = 0.0001
 MODE_PROJECTION_SELF_USE_REL_TOL = 1e-4
+# A self-use slot ending within 0.1% SOC of the natural floor was limited by
+# stored energy, so its exact discharge is not a command to repeat.
+MODE_PROJECTION_FLOOR_TOLERANCE_SOC = 0.001
+# Required self-use slack in such a slot (10 W, under 1 Wh per 5 minutes).
+MODE_PROJECTION_FLOOR_SLACK_KW = 0.01
 # Coarse-period floor projection can move less than 20 Wh per contiguous
 # self-use run between otherwise identical command-mode passes. Keep the bound
 # fixed rather than allowing it to grow with battery capacity or run length.
@@ -4551,6 +4556,25 @@ class BatteryOptimizer:
                     result.schedule,
                     n,
                 )
+                # Self-use covers the home until the battery reaches its floor,
+                # then stops. Where the projection ran the battery down to the
+                # floor, its discharge was limited by stored energy, and
+                # requiring exactly that amount again leaves no slack for
+                # rounding or a different period split: the next pass was
+                # infeasible whenever the plan emptied the battery (ticket 410).
+                # Give that slot a little slack instead of dropping the minimum,
+                # which would let the floor slot move back and forth each pass.
+                natural_floor = self._natural_self_consumption_floor(soc_0)
+                for idx, action in enumerate((result.schedule.actions or [])[:n]):
+                    if (
+                        next_required[idx] > 0.0
+                        and action.soc
+                        <= natural_floor + MODE_PROJECTION_FLOOR_TOLERANCE_SOC
+                    ):
+                        next_required[idx] = max(
+                            0.0,
+                            next_required[idx] - MODE_PROJECTION_FLOOR_SLACK_KW,
+                        )
                 for idx, fixed_mode in enumerate(fixed_modes[:n]):
                     if fixed_mode is not None:
                         next_modes[idx] = fixed_mode

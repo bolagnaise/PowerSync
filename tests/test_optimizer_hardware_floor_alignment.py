@@ -3391,11 +3391,11 @@ def test_realistic_48_hour_flow_power_shape_does_not_collapse_to_greedy(
     assert len(result.schedule.actions) == n
 
 
-def test_infeasible_later_mode_pass_keeps_last_feasible_highs_plan(
+def test_no_idle_two_day_plan_projects_after_draining_to_floor(
     battery_optimizer_module,
     monkeypatch,
 ):
-    """A projected No-Idle pass cannot erase an already feasible two-day plan."""
+    """A No-Idle two-day plan that reaches the floor keeps its projection."""
     module = battery_optimizer_module
     _select_backend(module, monkeypatch, "highs")
     n = 576
@@ -3455,9 +3455,11 @@ def test_infeasible_later_mode_pass_keeps_last_feasible_highs_plan(
 
     assert result.solver_used == "highs"
     assert result.feasible is True
-    assert result.lp_stats["fallback_reason"] == (
-        "mode_projection_infeasible_projected_highs"
-    )
+    # This plan empties the battery to the hardware floor. The later pass was
+    # infeasible until the floor slot's required discharge got slack (ticket
+    # 410); retention after a failed pass is covered in the export guard tests.
+    assert result.lp_stats.get("fallback_reason") is None
+    assert result.lp_stats["mode_converged"] is True
     assert any(action.action == "charge" for action in result.schedule.actions)
 
 
@@ -3607,3 +3609,54 @@ def test_hold_at_the_reserve_floor_still_uses_self_consumption(
     )
 
     assert schedule.actions[0].action == "self_consumption"
+
+
+@pytest.mark.parametrize(
+    ("load_kw", "current_soc"),
+    [(2.0, 0.1777), (1.5, 0.1777), (3.33337, 0.15), (2.11117, 0.1777)],
+)
+def test_self_use_drain_to_floor_keeps_mode_projection_feasible(
+    battery_optimizer_module,
+    monkeypatch,
+    load_kw,
+    current_soc,
+):
+    """Ticket 410: a plan that empties the battery must not fail projection.
+
+    The slot that reaches the floor discharges only what is left. Requiring
+    that exact amount again made the next command-mode pass infeasible, so
+    the previous plan was retained with a warning on every solve.
+    """
+    module = battery_optimizer_module
+    _select_backend(module, monkeypatch, "highs")
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=10_000,
+        max_charge_w=5_000,
+        max_discharge_w=5_000,
+        max_grid_export_w=5_000,
+        backup_reserve=0.05,
+        hardware_reserve=0.05,
+        interval_minutes=5,
+        horizon_hours=4,
+        allow_greedy_fallback=False,
+    )
+    n = 48
+    start = datetime(2026, 12, 12, 6, tzinfo=timezone.utc)
+
+    result = optimizer.optimize(
+        import_prices=[0.3] * n,
+        export_prices=[0.09] * n,
+        solar_forecast=[0.0] * n,
+        load_forecast=[load_kw] * n,
+        current_soc=current_soc,
+        allow_battery_export=True,
+        schedule_timestamps=[start + timedelta(minutes=5 * i) for i in range(n)],
+    )
+
+    assert result.feasible and result.solver_used == "highs"
+    assert result.lp_stats.get("fallback_reason") is None
+    assert result.lp_stats["mode_converged"] is True
+    # The battery still runs down to the floor while covering the home.
+    assert min(action.soc for action in result.schedule.actions) == pytest.approx(
+        0.05, abs=1e-3
+    )
