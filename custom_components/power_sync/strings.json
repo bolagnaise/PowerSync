@@ -3393,11 +3393,22 @@
     },
     "powerwall_local_control_refused": {
       "title": "Powerwall refuses local battery control",
-      "description": "Your Powerwall gateway refused PowerSync's local (Local V1R) battery commands as not permitted (\"operation 1770 not granted\"). Tesla firmware 27.2.0 does this, and re-pairing does not fix it. Monitoring still runs locally.\n\nPowerSync now controls the battery through Tariff for 24 hours, then tries Local V1R again. Charge or export targets that need exact watts, such as a grid-import target or a fixed battery output, are unavailable until local control works again.\n\nThis notice clears once the gateway accepts a local command."
+      "description": "Your Powerwall gateway refused PowerSync's local (Local V1R) battery commands as not permitted (\"operation 1770 not granted\"). Tesla firmware 27.2.0 does this, and re-pairing does not fix it. Monitoring still runs locally.\n\nPowerSync now controls the battery through Tariff and stops sending local commands until the gateway firmware changes (for 24 hours if the firmware version can't be read). Requests that need exact watts, such as a fixed battery output, a set charge or export power, or a grid-import target, are unavailable until then, because a full-rate Tariff charge could exceed a grid-import limit.\n\nThis notice clears once the gateway accepts a local command."
     },
     "powerwall_local_control_refused_local": {
       "title": "Powerwall refuses local battery control",
-      "description": "Your Powerwall gateway refused PowerSync's local (Local V1R) battery commands as not permitted (\"operation 1770 not granted\"). Tesla firmware 27.2.0 does this, and re-pairing does not fix it. Monitoring still runs locally.\n\nPreferred battery control is set to Local V1R, which never falls back to Tariff, so the optimiser sends no battery commands for 24 hours and then tries again. Set Preferred battery control to Automatic or Tariff to keep optimising in the meantime.\n\nThis notice clears once the gateway accepts a local command."
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Switch to Automatic battery control",
+            "description": "Your Powerwall gateway refuses PowerSync's local (Local V1R) battery commands as not permitted (\"operation 1770 not granted\"). Tesla firmware 27.2.0 does this, and re-pairing does not fix it. Monitoring still runs locally.\n\nPreferred battery control is set to Local V1R, which never falls back to Tariff, so the optimiser sends no battery commands until the gateway firmware changes (for 24 hours if the firmware version can't be read).\n\nSubmit to set Preferred battery control to Automatic. Automatic uses Tariff while the gateway refuses local commands and returns to Local V1R by itself once the firmware allows it again. To keep Local V1R, ignore this notice: it clears once the gateway accepts a local command."
+          }
+        },
+        "abort": {
+          "entry_missing": "This PowerSync entry no longer exists.",
+          "switch_failed": "PowerSync could not change Preferred battery control. Change it in the PowerSync settings instead."
+        }
+      }
     }
   },
   "entity": {
