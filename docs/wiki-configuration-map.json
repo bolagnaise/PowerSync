@@ -9,28 +9,28 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "c480263fda96926ae3d3c4cd03b89762301a05338b1c10d5829aa1214e7db2ab",
-      "const.py": "6be002a78bda05d365fd99ac98172085349e394e0d563049d0ec160a5c010f9c",
-      "battery_backend/profiles.py": "e2117bf93607d44a951f41e3a67dc19ccb779e12a76b687969dfa5fabda8f8f0",
-      "battery_backend/discovery.py": "38fb478049fffa574552eedf7edffd1b2ac791723cbfca955f18816f0a511d53",
-      "settings_metadata.py": "114f002c90422053e12522ed77b5baab51cf0c01a85be957c5ec91f636975f1a",
+      "config_flow.py": "e0e7cb3860c74ca10c15b7d954a8445a4a938d4d71365000743c4ff646e44386",
+      "const.py": "3031544a5d8aea466015b8ab8c89d17cc2469c54a92fcfd238456a27a9a195cd",
+      "battery_backend/profiles.py": "87be5e9bb02fc7d8f5a1e0e1175dcbee71f2317aea01cee9132f8522375e5598",
+      "battery_backend/discovery.py": "af0234bec7ebc61a4cdc1cc3322946ba26c1ab5049637aa5776ace3428e3c1ac",
+      "settings_metadata.py": "30cec4eb353c66c8ea623702bdf71701187cc474d9412b6afc0ded52d20f29f9",
       "strings.json": "07374888c68f846cef602ed7a6f3546f98d4ad732c14004ba6e599ffbee8513a",
       "translations/en.json": "07374888c68f846cef602ed7a6f3546f98d4ad732c14004ba6e599ffbee8513a",
       "services.yaml": "42e471d0285f6473807df5bbd2a694256a2b67b47780da65de3279a7e03d920f",
-      "switch.py": "08759d3dada29fa1836a9fa9cc7af8099cc5185787cafb5e96690db6d397b1f4",
-      "select.py": "60d177993af4c7175d6699998cb17c71e64bacdfe910afdd7c79f1833ce6790a",
-      "number.py": "38632f98481e8592a2ef9181445626bc6c32f5ece0d741fa562accd9413c6e86",
-      "sensor.py": "602e8577f8455f33373a20ffb10b8e97e66d9ef28b4c809e495573bc5308bc36",
-      "binary_sensor.py": "3e9f6f8347d9c3706504797ede8277c3b100e4c6c4abdf349027cbb5e56320b7",
-      "button.py": "98d4c8872d8d150b2b1dddc0aa51f2fbc3c2b927a1594dc072068eaa9e14ed9c",
-      "automations/actions.py": "79f72f35bd9e6071df48d51bebcb5ea1878744ad6a1272950696888495e50fd1",
-      "licensing/presentation.py": "506a299c998399604efaa9b172b790b3b783fb113fbc99dd4d2468eaf2043b07",
-      "amber_smartshift/__init__.py": "979f85cb66d8ca1e88394cb74ecc275645f2c7598aac3e65f43e4180293ee032",
-      "amber_smartshift/client.py": "a36b31053474c9203b35b8733b8a2a6281f627ac881d46b8d4e0a6a3b9233820",
-      "amber_smartshift/runtime.py": "892bed9594a6d3350722dfd15db60c57d3cc86b71fcd37d92983ccde5717d7f6",
-      "amber_smartshift/controls.py": "5d6b76ecd783524e4104600b7425b2ff6f4e084599b48b0a656673e8d364a7c1",
-      "amber_smartshift/flow.py": "0f94069a283602adad95953cb4d8fa464ac4c25526ab1c789a4ea96057c839cc",
-      "amber_smartshift/entities.py": "562f154a3329bc644a17819113e82272b72d630a7eb6a12f5f4a5359108f5ada"
+      "switch.py": "7520a2b6107c0e2e58f668856ed7411ee13150d9304758a90a5d508646f424e6",
+      "select.py": "7cd4f8b72e9465dbeeb5fff9db53ac2fc1d398b4df125eea04506c03256a93c6",
+      "number.py": "b72fd4e408d47f7854258a433a87542c0a828863455fda4794b34d5328e5ad8d",
+      "sensor.py": "956f4e85a84ad84d03b58e52984d1c34bc5e68f4f5233a74d89b6bbfc71d2356",
+      "binary_sensor.py": "db4f659847f441b87cfb15ade4936c868b43fffb2b6b86c8adcb3c6e87539933",
+      "button.py": "fea20f4dbbb206a1f9aefdc11a71e2e9ec048fd79b0aa29ed21cc4c899dd929f",
+      "automations/actions.py": "41cffcfce9befdd4e9de47c679c980ef550e25b86488a992e39c4f95a94413c9",
+      "licensing/presentation.py": "e0b7fc4abd7765deef16eaf5b93a555cf01e737ad92b77860de91429bb7f0f0d",
+      "amber_smartshift/__init__.py": "f52c51a30c34909a89ce4661f1198801c0825e780630b5880f5cf5748cb53fe5",
+      "amber_smartshift/client.py": "3d608bd58759ff78f81e4da9efb9d9c864177888441928324d53ae24ae7cbc84",
+      "amber_smartshift/runtime.py": "2112648dbd8f9854fa565ef2f3fbb9023078fc55828ddb71cc225501a79d475c",
+      "amber_smartshift/controls.py": "66c50bd19c50d0ab8b7e08b9d8c5109d19edea3ecfca1934941272d432670cc8",
+      "amber_smartshift/flow.py": "b456dee6e33d622682006f1b130ea9d28d056f4c8c358f6b3c0fc6a7efe17e22",
+      "amber_smartshift/entities.py": "8359871e4a91ee98ded666a4c41ba5f3c3c55a73b7e1ae1bcce5c8a918c5012c"
     },
     "step_methods": [
       "PowerSyncConfigFlow.async_step_aemo_config",
@@ -13068,7 +13068,23 @@
       "page": "Battery-Solplanet",
       "status": "documented"
     },
+    "config.solplanet_battery.solplanet_dynamic_export_adjustment": {
+      "page": "Battery-Solplanet",
+      "status": "documented"
+    },
+    "config.solplanet_battery.solplanet_inverter_efficiency_percent": {
+      "page": "Battery-Solplanet",
+      "status": "documented"
+    },
     "config.solplanet_connection.solplanet_inverter_ac_limit_kw": {
+      "status": "source_text_only",
+      "reason": "Config translation only: the active setup form uses solplanet_battery; solplanet_connection is an options form."
+    },
+    "config.solplanet_connection.solplanet_dynamic_export_adjustment": {
+      "status": "source_text_only",
+      "reason": "Config translation only: the active setup form uses solplanet_battery; solplanet_connection is an options form."
+    },
+    "config.solplanet_connection.solplanet_inverter_efficiency_percent": {
       "status": "source_text_only",
       "reason": "Config translation only: the active setup form uses solplanet_battery; solplanet_connection is an options form."
     },
@@ -13077,6 +13093,14 @@
       "status": "documented"
     },
     "options.solplanet_connection.solplanet_inverter_ac_limit_kw": {
+      "page": "Battery-Solplanet",
+      "status": "documented"
+    },
+    "options.solplanet_connection.solplanet_dynamic_export_adjustment": {
+      "page": "Battery-Solplanet",
+      "status": "documented"
+    },
+    "options.solplanet_connection.solplanet_inverter_efficiency_percent": {
       "page": "Battery-Solplanet",
       "status": "documented"
     }
