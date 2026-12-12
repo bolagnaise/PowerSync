@@ -3397,12 +3397,11 @@
     },
     "powerwall_local_control_refused_local": {
       "title": "Powerwall refuses local battery control",
-      "description": "Your Powerwall gateway refused PowerSync's local (Local V1R) battery commands as not permitted (\"operation 1770 not granted\"). Tesla firmware 27.2.0 does this, and re-pairing does not fix it. Monitoring still runs locally.\n\nPreferred battery control is set to Local V1R, which never falls back to Tariff, so the optimiser sends no battery commands until the gateway firmware changes (for 24 hours if the firmware version can't be read). Switch to Automatic to keep optimising through Tariff in the meantime.\n\nThis notice clears once the gateway accepts a local command.",
       "fix_flow": {
         "step": {
           "confirm": {
             "title": "Switch to Automatic battery control",
-            "description": "Your Powerwall gateway refuses Local V1R battery commands (\"operation 1770 not granted\", Tesla firmware 27.2.0), and re-pairing does not fix it. Preferred battery control is set to Local V1R, which never falls back to Tariff, so the optimiser is not controlling the battery.\n\nSubmit to set Preferred battery control to Automatic. Automatic uses Tariff while the gateway refuses local commands and returns to Local V1R by itself once the firmware allows it again."
+            "description": "Your Powerwall gateway refuses PowerSync's local (Local V1R) battery commands as not permitted (\"operation 1770 not granted\"). Tesla firmware 27.2.0 does this, and re-pairing does not fix it. Monitoring still runs locally.\n\nPreferred battery control is set to Local V1R, which never falls back to Tariff, so the optimiser sends no battery commands until the gateway firmware changes (for 24 hours if the firmware version can't be read).\n\nSubmit to set Preferred battery control to Automatic. Automatic uses Tariff while the gateway refuses local commands and returns to Local V1R by itself once the firmware allows it again. To keep Local V1R, ignore this notice: it clears once the gateway accepts a local command."
           }
         },
         "abort": {
