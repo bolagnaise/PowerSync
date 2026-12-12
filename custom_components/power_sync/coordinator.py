@@ -12918,6 +12918,12 @@ class SolplanetEnergyCoordinator(SolplanetTelemetryCoordinator):
 
         runtime = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
         guard = runtime.get("network_export_guard")
+        # Dropping the discharge limit to zero cannot add export, but the
+        # guard refuses every zero request while it is active (zero is the
+        # "device maximum" sentinel for other adapters). Write it directly so
+        # PV that fills the inverter can still take the battery's headroom.
+        if target_w <= 0:
+            guard = None
 
         async def write(guarded_w: float) -> bool:
             async with self._control_lock:

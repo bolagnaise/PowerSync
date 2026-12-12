@@ -1302,6 +1302,32 @@ def test_guard_clamps_live_updates_and_expired_export_is_not_refreshed(monkeypat
     asyncio.run(exercise())
 
 
+def test_active_guard_cannot_block_a_reduction_to_zero(monkeypatch):
+    ns, hass, fake, clock = _live_test_setup(monkeypatch)
+
+    class Guard:
+        calls = []
+
+        async def async_guard_write(self, requested, writer, **kwargs):
+            # Like NetworkExportGuard while active: zero is never forwarded.
+            self.calls.append(requested)
+            if requested <= 0:
+                return False
+            return await writer(requested)
+
+    hass.data["power_sync"]["entry"]["network_export_guard"] = Guard()
+
+    async def exercise():
+        assert await ns["force_discharge"](fake, 60, 10000)
+        assert hass.services.calls[0][2]["pout"] > 0
+        _report(hass, clock, solar=11000)
+        await ns["_refresh_export_from_live_pv"](fake)
+        assert hass.services.calls[-1][2]["value"] == 0
+        assert fake._controller._last_discharge_power_w == 0
+        assert 0 not in Guard.calls
+    asyncio.run(exercise())
+
+
 def test_guard_wait_does_not_apply_stale_sample(monkeypatch):
     ns, hass, fake, clock = _live_test_setup(monkeypatch)
 
