@@ -96,20 +96,24 @@ async def test_recorded_native_limit_applies_without_gateway_field(admission, li
 
 
 @pytest.mark.parametrize('case,expected', [
-    ('gateway_unset', True), ('gateway_limit', False), ('powersync_limit', False),
-    ('recorded_limit', False), ('gateway_field_missing', False), ('no_local_snapshot', False),
-    ('invalid_gateway_limit', False), ('home_power_mains_limit', False),
-    ('home_power_unset', True), ('no_automation_store', False)])
-def test_site_import_unlimited_only_for_explicit_no_limit_site(admission, case, expected):
-    """Ticket 240: cloud tariff charging may skip the EV-headroom refusal only
-    when the same cap EV admission uses is explicitly unlimited and no Home
-    Power mains limit is set."""
+    ('gateway_unset', True),
+    # Ticket 240 follow-up: the gateway holds its own limit (17 kW report).
+    ('gateway_limit', True),
+    ('powersync_limit', False), ('recorded_limit', False),
+    ('powersync_limit_above_gateway', True), ('powersync_limit_below_gateway', False),
+    ('powersync_limit_gateway_unset', False), ('powersync_limit_no_gateway', False),
+    # Ben 2026-12-12: no limit set anywhere never blocks, even unread.
+    ('gateway_field_missing', True), ('no_local_snapshot', True),
+    ('config_read_failed', True), ('invalid_gateway_limit', True),
+    ('home_power_mains_limit', False), ('home_power_unset', True),
+    ('no_automation_store', True)])
+def test_tariff_charge_needs_no_ev_headroom_only_without_a_powersync_held_limit(
+        admission, case, expected):
+    """Ticket 240: cloud tariff charging skips the EV-headroom refusal unless
+    PowerSync itself must hold an import limit the gateway does not enforce."""
     a = admission
     info = a.snapshot.raw['config']['site_info']
     info['max_site_meter_power_ac'] = 1e9
-    # A current config read from a reachable gateway.
-    a.local.reachable = True
-    a.snapshot.config_observed_monotonic = time.monotonic()
     a.runtime['automation_store'] = SimpleNamespace(_data={})
     if case == 'home_power_mains_limit':
         a.runtime['automation_store']._data['home_power_settings'] = {'max_grid_import_amps': 63}
@@ -117,10 +121,18 @@ def test_site_import_unlimited_only_for_explicit_no_limit_site(admission, case, 
         a.runtime['automation_store']._data['home_power_settings'] = {'max_grid_import_amps': 0}
     elif case == 'no_automation_store':
         del a.runtime['automation_store']
-    if case == 'gateway_limit':
-        info['max_site_meter_power_ac'] = 15
-    elif case == 'powersync_limit':
+    if case in ('gateway_limit', 'powersync_limit_above_gateway', 'powersync_limit_below_gateway',
+                'powersync_limit_no_gateway'):
+        info['max_site_meter_power_ac'] = 17
+    if case in ('powersync_limit', 'powersync_limit_gateway_unset'):
         a.entry.options = {'optimization_max_grid_import_w': 9000}
+    elif case == 'powersync_limit_above_gateway':
+        a.entry.options = {'optimization_max_grid_import_w': 20000}
+    elif case == 'powersync_limit_below_gateway':
+        a.entry.options = {'optimization_max_grid_import_w': 9000}
+    elif case == 'powersync_limit_no_gateway':
+        a.entry.options = {'optimization_max_grid_import_w': 20000}
+        a.runtime['powerwall_local'] = {}
     elif case == 'recorded_limit':
         native = importlib.import_module(a.m.__package__ + '.powerwall_local.native_site_limits')
         a.runtime['native_site_limits_state'] = {'identity': native.identity_for_entry(a.entry),
@@ -129,13 +141,11 @@ def test_site_import_unlimited_only_for_explicit_no_limit_site(admission, case, 
         info.pop('max_site_meter_power_ac')
     elif case == 'no_local_snapshot':
         a.runtime['powerwall_local'] = {}
+    elif case == 'config_read_failed':
+        a.snapshot.raw['config'] = None
     elif case == 'invalid_gateway_limit':
         info['max_site_meter_power_ac'] = -5
-    assert a.m.site_import_unlimited(a.entry, a.runtime) is expected
-    if case in ('gateway_unset', 'gateway_limit', 'powersync_limit', 'recorded_limit'):
-        # Same cap as the EV admission evidence.
-        cap = a.m._site_evidence(a.hass, a.entry, a.runtime, VIN, {})['cap_w']
-        assert (cap == float('inf')) is expected
+    assert a.m.tariff_charge_needs_no_ev_headroom(a.entry, a.runtime) is expected
 
 
 @pytest.mark.asyncio
@@ -1731,26 +1741,3 @@ def test_site_import_cap_w_treats_failed_config_read_as_unknown(admission):
     a = admission
     a.snapshot.raw['config'] = None
     assert a.m.site_import_cap_w(a.entry, a.runtime) is None
-    a.runtime['automation_store'] = SimpleNamespace(_data={})
-    assert a.m.site_import_unlimited(a.entry, a.runtime) is False
-
-
-@pytest.mark.parametrize('reachable, age, expected', [
-    (True, 2, True),       # current config read: explicit no-limit counts
-    (True, 120, False),    # config kept through an outage is not current
-    (False, 2, False),     # failing gateway: keep the refusal
-    (True, None, False),   # no config provenance stamp
-])
-def test_site_import_unlimited_requires_current_gateway_config(
-        admission, monkeypatch, reachable, age, expected):
-    """Codex on #317: a no-limit reading kept through a gateway outage must not
-    exempt cloud tariff charging from the EV headroom refusal."""
-    a = admission
-    a.snapshot.raw['config']['site_info']['max_site_meter_power_ac'] = 1e9
-    a.runtime['automation_store'] = SimpleNamespace(_data={})
-    monkeypatch.setattr(a.m.time, 'monotonic', lambda: 1000.0)
-    a.local.reachable = reachable
-    a.snapshot.config_observed_monotonic = None if age is None else 1000.0 - age
-    assert a.m.site_import_unlimited(a.entry, a.runtime) is expected
-    # EV admission evidence keeps its own freshness checks and is unchanged.
-    assert a.m.site_import_cap_w(a.entry, a.runtime) == math.inf

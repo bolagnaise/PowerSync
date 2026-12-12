@@ -526,7 +526,7 @@ def load_routing(monitored=False, paired=True, **options):
               CONF_TESLA_ENERGY_SITE_ID='tesla_energy_site_id', CONF_POWERWALL_LOCAL_DIN='powerwall_local_din',
               validate_method=policy.validate_method, CONF_CONTROL_METHOD=policy.CONF_CONTROL_METHOD, prefers_native_tariff=prefers_native_tariff, routing_site_info=routing_site_info, native_capacity_w=native_capacity_w, math=__import__('math'), time=__import__('time'), uuid4=__import__('uuid').uuid4,
               _get_tesla_site_configs=lambda *_: [],
-              site_import_unlimited=lambda entry, runtime: False,
+              tariff_charge_needs_no_ev_headroom=lambda entry, runtime: False,
               update_native_discharge_alert=lambda *_: None,
               update_native_charge_alert=lambda *_: None,
               local_battery_dispatch_configured=hm.local_battery_dispatch_configured, asyncio=asyncio, Any=object, ServiceCall=object, HomeAssistantError=RuntimeError,
