@@ -35,15 +35,20 @@ class SolplanetBatteryController:
         battery_capacity_kwh: float = 51.2,
         max_charge_kw: float = 5.0,
         max_discharge_kw: float = 5.0,
+        inverter_ac_limit_kw: float = 10.0,
+        inverter_efficiency_percent: float = 94.0,
     ) -> None:
         self.hass = hass
         self._config_entry_id = config_entry_id
         self._battery_capacity_kwh = float(battery_capacity_kwh)
         self._max_charge_w = float(max_charge_kw) * 1000
         self._max_discharge_w = float(max_discharge_kw) * 1000
+        self._inverter_ac_limit_w = float(inverter_ac_limit_kw) * 1000
+        self._inverter_efficiency = float(inverter_efficiency_percent) / 100
         self._entity_map: dict[str, str] = {}
         self._active_schedule_day: str | None = None
         self._active_schedule_slot: dict[str, int | str] | None = None
+        self._last_discharge_power_w: int | None = None
 
     async def connect(self) -> bool:
         """Validate the selected Solplanet entry exposes required entities."""
@@ -164,12 +169,15 @@ class SolplanetBatteryController:
     ) -> bool:
         """Schedule discharge within the requested battery power (see force_charge)."""
         discharge_limit_w = self.discharge_power_limit_w(power_w)
-        return await self._set_temporary_schedule(
+        success = await self._set_temporary_schedule(
             "discharge",
             duration_minutes,
             discharge_power_w=discharge_limit_w,
             bounded=bounded,
         )
+        if success:
+            self._last_discharge_power_w = discharge_limit_w
+        return success
 
     def discharge_power_limit_w(
         self,
@@ -183,6 +191,46 @@ class SolplanetBatteryController:
             math.floor(self._max_discharge_w),
             math.floor(requested_w),
         )
+
+    async def update_discharge_power(self, power_w: float) -> bool:
+        """Update the active discharge limit without changing its schedule slots."""
+        await self._ensure_entities()
+        if (
+            self._last_discharge_power_w is None
+            or self._active_schedule_slot is None
+            or self._active_schedule_slot.get("mode") != "discharge"
+            or self._current_mode() != _MODE_CUSTOM
+        ):
+            _LOGGER.warning("Solplanet discharge power update has no active custom discharge schedule")
+            return False
+        limit_w = self.discharge_power_limit_w(power_w)
+        try:
+            await self.hass.services.async_call(
+                "number",
+                "set_value",
+                {
+                    "entity_id": self._entity_map["schedule_output_power"],
+                    "value": limit_w,
+                },
+                blocking=True,
+            )
+        except Exception:
+            _LOGGER.exception("Solplanet discharge power update failed")
+            return False
+        self._last_discharge_power_w = limit_w
+        return True
+
+    def discharge_power_changed(
+        self,
+        power_w: float,
+        *,
+        tolerance_w: int = 100,
+    ) -> bool:
+        """Check whether the requested limit differs from the last successful write."""
+        if self._last_discharge_power_w is None:
+            return False
+        target_w = self.discharge_power_limit_w(power_w)
+        return abs(target_w - self._last_discharge_power_w) > tolerance_w
 
     async def set_backup_mode(self) -> bool:
         """Hold both battery directions at zero using the custom schedule."""
@@ -323,6 +371,7 @@ class SolplanetBatteryController:
             await self._set_mode(_MODE_SELF_CONSUMPTION)
             self._active_schedule_day = None
             self._active_schedule_slot = None
+            self._last_discharge_power_w = None
             return True
         except Exception:
             _LOGGER.exception("Solplanet restore to self-consumption failed")

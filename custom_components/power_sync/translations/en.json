@@ -157,12 +157,16 @@
       },
       "solplanet_battery": {
         "title": "Solplanet battery connection",
-        "description": "PowerSync reads telemetry and controls the battery through the selected Solplanet integration. Inverter AC capacity sets the maximum battery charge and discharge power. Battery export may curtail PV generation.",
+        "description": "PowerSync reads telemetry and controls the battery through the selected Solplanet integration.\n\n**Inverter AC capacity** sets the inverter rating and the maximum battery charge and discharge power. **Inverter efficiency** estimates the DC input capacity available for PV and battery discharge.\n\n**Dynamic adjustment of battery output to avoid PV curtailment** uses live PV readings and periodic probes to leave room for solar during battery export. When off, PowerSync uses the requested discharge power without this adjustment, so PV may be curtailed. The optimizer battery capacity defaults to 51.2 kWh.",
         "data": {
-          "solplanet_inverter_ac_limit_kw": "Inverter AC capacity"
+          "solplanet_inverter_ac_limit_kw": "Inverter AC capacity",
+          "solplanet_inverter_efficiency_percent": "Inverter efficiency",
+          "solplanet_dynamic_export_adjustment": "Dynamic adjustment of battery output to avoid PV curtailment"
         },
         "data_description": {
-          "solplanet_inverter_ac_limit_kw": "Maximum combined PV and battery AC output in kW. Also used as the maximum battery charge and discharge power."
+          "solplanet_inverter_ac_limit_kw": "Maximum combined PV and battery AC output in kW. Also used as the maximum battery charge and discharge power. PowerSync subtracts its current solar forecast before scheduling battery export.",
+          "solplanet_inverter_efficiency_percent": "AC/DC conversion efficiency used to work out how much PV plus battery DC power the inverter can handle (AC capacity divided by efficiency) when exporting from the battery without curtailing PV. Default 94%.",
+          "solplanet_dynamic_export_adjustment": "Adjust battery discharge using live PV readings and periodic probes. When off, PowerSync uses the requested discharge power without PV headroom adjustment; PV may be curtailed."
         },
         "submit": "Connect"
       },
@@ -486,10 +490,14 @@
         "title": "Solplanet connection",
         "description": "Adjust inverter AC capacity. PowerSync uses it as both the battery charge and discharge power limit and retains the Solplanet integration selected during setup.",
         "data": {
-          "solplanet_inverter_ac_limit_kw": "Inverter AC capacity"
+          "solplanet_inverter_ac_limit_kw": "Inverter AC capacity",
+          "solplanet_inverter_efficiency_percent": "Inverter efficiency",
+          "solplanet_dynamic_export_adjustment": "Dynamic adjustment of battery output to avoid PV curtailment"
         },
         "data_description": {
-          "solplanet_inverter_ac_limit_kw": "Maximum combined PV and battery AC output in kW. Also used as the maximum battery charge and discharge power."
+          "solplanet_inverter_ac_limit_kw": "Maximum combined PV and battery AC output in kW. Also used as the maximum battery charge and discharge power. PowerSync subtracts its current solar forecast before scheduling battery export.",
+          "solplanet_inverter_efficiency_percent": "AC/DC conversion efficiency used to work out how much PV plus battery DC power the inverter can handle (AC capacity divided by efficiency) when exporting from the battery without curtailing PV. Default 94%.",
+          "solplanet_dynamic_export_adjustment": "Adjust battery discharge using live PV readings and periodic probes. When off, PowerSync uses the requested discharge power without PV headroom adjustment; PV may be curtailed."
         },
         "submit": "Save"
       },
@@ -1617,6 +1625,7 @@
           "neovolt_connection": "Neovolt connection",
           "solaredge_connection": "SolarEdge connection",
           "solplanet_connection": "Solplanet connection",
+
           "anker_solix": "Anker Solix connection",
           "custom_battery": "Custom external controller",
           "optimization": "Smart Optimization",
@@ -2076,12 +2085,16 @@
       },
       "solplanet_connection": {
         "title": "Solplanet connection",
-        "description": "PowerSync reads telemetry and controls the battery through the selected Solplanet integration. Inverter AC capacity sets the maximum battery charge and discharge power. Battery export may curtail PV generation. Changes reload the integration.",
+        "description": "PowerSync reads telemetry and controls the battery through the Solplanet integration selected during setup.\n\n**Inverter AC capacity** sets the inverter rating and the maximum battery charge and discharge power. **Inverter efficiency** estimates the DC input capacity available for PV and battery discharge.\n\n**Dynamic adjustment of battery output to avoid PV curtailment** uses live PV readings and periodic probes to leave room for solar during battery export. When off, PowerSync uses the requested discharge power without this adjustment, so PV may be curtailed. Changes reload the integration.",
         "data": {
-          "solplanet_inverter_ac_limit_kw": "Inverter AC capacity"
+          "solplanet_inverter_ac_limit_kw": "Inverter AC capacity",
+          "solplanet_inverter_efficiency_percent": "Inverter efficiency",
+          "solplanet_dynamic_export_adjustment": "Dynamic adjustment of battery output to avoid PV curtailment"
         },
         "data_description": {
-          "solplanet_inverter_ac_limit_kw": "Maximum combined PV and battery AC output in kW. Also used as the maximum battery charge and discharge power."
+          "solplanet_inverter_ac_limit_kw": "Maximum combined PV and battery AC output in kW. Also used as the maximum battery charge and discharge power.",
+          "solplanet_inverter_efficiency_percent": "Assumed conversion efficiency used to estimate DC input capacity for the PV headroom calculation. Default 94%.",
+          "solplanet_dynamic_export_adjustment": "Adjust battery discharge using live PV readings and periodic probes. When off, PowerSync uses the requested discharge power without PV headroom adjustment; PV may be curtailed."
         },
         "submit": "Save"
       },
@@ -3352,6 +3365,7 @@
       "saj_h2_not_installed": "The SAJ H2 Modbus integration is not installed. Install it via HACS (search 'SAJ H2 Inverter Modbus') and add your inverter before continuing.",
       "solax_not_installed": "The Solax Modbus integration is not installed. Install it via HACS (search 'Solax Modbus') and add your inverter before continuing.",
       "solplanet_curtailment_restore_pending": "The previous Solplanet meter limit could not be restored. The meter selection was not changed; check the Solplanet integration and retry."
+
     }
   },
   "issues": {

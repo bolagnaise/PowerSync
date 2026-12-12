@@ -211,8 +211,12 @@ from .const import (
     CONF_SOLPLANET_PROFILE_EXPLICIT,
     CONF_SOLPLANET_BATTERY_CAPACITY_KWH,
     CONF_SOLPLANET_INVERTER_AC_LIMIT_KW,
+    CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+    CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
     DEFAULT_SOLPLANET_BATTERY_CAPACITY_KWH,
     DEFAULT_SOLPLANET_INVERTER_AC_LIMIT_KW,
+    DEFAULT_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+    DEFAULT_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
     CONF_SOLAREDGE_HOST,
     CONF_SOLAREDGE_PORT,
     CONF_SOLAREDGE_SLAVE_ID,
@@ -5801,6 +5805,12 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                     DEFAULT_SOLPLANET_INVERTER_AC_LIMIT_KW,
                 )
             )
+            efficiency_percent = float(
+                user_input.get(
+                    CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+                    DEFAULT_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+                )
+            )
             capacity_kwh = self._ml_options[CONF_OPTIMIZATION_BATTERY_CAPACITY_WH] / 1000
             max_charge_kw = inverter_ac_limit_kw
             max_discharge_kw = inverter_ac_limit_kw
@@ -5813,11 +5823,17 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                     battery_capacity_kwh=capacity_kwh,
                     max_charge_kw=max_charge_kw,
                     max_discharge_kw=max_discharge_kw,
+                    inverter_ac_limit_kw=inverter_ac_limit_kw,
                 ).connect()
                 self._solplanet_data = {
                     CONF_SOLPLANET_CONFIG_ENTRY_ID: source_entry_id,
                     CONF_SOLPLANET_BATTERY_CAPACITY_KWH: capacity_kwh,
                     CONF_SOLPLANET_INVERTER_AC_LIMIT_KW: inverter_ac_limit_kw,
+                    CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT: efficiency_percent,
+                    CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT: user_input.get(
+                        CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+                        DEFAULT_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+                    ),
                 }
                 return self._create_final_entry()
             except ValueError as exc:
@@ -5849,6 +5865,22 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                             unit_of_measurement="kW",
                         )
                     ),
+                    vol.Required(
+                        CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+                        default=DEFAULT_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+                    ): NumberSelector(
+                        NumberSelectorConfig(
+                            min=50,
+                            max=100,
+                            step=0.1,
+                            mode=NumberSelectorMode.BOX,
+                            unit_of_measurement="%",
+                        )
+                    ),
+                    vol.Required(
+                        CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+                        default=DEFAULT_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+                    ): BooleanSelector(),
                 }
             ),
             errors=errors,
@@ -12230,6 +12262,18 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     ),
                 )
             )
+            efficiency_percent = float(
+                user_input.get(
+                    CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+                    self._get_option(
+                        CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+                        self.config_entry.data.get(
+                            CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+                            DEFAULT_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+                        ),
+                    ),
+                )
+            )
             max_charge_kw = inverter_ac_limit_kw
             max_discharge_kw = inverter_ac_limit_kw
             try:
@@ -12239,6 +12283,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     battery_capacity_kwh=capacity_kwh,
                     max_charge_kw=max_charge_kw,
                     max_discharge_kw=max_discharge_kw,
+                    inverter_ac_limit_kw=inverter_ac_limit_kw,
                 ).connect()
                 if pending:
                     return await self._save_connection_profile_and_reload({
@@ -12246,12 +12291,25 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                         CONF_SOLPLANET_CONFIG_ENTRY_ID: selected_entry_id,
                         CONF_SOLPLANET_BATTERY_CAPACITY_KWH: capacity_kwh,
                         CONF_SOLPLANET_INVERTER_AC_LIMIT_KW: inverter_ac_limit_kw,
+                        CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT: efficiency_percent,
+                        CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT: user_input.get(
+                            CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+                            DEFAULT_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+                        ),
                     })
                 new_data = dict(self.config_entry.data)
                 new_data[CONF_SOLPLANET_CONFIG_ENTRY_ID] = selected_entry_id
                 new_data[CONF_BATTERY_INTEGRATION_CONFIG_ENTRY_ID] = selected_entry_id
                 new_data[CONF_SOLPLANET_BATTERY_CAPACITY_KWH] = capacity_kwh
                 new_data[CONF_SOLPLANET_INVERTER_AC_LIMIT_KW] = inverter_ac_limit_kw
+                new_data[CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT] = efficiency_percent
+                new_data[CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT] = user_input.get(
+                    CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+                    self._get_option(
+                        CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+                        DEFAULT_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+                    ),
+                )
                 new_options = dict(self.config_entry.options)
                 # Options take precedence at setup, so keep any override in step.
                 for key in (
@@ -12262,6 +12320,8 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 ):
                     if key in new_options:
                         new_options[key] = new_data[key]
+                new_options.pop(CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT, None)
+                new_options.pop(CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT, None)
                 self.hass.config_entries.async_update_entry(
                     self.config_entry, data=new_data, options=new_options
                 )
@@ -12304,6 +12364,31 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                             unit_of_measurement="kW",
                         )
                     ),
+                    vol.Required(
+                        CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+                        default=self._get_option(
+                            CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+                            self.config_entry.data.get(
+                                CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+                                DEFAULT_SOLPLANET_INVERTER_EFFICIENCY_PERCENT,
+                            ),
+                        ),
+                    ): NumberSelector(
+                        NumberSelectorConfig(
+                            min=50,
+                            max=100,
+                            step=0.1,
+                            mode=NumberSelectorMode.BOX,
+                            unit_of_measurement="%",
+                        )
+                    ),
+                    vol.Required(
+                        CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+                        default=self._get_option(
+                            CONF_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+                            DEFAULT_SOLPLANET_DYNAMIC_EXPORT_ADJUSTMENT,
+                        ),
+                    ): BooleanSelector(),
                 }
             ),
             errors=errors,
