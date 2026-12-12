@@ -38143,14 +38143,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def _restore_local_refusal():
         """Re-arm a local-control refusal recorded before a restart."""
         try:
-            from .powerwall_local.refusal_notice import async_load_refusal
-            firmware = await async_load_refusal(hass, entry.entry_id)
-        except Exception:  # noqa: BLE001 - a notice must never affect control
-            _LOGGER.debug("Could not read the recorded local control refusal", exc_info=True)
-            return
-        if firmware is not None:
-            from .powerwall_local.control_method import arm_local_refusal
-            arm_local_refusal(_local_powerwall_runtime, firmware)
+            from .powerwall_local.refusal_notice import async_forget_refusal, async_load_refusal
+            record = await async_load_refusal(hass, entry.entry_id)
+            if record is None:
+                return
+            from .powerwall_local.control_method import restore_local_refusal
+            if not restore_local_refusal(_local_powerwall_runtime, *record):
+                # The one-day hold for an unknown firmware ran out while stopped.
+                await async_forget_refusal(hass, entry.entry_id)
+        except Exception:  # noqa: BLE001 - the record must never affect control
+            _LOGGER.debug("Could not restore the recorded local control refusal", exc_info=True)
 
     await _restore_local_refusal()
 

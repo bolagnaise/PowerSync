@@ -126,16 +126,17 @@ def test_refusal_survives_a_restart_and_the_switch_to_automatic(notice, monkeypa
         await module.async_record_refusal(hass, "entry2", None)
         # The Switch to Automatic fix deletes the notice; the record stays.
         module.async_clear_refusal_notice(hass, "entry1")
-        firmware = await module.async_load_refusal(hass, "entry1")
-        assert firmware == "27.2.0"
-        assert await module.async_load_refusal(hass, "entry2") == ""
+        record = await module.async_load_refusal(hass, "entry1")
+        assert record == ("27.2.0", None)
+        firmware2, until2 = await module.async_load_refusal(hass, "entry2")
+        assert firmware2 == "" and until2 is not None
         # After the restart the runtime is fresh; the record re-arms the hold.
         runtime = _runtime("27.2.0")
-        policy.arm_local_refusal(runtime, firmware, now=0)
+        assert policy.restore_local_refusal(runtime, *record, now=0)
         assert policy.local_refusal_active(runtime, now=10 * policy.LOCAL_REFUSED_SECONDS)
         await module.async_forget_refusal(hass, "entry1")
         assert await module.async_load_refusal(hass, "entry1") is None
-        assert await module.async_load_refusal(hass, "entry2") == ""
+        assert (await module.async_load_refusal(hass, "entry2"))[0] == ""
 
     asyncio.run(run())
 
@@ -202,3 +203,23 @@ def test_fix_flow_aborts_when_the_switch_fails_or_the_entry_is_gone(repairs):
     assert asyncio.run(flow.async_step_confirm({})) == {"type": "abort", "reason": "entry_missing"}
     with pytest.raises(ValueError):
         asyncio.run(module.async_create_fix_flow(None, "other_issue", {}))
+
+
+def test_unknown_firmware_refusal_keeps_its_expiry_across_restarts():
+    """A restart neither extends nor revives the one-day hold."""
+    day = policy.LOCAL_REFUSED_SECONDS
+    # Six hours left at restart: the hold runs out six hours later, not a day.
+    runtime = _runtime(None)
+    assert policy.restore_local_refusal(runtime, "", 1000 + 6 * 3600, now=50, wall=1000)
+    assert policy.local_refusal_active(runtime, now=50 + 6 * 3600 - 1)
+    assert not policy.local_refusal_active(runtime, now=50 + 6 * 3600 + 1)
+    # Expired while Home Assistant was stopped: nothing is re-armed.
+    runtime = _runtime(None)
+    assert not policy.restore_local_refusal(runtime, "", 1000 - 1, now=50, wall=1000)
+    assert not policy.local_refusal_active(runtime, now=51)
+    # A record with no expiry at all is not revived either.
+    assert not policy.restore_local_refusal(_runtime(None), "", None, now=50, wall=1000)
+    # A firmware-keyed refusal ignores the clock.
+    runtime = _runtime("27.2.0")
+    assert policy.restore_local_refusal(runtime, "27.2.0", None, now=50, wall=1000)
+    assert policy.local_refusal_active(runtime, now=50 + 10 * day)

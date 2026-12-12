@@ -276,6 +276,25 @@ def arm_local_refusal(runtime, firmware, now=None):
         runtime.pop(LOCAL_REFUSED_FIRMWARE_KEY, None)
 
 
+def restore_local_refusal(runtime, firmware, until_epoch=None, *, now=None, wall=None):
+    """Re-arm a refusal saved before a restart; False when it has expired.
+
+    A firmware-keyed refusal holds until the firmware changes. One without a
+    firmware version keeps its original wall-clock expiry.
+    """
+    if isinstance(firmware, str) and firmware.strip():
+        arm_local_refusal(runtime, firmware, now)
+        return True
+    wall = time.time() if wall is None else wall
+    remaining = (until_epoch - wall if type(until_epoch) in (int, float)
+                 and math.isfinite(until_epoch) else 0)
+    if remaining <= 0:
+        return False
+    now = time.monotonic() if now is None else now
+    arm_local_refusal(runtime, None, now - (LOCAL_REFUSED_SECONDS - min(remaining, LOCAL_REFUSED_SECONDS)))
+    return True
+
+
 def clear_local_refusal(runtime):
     """A local command was accepted: the gateway permits local control again."""
     runtime.pop(LOCAL_REFUSED_FIRMWARE_KEY, None)

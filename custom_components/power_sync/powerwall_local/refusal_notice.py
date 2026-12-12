@@ -47,26 +47,36 @@ def _store(hass):
     return Store(hass, 1, STORE_KEY)
 
 
-async def async_load_refusal(hass, entry_id: str) -> str | None:
-    """Firmware that refused local control before a restart.
+async def async_load_refusal(hass, entry_id: str) -> tuple[str, float | None] | None:
+    """Refusal recorded before a restart, as (firmware, expiry).
 
-    Returns "" for a refusal recorded without a firmware version, and None
-    when no refusal is recorded. Kept apart from the Repairs issue, which the
-    Switch to Automatic fix deletes.
+    ``firmware`` is "" when the version was unknown; such a refusal carries a
+    wall-clock ``expiry`` so a restart cannot extend the one-day hold. Returns
+    None when no refusal is recorded. Kept apart from the Repairs issue, which
+    the Switch to Automatic fix deletes.
     """
     data = await _store(hass).async_load()
     record = data.get(entry_id) if isinstance(data, dict) else None
     if not isinstance(record, dict):
         return None
     firmware = record.get("firmware")
-    return firmware if isinstance(firmware, str) else ""
+    until = record.get("until")
+    return (firmware if isinstance(firmware, str) else "",
+            float(until) if type(until) in (int, float) else None)
 
 
 async def async_record_refusal(hass, entry_id: str, firmware: str | None) -> None:
+    import time
+
+    from .control_method import LOCAL_REFUSED_SECONDS
+
     store = _store(hass)
     data = await store.async_load()
     data = dict(data) if isinstance(data, dict) else {}
-    data[entry_id] = {"firmware": firmware or ""}
+    record = {"firmware": firmware or ""}
+    if not firmware:
+        record["until"] = time.time() + LOCAL_REFUSED_SECONDS
+    data[entry_id] = record
     await store.async_save(data)
 
 
