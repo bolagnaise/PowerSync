@@ -307,26 +307,11 @@ def _current_setting(hass, registry, registration, entity_id, operation, *, max_
     return max(candidates, key=lambda s: float(s.state)) if candidates else None
 
 
-def _site_evidence(hass, entry, runtime, vin, profile, *, native_entity_id=None, native_setting=None):
-    from .native_rate_telemetry import vehicle_report_for_entry, charging_unit_w
-    from .optimization.tesla_schedules import _section, _timestamp
+def site_import_cap_w(entry, runtime):
+    """Return the site's import cap in W, ``math.inf`` when none, or None if unknown."""
     from .powerwall_local.battery_dispatch import site_grid_limits_w
     local = (runtime.get("powerwall_local") or {}).get("coordinator")
     snapshot = getattr(local, "data", None)
-    at = getattr(local, "last_success_ts", None) or 0
-    if native_entity_id is not None:
-        from .native_rate_telemetry import native_charge_setting, native_charge_setting_current
-        native = native_setting
-        if native is None:
-            native = native_charge_setting(hass, vin, native_entity_id)
-        elif not native_charge_setting_current(hass, vin, native_entity_id, native):
-            native = None
-        data = {"charge_state": native["charge"]} if native is not None else {}
-    else:
-        data = vehicle_report_for_entry(hass, entry, vin) or {}
-    charge = _section(data, "charge_state")
-    unit = charging_unit_w(charge, profile)
-    actual_ev = _number(charge.get("charger_actual_current")) * unit
     cap = None
     if snapshot is not None:
         info = (getattr(snapshot, "raw", {}) or {}).get("config", {}).get("site_info", {})
@@ -345,6 +330,60 @@ def _site_evidence(hass, entry, runtime, vin, profile, *, native_entity_id=None,
         imported, _ = recorded_limits_w(recorded, identity_for_entry(entry))
         if imported is not None:
             cap = imported if cap is None else min(cap, imported)
+    return cap
+
+
+def site_import_unlimited(entry, runtime):
+    """Whether this site explicitly has no import limit to protect.
+
+    Shared EV headroom exists only below an import cap. Cloud tariff charging
+    cannot lower battery watts for a car, so it refuses while EV demand is
+    reserved, but with no gateway, PowerSync or recorded site import limit
+    there is nothing for that refusal to protect (ticket 240). The Home Power
+    mains limit also bounds battery grid charging beside the car. An
+    unreadable or unknown limit keeps the refusal.
+    """
+    if not isinstance(runtime, dict):
+        return False
+    stored = getattr(runtime.get("automation_store"), "_data", None)
+    if not isinstance(stored, dict):
+        return False
+    home_power = stored.get("home_power_settings") or {}
+    if not isinstance(home_power, dict):
+        return False
+    mains = home_power.get("max_grid_import_amps")
+    if mains not in (None, "", 0):
+        try:
+            if float(mains) != 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    try:
+        return site_import_cap_w(entry, runtime) == math.inf
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _site_evidence(hass, entry, runtime, vin, profile, *, native_entity_id=None, native_setting=None):
+    from .native_rate_telemetry import vehicle_report_for_entry, charging_unit_w
+    from .optimization.tesla_schedules import _section, _timestamp
+    local = (runtime.get("powerwall_local") or {}).get("coordinator")
+    snapshot = getattr(local, "data", None)
+    at = getattr(local, "last_success_ts", None) or 0
+    if native_entity_id is not None:
+        from .native_rate_telemetry import native_charge_setting, native_charge_setting_current
+        native = native_setting
+        if native is None:
+            native = native_charge_setting(hass, vin, native_entity_id)
+        elif not native_charge_setting_current(hass, vin, native_entity_id, native):
+            native = None
+        data = {"charge_state": native["charge"]} if native is not None else {}
+    else:
+        data = vehicle_report_for_entry(hass, entry, vin) or {}
+    charge = _section(data, "charge_state")
+    unit = charging_unit_w(charge, profile)
+    actual_ev = _number(charge.get("charger_actual_current")) * unit
+    cap = site_import_cap_w(entry, runtime)
     controller = runtime.get("powerwall_battery_dispatch")
     battery_w = _number(getattr(snapshot, "battery_w", None))
     actual_battery = max(0.0, -battery_w) if math.isfinite(battery_w) else math.nan

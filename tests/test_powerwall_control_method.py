@@ -832,6 +832,38 @@ async def test_cloud_tariff_keeps_shared_ev_and_native_ownership_guards(reservat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('unlimited', [True, False])
+async def test_cloud_tariff_charge_ignores_ev_reservation_without_site_import_limit(unlimited):
+    """Ticket 240: a retained Solar Surplus reservation blocked every cloud
+    grid charge although the site had no import limit to protect."""
+    from test_powerwall_battery_dispatch import load_routing, call
+    ns, local, client, _ = load_routing(tesla_control_method='tariff')
+    ns['site_identity'] = lambda entry: 'site'
+    seen = []
+    def unlimited_site(entry, runtime):
+        seen.append(runtime)
+        return unlimited
+    ns['site_import_unlimited'] = unlimited_site
+    ns['RUNTIME_KEY'] = 'power_sync_native_rate_budget'
+    budget = importlib.import_module(PREFIX + ".native_rate_budget").SharedRateBudget(None)
+    budget.loaded = True
+    budget.managed['car'] = {'site': 'site', 'reserved_w': 7360}
+    ns['hass'].data['power_sync_native_rate_budget'] = budget
+    if unlimited:
+        await ns['_try_local_powerwall_force']('charge', call(power_w=0), 15, 0)
+        assert not await ns['_cloud_tariff_charge_headroom_blocked'](0)
+    else:
+        with pytest.raises(RuntimeError, match='headroom'):
+            await ns['_try_local_powerwall_force']('charge', call(power_w=0), 15, 0)
+        assert await ns['_cloud_tariff_charge_headroom_blocked'](0)
+    assert seen and all(runtime is ns['_local_powerwall_runtime'] for runtime in seen)
+    # Discharge and the durable reservation itself are unchanged.
+    assert 'car' in budget.managed
+    client.dispatch_battery_power.assert_not_awaited()
+    assert not local.pending
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('direction', ['charge', 'discharge'])
 async def test_tariff_waits_for_durable_native_ownership_before_falling_through(direction):
     from test_powerwall_battery_dispatch import load_routing, call
