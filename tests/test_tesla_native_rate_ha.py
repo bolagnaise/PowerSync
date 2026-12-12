@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 import importlib
+import math
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -223,6 +224,18 @@ async def test_disabling_last_native_rate_vehicle_releases_tariff_charge_guard(
     if remaining in ('native_session', 'managed', 'same_site'):
         with pytest.raises(RuntimeError, match='shared EV headroom'):
             await ns['_prepare_cloud_tariff_control']('charge', call(power_w=0))
+        ns.update(RUNTIME_KEY='power_sync_native_rate_budget',
+                  make_service_call=lambda _hass, _domain, service, data: call(**data))
+        assert await ns['_cloud_tariff_charge_headroom_blocked'](0) is True
+        # Ticket 240: a site with no import limit (gateway and PowerSync both
+        # unset) has no headroom to protect, so the retained demand no longer
+        # refuses cloud tariff charging. A finite limit still refuses it.
+        ns['site_import_cap_w'] = lambda _entry, _runtime: 9000
+        with pytest.raises(RuntimeError, match='shared EV headroom'):
+            await ns['_prepare_cloud_tariff_control']('charge', call(power_w=0))
+        ns['site_import_cap_w'] = lambda _entry, _runtime: math.inf
+        assert await ns['_cloud_tariff_charge_headroom_blocked'](0) is False
+        assert await ns['_prepare_cloud_tariff_control']('charge', call(power_w=0))
     else:
         assert not a.budget.site_armed('site')
         assert await ns['_prepare_cloud_tariff_control']('charge', call(power_w=0))

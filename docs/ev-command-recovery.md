@@ -484,6 +484,11 @@ reason, such as reading ages or PowerSync's unconfirmed Stop. Scheduled
 Charging reports that Stop as `awaiting vehicle confirmation of PowerSync's Stop`
 instead of an external owner.
 
+A reservation refuses cloud tariff force charge only when the site has an import
+limit to protect. When the paired gateway reports no site import limit and
+**Maximum grid import** is unset, tariff charging goes ahead while a reservation
+is retained. An unreadable gateway limit counts as a limit.
+
 If the action returns `success: false`, keep the reservation and use the returned
 `error` to choose the next step:
 

@@ -307,26 +307,15 @@ def _current_setting(hass, registry, registration, entity_id, operation, *, max_
     return max(candidates, key=lambda s: float(s.state)) if candidates else None
 
 
-def _site_evidence(hass, entry, runtime, vin, profile, *, native_entity_id=None, native_setting=None):
-    from .native_rate_telemetry import vehicle_report_for_entry, charging_unit_w
-    from .optimization.tesla_schedules import _section, _timestamp
+def site_import_cap_w(entry, runtime):
+    """Site import limit in watts: ``None`` unknown, ``math.inf`` explicitly none.
+
+    The paired gateway's site-meter limit, PowerSync's Maximum grid import and
+    any recorded PowerSync site cap all count; the lowest applies.
+    """
     from .powerwall_local.battery_dispatch import site_grid_limits_w
     local = (runtime.get("powerwall_local") or {}).get("coordinator")
     snapshot = getattr(local, "data", None)
-    at = getattr(local, "last_success_ts", None) or 0
-    if native_entity_id is not None:
-        from .native_rate_telemetry import native_charge_setting, native_charge_setting_current
-        native = native_setting
-        if native is None:
-            native = native_charge_setting(hass, vin, native_entity_id)
-        elif not native_charge_setting_current(hass, vin, native_entity_id, native):
-            native = None
-        data = {"charge_state": native["charge"]} if native is not None else {}
-    else:
-        data = vehicle_report_for_entry(hass, entry, vin) or {}
-    charge = _section(data, "charge_state")
-    unit = charging_unit_w(charge, profile)
-    actual_ev = _number(charge.get("charger_actual_current")) * unit
     cap = None
     if snapshot is not None:
         info = (getattr(snapshot, "raw", {}) or {}).get("config", {}).get("site_info", {})
@@ -345,6 +334,29 @@ def _site_evidence(hass, entry, runtime, vin, profile, *, native_entity_id=None,
         imported, _ = recorded_limits_w(recorded, identity_for_entry(entry))
         if imported is not None:
             cap = imported if cap is None else min(cap, imported)
+    return cap
+
+
+def _site_evidence(hass, entry, runtime, vin, profile, *, native_entity_id=None, native_setting=None):
+    from .native_rate_telemetry import vehicle_report_for_entry, charging_unit_w
+    from .optimization.tesla_schedules import _section, _timestamp
+    local = (runtime.get("powerwall_local") or {}).get("coordinator")
+    snapshot = getattr(local, "data", None)
+    at = getattr(local, "last_success_ts", None) or 0
+    if native_entity_id is not None:
+        from .native_rate_telemetry import native_charge_setting, native_charge_setting_current
+        native = native_setting
+        if native is None:
+            native = native_charge_setting(hass, vin, native_entity_id)
+        elif not native_charge_setting_current(hass, vin, native_entity_id, native):
+            native = None
+        data = {"charge_state": native["charge"]} if native is not None else {}
+    else:
+        data = vehicle_report_for_entry(hass, entry, vin) or {}
+    charge = _section(data, "charge_state")
+    unit = charging_unit_w(charge, profile)
+    actual_ev = _number(charge.get("charger_actual_current")) * unit
+    cap = site_import_cap_w(entry, runtime)
     controller = runtime.get("powerwall_battery_dispatch")
     battery_w = _number(getattr(snapshot, "battery_w", None))
     actual_battery = max(0.0, -battery_w) if math.isfinite(battery_w) else math.nan

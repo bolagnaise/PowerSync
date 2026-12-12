@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import importlib
 from pathlib import Path
 import sys
+import math
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -1679,3 +1680,31 @@ async def test_away_release_waits_for_an_in_flight_command(admission, monkeypatc
     now[0] += a.b.AWAY_SETTLE_SECONDS
     await a.m.refresh_managed_records(a.hass, a.budget)
     assert VIN not in a.budget.managed
+
+
+@pytest.mark.parametrize('gateway, configured, expected', [
+    (1e9, None, math.inf),       # gateway sentinel and no PowerSync limit: none
+    (1e9, 0, math.inf),          # 0 in PowerSync means unset
+    (1e9, 9000, 9000),           # PowerSync's Maximum grid import applies
+    (15, None, 15000),           # gateway limit applies
+    (15, 9000, 9000),            # the lower of the two
+    ('missing', None, None),     # gateway does not report the field: unknown
+])
+def test_site_import_cap_w_reports_none_unknown_and_finite_limits(admission, gateway, configured, expected):
+    """Ticket 240: cloud tariff charging needs to know a site has no import limit."""
+    a = admission
+    info = a.snapshot.raw['config']['site_info']
+    if gateway == 'missing':
+        info.pop('max_site_meter_power_ac')
+    else:
+        info['max_site_meter_power_ac'] = gateway
+    if configured is not None:
+        a.entry.options = {'optimization_max_grid_import_w': configured}
+    assert a.m.site_import_cap_w(a.entry, a.runtime) == expected
+    assert a.m._site_evidence(a.hass, a.entry, a.runtime, VIN, {})['cap_w'] == expected
+
+
+def test_site_import_cap_w_is_unknown_without_gateway_reading(admission):
+    a = admission
+    a.runtime['powerwall_local'] = {}
+    assert a.m.site_import_cap_w(a.entry, a.runtime) is None
