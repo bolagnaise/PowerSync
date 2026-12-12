@@ -843,7 +843,7 @@ async def test_cloud_tariff_charge_ignores_ev_reservation_without_site_import_li
     def unlimited_site(entry, runtime):
         seen.append(runtime)
         return unlimited
-    ns['site_import_unlimited'] = unlimited_site
+    ns['tariff_charge_needs_no_ev_headroom'] = unlimited_site
     ns['RUNTIME_KEY'] = 'power_sync_native_rate_budget'
     budget = importlib.import_module(PREFIX + ".native_rate_budget").SharedRateBudget(None)
     budget.loaded = True

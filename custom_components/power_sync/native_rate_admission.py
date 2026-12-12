@@ -307,25 +307,15 @@ def _current_setting(hass, registry, registration, entity_id, operation, *, max_
     return max(candidates, key=lambda s: float(s.state)) if candidates else None
 
 
-def site_import_cap_w(entry, runtime, *, require_current_config=False):
+def site_import_cap_w(entry, runtime):
     """Return the site's import cap in W, ``math.inf`` when none, or None if unknown.
 
     A gateway snapshot whose config.json read failed (``config: None``)
-    carries no limit evidence. With ``require_current_config``, only a
-    reachable gateway whose config was read within the local control age
-    limit counts, so a reading kept through an outage cannot report an
-    obsolete "no limit".
+    carries no limit evidence.
     """
     from .powerwall_local.battery_dispatch import site_grid_limits_w
     local = (runtime.get("powerwall_local") or {}).get("coordinator")
     snapshot = getattr(local, "data", None)
-    if snapshot is not None and require_current_config:
-        from .const import TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS
-        observed = getattr(snapshot, "config_observed_monotonic", None)
-        if (getattr(local, "reachable", False) is not True
-                or type(observed) not in (int, float) or not math.isfinite(observed)
-                or not 0 <= time.monotonic() - observed <= TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS):
-            snapshot = None
     cap = None
     if snapshot is not None:
         config = (getattr(snapshot, "raw", None) or {}).get("config")
@@ -348,34 +338,66 @@ def site_import_cap_w(entry, runtime, *, require_current_config=False):
     return cap
 
 
-def site_import_unlimited(entry, runtime):
-    """Whether this site explicitly has no import limit to protect.
+def tariff_charge_needs_no_ev_headroom(entry, runtime):
+    """Whether cloud tariff charging has no PowerSync-held import limit to protect.
 
-    Shared EV headroom exists only below an import cap. Cloud tariff charging
-    cannot lower battery watts for a car, so it refuses while EV demand is
-    reserved, but with no gateway, PowerSync or recorded site import limit
-    there is nothing for that refusal to protect (ticket 240). The Home Power
-    mains limit also bounds battery grid charging beside the car. An
-    unreadable, unknown or stale gateway limit keeps the refusal.
+    Shared EV headroom only matters below an import limit that PowerSync must
+    hold itself. Cloud tariff charging cannot lower battery watts for a car,
+    so it refuses while EV demand is reserved (ticket 240). Ben, 2026-12-12: a
+    site with no grid import limit must never have charging blocked.
+
+    The Tesla gateway holds its own site import limit: it slows battery grid
+    charging to keep the site meter under it, with the car's draw counted.
+    Native Max already relies on that (``_site_ev_coexistence``). So only a
+    limit the gateway does not enforce refuses: the Home Power mains limit,
+    or PowerSync's Maximum grid import or recorded site cap when the gateway's
+    last config reading shows no limit at or below it. An unreachable or
+    unpaired gateway, or a failed config read, is not itself a limit.
     """
     if not isinstance(runtime, dict):
         return False
     stored = getattr(runtime.get("automation_store"), "_data", None)
-    if not isinstance(stored, dict):
+    home_power = (stored.get("home_power_settings") if isinstance(stored, dict) else None) or {}
+    if isinstance(home_power, dict) and _limit_set(home_power.get("max_grid_import_amps")):
         return False
-    home_power = stored.get("home_power_settings") or {}
-    if not isinstance(home_power, dict):
-        return False
-    mains = home_power.get("max_grid_import_amps")
-    if mains not in (None, "", 0):
+    software = []
+    configured = {**entry.data, **entry.options}.get("optimization_max_grid_import_w")
+    if _limit_set(configured):
+        software.append(_number(configured))
+    if recorded := runtime.get("native_site_limits_state"):
+        from .powerwall_local.native_site_limits import recorded_limits_w, identity_for_entry
         try:
-            if float(mains) != 0:
-                return False
-        except (TypeError, ValueError):
-            return False
+            imported, _ = recorded_limits_w(recorded, identity_for_entry(entry))
+        except (ValueError, TypeError, AttributeError):
+            imported = 0
+        if imported is not None:
+            software.append(_number(imported))
+    if not software:
+        return True
+    limit = min(software)
+    if not math.isfinite(limit):
+        return False
+    local = (runtime.get("powerwall_local") or {}).get("coordinator")
+    snapshot = getattr(local, "data", None)
+    raw_config = (getattr(snapshot, "raw", None) or {}).get("config") if snapshot is not None else None
+    info = raw_config.get("site_info") if isinstance(raw_config, dict) else None
+    if not isinstance(info, dict) or info.get("max_site_meter_power_ac") is None:
+        return False
+    from .powerwall_local.battery_dispatch import site_grid_limits_w
     try:
-        return site_import_cap_w(entry, runtime, require_current_config=True) == math.inf
+        gateway = site_grid_limits_w(snapshot)[0]
     except (ValueError, TypeError, AttributeError):
+        return False
+    return gateway is not None and gateway <= limit
+
+
+def _limit_set(value):
+    """A configured limit counts unless it is empty or 0 (unset)."""
+    if value in (None, "", 0):
+        return False
+    try:
+        return float(value) != 0
+    except (TypeError, ValueError):
         return False
 
 

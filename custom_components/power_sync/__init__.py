@@ -38669,10 +38669,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if budget is None or not _cloud_tariff_control_requested(call):
             return False
         await budget.load()
-        from .native_rate_admission import site_import_unlimited
+        from .native_rate_admission import tariff_charge_needs_no_ev_headroom
         return (_cloud_tariff_control_requested(call)
                 and budget.blocks_cloud_tariff_charge(site_identity(entry))
-                and not site_import_unlimited(entry, _local_powerwall_runtime))
+                and not tariff_charge_needs_no_ev_headroom(entry, _local_powerwall_runtime))
 
     async def _finish_pending_tesla_restore_before_force(direction, call):
         """Finish an unfinished Tesla restore before a new force replaces it.
@@ -38735,15 +38735,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if budget.native_max_claim(site):
                 raise HomeAssistantError("Previous native Powerwall control still owns this site")
             if direction == "charge" and budget.blocks_cloud_tariff_charge(site):
-                from .native_rate_admission import site_import_unlimited
+                from .native_rate_admission import tariff_charge_needs_no_ev_headroom
                 reasons_fn = getattr(budget, "cloud_tariff_charge_block_reasons", None)
                 reasons = "; ".join(reasons_fn(site)) if callable(reasons_fn) else "EV demand reserved"
-                # EV headroom only exists below an import limit. With none
-                # set anywhere there is nothing to protect (ticket 240).
-                if site_import_unlimited(entry, _local_powerwall_runtime):
+                # EV headroom only matters below a limit PowerSync must hold
+                # itself; the gateway enforces its own (ticket 240).
+                if tariff_charge_needs_no_ev_headroom(entry, _local_powerwall_runtime):
                     _LOGGER.info(
                         "Cloud tariff force charge allowed despite EV reservation "
-                        "because the site has no import limit: %s", reasons,
+                        "because no PowerSync-held import limit applies (none set, or the "
+                        "gateway enforces its own): %s", reasons,
                     )
                 else:
                     _LOGGER.info(
