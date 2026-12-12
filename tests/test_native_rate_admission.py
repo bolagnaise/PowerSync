@@ -94,6 +94,46 @@ async def test_recorded_native_limit_applies_without_gateway_field(admission, li
     assert not a.budget.managed
 
 
+@pytest.mark.parametrize('case,expected', [
+    ('gateway_unset', True), ('gateway_limit', False), ('powersync_limit', False),
+    ('recorded_limit', False), ('gateway_field_missing', False), ('no_local_snapshot', False),
+    ('invalid_gateway_limit', False), ('home_power_mains_limit', False),
+    ('home_power_unset', True), ('no_automation_store', False)])
+def test_site_import_unlimited_only_for_explicit_no_limit_site(admission, case, expected):
+    """Ticket 240: cloud tariff charging may skip the EV-headroom refusal only
+    when the same cap EV admission uses is explicitly unlimited and no Home
+    Power mains limit is set."""
+    a = admission
+    info = a.snapshot.raw['config']['site_info']
+    info['max_site_meter_power_ac'] = 1e9
+    a.runtime['automation_store'] = SimpleNamespace(_data={})
+    if case == 'home_power_mains_limit':
+        a.runtime['automation_store']._data['home_power_settings'] = {'max_grid_import_amps': 63}
+    elif case == 'home_power_unset':
+        a.runtime['automation_store']._data['home_power_settings'] = {'max_grid_import_amps': 0}
+    elif case == 'no_automation_store':
+        del a.runtime['automation_store']
+    if case == 'gateway_limit':
+        info['max_site_meter_power_ac'] = 15
+    elif case == 'powersync_limit':
+        a.entry.options = {'optimization_max_grid_import_w': 9000}
+    elif case == 'recorded_limit':
+        native = importlib.import_module(a.m.__package__ + '.powerwall_local.native_site_limits')
+        a.runtime['native_site_limits_state'] = {'identity': native.identity_for_entry(a.entry),
+            'operational': {'import_limit_w': 8000}}
+    elif case == 'gateway_field_missing':
+        info.pop('max_site_meter_power_ac')
+    elif case == 'no_local_snapshot':
+        a.runtime['powerwall_local'] = {}
+    elif case == 'invalid_gateway_limit':
+        info['max_site_meter_power_ac'] = -5
+    assert a.m.site_import_unlimited(a.entry, a.runtime) is expected
+    if case in ('gateway_unset', 'gateway_limit', 'powersync_limit', 'recorded_limit'):
+        # Same cap as the EV admission evidence.
+        cap = a.m._site_evidence(a.hass, a.entry, a.runtime, VIN, {})['cap_w']
+        assert (cap == float('inf')) is expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('amps,increase', [(20, True), (5, False)])
 async def test_cap_revision_fences_increases_but_keeps_reductions(admission, amps, increase):

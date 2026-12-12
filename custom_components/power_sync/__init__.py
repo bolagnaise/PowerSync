@@ -38642,15 +38642,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             error = error.__cause__ or error.__context__
         return False
 
-    def _site_import_cap_w():
-        """Known site import limit; ``None`` when it cannot be read currently."""
-        from .native_rate_admission import site_import_cap_w
-        try:
-            return site_import_cap_w(entry, _local_powerwall_runtime, require_current_config=True)
-        except (ValueError, TypeError, AttributeError) as err:
-            _LOGGER.debug("Site import limit unreadable for cloud tariff charging: %s", err)
-            return None
-
     async def _cloud_tariff_charge_headroom_blocked(power_w, grid_import_target_w=None):
         """Check a known charge refusal before changing an active battery hold."""
         from .native_rate_budget import RUNTIME_KEY, site_identity
@@ -38661,8 +38652,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if budget is None or not _cloud_tariff_control_requested(call):
             return False
         await budget.load()
-        return _cloud_tariff_control_requested(call) and budget.blocks_cloud_tariff_charge(
-            site_identity(entry), _site_import_cap_w())
+        from .native_rate_admission import site_import_unlimited
+        return (_cloud_tariff_control_requested(call)
+                and budget.blocks_cloud_tariff_charge(site_identity(entry))
+                and not site_import_unlimited(entry, _local_powerwall_runtime))
 
     async def _finish_pending_tesla_restore_before_force(direction, call):
         """Finish an unfinished Tesla restore before a new force replaces it.
@@ -38724,15 +38717,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             site = site_identity(entry)
             if budget.native_max_claim(site):
                 raise HomeAssistantError("Previous native Powerwall control still owns this site")
-            import_cap_w = _site_import_cap_w() if direction == "charge" else None
-            if direction == "charge" and budget.blocks_cloud_tariff_charge(site, import_cap_w):
+            if direction == "charge" and budget.blocks_cloud_tariff_charge(site):
+                from .native_rate_admission import site_import_unlimited
                 reasons_fn = getattr(budget, "cloud_tariff_charge_block_reasons", None)
-                _LOGGER.info(
-                    "Cloud tariff force charge refused to protect shared EV headroom: %s",
-                    "; ".join(reasons_fn(site, import_cap_w)) if callable(reasons_fn)
-                    else "EV demand reserved",
-                )
-                raise HomeAssistantError("Cloud tariff charging cannot reserve shared EV headroom")
+                reasons = "; ".join(reasons_fn(site)) if callable(reasons_fn) else "EV demand reserved"
+                # EV headroom only exists below an import limit. With none
+                # set anywhere there is nothing to protect (ticket 240).
+                if site_import_unlimited(entry, _local_powerwall_runtime):
+                    _LOGGER.info(
+                        "Cloud tariff force charge allowed despite EV reservation "
+                        "because the site has no import limit: %s", reasons,
+                    )
+                else:
+                    _LOGGER.info(
+                        "Cloud tariff force charge refused to protect shared EV headroom: %s",
+                        reasons,
+                    )
+                    raise HomeAssistantError("Cloud tariff charging cannot reserve shared EV headroom")
         if (not _local_powerwall_generation_current()
                 or not _cloud_tariff_control_requested(call)
                 or _local_powerwall_runtime.get("powerwall_local_dispatch_stopping")
