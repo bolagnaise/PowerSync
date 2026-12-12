@@ -307,14 +307,29 @@ def _current_setting(hass, registry, registration, entity_id, operation, *, max_
     return max(candidates, key=lambda s: float(s.state)) if candidates else None
 
 
-def site_import_cap_w(entry, runtime):
-    """Return the site's import cap in W, ``math.inf`` when none, or None if unknown."""
+def site_import_cap_w(entry, runtime, *, require_current_config=False):
+    """Return the site's import cap in W, ``math.inf`` when none, or None if unknown.
+
+    A gateway snapshot whose config.json read failed (``config: None``)
+    carries no limit evidence. With ``require_current_config``, only a
+    reachable gateway whose config was read within the local control age
+    limit counts, so a reading kept through an outage cannot report an
+    obsolete "no limit".
+    """
     from .powerwall_local.battery_dispatch import site_grid_limits_w
     local = (runtime.get("powerwall_local") or {}).get("coordinator")
     snapshot = getattr(local, "data", None)
+    if snapshot is not None and require_current_config:
+        from .const import TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS
+        observed = getattr(snapshot, "config_observed_monotonic", None)
+        if (getattr(local, "reachable", False) is not True
+                or type(observed) not in (int, float) or not math.isfinite(observed)
+                or not 0 <= time.monotonic() - observed <= TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS):
+            snapshot = None
     cap = None
     if snapshot is not None:
-        info = (getattr(snapshot, "raw", {}) or {}).get("config", {}).get("site_info", {})
+        config = (getattr(snapshot, "raw", None) or {}).get("config")
+        info = config.get("site_info") if isinstance(config, dict) else None
         if isinstance(info, dict) and info.get("max_site_meter_power_ac") is not None:
             cap = site_grid_limits_w(snapshot)[0]
             configured = {**entry.data, **entry.options}.get("optimization_max_grid_import_w")
@@ -341,7 +356,7 @@ def site_import_unlimited(entry, runtime):
     reserved, but with no gateway, PowerSync or recorded site import limit
     there is nothing for that refusal to protect (ticket 240). The Home Power
     mains limit also bounds battery grid charging beside the car. An
-    unreadable or unknown limit keeps the refusal.
+    unreadable, unknown or stale gateway limit keeps the refusal.
     """
     if not isinstance(runtime, dict):
         return False
@@ -359,7 +374,7 @@ def site_import_unlimited(entry, runtime):
         except (TypeError, ValueError):
             return False
     try:
-        return site_import_cap_w(entry, runtime) == math.inf
+        return site_import_cap_w(entry, runtime, require_current_config=True) == math.inf
     except (ValueError, TypeError, AttributeError):
         return False
 

@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 import importlib
 from pathlib import Path
 import sys
+import math
+import time
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -105,6 +107,9 @@ def test_site_import_unlimited_only_for_explicit_no_limit_site(admission, case, 
     a = admission
     info = a.snapshot.raw['config']['site_info']
     info['max_site_meter_power_ac'] = 1e9
+    # A current config read from a reachable gateway.
+    a.local.reachable = True
+    a.snapshot.config_observed_monotonic = time.monotonic()
     a.runtime['automation_store'] = SimpleNamespace(_data={})
     if case == 'home_power_mains_limit':
         a.runtime['automation_store']._data['home_power_settings'] = {'max_grid_import_amps': 63}
@@ -1719,3 +1724,33 @@ async def test_away_release_waits_for_an_in_flight_command(admission, monkeypatc
     now[0] += a.b.AWAY_SETTLE_SECONDS
     await a.m.refresh_managed_records(a.hass, a.budget)
     assert VIN not in a.budget.managed
+
+
+def test_site_import_cap_w_treats_failed_config_read_as_unknown(admission):
+    """The local client keeps a DCQ snapshot with ``config: None`` when config.json fails."""
+    a = admission
+    a.snapshot.raw['config'] = None
+    assert a.m.site_import_cap_w(a.entry, a.runtime) is None
+    a.runtime['automation_store'] = SimpleNamespace(_data={})
+    assert a.m.site_import_unlimited(a.entry, a.runtime) is False
+
+
+@pytest.mark.parametrize('reachable, age, expected', [
+    (True, 2, True),       # current config read: explicit no-limit counts
+    (True, 120, False),    # config kept through an outage is not current
+    (False, 2, False),     # failing gateway: keep the refusal
+    (True, None, False),   # no config provenance stamp
+])
+def test_site_import_unlimited_requires_current_gateway_config(
+        admission, monkeypatch, reachable, age, expected):
+    """Codex on #317: a no-limit reading kept through a gateway outage must not
+    exempt cloud tariff charging from the EV headroom refusal."""
+    a = admission
+    a.snapshot.raw['config']['site_info']['max_site_meter_power_ac'] = 1e9
+    a.runtime['automation_store'] = SimpleNamespace(_data={})
+    monkeypatch.setattr(a.m.time, 'monotonic', lambda: 1000.0)
+    a.local.reachable = reachable
+    a.snapshot.config_observed_monotonic = None if age is None else 1000.0 - age
+    assert a.m.site_import_unlimited(a.entry, a.runtime) is expected
+    # EV admission evidence keeps its own freshness checks and is unchanged.
+    assert a.m.site_import_cap_w(a.entry, a.runtime) == math.inf
