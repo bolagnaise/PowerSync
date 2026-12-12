@@ -38088,13 +38088,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if retry_optimizer_export:
             _schedule_optimizer_retry_after_telemetry_gap()
 
-    def _note_local_gateway_fault():
-        """Keep Automatic on Tariff for a while after the gateway failed mid-action."""
+    def _note_local_gateway_fault(refused=False):
+        """Keep Automatic on Tariff for a while after the gateway failed mid-action.
+
+        ``refused``: the gateway refused the command as not permitted
+        (firmware 27.2.0). Hold local commands for a day and say why.
+        """
         from .powerwall_local.control_method import (
-            GATEWAY_FAULT_TARIFF_SECONDS, LOCAL_FAULT_RETRY_SECONDS, control_method,
-            record_gateway_fault)
-        record_gateway_fault(_local_powerwall_runtime)
+            GATEWAY_FAULT_TARIFF_SECONDS, LOCAL_FAULT_RETRY_SECONDS, LOCAL_REFUSED_SECONDS,
+            control_method, record_gateway_fault)
+        record_gateway_fault(_local_powerwall_runtime, refused=refused)
         method = control_method({**entry.data, **entry.options})
+        if refused:
+            _LOGGER.warning(
+                "Powerwall gateway refused local battery control as not permitted; %s "
+                "for the next %d hours, then tries Local V1R again",
+                "Automatic uses Tariff" if method == "auto" else
+                "the optimiser sends no local commands" if method == "local" else
+                "PowerSync uses Tariff", LOCAL_REFUSED_SECONDS // 3600)
+            try:
+                from .powerwall_local.refusal_notice import async_raise_refusal_notice
+                async_raise_refusal_notice(hass, entry.entry_id, method)
+            except Exception:  # noqa: BLE001 - a notice must never affect control
+                _LOGGER.debug("Could not show the local control refusal notice", exc_info=True)
+            return
         if method == "auto":
             _LOGGER.warning(
                 "Powerwall gateway failed during a Local V1R action; Automatic uses Tariff "
@@ -39193,7 +39210,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 # Record first: every branch below raises or falls back, and a
                 # failing gateway must not get the next optimiser command at once.
                 if is_gateway_fault(err):
-                    _note_local_gateway_fault()
+                    from .powerwall_local.control_method import is_permission_refusal
+                    _note_local_gateway_fault(refused=is_permission_refusal(err))
                 if fixed_output is not None:
                     raise HomeAssistantError(f"Fixed battery output stopped: {err}") from err
                 if mode == "charge" and source == "optimizer" and isinstance(err, GridChargingPermissionError):
@@ -39266,6 +39284,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 from .powerwall_local.native_max_notifications import update_native_charge_alert
                 update_native_charge_alert(hass, entry.entry_id, None)
             state["command_status"] = "accepted"
+            from .powerwall_local.control_method import clear_local_refusal
+            from .powerwall_local.refusal_notice import async_clear_refusal_notice
+            clear_local_refusal(_local_powerwall_runtime)
+            # The notice outlives a reload that drops the runtime hold, so an
+            # accepted command always clears it (a no-op when none is raised).
+            async_clear_refusal_notice(hass, entry.entry_id)
             state["gateway_discharge_limit_w"] = result.get("gateway_discharge_limit_w")
             state["gateway_charge_limit_w"] = result.get("gateway_charge_limit_w")
             await persist_force_mode_state()

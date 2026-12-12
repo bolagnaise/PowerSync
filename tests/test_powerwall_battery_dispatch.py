@@ -556,6 +556,10 @@ def load_routing(monitored=False, paired=True, **options):
               local_retry_held=policy.local_retry_held,
               gateway_fault_active=policy.gateway_fault_active,
               is_gateway_fault=module.is_gateway_fault,
+              is_permission_refusal=policy.is_permission_refusal,
+              LOCAL_REFUSED_SECONDS=policy.LOCAL_REFUSED_SECONDS,
+              clear_local_refusal=policy.clear_local_refusal,
+              async_raise_refusal_notice=Mock(), async_clear_refusal_notice=Mock(),
               persistent_notification=SimpleNamespace(async_create=Mock()))
     replans = []
     def call_later(_hass, delay, action):
@@ -3169,4 +3173,105 @@ def test_permission_denied_local_dispatch_falls_back_to_tariff():
         assert result == {'fallback': True, 'power_w': 500}
         assert not c.pending
         assert saved['force_mode_state'] is None
+    asyncio.run(run())
+
+
+def test_permission_denied_local_dispatch_holds_local_for_a_day_and_explains():
+    """Firmware 27.2.0 refuses every local command, and re-pairing does not
+    help: hold local control for a day and raise the Repairs notice."""
+    from test_powerwall_control_method import policy
+    async def run():
+        ns, c, client, _saved = load_routing()
+        _refuse_all_local_dispatch(client)
+        await ns['_try_local_powerwall_force']('charge', call(source='user'), 15, 500)
+        runtime = ns['_local_powerwall_runtime']
+        assert policy.local_refusal_active(runtime)
+        later = __import__('time').monotonic() + policy.GATEWAY_FAULT_TARIFF_SECONDS + 1
+        assert policy.gateway_fault_active(runtime, now=later)
+        ns['async_raise_refusal_notice'].assert_called_once()
+        # A later accepted local command clears the hold and the notice.
+        client.dispatch_battery_power.side_effect = None
+        client.dispatch_battery_power.return_value = True
+        client.resume_battery_operation.side_effect = None
+        client.resume_battery_operation.return_value = True
+        # A day later the hold has expired and Local V1R is tried again.
+        past = __import__('time').monotonic() - 1
+        runtime[policy.GATEWAY_FAULT_KEY] = past
+        runtime[policy.GATEWAY_FAULT_AT_KEY] = past - policy.LOCAL_FAULT_RETRY_SECONDS
+        runtime[policy.LOCAL_REFUSED_UNTIL_KEY] = past
+        await ns['_try_local_powerwall_force']('charge', call(source='user'), 15, 500)
+        assert policy.LOCAL_REFUSED_UNTIL_KEY not in runtime
+        ns['async_clear_refusal_notice'].assert_called_once()
+    asyncio.run(run())
+
+
+def test_accepted_local_command_clears_a_notice_left_by_a_reload():
+    """A reload drops the runtime hold but not the Repairs notice; the next
+    accepted local command still clears it."""
+    from test_powerwall_control_method import policy
+    async def run():
+        ns, c, client, _saved = load_routing()
+        assert policy.LOCAL_REFUSED_UNTIL_KEY not in ns['_local_powerwall_runtime']
+        await ns['_try_local_powerwall_force']('charge', call(source='user'), 15, 500)
+        ns['async_clear_refusal_notice'].assert_called_once()
+    asyncio.run(run())
+
+
+def test_permission_refusal_during_renewal_holds_local_for_a_day():
+    """A lease renewal or headroom refresh refused as not permitted reaches the
+    controller's gateway-fault callback, which must hold local for a day too."""
+    from test_powerwall_control_method import policy
+    ns, c, _client, _saved = load_routing()
+    runtime = ns['_local_powerwall_runtime']
+    err = module.DispatchCommandFailed('renewal refused')
+    err.permission_refused = True
+    c._note_gateway_fault(err)
+    assert policy.local_refusal_active(runtime)
+    ns['async_raise_refusal_notice'].assert_called_once()
+    # An ordinary fault through the same path does not.
+    ns2, c2, _client2, _saved2 = load_routing()
+    c2._note_gateway_fault(module.DispatchCommandFailed('timeout'))
+    assert not policy.local_refusal_active(ns2['_local_powerwall_runtime'])
+    ns2['async_raise_refusal_notice'].assert_not_called()
+
+
+def test_transient_local_dispatch_failure_does_not_raise_the_refusal_notice():
+    from test_powerwall_control_method import policy
+    async def run():
+        ns, c, client, _saved = load_routing()
+        _refuse_all_local_dispatch(client, code=14)
+        try:
+            await ns['_try_local_powerwall_force']('charge', call(source='user'), 15, 500)
+        except Exception:
+            pass
+        assert not policy.local_refusal_active(ns['_local_powerwall_runtime'])
+        ns['async_raise_refusal_notice'].assert_not_called()
+    asyncio.run(run())
+
+
+def test_permission_denied_dispatch_is_marked_as_a_refusal():
+    """Firmware 27.2.0: the failure tells the caller the gateway refused the
+    command as not permitted, so it can hold local control instead of retrying."""
+    control_method = load_power_sync_submodule(
+        "powerwall_local.control_method", package="_pw_dispatch_test")
+    async def run():
+        c, client, _events = controller()
+        _refuse_all_local_dispatch(client)
+        with pytest.raises(module.DispatchCommandFailed) as raised:
+            await c.start('discharge', 5000, 120)
+        assert module.is_gateway_fault(raised.value)
+        assert control_method.is_permission_refusal(raised.value)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('code', [14, 13])
+def test_other_dispatch_refusals_are_not_marked_as_permission_refusals(code):
+    control_method = load_power_sync_submodule(
+        "powerwall_local.control_method", package="_pw_dispatch_test")
+    async def run():
+        c, client, _events = controller()
+        _refuse_all_local_dispatch(client, code=code)
+        with pytest.raises(Exception) as raised:
+            await c.start('discharge', 5000, 120)
+        assert not control_method.is_permission_refusal(raised.value)
     asyncio.run(run())

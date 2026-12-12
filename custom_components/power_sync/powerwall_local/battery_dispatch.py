@@ -539,8 +539,13 @@ class LocalBatteryDispatch:
         """Record a gateway fault before cleanup, which can itself fail."""
         self.released_for_gateway_fault = is_gateway_fault(err)
         if self.released_for_gateway_fault and self.gateway_fault is not None:
+            from .control_method import is_permission_refusal
             try:
-                self.gateway_fault()
+                if is_permission_refusal(err):
+                    # Not permitted (firmware 27.2.0): the caller holds local for a day.
+                    self.gateway_fault(refused=True)
+                else:
+                    self.gateway_fault()
             except Exception:
                 _LOGGER.exception("Could not record the Powerwall gateway fault")
 
@@ -1033,10 +1038,12 @@ class LocalBatteryDispatch:
             except Exception as err:
                 raise DispatchCommandFailed("Local battery dispatch transport failed") from err
             if not accepted:
+                failure = DispatchCommandFailed("Gateway did not acknowledge local battery dispatch")
                 if self._permission_refused("power"):
                     # Refused outright, so this request can never run.
                     self._lease_possible_until = previous_lease_bound
-                raise DispatchCommandFailed("Gateway did not acknowledge local battery dispatch")
+                    failure.permission_refused = True
+                raise failure
             self._last_watts = watts
             self._pending_watts = None
             # The gateway runs this command until at least this time.

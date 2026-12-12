@@ -3390,6 +3390,14 @@
     "flow_power_web_data_api_required": {
       "title": "Flow Power Web Data API key required",
       "description": "Flow Power has retired automated customer-portal access. Your portal credentials and session cookies were removed. In the Flow Power app, go to **More > Web Data Access**, copy the API key, then open **Settings > Devices & Services > PowerSync > Configure > Electricity pricing & provider** and enter it. AEMO-direct pricing continues while the key is missing, but Flow Power API prices and account metrics are unavailable."
+    },
+    "powerwall_local_control_refused": {
+      "title": "Powerwall refuses local battery control",
+      "description": "Your Powerwall gateway refused PowerSync's local (Local V1R) battery commands as not permitted (\"operation 1770 not granted\"). Tesla firmware 27.2.0 does this, and re-pairing does not fix it. Monitoring still runs locally.\n\nPowerSync now controls the battery through Tariff for 24 hours, then tries Local V1R again. Charge or export targets that need exact watts, such as a grid-import target or a fixed battery output, are unavailable until local control works again.\n\nThis notice clears once the gateway accepts a local command."
+    },
+    "powerwall_local_control_refused_local": {
+      "title": "Powerwall refuses local battery control",
+      "description": "Your Powerwall gateway refused PowerSync's local (Local V1R) battery commands as not permitted (\"operation 1770 not granted\"). Tesla firmware 27.2.0 does this, and re-pairing does not fix it. Monitoring still runs locally.\n\nPreferred battery control is set to Local V1R, which never falls back to Tariff, so the optimiser sends no battery commands for 24 hours and then tries again. Set Preferred battery control to Automatic or Tariff to keep optimising in the meantime.\n\nThis notice clears once the gateway accepts a local command."
     }
   },
   "entity": {
