@@ -3049,3 +3049,123 @@ def test_gateway_fault_survives_a_failed_cleanup():
             raise ValueError('cleanup failed')
     except ValueError as err:
         assert not module.is_gateway_fault(err)
+
+
+# Ticket 234: Powerwall firmware 27.2.0 refuses local V1R dispatch with
+# PERMISSION_DENIED ("authorized client: operation 1770 not granted"), for both
+# the power request and the resume. The refused resume must not leave a
+# permanent cleanup marker that blocks the optimiser and the Tariff fallback.
+_DENIED = 'authorized client: operation 1770 not granted'
+
+
+def _refuse_all_local_dispatch(client, code=7):
+    async def power(*_args, **_kwargs):
+        client.last_dispatch_refusal = {'operation': 'power', 'code': code, 'message': _DENIED}
+        return False
+    async def resume(*_args, **_kwargs):
+        client.last_dispatch_refusal = {'operation': 'resume', 'code': code, 'message': _DENIED}
+        return False
+    client.dispatch_battery_power.side_effect = power
+    client.resume_battery_operation.side_effect = resume
+
+
+class _FakeClock:
+    def __init__(self):
+        self.now = 1_800_000_000.0
+        self.slept = 0.0
+
+    def install(self, monkeypatch):
+        real_time, real_asyncio = module.time, module.asyncio
+        clock = self
+        class _Time:
+            def __getattr__(self, name):
+                return getattr(real_time, name)
+            def time(self):
+                return clock.now
+        class _Asyncio:
+            def __getattr__(self, name):
+                return getattr(real_asyncio, name)
+            async def sleep(self, seconds):
+                clock.now += max(0, seconds)
+                clock.slept += max(0, seconds)
+        monkeypatch.setattr(module, 'time', _Time())
+        monkeypatch.setattr(module, 'asyncio', _Asyncio())
+
+
+def test_signature_ttl_bound_matches_transport():
+    source = (ROOT / 'custom_components/power_sync/powerwall_local/transport.py').read_text()
+    assert f'_SIGNATURE_TTL_SECONDS = {module.DISPATCH_SIGNATURE_TTL_SECONDS}\n' in source
+
+
+def test_permission_denied_dispatch_releases_without_waiting():
+    async def run():
+        c, client, events = controller()
+        _refuse_all_local_dispatch(client)
+        with pytest.raises(module.DispatchCommandFailed):
+            await c.start('discharge', 5000, 120)
+        assert not c.pending
+        assert events == ['intent', 'stopped']
+        client.resume_battery_operation.assert_awaited_once()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('code', [14, 13])
+def test_other_resume_refusals_still_fail_closed(code):
+    async def run():
+        c, client, events = controller()
+        _refuse_all_local_dispatch(client, code=code)
+        with pytest.raises(ValueError, match='cleanup remains pending'):
+            await c.start('discharge', 5000, 120)
+        assert c.pending
+        assert events == ['intent']
+    asyncio.run(run())
+
+
+def test_permission_denied_resume_waits_for_accepted_lease_to_end(monkeypatch):
+    clock = _FakeClock()
+    clock.install(monkeypatch)
+    async def run():
+        c, client, events = controller()
+        await c.start('charge', 500, 120)
+        await c._cancel_task()
+        _refuse_all_local_dispatch(client)
+        await c.stop()
+        assert not c.pending
+        assert events == ['intent', 'stopped']
+        # The accepted 30 s lease (plus its signature window) had to end first.
+        assert clock.slept >= module.LEASE_SECONDS
+    asyncio.run(run())
+
+
+def test_restart_cleanup_completes_when_gateway_denies_resume(monkeypatch):
+    clock = _FakeClock()
+    clock.install(monkeypatch)
+    async def run():
+        ns, c, client, saved = load_routing()
+        _refuse_all_local_dispatch(client)
+        ns['persisted_force_state'] = {'mode': 'discharge', 'source': 'optimizer',
+                                       'powerwall_local_dispatch': True}
+        entry_data = ns['hass'].data['power_sync']['entry']
+        entry_data['powerwall_local_recovery_pending'] = True
+        entry_data['optimizer_force_restart_restore_pending'] = True
+        await ns['restore_force_mode_from_persistence']()
+        client.dispatch_battery_power.assert_not_called()
+        client.resume_battery_operation.assert_awaited_once()
+        assert not c.pending
+        assert saved['force_mode_state'] is None
+        assert not entry_data['powerwall_local_recovery_pending']
+        assert not entry_data['optimizer_force_restart_restore_pending']
+        # A previous process may have sent a lease just before restart.
+        assert clock.slept >= module.LEASE_SECONDS
+    asyncio.run(run())
+
+
+def test_permission_denied_local_dispatch_falls_back_to_tariff():
+    async def run():
+        ns, c, client, saved = load_routing()
+        _refuse_all_local_dispatch(client)
+        result = await ns['_try_local_powerwall_force']('charge', call(source='user'), 15, 500)
+        assert result == {'fallback': True, 'power_w': 500}
+        assert not c.pending
+        assert saved['force_mode_state'] is None
+    asyncio.run(run())

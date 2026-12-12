@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import ipaddress
 import json
 import logging
@@ -56,6 +57,9 @@ _SIGNATURE_TYPE_RSA = 7
 _DOMAIN_ENERGY_DEVICE = 7
 _TAG_END = 0xFF
 _SIGNATURE_TTL_SECONDS = 12
+# Typed gateway refusal of the latest battery dispatch request in this task.
+_LAST_DISPATCH_REFUSAL: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "powerwall_last_dispatch_refusal", default=None)
 
 
 def manual_backup_matches_window(snapshot, end_ts, fingerprint=None):
@@ -854,6 +858,9 @@ class TEDAPIv1rTransport:
         operation = "power" if is_power else "resume"
         watts = request.real_power.power_watts if is_power else None
         seconds = request.real_power.duration_seconds if is_power else None
+        # The typed refusal of this exact request, if the gateway sent one.
+        # Task-local, so a concurrent dispatch caller cannot be misattributed.
+        _LAST_DISPATCH_REFUSAL.set(None)
         resp = await self.post_v1r(env.SerializeToString(), din,
             **({"before_send": before_write} if before_write is not None else {}),
             **({"before_submit": before_submit} if before_submit is not None else {}))
@@ -873,6 +880,9 @@ class TEDAPIv1rTransport:
             if not accepted:
                 if reply.HasField("common") and reply.common.HasField("error_response"):
                     status = reply.common.error_response.status
+                    _LAST_DISPATCH_REFUSAL.set({
+                        "operation": operation, "code": status.code, "message": status.message[:350],
+                    })
                     _LOGGER.warning(
                         "Battery dispatch %s gateway error: watts=%s seconds=%s code=%s message=%r",
                         operation, watts, seconds, status.code, status.message[:350],

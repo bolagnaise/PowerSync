@@ -554,6 +554,12 @@ class PowerwallLocalClient:
         """Device-specific ceiling observed in a typed dispatch rejection."""
         return getattr(self._transport, "dispatch_discharge_limit_w", None)
 
+    @property
+    def last_dispatch_refusal(self) -> dict[str, Any] | None:
+        """The gateway's typed refusal of the latest dispatch request, if any."""
+        from .transport import _LAST_DISPATCH_REFUSAL
+        return _LAST_DISPATCH_REFUSAL.get()
+
     async def resume_battery_operation(self, *, before_write: Callable[[], None] | None = None,
                                        before_submit: Callable[[int], Awaitable[None]] | None = None) -> bool:
         """Release local dispatch; never substitute a cloud tariff write."""

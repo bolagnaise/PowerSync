@@ -80,6 +80,13 @@ class GridChargingPermissionError(ValueError):
 
 _LOGGER = logging.getLogger(__name__)
 LEASE_SECONDS = 30
+# A signed dispatch command expires this long after signing (transport
+# _SIGNATURE_TTL_SECONDS); the gateway cannot start it any later.
+DISPATCH_SIGNATURE_TTL_SECONDS = 12
+# Network and gateway processing allowance beyond the signature expiry.
+_LEASE_BOUND_MARGIN_SECONDS = 3
+# google.rpc PERMISSION_DENIED: the gateway refused the request outright.
+_GATEWAY_PERMISSION_DENIED = 7
 RENEW_SECONDS = 10
 TELEMETRY_MAX_AGE_SECONDS = 5
 # Shortest pause before re-reading after a renewal skipped an incomplete sample.
@@ -496,6 +503,9 @@ class LocalBatteryDispatch:
         self._grid_charge_restore = None
         self._prepare_grid = False
         self._resume_confirmed = False
+        # Wall-clock time after which no power request this controller (or a
+        # previous process) could have sent can still be running on the gateway.
+        self._lease_possible_until = 0.0
         self._snapshot_check = None
         self.completion_reason = None
         # The renewal released because a gateway reading was missing or did
@@ -566,6 +576,15 @@ class LocalBatteryDispatch:
         self.pending = True
         self._resume_confirmed = False
         self._command_may_have_reached = True
+        # Anything a previous owner sent was signed before now.
+        self._lease_possible_until = max(self._lease_possible_until,
+            time.time() + DISPATCH_SIGNATURE_TTL_SECONDS + _LEASE_BOUND_MARGIN_SECONDS + LEASE_SECONDS)
+
+    def _permission_refused(self, operation: str) -> bool:
+        """The gateway explicitly refused this exact request as not permitted."""
+        refusal = getattr(self.client, "last_dispatch_refusal", None)
+        return (isinstance(refusal, dict) and refusal.get("operation") == operation
+                and refusal.get("code") == _GATEWAY_PERMISSION_DENIED)
 
     def _device_discharge_limit(self) -> float:
         return self._device_limit("discharge")
@@ -982,6 +1001,9 @@ class LocalBatteryDispatch:
             self._resume_confirmed = False
             self._pending_watts = watts
             submitted_at = time.monotonic()
+            previous_lease_bound = self._lease_possible_until
+            self._lease_possible_until = max(previous_lease_bound,
+                time.time() + DISPATCH_SIGNATURE_TTL_SECONDS + _LEASE_BOUND_MARGIN_SECONDS + remaining)
             try:
                 if self._target_basis == "battery_output":
                     async def stage(expires_at):
@@ -1011,6 +1033,9 @@ class LocalBatteryDispatch:
             except Exception as err:
                 raise DispatchCommandFailed("Local battery dispatch transport failed") from err
             if not accepted:
+                if self._permission_refused("power"):
+                    # Refused outright, so this request can never run.
+                    self._lease_possible_until = previous_lease_bound
                 raise DispatchCommandFailed("Gateway did not acknowledge local battery dispatch")
             self._last_watts = watts
             self._pending_watts = None
@@ -1222,7 +1247,21 @@ class LocalBatteryDispatch:
                 else:
                     accepted = await self.client.resume_battery_operation()
                 if not accepted:
-                    raise ValueError("Gateway did not acknowledge resume; local cleanup remains pending")
+                    if not self._permission_refused("resume"):
+                        raise ValueError("Gateway did not acknowledge resume; local cleanup remains pending")
+                    # A gateway that no longer permits local dispatch (for
+                    # example Powerwall firmware 27.2.0 "operation 1770 not
+                    # granted") can never acknowledge a resume. Every power
+                    # request is a bounded hardware lease, so once the last
+                    # one that could have been accepted has ended, the
+                    # gateway is back in its own mode. Waiting for that bound
+                    # releases ownership instead of blocking all later control.
+                    _LOGGER.warning(
+                        "Gateway refused local resume as not permitted (%s); treating local dispatch "
+                        "as ended once any accepted %ds lease has expired",
+                        (getattr(self.client, "last_dispatch_refusal", None) or {}).get("message"), LEASE_SECONDS)
+                    while time.time() < self._lease_possible_until:
+                        await asyncio.sleep(min(1, self._lease_possible_until - time.time()))
                 self._resume_confirmed = True
             if self._target_basis == "battery_output":
                 while time.time() < self.resume_acceptance_until:

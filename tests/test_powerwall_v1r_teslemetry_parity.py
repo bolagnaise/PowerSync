@@ -1658,3 +1658,30 @@ async def test_zero_soc_is_not_retried_as_missing():
     snap = await client.get_snapshot()
     assert snap.soc == 0
     client._transport.post_v1r.assert_awaited_once()
+
+
+@async_test
+async def test_dispatch_permission_refusal_is_recorded_for_this_task_only():
+    """Ticket 234: firmware 27.2.0 refuses local dispatch with code 7."""
+    reply = transport_pb2.MessageEnvelope()
+    reply.common.error_response.status.code = 7
+    reply.common.error_response.status.message = "authorized client: operation 1770 not granted"
+    transport = _transport_without_key()
+    transport.post_v1r = AsyncMock(return_value=transport_mod.TEDAPIResponse(
+        True, reply.SerializeToString()))
+    refusal = client_mod.PowerwallLocalClient.last_dispatch_refusal.fget
+
+    async def other_task():
+        return refusal(None)
+
+    assert await transport.resume_battery_operation("DIN--1") is False
+    assert refusal(None) == {"operation": "resume", "code": 7,
+                             "message": "authorized client: operation 1770 not granted"}
+    # Another dispatch caller's task cannot inherit a later refusal.
+    seen_elsewhere = asyncio.create_task(other_task())
+    assert await transport.dispatch_battery_power("DIN--1", -5000.0, 30) is False
+    assert refusal(None)["operation"] == "power"
+    transport.post_v1r.return_value = transport_mod.TEDAPIResponse(False, None, http_status=503)
+    assert await transport.resume_battery_operation("DIN--1") is False
+    assert refusal(None) is None
+    assert (await seen_elsewhere)["operation"] == "resume"
