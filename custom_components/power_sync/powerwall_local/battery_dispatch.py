@@ -539,8 +539,13 @@ class LocalBatteryDispatch:
         """Record a gateway fault before cleanup, which can itself fail."""
         self.released_for_gateway_fault = is_gateway_fault(err)
         if self.released_for_gateway_fault and self.gateway_fault is not None:
+            from .control_method import is_permission_refusal
             try:
-                self.gateway_fault()
+                if is_permission_refusal(err):
+                    # Not permitted (firmware 27.2.0): the caller holds local for a day.
+                    self.gateway_fault(refused=True)
+                else:
+                    self.gateway_fault()
             except Exception:
                 _LOGGER.exception("Could not record the Powerwall gateway fault")
 

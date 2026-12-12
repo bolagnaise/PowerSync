@@ -3205,6 +3205,24 @@ def test_permission_denied_local_dispatch_holds_local_for_a_day_and_explains():
     asyncio.run(run())
 
 
+def test_permission_refusal_during_renewal_holds_local_for_a_day():
+    """A lease renewal or headroom refresh refused as not permitted reaches the
+    controller's gateway-fault callback, which must hold local for a day too."""
+    from test_powerwall_control_method import policy
+    ns, c, _client, _saved = load_routing()
+    runtime = ns['_local_powerwall_runtime']
+    err = module.DispatchCommandFailed('renewal refused')
+    err.permission_refused = True
+    c._note_gateway_fault(err)
+    assert policy.local_refusal_active(runtime)
+    ns['async_raise_refusal_notice'].assert_called_once()
+    # An ordinary fault through the same path does not.
+    ns2, c2, _client2, _saved2 = load_routing()
+    c2._note_gateway_fault(module.DispatchCommandFailed('timeout'))
+    assert not policy.local_refusal_active(ns2['_local_powerwall_runtime'])
+    ns2['async_raise_refusal_notice'].assert_not_called()
+
+
 def test_transient_local_dispatch_failure_does_not_raise_the_refusal_notice():
     from test_powerwall_control_method import policy
     async def run():
