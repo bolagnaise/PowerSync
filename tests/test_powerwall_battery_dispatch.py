@@ -3205,6 +3205,18 @@ def test_permission_denied_local_dispatch_holds_local_for_a_day_and_explains():
     asyncio.run(run())
 
 
+def test_accepted_local_command_clears_a_notice_left_by_a_reload():
+    """A reload drops the runtime hold but not the Repairs notice; the next
+    accepted local command still clears it."""
+    from test_powerwall_control_method import policy
+    async def run():
+        ns, c, client, _saved = load_routing()
+        assert policy.LOCAL_REFUSED_UNTIL_KEY not in ns['_local_powerwall_runtime']
+        await ns['_try_local_powerwall_force']('charge', call(source='user'), 15, 500)
+        ns['async_clear_refusal_notice'].assert_called_once()
+    asyncio.run(run())
+
+
 def test_permission_refusal_during_renewal_holds_local_for_a_day():
     """A lease renewal or headroom refresh refused as not permitted reaches the
     controller's gateway-fault callback, which must hold local for a day too."""

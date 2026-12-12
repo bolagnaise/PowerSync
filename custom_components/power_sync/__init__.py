@@ -39285,9 +39285,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 update_native_charge_alert(hass, entry.entry_id, None)
             state["command_status"] = "accepted"
             from .powerwall_local.control_method import clear_local_refusal
-            if clear_local_refusal(_local_powerwall_runtime):
-                from .powerwall_local.refusal_notice import async_clear_refusal_notice
-                async_clear_refusal_notice(hass, entry.entry_id)
+            from .powerwall_local.refusal_notice import async_clear_refusal_notice
+            clear_local_refusal(_local_powerwall_runtime)
+            # The notice outlives a reload that drops the runtime hold, so an
+            # accepted command always clears it (a no-op when none is raised).
+            async_clear_refusal_notice(hass, entry.entry_id)
             state["gateway_discharge_limit_w"] = result.get("gateway_discharge_limit_w")
             state["gateway_charge_limit_w"] = result.get("gateway_charge_limit_w")
             await persist_force_mode_state()
