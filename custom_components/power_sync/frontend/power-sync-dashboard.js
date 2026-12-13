@@ -4053,6 +4053,9 @@ class PsPlanCard extends PsCardBase {
     const pct = v => (Number.isFinite(psPercent(v)) ? `${Math.round(psPercent(v))}%` : null);
     const resRows = [
       ['Export floor in use', pct(rv.active_software_floor_percent)],
+      ['Floor before cheap charging', rv.pre_refill_export_floor && pct(rv.pre_refill_export_floor.lowest_floor_percent)
+        ? `${pct(rv.pre_refill_export_floor.lowest_floor_percent)} until ${psTime(hass, new Date(rv.pre_refill_export_floor.eased_until))}`
+        : null],
       ['Recommended floor', pct(rv.recommended_percent)],
       ['Your minimum', pct(rv.manual_minimum_percent)],
       ['Hardware reserve', pct(rv.hardware_baseline_percent)],
