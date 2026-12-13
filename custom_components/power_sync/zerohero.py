@@ -402,7 +402,9 @@ def _tariff_sell_rate_at(
                 covered = start <= minute < end
             if covered:
                 return rate
-    return None
+    # Periods without an entry fall back to the tariff-wide rate, as the TOU
+    # price forecast does.
+    return _canonical_tariff_rate(sell_rates.get("ALL"))
 
 
 def zerohero_inclusive_base_rate(

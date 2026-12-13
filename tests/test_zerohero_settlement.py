@@ -417,3 +417,13 @@ def test_inclusive_tariff_without_adjacent_rate_uses_zero_base():
     config = zerohero.zerohero_config_from_entry(entry, _tesla_zerohero_tariff(12, 15))
 
     assert config.inclusive_base_rate == pytest.approx(0.0)
+
+
+def test_inclusive_base_rate_uses_tariff_wide_feed_in_fallback():
+    entry = SimpleNamespace(data={"electricity_provider": "globird"}, options={})
+    tariff = _tesla_zerohero_tariff(12, 15)
+    tariff["sell_rates"] = {"ON_PEAK": 0.10, "ALL": 0.02}
+
+    config = zerohero.zerohero_config_from_entry(entry, tariff)
+
+    assert config.inclusive_base_rate == pytest.approx(0.02)

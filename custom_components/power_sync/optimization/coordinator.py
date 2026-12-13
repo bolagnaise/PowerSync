@@ -5942,6 +5942,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Keep planned grid import out of every no-import window, even
             # when that local day has exhausted its export bonus allowance.
             import_prices[idx] += 5.0
+            if idx < len(export_prices):
+                # A tariff showing Super Export across the window would
+                # otherwise value every window kWh at the bucket rate, also
+                # once the bucket is spent.
+                export_prices[idx] = zerohero_window_base_price(
+                    config, ts, export_prices[idx]
+                )
             tariff_day = ts.date().isoformat()
             if tariff_day == current_day:
                 day_cap = remaining_cap
@@ -5954,12 +5961,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             export_groups[idx] = tariff_day
             export_caps[tariff_day] = day_cap
-            if idx < len(export_prices):
-                # A tariff showing Super Export across the window would
-                # otherwise value every window kWh at the bucket rate.
-                export_prices[idx] = zerohero_window_base_price(
-                    config, ts, export_prices[idx]
-                )
             base_fit = max(0.0, export_prices[idx] if idx < len(export_prices) else 0.0)
             self._last_zerohero_bonus_prices[idx] = max(
                 0.0,

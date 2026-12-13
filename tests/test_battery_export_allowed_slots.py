@@ -15939,6 +15939,13 @@ def test_zerohero_tariff_showing_super_export_prices_bucket_overflow_at_base(
     priority = coordinator._priority_export_slots_for_run(n, settlement_prices)
     assert all(priority[idx] for idx in window)
 
+    # Once today's bucket is spent the window still prices at the 2c base.
+    coordinator._actual_zerohero_bonus_export_kwh_today = 15.0
+    spent_prices = [0.10 if 18 <= ts.hour < 21 else 0.02 for ts in timestamps]
+    coordinator._apply_zerohero_optimizer_inputs([0.53] * n, spent_prices)
+    assert all(spent_prices[idx] == pytest.approx(0.02) for idx in window)
+    assert not any(coordinator._last_zerohero_bonus_prices[idx] for idx in window)
+
 
 def test_cost_neutral_daily_target_replaces_supply_charge_each_day(opt_module):
     """ZeroHero example: $1.64 supply less an expected $1 credit = $0.64."""
