@@ -15930,6 +15930,15 @@ def test_zerohero_tariff_showing_super_export_prices_bucket_overflow_at_base(
     assert coordinator._last_zerohero_bonus_cap_kwh == pytest.approx(15.0)
     assert export_prices[0] == pytest.approx(0.02)
 
+    # A 5c minimum export price must judge the payable 2c + 8c bucket price,
+    # not the rebased 2c base, while the bucket has room.
+    coordinator._config.min_export_price = 0.05
+    allowed = coordinator._battery_export_allowed_slots(n, settlement_prices)
+    assert all(allowed[idx] for idx in window)
+    assert not any(allowed[idx] for idx in range(n) if idx not in window)
+    priority = coordinator._priority_export_slots_for_run(n, settlement_prices)
+    assert all(priority[idx] for idx in window)
+
 
 def test_cost_neutral_daily_target_replaces_supply_charge_each_day(opt_module):
     """ZeroHero example: $1.64 supply less an expected $1 credit = $0.64."""

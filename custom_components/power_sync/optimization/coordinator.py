@@ -16326,7 +16326,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         if min_export_price > 0:
             real_price_allowed = battery_export_allowed_slots(
-                (export_prices or [])[:n],
+                self._min_export_gate_prices(n, export_prices),
                 min_export_price,
             )
             allowed = [
@@ -16356,6 +16356,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             entry_data.get("calibration_suspected")
             or entry_data.get("calibration_export_refused")
         )
+
+    def _min_export_gate_prices(
+        self,
+        n: int,
+        export_prices: list[float] | None,
+    ) -> list[float]:
+        """Return payable export prices for the minimum export price gate.
+
+        A capped ZeroHero Super Export top-up still available in a slot counts
+        toward the floor, so rebasing an inclusive tariff to its base rate
+        cannot block exports the bucket would pay for.
+        """
+        prices = [float(value or 0.0) for value in (export_prices or [])[:n]]
+        bonus = getattr(self, "_last_zerohero_bonus_prices", None) or []
+        if not prices or not any(bonus) or self._zerohero_config() is None:
+            return prices
+        bonus_slots = self._zerohero_bonus_window_slots(len(prices))
+        for idx in range(min(len(prices), len(bonus), len(bonus_slots))):
+            if bonus_slots[idx]:
+                prices[idx] += max(0.0, float(bonus[idx] or 0.0))
+        return prices
 
     def _priority_export_slots_for_run(
         self,
@@ -16392,7 +16413,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         if min_export_price > 0:
             real_price_allowed = battery_export_allowed_slots(
-                (export_prices or [])[:n],
+                self._min_export_gate_prices(n, export_prices),
                 min_export_price,
             )
             allowed = [
