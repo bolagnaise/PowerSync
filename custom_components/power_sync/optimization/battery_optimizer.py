@@ -11269,6 +11269,24 @@ class BatteryOptimizer:
             profit_max_solar_export_slots or [False] * n
         )
         manual_control_slots = manual_control_slots or [None] * n
+        # When solar would otherwise be curtailed, round-trip losses are free,
+        # so the LP may charge from that solar and discharge to the grid in
+        # the same slot. A battery runs one direction at a time: keep only the
+        # net flow, before any lookahead or action reads these arrays.
+        # Reading the discharge alone labelled a solar-export slot as battery
+        # export and walked the projected SOC down, and the command passes
+        # then kept the evening window in self-use (ticket 242).
+        battery_charge = list(battery_charge)
+        battery_discharge = list(battery_discharge)
+        for idx in range(min(n, len(battery_charge), len(battery_discharge))):
+            if (
+                manual_control_slots[idx] is None
+                and battery_charge[idx] > 0.0
+                and battery_discharge[idx] > 0.0
+            ):
+                net_kw = battery_charge[idx] - battery_discharge[idx]
+                battery_charge[idx] = max(0.0, net_kw)
+                battery_discharge[idx] = max(0.0, -net_kw)
         actions = []
         soc = soc_0
         optimizer_reserve = max(0.0, min(1.0, self.backup_reserve))

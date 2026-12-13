@@ -6769,3 +6769,100 @@ def test_negative_export_still_prefers_curtailment(battery_optimizer_module):
     # Automatic curtailment acts on negative export, so the plan curtails the
     # whole surplus rather than exporting it.
     assert result.solar_curtailment_w == pytest.approx([4000.0, 4000.0], abs=1.0)
+
+
+def test_simultaneous_solar_charge_and_battery_export_reports_net_flow(
+    battery_optimizer_module,
+):
+    """Ticket 242: free (curtailed) solar lets the LP charge and discharge in
+    one slot. The schedule must report the net flow, not battery export."""
+    optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=48000,
+        max_charge_w=25000,
+        max_discharge_w=25000,
+        max_grid_export_w=10000,
+        backup_reserve=0.02,
+        interval_minutes=60,
+        horizon_hours=1,
+    )
+
+    schedule = optimizer._build_schedule(
+        1,
+        grid_import=[0.0],
+        grid_export=[10.0],
+        battery_charge=[15.0],
+        battery_discharge=[10.0],
+        solar=[20.0],
+        load=[5.0],
+        soc_0=0.9,
+    )
+
+    action = schedule.actions[0]
+    assert action.action != "export"
+    assert action.battery_discharge_w == 0
+    assert action.battery_charge_w == pytest.approx(5000.0)
+    assert action.soc > 0.9
+
+
+def test_full_battery_with_curtailed_midday_solar_keeps_evening_export(
+    battery_optimizer_module,
+):
+    """Ticket 242: a full battery at midday with solar above the export limit
+    must still export through the whole evening priority window."""
+    module = battery_optimizer_module
+    tz = timezone(timedelta(hours=11))
+    start = datetime(2026, 12, 13, 12, 0, tzinfo=tz)
+    interval = 15
+    n = 24 * 60 // interval
+    timestamps = [start + timedelta(minutes=interval * i) for i in range(n)]
+
+    def hour(ts):
+        return ts.hour + ts.minute / 60
+
+    def solar_kw(ts):
+        x = hour(ts)
+        if 6 <= x < 10:
+            return 4.0 * (x - 6)
+        if 10 <= x < 15:
+            return 22.0
+        if 15 <= x < 19:
+            return 22.0 * (19 - x) / 4
+        return 0.0
+
+    priority = [17 <= ts.hour < 21 for ts in timestamps]
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=48000,
+        max_charge_w=25000,
+        max_discharge_w=25000,
+        max_grid_export_w=10000,
+        backup_reserve=0.02,
+        interval_minutes=interval,
+        horizon_hours=24,
+    )
+    result = optimizer.optimize(
+        import_prices=[
+            0.11 if 10 <= ts.hour < 14 else 0.42 if 16 <= ts.hour < 21 else 0.32
+            for ts in timestamps
+        ],
+        export_prices=[0.28 if p else 0.03 for p in priority],
+        solar_forecast=[solar_kw(ts) for ts in timestamps],
+        load_forecast=[5.0 if 7 <= hour(ts) < 22 else 0.7 for ts in timestamps],
+        current_soc=1.0,
+        allow_battery_export=True,
+        priority_export_slots=priority,
+        priority_export_enabled=True,
+        disable_idle=True,
+        export_reserve_floor=0.16,
+        schedule_timestamps=timestamps,
+    )
+
+    assert result.solver_used == "highs"
+    actions = result.schedule.actions
+    before_window = [i for i, ts in enumerate(timestamps) if ts.hour < 17 and ts.day == 13]
+    assert all(actions[i].action != "export" for i in before_window)
+    assert min(actions[i].soc for i in before_window) > 0.95
+    window = [i for i, p in enumerate(priority) if p and timestamps[i].day == 13]
+    exported_kwh = sum(result.grid_export_w[i] for i in window) * interval / 60000
+    # Old behaviour exported 12.5 kWh and held ~54% overnight.
+    assert exported_kwh > 20.0
+    assert actions[window[-1]].soc < 0.35
