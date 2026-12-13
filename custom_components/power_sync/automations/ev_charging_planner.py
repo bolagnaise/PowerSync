@@ -157,6 +157,11 @@ MIN_CHARGING_POWER_KW = 1.4
 FULL_EV_SOC = 100
 EXTERNAL_SCHEDULED_STOP_SUPPRESS_SECONDS = 15 * 60
 EXTERNAL_SMART_SCHEDULE_STOP_SUPPRESS_SECONDS = 15 * 60
+# A running grid charge keeps going when the next planned grid window starts
+# within this gap at no higher price. Each replan can move a window start by a
+# few minutes; stopping for that gap and restarting a Tesla can fail and lose
+# the whole window (live 2026-12-14: stopped at 04:19 for a 04:20 window).
+PLANNED_WINDOW_BRIDGE_SECONDS = 15 * 60
 AUTO_SCHEDULE_START_RETRY_BASE_SECONDS = 30
 # Smart Schedule evaluates every 30 s; a should-charge decision older than
 # this no longer stops standalone Solar Surplus from claiming the car.
@@ -405,6 +410,51 @@ def _hourly_battery_charge_kw(
         for hour, profile in sorted(pieces.items())
         if any(kw > 1e-9 for _, _, kw in profile)
     }
+
+
+
+
+
+
+def _ev_refusal_sequence_or_none(hass, config_entry):
+    """The EV refusal counter, or None where no runtime data exists."""
+    try:
+        from .ev_ownership import ev_refusal_sequence
+
+        return ev_refusal_sequence(hass, config_entry)
+    except Exception:  # noqa: BLE001 - diagnostics only
+        return None
+
+
+def _planned_grid_window_bridge(windows, now, current_price_cents):
+    """Return the next planned grid window a running charge can run into.
+
+    Only a grid window starting within PLANNED_WINDOW_BRIDGE_SECONDS whose
+    price is not below the live price qualifies, so bridging never buys
+    dearer energy than the plan was about to buy anyway.
+    """
+    best = None
+    for window in windows or ():
+        if not str(getattr(window, "source", "")).startswith("grid"):
+            continue
+        try:
+            window_start, _window_end, comparison_now = (
+                _schedule_window_for_comparison(
+                    window.start_time,
+                    window.end_time,
+                    now,
+                )
+            )
+        except (TypeError, ValueError):
+            continue
+        gap = (window_start - comparison_now).total_seconds()
+        if not 0 < gap <= PLANNED_WINDOW_BRIDGE_SECONDS:
+            continue
+        if current_price_cents > float(window.price_cents_kwh) + 0.5:
+            continue
+        if best is None or window_start < best[1]:
+            best = (window, window_start)
+    return best
 
 
 def _schedule_window_for_comparison(
@@ -4950,9 +5000,14 @@ class ChargingPlanner:
         is_time_critical: bool = False,
         solar_session_active: bool = False,
         no_grid: bool = False,
+        charging_now: bool = False,
     ) -> Tuple[bool, str, str]:
         """
         Real-time decision: should we charge right now?
+
+        ``charging_now`` (the car is already charging under this schedule)
+        lets a running grid charge continue across a short gap before the
+        next planned grid window instead of stopping and restarting.
 
         ``no_grid`` (the car may not import grid now) disables every
         unplanned grid start: free, cheap, better-than-planned and negative.
@@ -5042,6 +5097,17 @@ class ChargingPlanner:
                 f"({window.source}, {window.price_cents_kwh:.1f}c/kWh)"
             )
             return True, f"In planned {window.source} window ({window.price_cents_kwh:.0f}c)", window.source
+
+        if charging_now and not no_grid and current_price_cents is not None:
+            bridge = _planned_grid_window_bridge(plan.windows, now, current_price_cents)
+            if bridge is not None:
+                window, window_start = bridge
+                return (
+                    True,
+                    f"Continuing into planned {window.source} window at "
+                    f"{window_start.strftime('%H:%M')} ({window.price_cents_kwh:.0f}c)",
+                    window.source,
+                )
 
         # A partially usable free period may not appear in a time-critical
         # plan when it cannot supply all energy required before departure.
@@ -7953,6 +8019,7 @@ class AutoScheduleExecutor:
             is_time_critical=is_time_critical,
             solar_session_active=solar_session_active,
             no_grid=effective_limit_grid,
+            charging_now=bool(state.is_charging),
         )
         if state.is_charging:
             # Phase 2: the planner itself refuses on a missing retail or
@@ -9725,6 +9792,7 @@ class AutoScheduleExecutor:
                 "reserve_battery_charge": False,
             })
 
+        refusal_seq_before = _ev_refusal_sequence_or_none(self.hass, self.config_entry)
         try:
             success = await _action_start_ev_charging_dynamic(
                 self.hass, self.config_entry, params, context=None
@@ -9746,6 +9814,25 @@ class AutoScheduleExecutor:
                 from .ev_ownership import latest_ev_refusal
 
                 refusal = latest_ev_refusal(self.hass, self.config_entry, vehicle_id)
+                guard_reason = params.get("_rate_refusal_reason")
+                if (
+                    guard_reason
+                    and refusal_seq_before is not None
+                    and _ev_refusal_sequence_or_none(self.hass, self.config_entry)
+                    == refusal_seq_before
+                ):
+                    # The Tesla command guard refuses before the start body
+                    # runs, so nothing recorded why (live 2026-12-14: seven
+                    # restarts logged "no reason recorded").
+                    from .ev_ownership import record_ev_refusal
+
+                    refusal = record_ev_refusal(
+                        self.hass,
+                        self.config_entry,
+                        vehicle_id,
+                        command=f"start_{params.get('owner_mode')}",
+                        reason=f"command guard refused: {guard_reason}",
+                    )
                 reason = str((refusal or {}).get("reason") or "")
                 if (
                     "already owns this loadpoint" in reason
