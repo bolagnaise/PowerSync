@@ -2222,6 +2222,9 @@ CONF_AWAY_DISABLED_AT = "away_disabled_at"  # ISO timestamp when away mode was t
 CONF_AMBER_FORECAST_CONFIDENCE_ENABLED = "amber_forecast_confidence_enabled"
 CONF_PROFIT_MAX_ENABLED = "profit_max_enabled"  # Whether profit maximisation mode is on
 CONF_COST_NEUTRAL_ENABLED = "cost_neutral_enabled"  # Cap daily battery-export earnings at projected costs
+# Optional $/day Cost Neutral target; unset means chase the daily supply charge.
+CONF_COST_NEUTRAL_DAILY_TARGET = "cost_neutral_daily_target"
+COST_NEUTRAL_DAILY_TARGET_MAX = 20.0  # keep in step with optimization/cost_neutral.py
 # Form-only Battery goal select; stored as the two flags above.
 CONF_BATTERY_GOAL = "battery_goal"
 BATTERY_GOAL_STANDARD = "standard"

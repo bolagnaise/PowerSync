@@ -107,3 +107,15 @@ def test_elapsed_settlement_time_uses_real_instants_across_dst_fallback():
     second_130 = datetime(2026, 4, 5, 2, 30, tzinfo=local_tz, fold=1)
 
     assert elapsed_settlement_seconds(first_130, second_130) == 3600.0
+
+
+def test_parse_cost_neutral_daily_target_accepts_blank_and_bounds():
+    parse = MODULE.parse_cost_neutral_daily_target
+    assert parse(None) == (True, None)
+    assert parse("") == (True, None)
+    assert parse("  ") == (True, None)
+    assert parse(0) == (True, 0.0)
+    assert parse("0.64") == (True, 0.64)
+    assert parse(20) == (True, 20.0)
+    for bad in (-0.01, 20.01, True, "abc", float("nan"), float("inf")):
+        assert parse(bad) == (False, None)

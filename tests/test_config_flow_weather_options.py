@@ -2402,6 +2402,9 @@ def test_native_optimizer_saves_daily_supply_charge_for_custom_tou(
         "__package__": settings.__package__,
         "_default_optimizer_specs_for": lambda system: (10000, 5000, 5000),
         "merge_optimization_section_input": settings.merge_optimization_section_input,
+        "parse_cost_neutral_daily_target": load_power_sync_submodule(
+            "optimization.cost_neutral"
+        ).parse_cost_neutral_daily_target,
         "apply_ai_summary_settings": lambda options, changes: (options, {}),
         "configured_local_timeout": lambda entry: 30,
         "configured_openai_model": lambda entry: "",

@@ -549,6 +549,7 @@
           "profit_max_enabled": "Enable Profit Max",
           "cost_neutral_enabled": "Enable Cost Neutral",
           "daily_supply_charge": "Daily supply charge",
+          "cost_neutral_daily_target": "Cost Neutral daily target (optional)",
           "charge_by_time_enabled": "Enable Charge By Time",
           "charge_by_time_target_time": "Charge By Time target time",
           "charge_by_time_target_soc": "Charge By Time target SOC"
@@ -587,6 +588,7 @@
           "profit_max_enabled": "Let Smart Optimization prioritise profitable export opportunities instead of holding battery charge for later by default. Mutually exclusive with Cost Neutral.",
           "cost_neutral_enabled": "Allow discretionary battery export only until today's projected supply and import costs are offset, then preserve the battery for self-consumption. Natural solar export is not capped. Mutually exclusive with Profit Max.",
           "daily_supply_charge": "Fixed daily electricity supply charge per day in your tariff currency, not cents (for example 1.67 for 166.67 c/day). Included in the Cost Neutral target, Amber metered totals and the dashboard net cost. Enter 0 when your plan has no fixed daily charge.",
+          "cost_neutral_daily_target": "Optional. The dollar amount per day Cost Neutral should cover with battery export, in place of the daily supply charge. Leave blank to use the daily supply charge. Use it to count a retailer credit you expect to earn, for example GloBird ZeroHero: 1.64 supply charge minus the 1.00 credit = 0.64. Each day stands alone, so a missed credit is not made up the next day. Only changes planning, not cost reporting.",
           "charge_by_time_enabled": "Force Smart Optimization to reach the configured target SOC by the configured time.",
           "charge_by_time_target_time": "HH:MM time for Charge By Time to reach the configured target SOC. Default 17:15.",
           "charge_by_time_target_soc": "Battery SOC Charge By Time should target by the configured time. Default 100%."
@@ -602,6 +604,7 @@
               "profit_max_enabled": "Enable Profit Max",
               "cost_neutral_enabled": "Enable Cost Neutral",
               "daily_supply_charge": "Daily supply charge",
+              "cost_neutral_daily_target": "Cost Neutral daily target (optional)",
               "charge_by_time_enabled": "Enable Charge By Time",
               "charge_by_time_target_time": "Charge By Time target time",
               "charge_by_time_target_soc": "Charge By Time target SOC"
@@ -613,6 +616,7 @@
               "profit_max_enabled": "Let Smart Optimization prioritise profitable export opportunities instead of holding battery charge for later by default. Mutually exclusive with Cost Neutral.",
               "cost_neutral_enabled": "Allow discretionary battery export only until today's projected supply and import costs are offset, then preserve the battery for self-consumption. Natural solar export is not capped. Mutually exclusive with Profit Max.",
               "daily_supply_charge": "Fixed daily electricity supply charge per day in your tariff currency, not cents (for example 1.67 for 166.67 c/day). Included in the Cost Neutral target, Amber metered totals and the dashboard net cost. Enter 0 when your plan has no fixed daily charge.",
+              "cost_neutral_daily_target": "Optional. The dollar amount per day Cost Neutral should cover with battery export, in place of the daily supply charge. Leave blank to use the daily supply charge. Use it to count a retailer credit you expect to earn, for example GloBird ZeroHero: 1.64 supply charge minus the 1.00 credit = 0.64. Each day stands alone, so a missed credit is not made up the next day. Only changes planning, not cost reporting.",
               "charge_by_time_enabled": "Force Smart Optimization to reach the configured target SOC by the configured time.",
               "charge_by_time_target_time": "HH:MM time for Charge By Time to reach the configured target SOC. Default 17:15.",
               "charge_by_time_target_soc": "Battery SOC Charge By Time should target by the configured time. Default 100%."
@@ -2112,6 +2116,7 @@
               "profit_max_enabled": "Enable Profit Max",
               "cost_neutral_enabled": "Enable Cost Neutral",
               "daily_supply_charge": "Daily supply charge",
+              "cost_neutral_daily_target": "Cost Neutral daily target (optional)",
               "charge_by_time_enabled": "Enable Charge By Time",
               "charge_by_time_target_time": "Charge By Time target time",
               "charge_by_time_target_soc": "Charge By Time target SOC"
@@ -2123,6 +2128,7 @@
               "profit_max_enabled": "Let Smart Optimization prioritise profitable export opportunities instead of holding battery charge for later by default. Mutually exclusive with Cost Neutral.",
               "cost_neutral_enabled": "Allow discretionary battery export only until today's projected supply and import costs are offset, then preserve the battery for self-consumption. Natural solar export is not capped. Mutually exclusive with Profit Max.",
               "daily_supply_charge": "Fixed daily electricity supply charge per day in your tariff currency, not cents (for example 1.67 for 166.67 c/day). Included in the Cost Neutral target, Amber metered totals and the dashboard net cost. Enter 0 when your plan has no fixed daily charge.",
+              "cost_neutral_daily_target": "Optional. The dollar amount per day Cost Neutral should cover with battery export, in place of the daily supply charge. Leave blank to use the daily supply charge. Use it to count a retailer credit you expect to earn, for example GloBird ZeroHero: 1.64 supply charge minus the 1.00 credit = 0.64. Each day stands alone, so a missed credit is not made up the next day. Only changes planning, not cost reporting.",
               "charge_by_time_enabled": "Force Smart Optimization to reach the configured target SOC by the configured time.",
               "charge_by_time_target_time": "HH:MM time for Charge By Time to reach the configured target SOC. Default 17:15.",
               "charge_by_time_target_soc": "Battery SOC Charge By Time should target by the configured time. Default 100%."
@@ -2299,6 +2305,7 @@
           "profit_max_enabled": "Enable Profit Max",
           "cost_neutral_enabled": "Enable Cost Neutral",
           "daily_supply_charge": "Daily supply charge",
+          "cost_neutral_daily_target": "Cost Neutral daily target (optional)",
           "charge_by_time_enabled": "Enable Charge By Time",
           "charge_by_time_target_time": "Charge By Time target time",
           "charge_by_time_target_soc": "Charge By Time target SOC"
@@ -2337,6 +2344,7 @@
           "profit_max_enabled": "Let Smart Optimization prioritise profitable export opportunities instead of holding battery charge for later by default. Mutually exclusive with Cost Neutral.",
           "cost_neutral_enabled": "Allow discretionary battery export only until today's projected supply and import costs are offset, then preserve the battery for self-consumption. Natural solar export is not capped. Mutually exclusive with Profit Max.",
           "daily_supply_charge": "Fixed daily electricity supply charge per day in your tariff currency, not cents (for example 1.67 for 166.67 c/day). Included in the Cost Neutral target, Amber metered totals and the dashboard net cost. Enter 0 when your plan has no fixed daily charge.",
+          "cost_neutral_daily_target": "Optional. The dollar amount per day Cost Neutral should cover with battery export, in place of the daily supply charge. Leave blank to use the daily supply charge. Use it to count a retailer credit you expect to earn, for example GloBird ZeroHero: 1.64 supply charge minus the 1.00 credit = 0.64. Each day stands alone, so a missed credit is not made up the next day. Only changes planning, not cost reporting.",
           "charge_by_time_enabled": "Force Smart Optimization to reach the configured target SOC by the configured time.",
           "charge_by_time_target_time": "HH:MM time for Charge By Time to reach the configured target SOC. Default 17:15.",
           "charge_by_time_target_soc": "Battery SOC Charge By Time should target by the configured time. Default 100%."

@@ -15884,3 +15884,134 @@ def test_block_battery_export_restores_active_optimizer_export_ticket_483(
     assert coordinator._optimizer_force_state["active"] is False
     assert coordinator._last_executed_planned_action == "export"
     assert coordinator._last_executed_action == "self_consumption"
+
+
+def test_zerohero_tariff_showing_super_export_prices_bucket_overflow_at_base(
+    opt_module,
+    monkeypatch,
+):
+    """A tariff with 10c across 18-21 must not value all window export at 10c."""
+    aest = timezone(timedelta(hours=10))
+    start = datetime(2026, 12, 13, 17, 0, tzinfo=aest)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: start)
+    coordinator = _coordinator(opt_module, "globird")
+    tariff = {
+        "plan_name": "Zerohero",
+        "buy_rates": {"PEAK": 0.53, "FREE": 0.0},
+        "sell_rates": {"SUPER": 0.10, "PEAK_FIT": 0.02, "FREE": 0.0},
+        "tou_periods": {
+            "SUPER": [{"fromHour": 18, "fromMinute": 0, "toHour": 21, "toMinute": 0}],
+            "PEAK_FIT": [
+                {"fromHour": 16, "fromMinute": 0, "toHour": 18, "toMinute": 0},
+                {"fromHour": 21, "fromMinute": 0, "toHour": 23, "toMinute": 0},
+            ],
+            "FREE": [{"fromHour": 11, "fromMinute": 0, "toHour": 14, "toMinute": 0}],
+        },
+    }
+    coordinator._get_tou_tariff_schedule = lambda: tariff
+    n = 6 * 12
+    timestamps = [start + timedelta(minutes=5 * idx) for idx in range(n)]
+    coordinator._last_price_timestamps = timestamps
+    export_prices = [
+        0.10 if 18 <= ts.hour < 21 else 0.02 for ts in timestamps
+    ]
+    settlement_prices = list(export_prices)
+
+    coordinator._apply_zerohero_optimizer_inputs([0.53] * n, export_prices)
+    coordinator._rebase_zerohero_inclusive_export_prices(settlement_prices)
+
+    window = [idx for idx, ts in enumerate(timestamps) if 18 <= ts.hour < 21]
+    assert window
+    for idx in window:
+        # Base 2c plus a capped 8c top-up: 10c only for the 15 kWh bucket.
+        assert export_prices[idx] == pytest.approx(0.02)
+        assert settlement_prices[idx] == pytest.approx(0.02)
+        assert coordinator._last_zerohero_bonus_prices[idx] == pytest.approx(0.08)
+    assert coordinator._last_zerohero_bonus_cap_kwh == pytest.approx(15.0)
+    assert export_prices[0] == pytest.approx(0.02)
+
+
+def test_cost_neutral_daily_target_replaces_supply_charge_each_day(opt_module):
+    """ZeroHero example: $1.64 supply less an expected $1 credit = $0.64."""
+    coordinator = _cost_neutral_accounting_coordinator(
+        opt_module,
+        "globird",
+        supply_charge=1.64,
+    )
+    local_tz = timezone(timedelta(hours=10))
+    now = datetime(2026, 12, 13, 22, 0, tzinfo=local_tz)
+    timestamps = [now + timedelta(hours=idx) for idx in range(4)]
+
+    def _caps():
+        plan, status = coordinator._cost_neutral_solve_inputs(
+            now=now,
+            timestamps=timestamps,
+            import_prices=[0.0] * 4,
+            export_prices=[0.10] * 4,
+            export_bonus_prices=None,
+            export_bonus_cap_kwh=None,
+            import_bonus_prices=None,
+            import_bonus_cap_kwh=None,
+            solar=[0.0] * 4,
+            load=[0.0] * 4,
+            current_soc=0.5,
+        )
+        return plan.earnings_caps_by_day, status
+
+    caps, status = _caps()
+    assert caps == pytest.approx({"2026-12-13": 1.64, "2026-12-14": 1.64})
+    assert status["supply_charge"]["source"] == "configured_daily"
+
+    coordinator._entry.options["cost_neutral_daily_target"] = 0.64
+    caps, status = _caps()
+    # Applies to every day independently; a missed credit never carries over.
+    assert caps == pytest.approx({"2026-12-13": 0.64, "2026-12-14": 0.64})
+    assert status["supply_charge"] == {
+        "value": pytest.approx(0.64),
+        "source": "cost_neutral_target",
+    }
+
+    coordinator._entry.options["cost_neutral_daily_target"] = 0.0
+    caps, _status = _caps()
+    assert caps == pytest.approx({"2026-12-13": 0.0, "2026-12-14": 0.0})
+
+    coordinator._entry.options["cost_neutral_daily_target"] = None
+    caps, status = _caps()
+    assert caps == pytest.approx({"2026-12-13": 1.64, "2026-12-14": 1.64})
+    assert status["supply_charge"]["source"] == "configured_daily"
+
+
+def test_cost_neutral_daily_target_setting_persists_clears_and_validates(
+    opt_module,
+):
+    coordinator = _coordinator(opt_module, "globird")
+    updates, run_calls, background_tasks = _prepare_enabled_settings_coordinator(
+        coordinator
+    )
+
+    result = asyncio.run(
+        coordinator.set_settings({"cost_neutral_daily_target": 0.64})
+    )
+    assert result["success"] is True
+    assert result["changes"] == ["cost_neutral_daily_target: 0.64"]
+    assert updates[-1]["options"]["cost_neutral_daily_target"] == pytest.approx(0.64)
+    assert updates[-1]["data"]["cost_neutral_daily_target"] == pytest.approx(0.64)
+    assert background_tasks[-1] == "powersync_settings_reoptimize"
+
+    result = asyncio.run(
+        coordinator.set_settings({"cost_neutral_daily_target": None})
+    )
+    assert result["success"] is True
+    assert result["changes"] == [
+        "cost_neutral_daily_target: daily supply charge"
+    ]
+    assert updates[-1]["options"]["cost_neutral_daily_target"] is None
+
+    writes_before = len(updates)
+    for bad in (-0.5, 25, True, "abc"):
+        result = asyncio.run(
+            coordinator.set_settings({"cost_neutral_daily_target": bad})
+        )
+        assert result["success"] is False
+        assert "Cost Neutral daily target" in result["error"]
+    assert len(updates) == writes_before
