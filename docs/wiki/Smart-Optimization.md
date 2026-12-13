@@ -199,6 +199,18 @@ and two-day plans. Solar headroom, export limits and separate daily budgets can
 still make some lower-rate exports useful; Cost Neutral is not a battery-life
 optimization mode.
 
+### Cost Neutral daily target
+
+By default Cost Neutral aims to cover the daily supply charge plus the day's
+imports. **Cost Neutral daily target (optional)** replaces the supply charge
+with your own dollar amount per day. Leave it blank to keep using the supply
+charge. A typical use is a retailer credit you expect to earn: with a $1.64
+supply charge and the GloBird ZeroHero $1 credit, a target of $0.64 exports
+about $1 less from the battery each day. Each day stands alone, so a missed
+credit is not made up the next day. The target only changes planning, not cost
+reporting. Set it under Smart Optimization > Core goals, on the dashboard, or
+in the app.
+
 ## Solver timing and EV charging
 
 Each primary HiGHS solve has a 30-second allowance. It stops early once its
@@ -438,6 +450,10 @@ auto-migrate existing saved ZeroHero settings.
 Base import and feed-in rates still come from the Tesla tariff or PowerSync
 custom tariff. ZeroHero Super Export is modeled separately as a capped export
 top-up, and ZeroCharge is modeled separately as a capped free-import window.
+If your tariff already shows the Super Export rate across the evening window,
+PowerSync still pays it only on the daily bucket (for example 15 kWh). Window
+export beyond the bucket is valued at the tariff's feed-in rate just before the
+window (or just after it, else 0c).
 For Jul 2026 terms this means a 12:00-15:00 free-import window with a 50 kWh
 daily cap, plus the 18:00-21:00 Super Export/no-import window.
 

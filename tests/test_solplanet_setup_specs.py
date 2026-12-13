@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from conftest import load_real_power_sync_const
+from conftest import load_power_sync_submodule, load_real_power_sync_const
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +66,9 @@ def setup_flow():
         _form_nonnegative_cents_to_price=lambda value: float(value or 0) / 100,
         _form_percent_to_ratio=lambda value, default: float(value or default * 100) / 100,
         battery_goal_flags=lambda value: (False, False, False),
+        parse_cost_neutral_daily_target=load_power_sync_submodule(
+            "optimization.cost_neutral"
+        ).parse_cost_neutral_daily_target,
     )
     module = ast.fix_missing_locations(ast.Module(
         body=[helper, sections, flatten, group, method], type_ignores=[]

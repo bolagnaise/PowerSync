@@ -187,6 +187,35 @@ class CostNeutralPlan:
         )
 
 
+# Config entry key (mirrors const.CONF_COST_NEUTRAL_DAILY_TARGET).
+COST_NEUTRAL_DAILY_TARGET_KEY = "cost_neutral_daily_target"
+COST_NEUTRAL_DAILY_TARGET_MAX = 20.0
+
+
+def parse_cost_neutral_daily_target(value: Any) -> tuple[bool, float | None]:
+    """Validate an optional Cost Neutral daily target in $/day.
+
+    Returns ``(ok, target)``. Blank/None clears the target (chase the daily
+    supply charge). Otherwise a finite number from 0 to 20 is accepted.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return True, None
+    if isinstance(value, bool):
+        return False, None
+    try:
+        target = float(value)
+    except (TypeError, ValueError):
+        return False, None
+    if (
+        target != target
+        or target in (float("inf"), float("-inf"))
+        or target < 0
+        or target > COST_NEUTRAL_DAILY_TARGET_MAX
+    ):
+        return False, None
+    return True, round(target, 4)
+
+
 def elapsed_settlement_seconds(start: datetime, end: datetime) -> float:
     """Return elapsed real time across local clock and DST transitions."""
 

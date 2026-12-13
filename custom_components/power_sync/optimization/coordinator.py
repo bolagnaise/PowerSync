@@ -52,7 +52,9 @@ from ..demand_charge_config import configured_demand_window, demand_import_objec
 from .cost_neutral import (
     CostNeutralBudget,
     CostNeutralPlan,
+    COST_NEUTRAL_DAILY_TARGET_KEY,
     elapsed_settlement_seconds,
+    parse_cost_neutral_daily_target,
 )
 from .coalescing_store import CoalescingStore
 from .export_policy import (
@@ -167,6 +169,7 @@ from ..zerohero import (
     ZeroHeroConfig,
     settle_zerocharge_imports,
     settle_zerohero_series,
+    zerohero_window_base_price,
     zerohero_config_from_entry,
     zerohero_credit_status,
     zerohero_is_in_window,
@@ -6073,6 +6076,24 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Return True once the ZeroHero import threshold has been exceeded."""
         return self._zerohero_credit_status() == "lost"
 
+    def _rebase_zerohero_inclusive_export_prices(
+        self,
+        export_prices: list[float],
+    ) -> None:
+        """Strip Super Export from window prices that already include it.
+
+        Pairs with the capped bonus from ``_apply_zerohero_optimizer_inputs``
+        so billable accounting (Cost Neutral) never counts the bucket twice.
+        """
+        config = self._zerohero_config()
+        if config is None or config.inclusive_base_rate is None:
+            return
+        timestamps = self._price_timestamps(len(export_prices))
+        for idx, ts in enumerate(timestamps[: len(export_prices)]):
+            export_prices[idx] = zerohero_window_base_price(
+                config, ts, export_prices[idx]
+            )
+
     def _apply_zerohero_optimizer_inputs(
         self,
         import_prices: list[float],
@@ -6155,6 +6176,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Keep planned grid import out of every no-import window, even
             # when that local day has exhausted its export bonus allowance.
             import_prices[idx] += 5.0
+            if idx < len(export_prices):
+                # A tariff showing Super Export across the window would
+                # otherwise value every window kWh at the bucket rate, also
+                # once the bucket is spent.
+                export_prices[idx] = zerohero_window_base_price(
+                    config, ts, export_prices[idx]
+                )
             tariff_day = ts.date().isoformat()
             if tariff_day == current_day:
                 day_cap = remaining_cap
@@ -9357,6 +9385,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 export_prices,
             )
             self._apply_provider_quota_optimizer_inputs(import_prices, export_prices)
+            self._rebase_zerohero_inclusive_export_prices(
+                cost_neutral_export_prices
+            )
             battery_export_allowed = self._battery_export_allowed_slots(
                 len(import_prices),
                 cost_neutral_export_prices,
@@ -16583,7 +16614,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         if min_export_price > 0:
             real_price_allowed = battery_export_allowed_slots(
-                (export_prices or [])[:n],
+                self._min_export_gate_prices(n, export_prices),
                 min_export_price,
             )
             allowed = [
@@ -16613,6 +16644,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             entry_data.get("calibration_suspected")
             or entry_data.get("calibration_export_refused")
         )
+
+    def _min_export_gate_prices(
+        self,
+        n: int,
+        export_prices: list[float] | None,
+    ) -> list[float]:
+        """Return payable export prices for the minimum export price gate.
+
+        A capped ZeroHero Super Export top-up still available in a slot counts
+        toward the floor, so rebasing an inclusive tariff to its base rate
+        cannot block exports the bucket would pay for.
+        """
+        prices = [float(value or 0.0) for value in (export_prices or [])[:n]]
+        bonus = getattr(self, "_last_zerohero_bonus_prices", None) or []
+        if not prices or not any(bonus) or self._zerohero_config() is None:
+            return prices
+        bonus_slots = self._zerohero_bonus_window_slots(len(prices))
+        for idx in range(min(len(prices), len(bonus), len(bonus_slots))):
+            if bonus_slots[idx]:
+                prices[idx] += max(0.0, float(bonus[idx] or 0.0))
+        return prices
 
     def _priority_export_slots_for_run(
         self,
@@ -16649,7 +16701,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         if min_export_price > 0:
             real_price_allowed = battery_export_allowed_slots(
-                (export_prices or [])[:n],
+                self._min_export_gate_prices(n, export_prices),
                 min_export_price,
             )
             allowed = [
@@ -24148,13 +24200,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _daily_supply_charge_for_cost_neutral(
         self, now: datetime
     ) -> tuple[float, str]:
-        """Return today's configured fixed supply charge and its source."""
+        """Return the day's Cost Neutral fixed-cost target and its source.
+
+        A user-set Cost Neutral daily target (for example the supply charge
+        less an expected retailer credit) replaces the supply charge. Each
+        local day stands alone: a missed credit never carries over.
+        """
         if not self._entry:
             return 0.0, "missing"
         from ..const import CONF_DAILY_SUPPLY_CHARGE, CONF_MONTHLY_SUPPLY_CHARGE
 
         options = self._entry.options
         data = self._entry.data
+        ok, target = parse_cost_neutral_daily_target(
+            options.get(
+                COST_NEUTRAL_DAILY_TARGET_KEY,
+                data.get(COST_NEUTRAL_DAILY_TARGET_KEY),
+            )
+        )
+        if ok and target is not None:
+            return target, "cost_neutral_target"
         if CONF_DAILY_SUPPLY_CHARGE in options or CONF_DAILY_SUPPLY_CHARGE in data:
             raw = options.get(
                 CONF_DAILY_SUPPLY_CHARGE,
@@ -26227,6 +26292,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 }
             settings["daily_supply_charge"] = daily_supply_charge
 
+        if "cost_neutral_daily_target" in settings:
+            ok, cost_neutral_target = parse_cost_neutral_daily_target(
+                settings["cost_neutral_daily_target"]
+            )
+            if not ok:
+                return {
+                    "success": False,
+                    "error": (
+                        "Cost Neutral daily target must be blank or a number "
+                        "from 0 to 20"
+                    ),
+                    "changes": [],
+                }
+            settings["cost_neutral_daily_target"] = cost_neutral_target
+
         # A non-positive battery specification means "clear the manual
         # override", matching the mobile Reset to Auto action. Never push a
         # zero capacity/power into the live LP model while waiting for
@@ -26774,6 +26854,42 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             rerun_after_settings = True
             response["changes"].append(
                 f"daily_supply_charge: {daily_supply_charge:.2f}"
+            )
+
+        if "cost_neutral_daily_target" in settings:
+            cost_neutral_target = settings["cost_neutral_daily_target"]
+            if self._entry:
+                from ..const import DOMAIN as _SKIP_DOM
+
+                CONF_COST_NEUTRAL_DAILY_TARGET = COST_NEUTRAL_DAILY_TARGET_KEY
+
+                new_data = dict(self._entry.data)
+                new_options = dict(self._entry.options)
+                persisted_changed = (
+                    new_data.get(CONF_COST_NEUTRAL_DAILY_TARGET)
+                    != cost_neutral_target
+                    or new_options.get(CONF_COST_NEUTRAL_DAILY_TARGET)
+                    != cost_neutral_target
+                )
+                new_data[CONF_COST_NEUTRAL_DAILY_TARGET] = cost_neutral_target
+                new_options[CONF_COST_NEUTRAL_DAILY_TARGET] = cost_neutral_target
+                if persisted_changed:
+                    self.hass.data.get(_SKIP_DOM, {}).get(
+                        self.entry_id, {}
+                    )["_skip_reload"] = True
+                    self.hass.config_entries.async_update_entry(
+                        self._entry,
+                        data=new_data,
+                        options=new_options,
+                    )
+            rerun_after_settings = True
+            response["changes"].append(
+                "cost_neutral_daily_target: "
+                + (
+                    "daily supply charge"
+                    if cost_neutral_target is None
+                    else f"{cost_neutral_target:.2f}"
+                )
             )
 
         if "charge_by_time_enabled" in settings:

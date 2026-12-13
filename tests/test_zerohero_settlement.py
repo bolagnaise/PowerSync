@@ -359,3 +359,71 @@ def test_existing_custom_zerohero_does_not_enable_zerocharge_by_default():
     )
 
     assert not config.zerocharge_enabled
+
+
+def _inclusive_tariff() -> dict:
+    """ZeroHero tariff that already shows Super Export 18:00-21:00."""
+    return {
+        "plan_name": "Zerohero",
+        "buy_rates": {"PEAK": 0.53, "SHOULDER": 0.30, "FREE": 0.0},
+        "sell_rates": {"SUPER": 0.10, "PEAK_FIT": 0.02, "FREE": 0.0},
+        "tou_periods": {
+            "SUPER": [{"fromHour": 18, "fromMinute": 0, "toHour": 21, "toMinute": 0}],
+            "PEAK_FIT": [
+                {"fromHour": 16, "fromMinute": 0, "toHour": 18, "toMinute": 0},
+                {"fromHour": 21, "fromMinute": 0, "toHour": 23, "toMinute": 0},
+            ],
+            "FREE": [{"fromHour": 11, "fromMinute": 0, "toHour": 14, "toMinute": 0}],
+        },
+    }
+
+
+def test_tariff_showing_super_export_still_caps_bucket_at_15kwh():
+    entry = SimpleNamespace(data={"electricity_provider": "globird"}, options={})
+
+    config = zerohero.zerohero_config_from_entry(entry, _inclusive_tariff())
+
+    assert config is not None
+    assert config.inclusive_base_rate == pytest.approx(0.02)
+    result = zerohero.settle_zerohero_series(
+        config,
+        [_ts(18, 0), _ts(19, 0), _ts(20, 0)],
+        [0.0, 0.0, 0.0],
+        [6.0, 6.0, 6.18],
+        [0.10, 0.10, 0.10],
+    )
+    # First 15 kWh at 10c, remaining 3.18 kWh at the 2c base rate.
+    assert result.bonus_export_kwh == pytest.approx(15.0)
+    assert result.export_earnings == pytest.approx(15.0 * 0.10 + 3.18 * 0.02)
+    # Outside the window the tariff price is untouched.
+    assert zerohero.zerohero_window_base_price(config, _ts(17, 0), 0.10) == pytest.approx(0.10)
+
+
+def test_tariff_with_base_rate_in_window_keeps_existing_topup():
+    entry = SimpleNamespace(data={"electricity_provider": "globird"}, options={})
+    tariff = _inclusive_tariff()
+    tariff["sell_rates"]["SUPER"] = 0.02
+    entry.options["globird_plan"] = "zerohero_jul_2026"
+
+    config = zerohero.zerohero_config_from_entry(entry, tariff)
+
+    assert config.inclusive_base_rate is None
+    assert zerohero.zerohero_window_base_price(config, _ts(19, 0), 0.02) == pytest.approx(0.02)
+
+
+def test_inclusive_tariff_without_adjacent_rate_uses_zero_base():
+    entry = SimpleNamespace(data={"electricity_provider": "globird"}, options={})
+
+    config = zerohero.zerohero_config_from_entry(entry, _tesla_zerohero_tariff(12, 15))
+
+    assert config.inclusive_base_rate == pytest.approx(0.0)
+
+
+def test_inclusive_base_rate_uses_tariff_wide_feed_in_fallback():
+    entry = SimpleNamespace(data={"electricity_provider": "globird"}, options={})
+    tariff = _tesla_zerohero_tariff(12, 15)
+    tariff["sell_rates"] = {"ON_PEAK": 0.10, "ALL": 0.02}
+
+    config = zerohero.zerohero_config_from_entry(entry, tariff)
+
+    assert config.inclusive_base_rate == pytest.approx(0.02)

@@ -1377,6 +1377,7 @@ from .const import (
     CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
     CONF_PROFIT_MAX_ENABLED,
     CONF_COST_NEUTRAL_ENABLED,
+    CONF_COST_NEUTRAL_DAILY_TARGET,
     CONF_CHARGE_BY_TIME_ENABLED,
     CONF_CHARGE_BY_TIME_TARGET_TIME,
     CONF_CHARGE_BY_TIME_TARGET_SOC,
@@ -1438,6 +1439,7 @@ from .network_envelope import (
     HANetworkEnvelopeManager,
     NetworkExportEnvelope,
 )
+from .optimization.cost_neutral import parse_cost_neutral_daily_target
 from .optimization.coordinator import (
     OptimizationCoordinator,
     battery_specs_source_by_field,
@@ -54446,6 +54448,17 @@ class OptimizationSettingsView(HomeAssistantView):
                 return 0.0
             return parsed if math.isfinite(parsed) and parsed >= 0 else 0.0
 
+        def _entry_cost_neutral_target() -> float | None:
+            if not config_entry:
+                return None
+            _ok, target = parse_cost_neutral_daily_target(
+                config_entry.options.get(
+                    CONF_COST_NEUTRAL_DAILY_TARGET,
+                    config_entry.data.get(CONF_COST_NEUTRAL_DAILY_TARGET),
+                )
+            )
+            return target
+
         if not opt_coordinator:
             battery_system = (
                 config_entry.data.get(CONF_BATTERY_SYSTEM, "tesla")
@@ -54861,6 +54874,7 @@ class OptimizationSettingsView(HomeAssistantView):
                     "daily_supply_charge": _entry_nonnegative_float_setting(
                         CONF_DAILY_SUPPLY_CHARGE
                     ),
+                    "cost_neutral_daily_target": _entry_cost_neutral_target(),
                     "charge_by_time_target_time": charge_by_time_target_time,
                     "charge_by_time_target_soc": charge_by_time_target_soc,
                     "profit_max_target_time": charge_by_time_target_time,
@@ -54977,6 +54991,7 @@ class OptimizationSettingsView(HomeAssistantView):
                 "daily_supply_charge": _entry_nonnegative_float_setting(
                     CONF_DAILY_SUPPLY_CHARGE
                 ),
+                "cost_neutral_daily_target": _entry_cost_neutral_target(),
                 "auto_apply_reserve_enabled": opt_coordinator.auto_apply_reserve_enabled,
                 "manual_backup_reserve": (
                     round(manual_backup_reserve * 100)
@@ -55382,6 +55397,32 @@ class OptimizationSettingsView(HomeAssistantView):
                 new_options[CONF_DAILY_SUPPLY_CHARGE] = daily_supply_charge
                 changes.append(
                     f"Set daily supply charge to {daily_supply_charge:.2f}"
+                )
+
+            if "cost_neutral_daily_target" in settings:
+                ok, cost_neutral_target = parse_cost_neutral_daily_target(
+                    settings["cost_neutral_daily_target"]
+                )
+                if not ok:
+                    return web.json_response(
+                        {
+                            "success": False,
+                            "error": (
+                                "Cost Neutral daily target must be blank or "
+                                "a number from 0 to 20"
+                            ),
+                        },
+                        status=400,
+                    )
+                new_data[CONF_COST_NEUTRAL_DAILY_TARGET] = cost_neutral_target
+                new_options[CONF_COST_NEUTRAL_DAILY_TARGET] = cost_neutral_target
+                changes.append(
+                    "Set Cost Neutral daily target to "
+                    + (
+                        "the daily supply charge"
+                        if cost_neutral_target is None
+                        else f"{cost_neutral_target:.2f}"
+                    )
                 )
 
             if "charge_by_time_enabled" in settings:

@@ -9,13 +9,13 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "67fc8d59702f2e22995d9b5e641f04d0bb073d292f84b814ad6c2d31fdf034dc",
-      "const.py": "5ab2e89caccbae5434f9af942f6963a7a57ce742cf32359a95591db28c88f85f",
+      "config_flow.py": "0f99fd266d3e232311fb5091ecf5c4a3013869bd3eb734c454c541ad3f48b40a",
+      "const.py": "1fc503bc88232b61901dd7a01c1a9a45068c382d5deded169b9c8eff9d24c3f7",
       "battery_backend/profiles.py": "3b97c299bc1c344041d289b09a1cdf7f4d9889c397be449a9b264b761696c80f",
       "battery_backend/discovery.py": "93d1076c674c458dcfb4a180501e6e86087de5f4c4715b94fee8614783440e79",
-      "settings_metadata.py": "ea086d3fd143ef9f696ca091b902a0a02462aa508adb13c761dd185ea9db97ad",
-      "strings.json": "7e8146e6fa623ff3a9c12fdc1d951f01cf832d37b05f76c96ab9ab855f9e55eb",
-      "translations/en.json": "7e8146e6fa623ff3a9c12fdc1d951f01cf832d37b05f76c96ab9ab855f9e55eb",
+      "settings_metadata.py": "d2443be19209667762cf7750dd90099525d4cdbde5cce453eefdfafb6cf5a743",
+      "strings.json": "a349a9e819320ac20b081997cda27d7e12a5d3edd324e01671236a83e830d4af",
+      "translations/en.json": "a349a9e819320ac20b081997cda27d7e12a5d3edd324e01671236a83e830d4af",
       "services.yaml": "42e471d0285f6473807df5bbd2a694256a2b67b47780da65de3279a7e03d920f",
       "switch.py": "d985b6bb9ede0abe5a6bfa72ddd59534cc403b049e0bddf5d2fe2de39cfbb39b",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
@@ -408,6 +408,7 @@
       "config.ml_options.charge_by_time_enabled": "Enable Charge By Time",
       "config.ml_options.charge_by_time_target_soc": "Charge By Time target SOC",
       "config.ml_options.charge_by_time_target_time": "Charge By Time target time",
+      "config.ml_options.cost_neutral_daily_target": "Cost Neutral daily target (optional)",
       "config.ml_options.cost_neutral_enabled": "Enable Cost Neutral",
       "config.ml_options.daily_supply_charge": "Daily supply charge",
       "config.ml_options.hardware_backup_reserve": "Hardware backup reserve",
@@ -903,6 +904,7 @@
       "options.optimization.charge_by_time_enabled": "Enable Charge By Time",
       "options.optimization.charge_by_time_target_soc": "Charge By Time target SOC",
       "options.optimization.charge_by_time_target_time": "Charge By Time target time",
+      "options.optimization.cost_neutral_daily_target": "Cost Neutral daily target (optional)",
       "options.optimization.cost_neutral_enabled": "Enable Cost Neutral",
       "options.optimization.daily_supply_charge": "Daily supply charge",
       "options.optimization.hardware_backup_reserve": "Hardware backup reserve",
@@ -2944,6 +2946,16 @@
       "form": "ml_options",
       "field": "daily_supply_charge",
       "label": "Daily supply charge",
+      "page": "Optimization-Settings.md",
+      "source_line": 4200,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "config",
+      "form": "ml_options",
+      "field": "cost_neutral_daily_target",
+      "label": "Cost Neutral daily target (optional)",
       "page": "Optimization-Settings.md",
       "source_line": 4200,
       "group": null,
@@ -6004,6 +6016,16 @@
       "form": "optimization",
       "field": "daily_supply_charge",
       "label": "Daily supply charge",
+      "page": "Optimization-Settings.md",
+      "source_line": 13271,
+      "group": "Core goals",
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "optimization",
+      "field": "cost_neutral_daily_target",
+      "label": "Cost Neutral daily target (optional)",
       "page": "Optimization-Settings.md",
       "source_line": 13271,
       "group": "Core goals",
@@ -10632,6 +10654,10 @@
       "page": "Optimization-Settings",
       "status": "documented"
     },
+    "config.ml_options.cost_neutral_daily_target": {
+      "page": "Optimization-Settings",
+      "status": "documented"
+    },
     "config.ml_options.hardware_backup_reserve": {
       "page": "Optimization-Settings",
       "status": "documented"
@@ -12581,6 +12607,10 @@
       "status": "documented"
     },
     "options.optimization.daily_supply_charge": {
+      "page": "Optimization-Settings",
+      "status": "documented"
+    },
+    "options.optimization.cost_neutral_daily_target": {
       "page": "Optimization-Settings",
       "status": "documented"
     },

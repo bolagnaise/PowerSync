@@ -11,7 +11,7 @@ the timestamp's local calendar rather than a fixed 24-hour window.
 from __future__ import annotations
 
 import calendar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -50,6 +50,11 @@ class ZeroHeroConfig:
     zerocharge_start: str | None = None
     zerocharge_end: str | None = None
     zerocharge_import_cap_kwh: float = 0.0
+    # Base feed-in rate for window exports beyond the Super Export bucket when
+    # the account tariff already shows the Super Export rate in the window
+    # (GloBird's credit is "inclusive of any other feed-in tariff").  None
+    # means the tariff carries the base rate and the top-up applies as-is.
+    inclusive_base_rate: float | None = None
 
     @property
     def window_hours(self) -> float:
@@ -363,7 +368,85 @@ def zerohero_config_from_entry(
     data = dict(getattr(entry, "data", {}) or {})
     data.update(getattr(entry, "options", {}) or {})
     data[_CONF_GLOBIRD_PLAN] = zerohero_plan_from_entry(entry, tariff_schedule)
-    return zerohero_config_from_settings(data)
+    config = zerohero_config_from_settings(data)
+    if config is None:
+        return None
+    base_rate = zerohero_inclusive_base_rate(config, tariff_schedule)
+    if base_rate is None:
+        return config
+    return replace(config, inclusive_base_rate=base_rate)
+
+
+def _tariff_sell_rate_at(
+    tariff_schedule: dict[str, Any],
+    minute_of_day: int,
+) -> float | None:
+    """Return the tariff sell rate covering a local minute of the day."""
+    sell_rates = tariff_schedule.get("sell_rates")
+    tou_periods = tariff_schedule.get("tou_periods")
+    if not isinstance(sell_rates, dict) or not isinstance(tou_periods, dict):
+        return None
+    minute = minute_of_day % (24 * 60)
+    for period_name, rate_value in sell_rates.items():
+        rate = _canonical_tariff_rate(rate_value)
+        if rate is None:
+            continue
+        for entry in _tariff_period_entries(tou_periods.get(period_name)):
+            bounds = _tariff_period_bounds(entry)
+            if bounds is None:
+                continue
+            start, end = bounds
+            if end <= start:
+                covered = minute >= start or minute < end
+            else:
+                covered = start <= minute < end
+            if covered:
+                return rate
+    # Periods without an entry fall back to the tariff-wide rate, as the TOU
+    # price forecast does.
+    return _canonical_tariff_rate(sell_rates.get("ALL"))
+
+
+def zerohero_inclusive_base_rate(
+    config: ZeroHeroConfig,
+    tariff_schedule: dict[str, Any] | None,
+) -> float | None:
+    """Return the post-bucket feed-in rate when the tariff includes Super Export.
+
+    GloBird's Super Export credit is inclusive of the normal feed-in tariff, so
+    an account tariff often shows the Super Export rate for the whole window.
+    Exports beyond the daily bucket earn the ordinary rate instead.  Take that
+    from the tariff period just before the window (GloBird's peak feed-in rate
+    spans the window), else just after it, else 0.
+    """
+    if not isinstance(tariff_schedule, dict):
+        return None
+    start = _hhmm_to_minutes(config.start)
+    end = _hhmm_to_minutes(config.end)
+    window_rate = _tariff_sell_rate_at(tariff_schedule, start)
+    if window_rate is None or window_rate < config.super_export_rate - 0.001:
+        return None
+    for minute in (start - 1, end):
+        rate = _tariff_sell_rate_at(tariff_schedule, minute)
+        if rate is not None and rate < config.super_export_rate - 0.001:
+            return max(0.0, rate)
+    return 0.0
+
+
+def zerohero_window_base_price(
+    config: ZeroHeroConfig | None,
+    ts: datetime,
+    price: float,
+) -> float:
+    """Return the base feed-in price for a slot, excluding Super Export."""
+    if (
+        config is None
+        or config.inclusive_base_rate is None
+        or not zerohero_is_in_window(ts, config)
+        or price < config.super_export_rate - 0.001
+    ):
+        return price
+    return min(price, config.inclusive_base_rate)
 
 
 def zerohero_is_in_window(ts: datetime, config: ZeroHeroConfig) -> bool:
@@ -535,7 +618,11 @@ def settle_zerohero_series(
         imported = max(0.0, import_kwh[idx] if idx < len(import_kwh) else 0.0)
         base_price = max(
             0.0,
-            base_export_prices[idx] if idx < len(base_export_prices) else 0.0,
+            zerohero_window_base_price(
+                config,
+                ts,
+                base_export_prices[idx] if idx < len(base_export_prices) else 0.0,
+            ),
         )
         base_earnings = export * base_price
         result.base_export_earnings += base_earnings
