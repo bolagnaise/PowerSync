@@ -2367,3 +2367,58 @@ def test_all_four_daily_cost_sensors_publish_tolerant_coverage_values():
     assert attrs["coverage"] == "complete"
     # priced_energy_kwh stays the raw counter, not the metered total.
     assert attrs["priced_energy_kwh"] == 35.546
+
+
+def test_optimizer_status_keeps_solver_cycle_trace_out_of_the_recorder():
+    """Ticket 243: a non-converged projection made the status attributes exceed 16 KB."""
+    import json
+
+    sensor = _sensor_module()
+    desc = next(
+        d for d in sensor.OPTIMIZER_ACTION_SENSORS if d.key == "optimization_status"
+    )
+    # Shape of the cycle trace after 8 command-mode projection passes on a 48 h
+    # 5-minute horizon (24 LP passes, 34 subsolves, about 29 KB in a replay).
+    passes = [
+        {"id": idx, "chain": idx // 3, "formulation_time_s": 0.12345678901234567,
+         "solver_time_s": 0.5678901234567891, "base_steps": 576, "period_count": 96,
+         "variables": 4321, "constraints": 5432, "nonzeros": 23456, "status": 0,
+         "message": "Optimization terminated successfully.", "solver_used": "highs",
+         "total_time_s": 0.9876543210987654}
+        for idx in range(24)
+    ]
+    solves = [
+        {"role": "primary", "integer_columns": 1152, "fixed_integer_columns": 0,
+         "id": idx, "chain": idx // 4, "pass": idx // 2,
+         "packing_time_s": 0.012345678901234567, "load_time_s": 0.04567890123456789,
+         "feasibility_tolerance": 1e-07, "start": "not_requested",
+         "native_time_s": 0.3456789012345678, "objective": -1.2345678901234567,
+         "total_time_s": 0.4567890123456789}
+        for idx in range(34)
+    ]
+    payload = {
+        "current_action": "export",
+        "status": "active",
+        "lp_stats": {
+            "mode_iterations": 8,
+            "mode_converged": False,
+            "fallback_reason": "mode_non_convergence_projected_highs",
+            "cycle": {"chains": [{"id": i, "total_time_s": 1.0} for i in range(8)],
+                      "passes": passes, "solves": solves, "pass_count": 24,
+                      "subsolve_count": 34},
+        },
+    }
+    entity = sensor.OptimizerActionSensor(SimpleNamespace(data=payload), desc, _entry("amber"))
+    attrs = entity.extra_state_attributes
+
+    # The live state keeps the diagnostic for the dashboard and support reads.
+    assert attrs["lp_stats"]["fallback_reason"] == "mode_non_convergence_projected_highs"
+    assert len(json.dumps(attrs, default=str)) > 16384
+    # The recorder drops every attribute above 16 KB, so the trace is excluded.
+    assert "lp_stats" in sensor.OptimizerActionSensor._unrecorded_attributes
+    recorded = {
+        key: value for key, value in attrs.items()
+        if key not in sensor.OptimizerActionSensor._unrecorded_attributes
+    }
+    assert recorded["status"] == "active"
+    assert len(json.dumps(recorded, default=str)) < 16384

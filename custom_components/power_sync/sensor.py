@@ -4315,6 +4315,13 @@ class PowerwallSolarStringCurrentSensor(PowerwallSolarStringSensor):
 class OptimizerActionSensor(CoordinatorEntity, SensorEntity):
     """Sensor for optimizer current/next action (reads from OptimizationCoordinator.data)."""
 
+    # lp_stats carries the solver cycle trace (one entry per LP pass and
+    # subsolve). A command-mode projection that runs all its passes pushes it
+    # past the recorder's 16 KB attribute cap, so the recorder dropped every
+    # Current Action attribute (ticket 243). It is a live diagnostic, not
+    # history, so keep it in the state but out of the recorder.
+    _unrecorded_attributes = frozenset({"lp_stats"})
+
     entity_description: PowerSyncSensorEntityDescription
 
     def __init__(
