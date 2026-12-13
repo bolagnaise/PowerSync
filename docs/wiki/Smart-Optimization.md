@@ -290,6 +290,38 @@ that begin on the current local calendar day can raise it. A future-day export
 episode is recalculated when that local day begins, so tomorrow's forecast load
 cannot block an eligible export today.
 
+#### Lower floor before cheap or free charging
+
+On the day of a cheap or free grid-charge window, the Calculated Reserve eases
+down in the hours before it, in every optimiser mode. A window is a run of slots
+where grid charging is allowed and import is free, or where the plan already
+charges from the grid, widened to neighbouring slots at the same price or less.
+Examples are a GloBird ZeroHero free window or an Amber midday price dip.
+
+- **How low:** what the window can refill. PowerSync takes the battery's charge
+  limit for the length of the window after losses, from the grid alone with no
+  solar, and subtracts it from the refill target. The target is 100%, or the
+  **Grid charge SoC cap** when one is set. A 5% margin is added. Before the
+  window, the forecast home load still to come is added on top. For example, a
+  20 kWh battery charging at 5 kW in a 3-hour window can refill from about 34%,
+  so it may export down to that just before the window opens.
+- **Limits:** the eased floor is never below **Minimum discharge level** or the
+  hardware reserve, never above the normal Calculated Reserve, and only applies
+  from midnight on the window's own day. The evening before keeps the normal
+  overnight floor.
+- **Refill check:** PowerSync plans the day both ways. The eased plan is used
+  only if it still reaches the refill target by the end of the window, within
+  2%. Otherwise the normal floor stays.
+- **Back to normal:** the normal Calculated Reserve applies again from the start
+  of the window. If a forecast cheap period disappears, the next plan uses the
+  normal floor.
+
+The live export guard follows the eased floor for those slots, including the
+software floor PowerSync enforces on SAJ H2. The dashboard's **Reserve details**
+shows **Floor before cheap charging** with the lowest eased floor and when it
+ends. The Current Action sensor's `reserve_visibility.pre_refill_export_floor`
+attribute carries the same values.
+
 ### Hardware backup reserve
 
 The battery's own backup reserve. PowerSync restores this value after temporary

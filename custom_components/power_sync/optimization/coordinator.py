@@ -81,6 +81,11 @@ from .near_term import (
 )
 from .planning_run import OptimizationRun, OptimizerPlanSuperseded
 from .schedule_reader import OptimizationSchedule, ScheduleAction
+from .pre_refill_floor import (
+    PreRefillFloorPlan,
+    build_pre_refill_floor_plan,
+    plan_meets_refill,
+)
 from .executor import ScheduleExecutor, ExecutionStatus, BatteryAction
 from .load_estimator import LoadEstimator, SolcastForecaster
 from .manual_control import (
@@ -633,6 +638,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._auto_apply_reserve_enabled = False
         self._manual_backup_reserve: float | None = None
         self._active_export_reserve_floor_slots: list[float] | None = None
+        self._pre_refill_export_floors: list[tuple[datetime, datetime, float]] | None = None
+        self._pre_refill_export_floor_status: dict[str, Any] | None = None
         self._active_export_reserve_floor_timestamps: list[datetime] | None = None
         if self._entry:
             from ..const import (
@@ -2925,7 +2932,234 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         calibration_floor = getattr(self, "_calibration_reserve_override", None)
         if calibration_floor is not None and floor > calibration_floor:
             floor = calibration_floor
+        if action is not None:
+            # Before a cheap or free refill window the committed plan was
+            # solved against a lower export floor; the guard follows it.
+            eased_floor = self._pre_refill_export_floor_at(
+                getattr(action, "timestamp", None)
+            )
+            if eased_floor is not None and self.auto_apply_reserve_enabled:
+                # Settings can change before the next plan replaces the
+                # eased one: never go below today's minimum or hardware floor.
+                manual_now = self._reserve_ratio(
+                    getattr(self, "_manual_backup_reserve", None), None
+                )
+                eased_floor = max(
+                    eased_floor,
+                    manual_now if manual_now is not None else 0.0,
+                    self._hardware_reserve_ratio(),
+                )
+                if eased_floor < floor:
+                    floor = eased_floor
+            floor = max(0.0, min(1.0, floor))
+            self._sync_energy_export_floor(floor)
+            return floor
         return max(0.0, min(1.0, floor))
+
+    def _build_pre_refill_floor_plan(
+        self,
+        reference_result: OptimizerResult,
+        *,
+        applied_floor: float | None,
+        import_prices: list[float],
+        grid_charge_allowed: list[bool],
+        charge_blocked: list[bool],
+        solar_forecast: list[float] | None,
+        load_forecast: list[float] | None,
+    ) -> PreRefillFloorPlan | None:
+        """Ease the Auto-Apply floor before a cheap or free refill window."""
+        if not self.auto_apply_reserve_enabled:
+            return None
+        if getattr(self, "_calibration_reserve_override", None) is not None:
+            return None
+        if not bool(getattr(self._config, "allow_grid_charge", False)):
+            return None
+        if getattr(reference_result, "degraded", False) or not getattr(
+            reference_result, "feasible", True
+        ):
+            return None
+        applied = self._reserve_ratio(applied_floor, None)
+        if applied is None:
+            return None
+        actions = list(
+            getattr(getattr(reference_result, "schedule", None), "actions", None)
+            or []
+        )
+        if not actions:
+            return None
+        manual_reserve = self._reserve_ratio(
+            getattr(self, "_manual_backup_reserve", None),
+            self._config.backup_reserve,
+        ) or 0.0
+        minimum = max(self._hardware_reserve_ratio(), manual_reserve)
+
+        bonus_prices = list(getattr(self, "_last_zerocharge_bonus_prices", None) or [])
+        bonus_active = float(
+            getattr(self, "_last_zerocharge_bonus_cap_kwh", 0.0) or 0.0
+        ) > 0.0
+        net_prices: list[float] = []
+        for idx in range(len(actions)):
+            try:
+                price = float(import_prices[idx])
+            except (IndexError, TypeError, ValueError):
+                price = math.inf
+            if bonus_active and idx < len(bonus_prices):
+                try:
+                    price -= max(0.0, float(bonus_prices[idx] or 0.0))
+                except (TypeError, ValueError):
+                    pass
+            net_prices.append(price)
+        grid_charge_ok = [
+            (idx < len(grid_charge_allowed) and bool(grid_charge_allowed[idx]))
+            and not (idx < len(charge_blocked) and bool(charge_blocked[idx]))
+            for idx in range(len(actions))
+        ]
+
+        max_grid_import_w = getattr(self._config, "max_grid_import_w", None)
+        try:
+            max_grid_import_kw = (
+                float(max_grid_import_w) / 1000.0 if max_grid_import_w else None
+            )
+        except (TypeError, ValueError):
+            max_grid_import_kw = None
+        refill_target = self._reserve_ratio(
+            getattr(self._config, "grid_charge_soc_cap", 1.0), 1.0
+        )
+
+        def _local_day(timestamp: Any) -> Any:
+            if not isinstance(timestamp, datetime) or timestamp.tzinfo is None:
+                return None
+            try:
+                return dt_util.as_local(timestamp).date()
+            except (TypeError, ValueError, OverflowError):
+                return None
+
+        try:
+            plan = build_pre_refill_floor_plan(
+                actions=actions,
+                net_import_prices=net_prices,
+                grid_charge_ok=grid_charge_ok,
+                load_kw=load_forecast,
+                solar_kw=solar_forecast,
+                applied_floor=applied,
+                minimum_floor=minimum,
+                capacity_kwh=float(
+                    getattr(self._config, "battery_capacity_wh", 0) or 0
+                ) / 1000.0,
+                max_charge_kw=float(
+                    getattr(self._config, "max_charge_w", 0) or 0
+                ) / 1000.0,
+                max_grid_import_kw=max_grid_import_kw,
+                efficiency=float(
+                    getattr(getattr(self, "_optimizer", None), "efficiency", 0.95)
+                    or 0.95
+                ),
+                interval_hours=max(
+                    1, int(getattr(self._config, "interval_minutes", 5) or 5)
+                ) / 60.0,
+                refill_target=1.0 if refill_target is None else refill_target,
+                local_day=_local_day,
+            )
+        except (TypeError, ValueError, ZeroDivisionError) as err:
+            _LOGGER.debug("Pre-refill export floor skipped: %s", err)
+            return None
+        if plan is not None:
+            _LOGGER.debug(
+                "Pre-refill export floor: easing %d slot(s) below %.0f%% "
+                "before %d refill window(s)",
+                len(plan.eased_slots(applied)),
+                applied * 100,
+                len(plan.windows),
+            )
+        return plan
+
+    def _pre_refill_result_usable(
+        self,
+        plan: PreRefillFloorPlan,
+        result: OptimizerResult,
+        *,
+        applied_floor: float | None,
+    ) -> bool:
+        """Keep an eased plan only if it still refills each window on time."""
+        if not getattr(result, "feasible", False) or getattr(result, "degraded", False):
+            return False
+        applied = self._reserve_ratio(applied_floor, 0.0) or 0.0
+        actions = list(
+            getattr(getattr(result, "schedule", None), "actions", None) or []
+        )
+        if plan_meets_refill(plan, actions, applied):
+            return True
+        _LOGGER.info(
+            "Pre-refill export floor: eased plan would not refill by the end "
+            "of the window; keeping the normal Auto-Apply floor"
+        )
+        return False
+
+    def _commit_pre_refill_export_floors(
+        self,
+        plan: PreRefillFloorPlan | None,
+        schedule: OptimizationSchedule | None,
+        timestamps: list[datetime] | None,
+    ) -> None:
+        """Publish the eased floors that the committed plan was solved with."""
+        self._pre_refill_export_floors = None
+        self._pre_refill_export_floor_status = None
+        if plan is None or schedule is None:
+            return
+        applied = self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
+        actions = list(getattr(schedule, "actions", None) or [])
+        interval = timedelta(
+            minutes=max(1, int(getattr(self._config, "interval_minutes", 5) or 5))
+        )
+        slots: list[tuple[datetime, datetime, float]] = []
+        for idx in plan.eased_slots(applied):
+            start = None
+            if idx < len(actions):
+                start = getattr(actions[idx], "timestamp", None)
+            if start is None and timestamps and idx < len(timestamps):
+                start = timestamps[idx]
+            if isinstance(start, datetime):
+                slots.append((start, start + interval, plan.floors[idx]))
+        self._pre_refill_export_floors = slots or None
+        if slots:
+            window = plan.windows[0]
+            self._pre_refill_export_floor_status = {
+                "eased_from": slots[0][0].isoformat(),
+                "eased_until": slots[-1][1].isoformat(),
+                "lowest_floor_percent": int(
+                    math.ceil(min(value for _, _, value in slots) * 100 - 1e-9)
+                ),
+                "refill_floor_percent": int(
+                    math.ceil(window.refill_floor * 100 - 1e-9)
+                ),
+                "refill_target_percent": int(round(window.refill_target * 100)),
+            }
+        else:
+            self._pre_refill_export_floor_status = None
+
+    def _pre_refill_export_floor_at(self, timestamp: Any) -> float | None:
+        """Return the eased export floor for a slot of the committed plan."""
+        slots = getattr(self, "_pre_refill_export_floors", None)
+        if not slots or not isinstance(timestamp, datetime):
+            return None
+        for start, end, floor in slots:
+            try:
+                if start <= timestamp < end:
+                    return floor
+            except TypeError:
+                return None
+        return None
+
+    def _sync_energy_export_floor(self, floor: float) -> None:
+        """Keep a bridged battery's own export floor on the active value."""
+        energy = getattr(self, "energy_coordinator", None)
+        if energy is None or not hasattr(energy, "set_min_soc_pct"):
+            return
+        percent = max(0.0, min(100.0, floor * 100))
+        if getattr(self, "_synced_energy_export_floor_pct", None) == percent:
+            return
+        energy.set_min_soc_pct(percent)
+        self._synced_energy_export_floor_pct = percent
 
     def _auto_export_reserve_floor(
         self,
@@ -9742,15 +9976,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             used_reference_override = solve_reserve_override is not None
 
             def _prepare_schedule(
-                result: OptimizerResult, reserve_floor: float,
+                result: OptimizerResult, reserve_floor: float | list[float],
             ) -> tuple[OptimizerResult, list[tuple[int, int, str]]]:
                 # A degraded schedule is already a projection of native
                 # operation. Economic overlays cannot add commands to it.
                 if getattr(result, "degraded", False):
                     return result, []
                 calibration_floor = getattr(self, "_calibration_reserve_override", None)
-                if calibration_floor is not None and reserve_floor > calibration_floor:
-                    reserve_floor = calibration_floor
+                if calibration_floor is not None:
+                    if isinstance(reserve_floor, list):
+                        reserve_floor = [
+                            min(value, calibration_floor) for value in reserve_floor
+                        ]
+                    elif reserve_floor > calibration_floor:
+                        reserve_floor = calibration_floor
                 schedule = result.schedule
                 preserve_ev_sources = (
                     result.lp_stats.get("ev_sources_reconciled_to_schedule") is True
@@ -9876,11 +10115,46 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # previously committed plan until every planning stage completes.
             reference_result = result
             proposed_reserve_floor = self._stage_auto_reserve_recommendation(result)
+            committed_pre_refill_plan = None
             if (
                 (proposed_reserve_floor is not None or used_reference_override)
                 and not getattr(result, "degraded", False)
             ):
                 rerun_result = await _run_optimizer_once(proposed_reserve_floor)
+                # Before a cheap or free refill window, try the same solve with
+                # the Auto-Apply floor eased to what the window can refill. The
+                # eased plan replaces the normal one only if it still refills.
+                pre_refill_applied_floor = (
+                    proposed_reserve_floor
+                    if proposed_reserve_floor is not None
+                    else self._config.backup_reserve
+                )
+                pre_refill_plan = (
+                    self._build_pre_refill_floor_plan(
+                        reference_result,
+                        applied_floor=pre_refill_applied_floor,
+                        import_prices=import_prices,
+                        grid_charge_allowed=grid_charge_allowed,
+                        charge_blocked=battery_charge_blocked,
+                        solar_forecast=solar_forecast,
+                        load_forecast=load_forecast,
+                    )
+                    if getattr(rerun_result, "feasible", False)
+                    else None
+                )
+                if pre_refill_plan is not None:
+                    eased_result = await _run_optimizer_once(
+                        pre_refill_plan.solve_reserve,
+                        export_reserve_floor=list(pre_refill_plan.floors),
+                    )
+                    if self._pre_refill_result_usable(
+                        pre_refill_plan,
+                        eased_result,
+                        applied_floor=pre_refill_applied_floor,
+                    ):
+                        rerun_result = eased_result
+                    else:
+                        pre_refill_plan = None
                 current_reserve_floor = self._config.backup_reserve
                 if (
                     not rerun_result.feasible
@@ -9907,11 +10181,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if applied_reserve_floor is None:
                         applied_reserve_floor = self._reserve_ratio(current_reserve_floor, 0.0) or 0.0
                     # Reconcile against the rerun floor before committing it.
+                    # Pre-refill easing keeps its per-slot export floors.
+                    rerun_prepare_floor = (
+                        list(pre_refill_plan.floors)
+                        if pre_refill_plan is not None
+                        else applied_reserve_floor
+                    )
                     self._optimizer.update_config(backup_reserve=applied_reserve_floor)
                     try:
-                        result, _ = _prepare_schedule(result, applied_reserve_floor)
+                        result, _ = _prepare_schedule(result, rerun_prepare_floor)
                     finally:
                         self._optimizer.update_config(backup_reserve=current_reserve_floor)
+                    if pre_refill_plan is not None and not getattr(result, "degraded", False):
+                        committed_pre_refill_plan = pre_refill_plan
                     if not getattr(result, "degraded", False):
                         final_recommendation = dict(
                             getattr(result, "reserve_recommendation", {}) or {}
@@ -9959,6 +10241,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return False
             if proposed_reserve_floor is not None and result.feasible:
                 self._apply_auto_reserve_recommendation(reference_result)
+            self._commit_pre_refill_export_floors(
+                committed_pre_refill_plan,
+                result.schedule,
+                schedule_timestamps,
+            )
             self._current_schedule = result.schedule
             self._last_optimizer_result = result
             self._plan_revision = getattr(self, "_plan_revision", 0) + 1
@@ -16835,6 +17122,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             ]
             floor = self._reserve_ratio(window_floor, None)
+
+            def _floor_at(pos: int, window_floor_ratio: float | None = floor) -> float | None:
+                # Scoped floors can fall towards a refill (pre-refill easing):
+                # each slot keeps its own floor, checked slot by slot below.
+                if window_floor_ratio is None or scoped_export_floors is None:
+                    return window_floor_ratio
+                if pos >= len(scoped_export_floors):
+                    return window_floor_ratio
+                slot_value = self._reserve_ratio(scoped_export_floors[pos], None)
+                if slot_value is None or slot_value <= 0:
+                    return window_floor_ratio
+                return slot_value
+
             first_export_pos = next(
                 (
                     pos
@@ -16864,7 +17164,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         )
                         or 0.0
                     )
-                    > floor + 0.0001
+                    > (_floor_at(pos) or 0.0) + 0.0001
                 ]
 
             export_cap_w = (
@@ -16921,7 +17221,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if (
                         floor is not None
                         and forced_export_w > 0
-                        and candidate_soc < floor - 1e-9
+                        and candidate_soc < (_floor_at(pos) or 0.0) - 1e-9
                     ):
                         return False
                 return True
@@ -16974,7 +17274,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         slot_target_w,
                         max(
                             0.0,
-                            _available_export_w(soc_cursor, floor) - home_discharge_w,
+                            _available_export_w(soc_cursor, _floor_at(pos) or 0.0)
+                            - home_discharge_w,
                         ),
                     )
                     slot_target_w = round(max(0.0, slot_target_w), 1)
@@ -24304,6 +24605,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.energy_coordinator.set_min_soc_pct(
                 self._config.backup_reserve * 100
             )
+            self._synced_energy_export_floor_pct = max(
+                0.0, min(100.0, self._config.backup_reserve * 100)
+            )
 
     @staticmethod
     def _normalize_optional_power_w(value: Any) -> int | None:
@@ -24896,6 +25200,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ),
             "hardware_value_source": hardware_value_source,
             "auto_apply_enabled": auto_apply_enabled,
+            "pre_refill_export_floor": getattr(
+                self, "_pre_refill_export_floor_status", None
+            ),
             "forecast_updated_at": (
                 forecast_updated_at.isoformat()
                 if isinstance(forecast_updated_at, datetime)

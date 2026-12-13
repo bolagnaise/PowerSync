@@ -78,10 +78,10 @@ def test_override_chain_blocks_are_present_and_ordered():
     ]
     assert [ast.unparse(call) for call in sorted(calls, key=lambda call: call.lineno)] == [
         "_prepare_schedule(result, reference_reserve_floor)",
-        "_prepare_schedule(result, applied_reserve_floor)",
+        "_prepare_schedule(result, rerun_prepare_floor)",
     ]
     assert method_source.index(
-        "result, _ = _prepare_schedule(result, applied_reserve_floor)"
+        "result, _ = _prepare_schedule(result, rerun_prepare_floor)"
     ) < method_source.index("result = await self._apply_external_energy_plan(")
     positions = [helper.index(marker) for marker in _OVERLAY_CALL_MARKERS]
     assert positions == sorted(positions)
@@ -261,6 +261,8 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(
             _stage_auto_reserve_recommendation=stage_reserve,
             _apply_auto_reserve_recommendation=committed_reserves.append,
             _reserve_ratio=lambda value, default: value,
+            _build_pre_refill_floor_plan=lambda *args, **kwargs: None,
+            _commit_pre_refill_export_floors=lambda *args: None,
             _last_zerohero_bonus_prices=[], _last_zerohero_bonus_cap_kwh=None,
             _last_zerocharge_bonus_prices=[], _last_zerocharge_bonus_cap_kwh=None,
         )

@@ -58,6 +58,7 @@ def test_manual_active_and_hardware_reserves_remain_distinct(coordinator):
         "hardware_value_quality": "saved_baseline",
         "hardware_value_source": "persisted user backup reserve",
         "auto_apply_enabled": True,
+        "pre_refill_export_floor": None,
         "forecast_updated_at": NOW.isoformat(),
         "forecast_quality": "current",
     }
