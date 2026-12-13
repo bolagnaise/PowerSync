@@ -109,24 +109,28 @@ def find_refill_windows(
         if chargeable[idx]
         and (prices[idx] <= FREE_IMPORT_PRICE or _is_planned_grid_charge(actions[idx]))
     ]
-    windows: list[tuple[int, int]] = []
-    covered_until = -1
+    intervals: list[tuple[int, int]] = []
+    last: tuple[int, int, float] | None = None  # start, end, ceiling
     for seed in seeds:
-        if seed < covered_until:
-            continue
         ceiling = max(prices[seed], FREE_IMPORT_PRICE) + SAME_PRICE_TOLERANCE
+        if last is not None and last[0] <= seed < last[1] and ceiling <= last[2]:
+            continue  # its expansion is already inside the previous one
         start = seed
-        while (
-            start - 1 >= max(0, covered_until)
-            and chargeable[start - 1]
-            and prices[start - 1] <= ceiling
-        ):
+        while start - 1 >= 0 and chargeable[start - 1] and prices[start - 1] <= ceiling:
             start -= 1
         end = seed + 1
         while end < slot_count and chargeable[end] and prices[end] <= ceiling:
             end += 1
-        windows.append((start, end))
-        covered_until = end
+        intervals.append((start, end))
+        last = (start, end, ceiling)
+    # A dearer planned charge can widen back over an earlier free segment:
+    # overlapping or touching ranges form one window.
+    windows: list[tuple[int, int]] = []
+    for start, end in sorted(intervals):
+        if windows and start <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+        else:
+            windows.append((start, end))
     return windows
 
 

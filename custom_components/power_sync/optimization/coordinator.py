@@ -2938,8 +2938,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             eased_floor = self._pre_refill_export_floor_at(
                 getattr(action, "timestamp", None)
             )
-            if eased_floor is not None and eased_floor < floor:
-                floor = eased_floor
+            if eased_floor is not None and self.auto_apply_reserve_enabled:
+                # Settings can change before the next plan replaces the
+                # eased one: never go below today's minimum or hardware floor.
+                manual_now = self._reserve_ratio(
+                    getattr(self, "_manual_backup_reserve", None), None
+                )
+                eased_floor = max(
+                    eased_floor,
+                    manual_now if manual_now is not None else 0.0,
+                    self._hardware_reserve_ratio(),
+                )
+                if eased_floor < floor:
+                    floor = eased_floor
             floor = max(0.0, min(1.0, floor))
             self._sync_energy_export_floor(floor)
             return floor
@@ -17111,6 +17122,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             ]
             floor = self._reserve_ratio(window_floor, None)
+
+            def _floor_at(pos: int, window_floor_ratio: float | None = floor) -> float | None:
+                # Scoped floors can fall towards a refill (pre-refill easing):
+                # each slot keeps its own floor, checked slot by slot below.
+                if window_floor_ratio is None or scoped_export_floors is None:
+                    return window_floor_ratio
+                if pos >= len(scoped_export_floors):
+                    return window_floor_ratio
+                slot_value = self._reserve_ratio(scoped_export_floors[pos], None)
+                if slot_value is None or slot_value <= 0:
+                    return window_floor_ratio
+                return slot_value
+
             first_export_pos = next(
                 (
                     pos
@@ -17140,7 +17164,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         )
                         or 0.0
                     )
-                    > floor + 0.0001
+                    > (_floor_at(pos) or 0.0) + 0.0001
                 ]
 
             export_cap_w = (
@@ -17197,7 +17221,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if (
                         floor is not None
                         and forced_export_w > 0
-                        and candidate_soc < floor - 1e-9
+                        and candidate_soc < (_floor_at(pos) or 0.0) - 1e-9
                     ):
                         return False
                 return True
@@ -17250,7 +17274,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         slot_target_w,
                         max(
                             0.0,
-                            _available_export_w(soc_cursor, floor) - home_discharge_w,
+                            _available_export_w(soc_cursor, _floor_at(pos) or 0.0)
+                            - home_discharge_w,
                         ),
                     )
                     slot_target_w = round(max(0.0, slot_target_w), 1)

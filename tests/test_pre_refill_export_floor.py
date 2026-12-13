@@ -248,6 +248,9 @@ def test_live_guard_and_bridged_battery_follow_the_eased_floor(opt_module):
     coordinator = object.__new__(opt_module.OptimizationCoordinator)
     coordinator._config = SimpleNamespace(backup_reserve=0.50, interval_minutes=5)
     coordinator._calibration_reserve_override = None
+    coordinator._auto_apply_reserve_enabled = True
+    coordinator._manual_backup_reserve = 0.23
+    coordinator._startup_backup_reserve = 20
     synced: list[float] = []
     coordinator.energy_coordinator = SimpleNamespace(set_min_soc_pct=synced.append)
 
@@ -268,6 +271,11 @@ def test_live_guard_and_bridged_battery_follow_the_eased_floor(opt_module):
     assert coordinator._force_discharge_reserve_floor() == pytest.approx(0.50)
     status = coordinator._pre_refill_export_floor_status
     assert status["refill_target_percent"] == 100
+
+    # Raising the minimum takes effect before the next plan replaces this one.
+    coordinator._manual_backup_reserve = 0.45
+    assert coordinator._force_discharge_reserve_floor(before_window) == pytest.approx(0.45)
+    coordinator._manual_backup_reserve = 0.23
 
     coordinator._commit_pre_refill_export_floors(None, schedule, None)
     assert coordinator._force_discharge_reserve_floor(before_window) == pytest.approx(0.50)
@@ -335,3 +343,85 @@ def test_solver_exports_before_free_window_only_with_eased_floors():
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = module
+
+
+# --- Spread Export keeps each slot's eased floor ---
+
+
+@pytest.fixture()
+def spread_module():
+    from test_spread_export_charge_preservation import opt_module as fixture  # noqa: PLC0415
+
+    generator = fixture.__wrapped__()
+    module = next(generator)
+    try:
+        yield module
+    finally:
+        generator.close()
+
+
+def test_spread_export_reaches_the_eased_floor_just_before_the_window(spread_module):
+    from test_spread_export_charge_preservation import _coordinator  # noqa: PLC0415
+
+    coordinator = _coordinator(spread_module, "octopus")
+    coordinator.battery_system = "goodwe"  # target-export-power brand
+    coordinator._config.spread_export_enabled = True
+    coordinator._config.max_discharge_w = 5000
+    coordinator._config.max_grid_export_w = 5000
+    coordinator._config.battery_capacity_wh = 20000
+    coordinator._optimizer = SimpleNamespace(efficiency=0.95)
+
+    start = datetime(2026, 12, 13, 10, 0, tzinfo=AEST)
+    slots = 12
+    eased = [0.34 + 0.5 * ((slots - 1 - idx) * 5 / 60) / (20 * 0.95) for idx in range(slots)]
+    # LP plan: self-use from 44.5%, then a 4.5 kW burst in the last four slots.
+    soc = 0.445
+    actions = []
+    for idx in range(slots):
+        burst = idx >= slots - 4
+        discharge_w = 4500.0 if burst else 0.0
+        soc -= (discharge_w + 500.0) / 1000 * (5 / 60) / 0.95 / 20
+        actions.append(spread_module.ScheduleAction(
+            timestamp=start + timedelta(minutes=5 * idx),
+            action="export" if burst else "self_consumption",
+            power_w=discharge_w,
+            soc=round(soc, 4),
+            battery_charge_w=0.0,
+            battery_discharge_w=discharge_w + 500.0,
+        ))
+    assert actions[-1].soc == pytest.approx(0.34, abs=0.01)
+    schedule = spread_module.OptimizationSchedule(
+        actions=actions, predicted_cost=0, predicted_savings=0, last_updated=start,
+    )
+
+    spread = coordinator._spread_export_schedule(
+        schedule, [True] * slots, export_reserve_floor=eased, export_prices=[0.08] * slots,
+    )
+
+    exported_wh = sum(a.power_w for a in spread.actions if a.action == "export") * (5 / 60)
+    planned_wh = sum(a.power_w for a in actions) * (5 / 60)
+    # A window-wide maximum floor would cut this to about two thirds.
+    assert exported_wh >= 0.95 * planned_wh
+    assert spread.actions[-1].soc == pytest.approx(eased[-1], abs=0.005)
+    for action, floor in zip(spread.actions, eased):
+        if action.action == "export" and action.soc is not None:
+            assert action.soc >= floor - 0.005
+
+
+def test_cheaper_free_segment_joins_a_later_planned_charge():
+    start = datetime(2026, 12, 13, 6, 0, tzinfo=AEST)
+
+    def _charging(ts):
+        return 12 <= ts.astimezone(AEST).hour < 14
+
+    actions, prices = _day(start, start + timedelta(hours=10), free=(11, 12),
+                           planned_charge=_charging)
+    for idx, action in enumerate(actions):
+        if 12 <= action.timestamp.astimezone(AEST).hour < 14:
+            prices[idx] = 0.10
+    assert prf.find_refill_windows(
+        actions=actions, net_import_prices=prices, grid_charge_ok=[True] * len(actions),
+    ) == [(_index(actions, 11), _index(actions, 14))]
+    plan = _plan(actions, prices)
+    assert plan is not None
+    assert plan.windows[0].refill_floor == pytest.approx(1.0 - 0.7125 + prf.REFILL_MARGIN)
