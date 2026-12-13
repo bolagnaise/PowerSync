@@ -8027,11 +8027,13 @@ class AutoScheduleExecutor:
             is_time_critical=is_time_critical,
             solar_session_active=solar_session_active,
             no_grid=effective_limit_grid,
-            # Only a running grid charge is bridged: a Solar Surplus session
-            # paused at 0 A also reports is_charging.
+            # Only a running grid charge that Smart Schedule still owns is
+            # bridged: a Solar Surplus session paused at 0 A also reports
+            # is_charging, and a released controller can leave the flag stale.
             charging_now=bool(
                 state.is_charging
                 and str(state.charging_source or "").startswith("grid")
+                and self._smart_schedule_owns_running_charge(vehicle_id)
             ),
         )
         if state.is_charging:
@@ -9546,6 +9548,19 @@ class AutoScheduleExecutor:
                 state = self._state.get(vehicle_id)
                 if state is not None:
                     await self._restore_curtailment(state)
+
+    def _smart_schedule_owns_running_charge(self, vehicle_id: str) -> bool:
+        """Whether Smart Schedule's grid controller still owns this car."""
+        try:
+            from .ev_ownership import get_active_ev_owner_mode
+
+            return get_active_ev_owner_mode(
+                self.hass,
+                self.config_entry,
+                self._resolve_vehicle_vin(vehicle_id) or vehicle_id,
+            ) == "smart_schedule"
+        except Exception:  # noqa: BLE001 - bridging is optional
+            return False
 
     def _clear_start_failure(self, vehicle_id: str) -> None:
         """Clear any pending failed-start cooldown for one vehicle."""
