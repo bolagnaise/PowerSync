@@ -77,3 +77,24 @@ def test_solar_window_is_not_bridged_on_grid(monkeypatch):
     # 0c live price would otherwise be "free grid"; make sure the bridge is not why.
     assert _reason is not None
     assert "Continuing into planned" not in _reason
+
+
+def test_free_grid_keeps_its_own_decision(monkeypatch):
+    plan = _plan("2026-12-13T18:20:00+00:00", "2026-12-13T21:00:00+00:00", price=31.0)
+    should_charge, reason, source = _decide(monkeypatch, plan, charging_now=True, price=0.0)
+    assert should_charge is True
+    assert source == "grid_free"
+    assert "Continuing into planned" not in reason
+
+
+def test_nearest_window_wins(monkeypatch):
+    plan = _plan("2026-12-13T18:30:00+00:00", "2026-12-13T21:00:00+00:00")
+    near = ev_planner.PlannedChargingWindow(
+        start_time="2026-12-13T18:21:00+00:00", end_time="2026-12-13T18:30:00+00:00",
+        source="grid_offpeak", estimated_power_kw=7.5, estimated_energy_kwh=1.0,
+        price_cents_kwh=31.0, reason="deadline",
+    )
+    plan.windows.append(near)
+    should_charge, reason, source = _decide(monkeypatch, plan, charging_now=True)
+    assert should_charge is True
+    assert source == "grid_offpeak"

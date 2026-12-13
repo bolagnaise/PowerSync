@@ -452,9 +452,11 @@ def _planned_grid_window_bridge(windows, now, current_price_cents):
             continue
         if current_price_cents > float(window.price_cents_kwh) + 0.5:
             continue
-        if best is None or window_start < best[1]:
-            best = (window, window_start)
-    return best
+        # Compare gaps, not start times: around a DST change one window
+        # can be offset-aware and another naive.
+        if best is None or gap < best[2]:
+            best = (window, window_start, gap)
+    return best[:2] if best is not None else None
 
 
 def _schedule_window_for_comparison(
@@ -5098,7 +5100,13 @@ class ChargingPlanner:
             )
             return True, f"In planned {window.source} window ({window.price_cents_kwh:.0f}c)", window.source
 
-        if charging_now and not no_grid and current_price_cents is not None:
+        if (
+            charging_now
+            and not no_grid
+            and current_price_cents is not None
+            # Free grid keeps its own grid_free decision below.
+            and current_price_cents > FREE_GRID_PRICE_EPSILON_CENTS
+        ):
             bridge = _planned_grid_window_bridge(plan.windows, now, current_price_cents)
             if bridge is not None:
                 window, window_start = bridge
@@ -8019,7 +8027,12 @@ class AutoScheduleExecutor:
             is_time_critical=is_time_critical,
             solar_session_active=solar_session_active,
             no_grid=effective_limit_grid,
-            charging_now=bool(state.is_charging),
+            # Only a running grid charge is bridged: a Solar Surplus session
+            # paused at 0 A also reports is_charging.
+            charging_now=bool(
+                state.is_charging
+                and str(state.charging_source or "").startswith("grid")
+            ),
         )
         if state.is_charging:
             # Phase 2: the planner itself refuses on a missing retail or
