@@ -1489,3 +1489,39 @@ set_smart_schedule_charging:
       required: true
       selector:
         text:
+
+powerwall_test_cloud_dispatch:
+  name: Test Powerwall cloud dispatch
+  description: >-
+    Diagnostic for Powerwall firmware that refuses local battery commands.
+    Sends one short battery power request through Tesla's cloud using the
+    paired gateway key, samples the measured battery power, then hands
+    control back to the Powerwall. Returns whether the Powerwall obeyed.
+    Positive kW discharges, negative kW charges.
+  fields:
+    power_kw:
+      name: Battery power (kW)
+      description: Positive discharges, negative charges. Pick a value clearly different from what the battery is doing now.
+      required: false
+      default: -2
+      selector:
+        number:
+          min: -5
+          max: 5
+          step: 0.5
+          unit_of_measurement: kW
+    duration_seconds:
+      name: Duration
+      required: false
+      default: 60
+      selector:
+        number:
+          min: 30
+          max: 120
+          unit_of_measurement: s
+    entry_id:
+      name: PowerSync entry
+      description: Required when more than one PowerSync entry is configured.
+      required: false
+      selector:
+        text:

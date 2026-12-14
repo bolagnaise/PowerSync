@@ -383,6 +383,7 @@ REVIEWED_ENERGY_POSTS = {
     ("config_flow.py", "PowerSyncOptionsFlow._restore_export_rule"): 1,
     ("tesla_grid_control.py", "async_set_tesla_grid_charging_confirmed"): 2,
     ("powerwall_local/client.py", "PowerwallLocalClient._send_signed_device_command"): 1,
+    ("powerwall_local/client.py", "PowerwallLocalClient.post_cloud_routable_message"): 1,
     ("powerwall_local/views.py", "PowerwallCloudProbeView.post"): 1,
 }
 READ_ONLY_ENERGY_POSTS = {
