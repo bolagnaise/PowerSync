@@ -41149,7 +41149,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             _LOGGER.debug("Sungrow force discharge timer superseded — skipping restore")
                             return
                         if force_discharge_state["active"]:
-                            if _optimizer_current_force_action_matches("discharge"):
+                            # Only an optimizer-issued force may be handed back to the
+                            # optimizer. A user force was never adopted by it, so its
+                            # mode cache stays self_consumption and would skip the
+                            # restore if the plan changes (SH-RS hides EMS readback).
+                            if (
+                                force_discharge_state.get("source") == "optimizer"
+                                and _optimizer_current_force_action_matches("discharge")
+                            ):
                                 await _clear_force_timer_state_without_restore(
                                     "discharge",
                                     "Sungrow force discharge timer expired while optimizer still wants discharge/export",
@@ -43243,7 +43250,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             _LOGGER.debug("Sungrow force charge timer superseded — skipping restore")
                             return
                         if force_charge_state["active"]:
-                            if _optimizer_current_force_action_matches("charge"):
+                            # Only hand an optimizer-issued force back to the optimizer.
+                            if (
+                                force_charge_state.get("source") == "optimizer"
+                                and _optimizer_current_force_action_matches("charge")
+                            ):
                                 await _clear_force_timer_state_without_restore(
                                     "charge",
                                     "Sungrow force charge timer expired while optimizer still wants charge",

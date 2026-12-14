@@ -5405,3 +5405,85 @@ def test_tesla_optimizer_idle_confirms_floor_before_mode_and_pulses_same_floor(
         with pytest.raises(RuntimeError, match="IDLE reserve did not verify"):
             asyncio.run(env["run"]())
         assert calls == [("reserve", 27)]
+
+
+def _run_sungrow_timer_closure(name, state_name, force_type, source, optimizer_wants):
+    """Execute the nested Sungrow expiry closure with stubbed free variables."""
+    import asyncio
+    import textwrap
+    import types
+
+    source_text = INIT_PATH.read_text()
+    function = _find_function(ast.parse(source_text), name)
+    closure_source = textwrap.dedent(ast.get_source_segment(source_text, function))
+
+    restore_calls = []
+    handoffs = []
+
+    class _Services:
+        async def async_call(self, domain, service, data, blocking=False):
+            restore_calls.append((domain, service, data))
+
+    async def _clear(kind, reason):
+        handoffs.append((kind, reason))
+
+    state = {"active": True, "source": source}
+    namespace = {
+        "hass": types.SimpleNamespace(data={}, services=_Services()),
+        "entry": types.SimpleNamespace(entry_id="entry"),
+        "call": None,
+        "DOMAIN": "power_sync",
+        "SERVICE_RESTORE_NORMAL": "restore_normal",
+        "_LOGGER": types.SimpleNamespace(info=lambda *a, **k: None, debug=lambda *a, **k: None),
+        "_command_generation": [1],
+        "_restore_gen": 1,
+        state_name: state,
+        "_optimizer_current_force_action_matches": lambda kind: optimizer_wants and kind == force_type,
+        "_clear_force_timer_state_without_restore": _clear,
+    }
+    exec(compile(closure_source, str(INIT_PATH), "exec"), namespace)
+    asyncio.run(namespace[name](None))
+    return restore_calls, handoffs
+
+
+@pytest.mark.parametrize(
+    ("name", "state_name", "force_type"),
+    [
+        ("auto_restore_discharge_sungrow", "force_discharge_state", "discharge"),
+        ("auto_restore_charge_sungrow", "force_charge_state", "charge"),
+    ],
+)
+def test_sungrow_user_force_timer_restores_even_when_optimizer_plan_matches(
+    name, state_name, force_type
+):
+    """Ticket-191: a user force must not be handed to an optimizer that never owned it.
+
+    The SH-RS cannot read EMS register 13049, so the optimizer's forced-mode
+    readback check cannot detect a leftover forced discharge. Handing the user
+    timer off left the inverter forced at reserve while the optimizer skipped
+    its redundant self-consumption call and solar exported.
+    """
+    restore_calls, handoffs = _run_sungrow_timer_closure(
+        name, state_name, force_type, source="user", optimizer_wants=True
+    )
+    assert handoffs == []
+    assert len(restore_calls) == 1
+    assert restore_calls[0][1] == "restore_normal"
+    assert restore_calls[0][2]["source"] == "force_timer"
+
+
+@pytest.mark.parametrize(
+    ("name", "state_name", "force_type"),
+    [
+        ("auto_restore_discharge_sungrow", "force_discharge_state", "discharge"),
+        ("auto_restore_charge_sungrow", "force_charge_state", "charge"),
+    ],
+)
+def test_sungrow_optimizer_force_timer_still_hands_off_matching_plan(
+    name, state_name, force_type
+):
+    restore_calls, handoffs = _run_sungrow_timer_closure(
+        name, state_name, force_type, source="optimizer", optimizer_wants=True
+    )
+    assert restore_calls == []
+    assert [kind for kind, _ in handoffs] == [force_type]
