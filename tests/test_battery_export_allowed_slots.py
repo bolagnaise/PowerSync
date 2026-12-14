@@ -512,6 +512,88 @@ def test_profit_max_solar_export_reports_current_slot_funding_for_reported_varia
     }
 
 
+def test_profit_max_live_surplus_anchors_current_slot_load(opt_module):
+    """Ticket 191: forecast load hid a live surplus during an Amber spike."""
+    coordinator = _sigenergy_profit_max_coordinator(opt_module)
+    coordinator._config.interval_minutes = 5
+    coordinator.energy_coordinator = object()
+    coordinator._get_energy_data = lambda: {
+        "solar_power": 2.0,
+        "load_power": 0.6,
+    }
+    solar = [1.71, 5.0, 5.0]
+    load = [1.98, 1.0, 1.0]
+    kwargs = dict(
+        import_prices=[28.98, 0.30, 0.30],
+        export_prices=[26.09, 0.04, 0.04],
+        current_soc=0.20,
+        hard_charge_blocks=[False] * 3,
+        grid_charge_allowed=[True] * 3,
+    )
+
+    # The forecast alone shows a deficit, so no hold is possible.
+    slots = coordinator._profit_max_solar_export_slots(
+        solar=solar, load=load, **kwargs
+    )
+    assert slots[0] is False
+
+    anchored = coordinator._anchor_current_load_to_live_surplus(solar, load)
+    assert anchored[0] == pytest.approx(0.31)
+    assert anchored[1:] == load[1:]
+    assert load[0] == 1.98  # caller's list is not mutated
+
+    slots = coordinator._profit_max_solar_export_slots(
+        solar=solar, load=anchored, **kwargs
+    )
+    assert slots[0] is True
+    status = coordinator._solar_export_capability_status
+    assert status["current_slot"]["reason"] == "selected"
+    assert status["current_slot"]["solar_surplus_kw"] == pytest.approx(1.4)
+
+
+def test_profit_max_live_surplus_anchor_only_lowers_load(opt_module):
+    coordinator = _sigenergy_profit_max_coordinator(opt_module)
+    load = [1.0, 1.0]
+
+    # No live telemetry: unchanged.
+    assert coordinator._anchor_current_load_to_live_surplus([3.0, 3.0], load) is load
+
+    coordinator.energy_coordinator = object()
+    # Live shows less surplus than the forecast: never raise load.
+    coordinator._get_energy_data = lambda: {"solar_power": 1.0, "load_power": 3.0}
+    assert coordinator._anchor_current_load_to_live_surplus([3.0, 3.0], load) is load
+    # Within the 0.1 kW deadband: unchanged.
+    coordinator._get_energy_data = lambda: {"solar_power": 3.0, "load_power": 0.95}
+    assert coordinator._anchor_current_load_to_live_surplus([3.0, 3.0], load) is load
+    # Live surplus above forecast solar is capped at the forecast solar.
+    coordinator._get_energy_data = lambda: {"solar_power": 6.0, "load_power": 0.2}
+    assert coordinator._anchor_current_load_to_live_surplus([3.0, 3.0], load) == [
+        0.0,
+        1.0,
+    ]
+    # A fixed EV overlay in the forecast is kept: only house load is anchored.
+    coordinator._fixed_ev_load_forecast_w = [7000.0, 0.0]
+    coordinator._get_energy_data = lambda: {"solar_power": 3.0, "load_power": 1.0}
+    assert coordinator._anchor_current_load_to_live_surplus(
+        [3.0, 3.0], [9.0, 1.0]
+    ) == [pytest.approx(8.0), 1.0]
+    coordinator._fixed_ev_load_forecast_w = None
+    # Gross site load (car included) is ignored; house-only load_power wins.
+    coordinator._fixed_ev_load_forecast_w = [3000.0, 0.0]
+    coordinator._get_energy_data = lambda: {
+        "solar_power": 10.0,
+        "load_power": 1.0,
+        "site_load_power": 4.0,
+    }
+    assert coordinator._anchor_current_load_to_live_surplus(
+        [10.0, 3.0], [11.0, 1.0]
+    ) == [pytest.approx(4.0), 1.0]
+    coordinator._fixed_ev_load_forecast_w = None
+    # Unreadable telemetry: unchanged.
+    coordinator._get_energy_data = lambda: {"solar_power": None, "load_power": 0.2}
+    assert coordinator._anchor_current_load_to_live_surplus([3.0, 3.0], load) is load
+
+
 def test_profit_max_solar_export_fails_closed_without_capability(opt_module):
     coordinator = _sigenergy_profit_max_coordinator(
         opt_module, export_limit_kw=None

@@ -9499,6 +9499,31 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     grid_export_limits_w = [0.0] * len(import_prices)
                     published_grid_export_limits_w = grid_export_limits_w
             self._last_grid_export_limits_w = published_grid_export_limits_w
+            production_suppressed_now = bool(
+                solar_forecast
+                and adjusted_solar_forecast
+                and solar_forecast[0] < adjusted_solar_forecast[0] - 0.001
+            )
+            if self.profit_max_mode and not production_suppressed_now:
+                # A planned PV stop zeroes slot 0 solar on purpose; live
+                # surplus then says nothing about house demand.
+                load_before_anchor = load_forecast[0] if load_forecast else None
+                load_forecast = self._anchor_current_load_to_live_surplus(
+                    solar_forecast, load_forecast
+                )
+                if (
+                    load_before_anchor is not None
+                    and native_home_load_w
+                    and load_forecast[0] < load_before_anchor
+                ):
+                    # Anchoring lowers house demand only; keep the house-only
+                    # series used by the backup/V2X allowance in step.
+                    native_home_load_w = list(native_home_load_w)
+                    native_home_load_w[0] = max(
+                        0.0,
+                        float(native_home_load_w[0] or 0.0)
+                        - (load_before_anchor - load_forecast[0]) * 1000.0,
+                    )
             profit_max_solar_export_slots = self._profit_max_solar_export_slots(
                 import_prices,
                 export_prices,
@@ -17887,6 +17912,79 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "rejection_counts": rejection_counts,
         }
         return selected
+
+    def _anchor_current_load_to_live_surplus(
+        self,
+        solar_forecast: list[float],
+        load_forecast: list[float],
+    ) -> list[float]:
+        """Lower the current slot's load when a live solar surplus is measured.
+
+        The current interval is already under way. When the forecast expects
+        home load to swallow the solar but the site is measurably exporting
+        surplus, Profit Max would otherwise store that solar even while the
+        feed-in price spikes (ticket 191: 2.0 kW forecast load vs 0.5 kW live
+        during a $26/kWh export interval). Only slot 0 changes, only
+        downwards, and the result never exceeds the forecast solar.
+        """
+        if not solar_forecast or not load_forecast:
+            return load_forecast
+        live_surplus_kw = self._live_solar_surplus_kw()
+        if live_surplus_kw is None:
+            return load_forecast
+        try:
+            solar_now = max(0.0, float(solar_forecast[0]))
+            load_now = max(0.0, float(load_forecast[0]))
+        except (TypeError, ValueError):
+            return load_forecast
+        # Live telemetry is house-only (non-EV) load. Keep any fixed EV
+        # overlay already in the forecast: a planned car start must stay in
+        # the solve even if it is not drawing yet.
+        fixed_ev = getattr(self, "_fixed_ev_load_forecast_w", None) or []
+        try:
+            ev_now = max(0.0, float(fixed_ev[0]) / 1000.0) if fixed_ev else 0.0
+        except (TypeError, ValueError):
+            ev_now = 0.0
+        ev_now = min(ev_now, load_now)
+        house_now = load_now - ev_now
+        forecast_surplus_kw = max(0.0, solar_now - house_now)
+        if live_surplus_kw <= forecast_surplus_kw + 0.1:
+            return load_forecast
+        anchored_load = max(0.0, solar_now - live_surplus_kw) + ev_now
+        if anchored_load >= load_now:
+            return load_forecast
+        _LOGGER.info(
+            "Profit Max: current-slot load %.2f kW -> %.2f kW from live "
+            "solar surplus %.2f kW",
+            load_now,
+            anchored_load,
+            live_surplus_kw,
+        )
+        anchored = list(load_forecast)
+        anchored[0] = anchored_load
+        return anchored
+
+    def _live_solar_surplus_kw(self) -> float | None:
+        """Return measured solar minus home load now, in kW, if readable."""
+        if getattr(self, "energy_coordinator", None) is None:
+            return None
+        try:
+            data = self._get_energy_data()
+        except Exception as err:  # noqa: BLE001 - live data is optional here
+            _LOGGER.debug("Profit Max: live solar surplus unavailable: %s", err)
+            return None
+        if not isinstance(data, dict):
+            return None
+        solar_w = self._kw_to_w(data.get("solar_power"))
+        # load_power is the normalised non-EV house load; site_load_power
+        # is gross and would count a running car twice against the EV
+        # overlay the caller preserves.
+        load_w = self._kw_to_w(data.get("load_power"))
+        if solar_w is None or load_w is None:
+            return None
+        if not (math.isfinite(solar_w) and math.isfinite(load_w)):
+            return None
+        return max(0.0, (solar_w - load_w) / 1000.0)
 
     def _revise_solar_export_holds(
         self,
