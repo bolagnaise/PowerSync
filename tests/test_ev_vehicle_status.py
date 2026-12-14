@@ -6446,9 +6446,10 @@ def test_geely_connect_entities_become_telemetry_only_vehicle(
 ):
     power_sync = _power_sync_module()
     hass = _geely_hass({
-        "battery": _State("sensor.my_ex5_battery", "63"),
-        # Other *_battery sensors must not be read as SOC.
+        # Other *_battery sensors must not be read as SOC, even when the
+        # registry lists them before the real SOC sensor.
         "mileage_on_battery": _State("sensor.my_ex5_mileage_on_battery", "41"),
+        "battery": _State("sensor.my_ex5_battery", "63"),
         "range": _State("sensor.my_ex5_electric_range", "290"),
         "full_range": _State("sensor.my_ex5_range_at_full_charge", "460",
                              {"battery_capacity_kwh": 60.2}),
@@ -6533,3 +6534,13 @@ def test_geely_registry_soc_reaches_zaptec_canonical_display(monkeypatch):
     assert payload["success"] is True, payload
     assert payload["loadpoints"][0]["soc"] == 58
     assert runtime_state["current_soc"] == 30
+
+
+def test_geely_unique_id_keys_are_exact():
+    _power_sync_module()
+    from power_sync.ev_provider_vehicles import geely_unique_id_key
+    assert geely_unique_id_key("geely_LB37TESTVIN000001_battery") == "battery"
+    assert geely_unique_id_key("geely_LB37TESTVIN000001_mileage_on_battery") == "mileage_on_battery"
+    assert geely_unique_id_key("geely_LB37TESTVIN000001_bs_charger_plugged_in") == "bs_charger_plugged_in"
+    assert geely_unique_id_key("byd_x_battery") is None
+    assert geely_unique_id_key("geely__battery") is None

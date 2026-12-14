@@ -70,17 +70,20 @@ _GEELY_KEYS = {
 }
 
 
-def _geely_role(unique_id: Any) -> str | None:
-    text = str(unique_id or "")
-    if not text.startswith("geely_"):
+def geely_unique_id_key(unique_id: Any) -> str | None:
+    """Return the entity key of a Geely Connect unique id ``geely_<vin>_<key>``.
+
+    A VIN has no underscore, so the key is everything after the second one.
+    Exact keys matter: ``mileage_on_battery`` must never read as ``battery``.
+    """
+    parts = str(unique_id or "").split("_", 2)
+    if len(parts) != 3 or parts[0] != "geely" or not parts[1]:
         return None
-    for key, role in _GEELY_KEYS.items():
-        if text.endswith(f"_{key}"):
-            # ``_range`` must not swallow ``_full_range``/``_fuel_range``.
-            if key == "range" and text.endswith(("_full_range", "_fuel_range", "_combined_range")):
-                continue
-            return role
-    return None
+    return parts[2]
+
+
+def _geely_role(unique_id: Any) -> str | None:
+    return _GEELY_KEYS.get(geely_unique_id_key(unique_id) or "")
 
 
 def _reported_at(state: Any) -> str | None:

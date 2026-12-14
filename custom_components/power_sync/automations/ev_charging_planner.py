@@ -12372,9 +12372,9 @@ class PriceLevelChargingExecutor:
                     continue
                 # Geely Connect names many sensors *_battery (mileage on
                 # battery, battery temperature): accept only its SOC sensor.
-                if entity.platform == "geely_connect" and not str(
+                if entity.platform == "geely_connect" and str(
                     entity.unique_id or ""
-                ).endswith("_battery"):
+                ).split("_", 2)[2:] != ["battery"]:
                     continue
                 if not entity.entity_id.startswith("sensor."):
                     continue
