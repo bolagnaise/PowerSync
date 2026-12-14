@@ -7,7 +7,11 @@ instead of leaving them to find refusals in the log.
 """
 from __future__ import annotations
 
+import logging
+
 from ..const import DOMAIN
+
+_LOGGER = logging.getLogger(__name__)
 
 ISSUE_PREFIX = "powerwall_local_control_refused"
 
@@ -24,6 +28,21 @@ def async_raise_refusal_notice(hass, entry_id: str, method: str, firmware: str |
     Preferred battery control to Automatic.
     """
     from homeassistant.helpers import issue_registry as ir
+
+    from .cloud_dispatch import async_raise_remote_access_notice, relay_for
+
+    data = getattr(hass, "data", None)
+    relay = relay_for(data.get(DOMAIN, {}).get(entry_id) if isinstance(data, dict) else None)
+    if relay is not None and relay.remote_access_refused and relay.cloud_refused():
+        # Optimiser subscriber whose Powerwall refused Tesla's cloud route too:
+        # Remote Service Access is off. That is the one thing to fix.
+        _LOGGER.warning(
+            "Powerwall refused battery control both locally and through Tesla's cloud; Remote "
+            "Service Access is probably off in the Tesla app. PowerSync uses Tariff and tries "
+            "Tesla's cloud again within the hour")
+        ir.async_delete_issue(hass, DOMAIN, issue_id(entry_id))
+        async_raise_remote_access_notice(hass, entry_id)
+        return
 
     local = method == "local"
     ir.async_create_issue(
@@ -92,4 +111,7 @@ async def async_forget_refusal(hass, entry_id: str) -> None:
 def async_clear_refusal_notice(hass, entry_id: str) -> None:
     from homeassistant.helpers import issue_registry as ir
 
+    from .cloud_dispatch import async_clear_remote_access_notice
+
     ir.async_delete_issue(hass, DOMAIN, issue_id(entry_id))
+    async_clear_remote_access_notice(hass, entry_id)

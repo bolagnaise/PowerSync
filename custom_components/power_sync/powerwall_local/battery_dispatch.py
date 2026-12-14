@@ -18,6 +18,7 @@ from contextlib import suppress
 from typing import Any
 
 from ..powerwall_control import ControlTelemetryExpired
+from .cloud_dispatch import CLOUD_LEASE_SECONDS, CLOUD_RENEW_SECONDS
 from .dispatch_timing import record_telemetry_age, trace_renewal
 
 
@@ -584,8 +585,29 @@ class LocalBatteryDispatch:
         self._resume_confirmed = False
         self._command_may_have_reached = True
         # Anything a previous owner sent was signed before now.
+        ttl = self._signature_ttl()
+        lease = CLOUD_LEASE_SECONDS if ttl > DISPATCH_SIGNATURE_TTL_SECONDS else LEASE_SECONDS
         self._lease_possible_until = max(self._lease_possible_until,
-            time.time() + DISPATCH_SIGNATURE_TTL_SECONDS + _LEASE_BOUND_MARGIN_SECONDS + LEASE_SECONDS)
+            time.time() + ttl + _LEASE_BOUND_MARGIN_SECONDS + lease)
+
+    def _cloud_route(self) -> bool:
+        """True while dispatch is relayed by Tesla's cloud (optimiser subscribers)."""
+        return getattr(self.client, "dispatch_route", "local") == "cloud"
+
+    def _signature_ttl(self) -> int:
+        ttl = getattr(self.client, "dispatch_signature_ttl_seconds", None)
+        return ttl if type(ttl) is int and ttl > 0 else DISPATCH_SIGNATURE_TTL_SECONDS
+
+    def _fixed_signature_budget(self) -> int:
+        ttl = self._signature_ttl()
+        return FIXED_SIGNATURE_BUDGET_SECONDS if ttl <= DISPATCH_SIGNATURE_TTL_SECONDS else ttl + 2
+
+    def _lease_seconds(self) -> int:
+        # Fewer, longer cloud leases keep the number of Tesla cloud calls down.
+        return CLOUD_LEASE_SECONDS if self._cloud_route() else LEASE_SECONDS
+
+    def _renew_seconds(self) -> int:
+        return CLOUD_RENEW_SECONDS if self._cloud_route() else RENEW_SECONDS
 
     def _permission_refused(self, operation: str) -> bool:
         """The gateway explicitly refused this exact request as not permitted."""
@@ -937,7 +959,7 @@ class LocalBatteryDispatch:
                 raise
             remaining = self._deadline - time.monotonic()
             if self._target_basis == "battery_output":
-                remaining -= FIXED_SIGNATURE_BUDGET_SECONDS
+                remaining -= self._fixed_signature_budget()
             if remaining < 1:
                 raise
         # Share one stale-telemetry retry across acquisition and submission.
@@ -975,7 +997,7 @@ class LocalBatteryDispatch:
         config = self.config()
         if not self.allowed(self._mode):
             raise ValueError("Local dispatch blocked by control ownership or safety policy")
-        remaining = min(LEASE_SECONDS, (math.floor if self._target_basis == "battery_output" else math.ceil)(self._deadline - time.monotonic()) - (FIXED_SIGNATURE_BUDGET_SECONDS if self._target_basis == "battery_output" else 0))
+        remaining = min(self._lease_seconds(), (math.floor if self._target_basis == "battery_output" else math.ceil)(self._deadline - time.monotonic()) - (self._fixed_signature_budget() if self._target_basis == "battery_output" else 0))
         if remaining < 1:
             raise _DispatchWindowExpired("Local dispatch window expired")
 
@@ -987,7 +1009,7 @@ class LocalBatteryDispatch:
             record_telemetry_age("pre_command_age", age)
             if age > TELEMETRY_MAX_AGE_SECONDS:
                 raise ValueError("Local dispatch telemetry aged out before command")
-            remaining = min(LEASE_SECONDS, (math.floor if self._target_basis == "battery_output" else math.ceil)(self._deadline - time.monotonic()) - (FIXED_SIGNATURE_BUDGET_SECONDS if self._target_basis == "battery_output" else 0))
+            remaining = min(self._lease_seconds(), (math.floor if self._target_basis == "battery_output" else math.ceil)(self._deadline - time.monotonic()) - (self._fixed_signature_budget() if self._target_basis == "battery_output" else 0))
             if remaining < 1:
                 raise _DispatchWindowExpired("Local dispatch window expired before command")
             current_config = dict(self.config())
@@ -1010,7 +1032,7 @@ class LocalBatteryDispatch:
             submitted_at = time.monotonic()
             previous_lease_bound = self._lease_possible_until
             self._lease_possible_until = max(previous_lease_bound,
-                time.time() + DISPATCH_SIGNATURE_TTL_SECONDS + _LEASE_BOUND_MARGIN_SECONDS + remaining)
+                time.time() + self._signature_ttl() + _LEASE_BOUND_MARGIN_SECONDS + remaining)
             try:
                 if self._target_basis == "battery_output":
                     async def stage(expires_at):
@@ -1138,7 +1160,7 @@ class LocalBatteryDispatch:
                         _LOGGER.error("Powerwall local cleanup remains pending for restart or manual retry")
 
     def _renewal_delay(self) -> float:
-        delay = min(RENEW_SECONDS, max(0, self._deadline - time.monotonic()))
+        delay = min(self._renew_seconds(), max(0, self._deadline - time.monotonic()))
         if self._telemetry_wait_used:
             # Leave the fresh read and command time inside the accepted lease.
             delay = min(delay, max(0, self._lease_until - TELEMETRY_MAX_AGE_SECONDS - time.monotonic()))
@@ -1268,7 +1290,8 @@ class LocalBatteryDispatch:
                     _LOGGER.warning(
                         "Gateway refused local resume as not permitted (%s); treating local dispatch "
                         "as ended once any accepted %ds lease has expired",
-                        (getattr(self.client, "last_dispatch_refusal", None) or {}).get("message"), LEASE_SECONDS)
+                        (getattr(self.client, "last_dispatch_refusal", None) or {}).get("message"),
+                        self._lease_seconds())
                     while time.time() < self._lease_possible_until:
                         await asyncio.sleep(min(1, self._lease_possible_until - time.time()))
                 self._resume_confirmed = True

@@ -311,6 +311,12 @@ def local_refusal_active(runtime, now=None):
     until = runtime.get(LOCAL_REFUSED_UNTIL_KEY)
     if type(until) not in (int, float) or not math.isfinite(until):
         return False
+    from .cloud_dispatch import relay_for
+    relay = relay_for(runtime)
+    if relay is not None and relay.available():
+        # Optimiser subscribers: a refused local dispatch goes through
+        # Tesla's cloud instead, so the refusal does not hold control.
+        return False
     refused_on = runtime.get(LOCAL_REFUSED_FIRMWARE_KEY)
     if isinstance(refused_on, str) and refused_on:
         current = gateway_firmware(runtime)

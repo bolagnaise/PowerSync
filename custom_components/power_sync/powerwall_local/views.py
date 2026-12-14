@@ -59,7 +59,7 @@ from .calibration_delay import validate_delay_hours
 from .client import PowerwallLocalClient, PowerwallVersion
 from .coordinator import PowerwallLocalCoordinator
 from .curtailment_fallback import get_fallback as _get_curtailment_fallback
-from .exceptions import PowerwallLocalError, PowerwallPairingError
+from .exceptions import PowerwallLocalError, PowerwallPairingError, PowerwallUnreachableError
 from ..powerwall_host import local_battery_dispatch_configured, normalize_powerwall_gateway_host
 from .pairing import PowerwallPairingManager
 from .route_lock import BatteryRouteLock
@@ -146,6 +146,33 @@ def _bind_site_control(hass: HomeAssistant, entry: ConfigEntry, client: Powerwal
     client._transport._control_identity = identity
     client._transport._control_entry_id = entry.entry_id
     return client
+
+
+def _attach_cloud_dispatch_relay(hass: HomeAssistant, entry: ConfigEntry, client: PowerwallLocalClient,
+                                 runtime: dict[str, Any] | None) -> None:
+    """Let optimiser subscribers dispatch through Tesla's cloud when local is refused."""
+    from .cloud_dispatch import RUNTIME_KEY, CloudDispatchRelay
+
+    def entitled() -> bool:
+        token, base, site_id = _get_fleet_api_context(hass, entry)
+        if not (token and base and site_id):
+            return False
+        from ..licensing.views import licensing_status
+        # A valid subscription or trial, whatever the enforcement mode.
+        return licensing_status(hass, entry.entry_id).get("would_allow") is True
+
+    async def send(signed: bytes, *, before_send=None) -> tuple[int | None, str]:
+        # Read the token each time: Tesla tokens refresh while HA runs.
+        token, base, site_id = _get_fleet_api_context(hass, entry)
+        if not (token and base and site_id):
+            raise PowerwallUnreachableError("Tesla cloud credentials are unavailable")
+        return await client.post_cloud_routable_message(
+            signed, fleet_base=base, fleet_token=token, site_id=site_id, before_send=before_send)
+
+    relay = CloudDispatchRelay(entitled=entitled, send=send)
+    client._transport.cloud_relay = relay
+    if isinstance(runtime, dict):
+        runtime[RUNTIME_KEY] = relay
 
 
 def _get_entry(hass: HomeAssistant) -> ConfigEntry | None:
@@ -387,7 +414,9 @@ async def _build_client(
         energy_site_id=fleet_site_id,
         local_access_enabled=local_access_enabled,
     )
-    return _bind_site_control(hass, entry, client)
+    client = _bind_site_control(hass, entry, client)
+    _attach_cloud_dispatch_relay(hass, entry, client, hass.data.get(DOMAIN, {}).get(entry.entry_id))
+    return client
 
 
 async def ensure_client(

@@ -555,6 +555,15 @@ class PowerwallLocalClient:
         return getattr(self._transport, "dispatch_discharge_limit_w", None)
 
     @property
+    def dispatch_route(self) -> str:
+        """"cloud" while battery dispatch goes through Tesla's cloud, else "local"."""
+        return getattr(self._transport, "dispatch_route", "local")
+
+    @property
+    def dispatch_signature_ttl_seconds(self) -> int:
+        return getattr(self._transport, "dispatch_signature_ttl_seconds", 12)
+
+    @property
     def last_dispatch_refusal(self) -> dict[str, Any] | None:
         """The gateway's typed refusal of the latest dispatch request, if any."""
         from .transport import _LAST_DISPATCH_REFUSAL
@@ -891,12 +900,14 @@ class PowerwallLocalClient:
 
     async def post_cloud_routable_message(
         self, signed_bytes: bytes, *, fleet_base: str, fleet_token: str, site_id: int,
+        before_send: Callable[[], None] | None = None,
     ) -> tuple[int | None, str]:
         """Relay one signed mutation through Fleet ``device_command``.
 
-        Used only by the manual cloud dispatch diagnostic. It goes through the
+        Used by the cloud dispatch route and its diagnostic. It goes through the
         same site control fence as the off-grid relay, so another owner or a
-        pending recovery refuses it before anything is sent.
+        pending recovery refuses it before anything is sent. ``before_send``
+        is the caller's final fence; by default the signature expiry is checked.
         """
         import base64
         import aiohttp
@@ -912,7 +923,10 @@ class PowerwallLocalClient:
         async with aiohttp.ClientSession() as sess:
             control_session = getattr(self, "_control_session", None)
             if control_session is not None:
-                sess = control_session(sess, before_send=lambda: self._transport.check_signed_expiry(signed_bytes))
+                sess = control_session(sess, before_send=before_send or (
+                    lambda: self._transport.check_signed_expiry(signed_bytes)))
+            elif before_send is not None:
+                before_send()
             async with sess.post(url, json=payload, headers=headers,
                                  timeout=aiohttp.ClientTimeout(total=35)) as resp:
                 return resp.status, await resp.text()

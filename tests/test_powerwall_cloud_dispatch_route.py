@@ -1,0 +1,273 @@
+"""Battery dispatch through Tesla's cloud when firmware 27.2.0 refuses it locally.
+
+Optimiser subscribers only. A local "operation 1770 not granted" refusal is
+retried once through the Fleet ``device_command`` relay and later requests go
+straight there. A cloud refusal (Remote Service Access off) pauses the route and
+reports the refusal, so PowerSync uses Tariff as before.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import functools
+import importlib
+import json
+import sys
+import types
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+ROOT = Path(__file__).resolve().parent.parent / "custom_components" / "power_sync"
+_PKG = "ps_cloud_dispatch_route"
+pkg = types.ModuleType(_PKG)
+pkg.__path__ = [str(ROOT)]
+sys.modules.setdefault(_PKG, pkg)
+local_pkg = types.ModuleType(f"{_PKG}.powerwall_local")
+local_pkg.__path__ = [str(ROOT / "powerwall_local")]
+sys.modules.setdefault(f"{_PKG}.powerwall_local", local_pkg)
+
+transport_pb2 = importlib.import_module(f"{_PKG}.powerwall_local.energy_device").transport_pb2
+transport_mod = importlib.import_module(f"{_PKG}.powerwall_local.transport")
+cloud_mod = importlib.import_module(f"{_PKG}.powerwall_local.cloud_dispatch")
+control_method = importlib.import_module(f"{_PKG}.powerwall_local.control_method")
+battery_dispatch = importlib.import_module(f"{_PKG}.powerwall_local.battery_dispatch")
+
+DIN = "DIN--1"
+
+
+def async_test(function):
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        return asyncio.run(function(*args, **kwargs))
+    return wrapper
+
+
+def _pem() -> bytes:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                             serialization.NoEncryption())
+
+
+_KEY = _pem()
+
+
+def _refused_envelope() -> bytes:
+    reply = transport_pb2.MessageEnvelope()
+    reply.common.error_response.status.code = 7
+    reply.common.error_response.status.message = "authorized client: operation 1770 not granted"
+    return reply.SerializeToString()
+
+
+def _accepted_envelope() -> bytes:
+    reply = transport_pb2.MessageEnvelope()
+    reply.teg.dispatch_battery_power_response.SetInParent()
+    return reply.SerializeToString()
+
+
+def _cloud_body(envelope: bytes) -> str:
+    return json.dumps({"response": {"message_envelope_as_bytes": base64.b64encode(envelope).decode()}})
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def _transport(*, entitled=True, cloud_replies=(), local_envelope=None):
+    transport = transport_mod.TEDAPIv1rTransport("192.168.1.2", _KEY, din=DIN)
+    transport.post_v1r = AsyncMock(return_value=transport_mod.TEDAPIResponse(
+        True, local_envelope if local_envelope is not None else _refused_envelope()))
+    sent = []
+    replies = list(cloud_replies)
+
+    async def send(signed, *, before_send=None):
+        if before_send is not None:
+            before_send()
+        sent.append(signed)
+        return replies.pop(0)
+
+    clock = _Clock()
+    relay = cloud_mod.CloudDispatchRelay(entitled=lambda: entitled, send=send, monotonic=clock)
+    transport.cloud_relay = relay
+    return transport, relay, sent, clock
+
+
+def _refusal():
+    return transport_mod._LAST_DISPATCH_REFUSAL.get()
+
+
+@async_test
+async def test_local_refusal_is_sent_through_the_cloud_and_later_requests_go_there():
+    transport, relay, sent, _clock = _transport(
+        cloud_replies=[(200, _cloud_body(_accepted_envelope()))] * 2)
+    assert transport.dispatch_route == "local"
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    assert relay.local_refused is True
+    assert len(sent) == 1
+    assert transport.dispatch_route == "cloud"
+    assert _refusal() is None
+
+    assert await transport.resume_battery_operation(DIN) is True
+    # Straight to the cloud: no second local attempt.
+    assert transport.post_v1r.await_count == 1
+    assert len(sent) == 2
+
+
+@async_test
+async def test_cloud_signature_carries_the_longer_expiry_and_fences_run():
+    transport, _relay, sent, _clock = _transport(cloud_replies=[(200, _cloud_body(_accepted_envelope()))])
+    stages, fences = [], []
+
+    async def before_submit(expires_at):
+        stages.append(expires_at)
+
+    assert await transport.dispatch_battery_power(
+        DIN, 1500, 30, before_submit=before_submit, before_write=lambda: fences.append(True)) is True
+    signed = importlib.import_module(f"{_PKG}.powerwall_local.energy_device").signed_message_pb2 \
+        .RoutableMessage.FromString(sent[0])
+    expiry = signed.signature_data.rsa_data.expires_at
+    assert stages[-1] == expiry
+    import time
+    assert expiry - time.time() > transport_mod._SIGNATURE_TTL_SECONDS
+    assert fences  # the caller's final fence ran before the cloud send
+    assert transport.dispatch_signature_ttl_seconds == cloud_mod.CLOUD_SIGNATURE_TTL_SECONDS
+
+
+@async_test
+async def test_cloud_refusal_means_remote_service_access_is_off():
+    transport, relay, sent, clock = _transport(cloud_replies=[(200, _cloud_body(_refused_envelope()))])
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is False
+    assert _refusal()["route"] == "cloud"
+    assert _refusal()["code"] == 7
+    assert relay.remote_access_refused is True
+    assert relay.available() is False
+    assert transport.dispatch_route == "local"
+    assert transport.dispatch_signature_ttl_seconds == transport_mod._SIGNATURE_TTL_SECONDS
+
+    # Tried again after the retry interval.
+    clock.now += cloud_mod.CLOUD_REFUSED_RETRY_SECONDS + 1
+    assert relay.available() is True
+    assert transport.dispatch_route == "cloud"
+
+
+@async_test
+async def test_a_failed_relay_reports_the_local_refusal_without_blaming_remote_access():
+    transport, relay, _sent, _clock = _transport(cloud_replies=[(400, '{"error":"routable_message is required"}')])
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is False
+    assert _refusal()["code"] == 7
+    assert _refusal()["route"] == "local"
+    assert relay.remote_access_refused is False
+    assert relay.available() is False
+
+
+@async_test
+async def test_without_a_subscription_the_local_refusal_stands():
+    transport, relay, sent, _clock = _transport(entitled=False)
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is False
+    assert sent == []
+    assert relay.local_refused is False
+    assert _refusal() == {"operation": "power", "code": 7,
+                          "message": "authorized client: operation 1770 not granted"}
+
+
+@async_test
+async def test_a_working_local_gateway_never_uses_the_cloud():
+    transport, relay, sent, _clock = _transport(local_envelope=_accepted_envelope())
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    assert sent == []
+    assert transport.dispatch_route == "local"
+
+
+def test_refusal_hold_is_ignored_while_the_cloud_route_is_available():
+    clock = _Clock()
+    relay = cloud_mod.CloudDispatchRelay(entitled=lambda: True, send=AsyncMock(), monotonic=clock)
+    runtime = {}
+    control_method.arm_local_refusal(runtime, None)
+    assert control_method.local_refusal_active(runtime) is True
+
+    runtime[cloud_mod.RUNTIME_KEY] = relay
+    assert control_method.local_refusal_active(runtime) is False
+
+    relay.note_cloud_refused(remote_access=True)
+    assert control_method.local_refusal_active(runtime) is True
+
+
+def test_unsubscribed_relay_keeps_the_hold():
+    relay = cloud_mod.CloudDispatchRelay(entitled=lambda: False, send=AsyncMock())
+    runtime = {cloud_mod.RUNTIME_KEY: relay}
+    control_method.arm_local_refusal(runtime, None)
+    assert control_method.local_refusal_active(runtime) is True
+
+
+def test_entitlement_failure_is_not_a_subscription():
+    def broken():
+        raise RuntimeError("licensing unavailable")
+    relay = cloud_mod.CloudDispatchRelay(entitled=broken, send=AsyncMock())
+    assert relay.available() is False
+
+
+def test_cloud_route_uses_longer_leases_and_renewals():
+    dispatch = battery_dispatch.LocalBatteryDispatch.__new__(battery_dispatch.LocalBatteryDispatch)
+    dispatch.client = SimpleNamespace(dispatch_route="local", dispatch_signature_ttl_seconds=12)
+    assert dispatch._lease_seconds() == battery_dispatch.LEASE_SECONDS
+    assert dispatch._renew_seconds() == battery_dispatch.RENEW_SECONDS
+    assert dispatch._fixed_signature_budget() == battery_dispatch.FIXED_SIGNATURE_BUDGET_SECONDS
+
+    dispatch.client = SimpleNamespace(dispatch_route="cloud",
+                                      dispatch_signature_ttl_seconds=cloud_mod.CLOUD_SIGNATURE_TTL_SECONDS)
+    assert dispatch._lease_seconds() == cloud_mod.CLOUD_LEASE_SECONDS
+    assert dispatch._renew_seconds() == cloud_mod.CLOUD_RENEW_SECONDS
+    assert dispatch._fixed_signature_budget() == cloud_mod.CLOUD_SIGNATURE_TTL_SECONDS + 2
+    assert cloud_mod.CLOUD_RENEW_SECONDS < cloud_mod.CLOUD_LEASE_SECONDS
+
+
+def test_envelope_from_reply_rejects_errors_and_garbage():
+    assert cloud_mod.envelope_from_reply(500, _cloud_body(b"x")) is None
+    assert cloud_mod.envelope_from_reply(200, "not json") is None
+    assert cloud_mod.envelope_from_reply(200, json.dumps({"response": {}})) is None
+    assert cloud_mod.envelope_from_reply(200, _cloud_body(b"abc")) == b"abc"
+
+
+def _attach_namespace(status, fleet=("token", "https://fleet.example", 123)):
+    import ast
+    tree = ast.parse((ROOT / "powerwall_local" / "views.py").read_text())
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_attach_cloud_dispatch_relay"]
+    licensing = types.ModuleType(f"{_PKG}.licensing.views")
+    licensing.licensing_status = lambda hass, entry_id: dict(status)
+    sys.modules[f"{_PKG}.licensing"] = types.ModuleType(f"{_PKG}.licensing")
+    sys.modules[f"{_PKG}.licensing.views"] = licensing
+    ns = {"__package__": f"{_PKG}.powerwall_local", "HomeAssistant": object, "ConfigEntry": object,
+          "PowerwallLocalClient": object, "Any": object, "_get_fleet_api_context": lambda hass, entry: fleet,
+          "PowerwallUnreachableError": RuntimeError}
+    exec(compile(ast.Module(nodes, type_ignores=[]), "views.py", "exec"), ns)
+    return ns["_attach_cloud_dispatch_relay"]
+
+
+def test_only_a_valid_subscription_with_fleet_access_enables_the_cloud_route():
+    entry = SimpleNamespace(entry_id="entry")
+    for status, fleet, expected in (
+        ({"would_allow": True, "can_optimize": True}, ("t", "https://f", 1), True),
+        # Shadow enforcement lets everyone optimise; only a real subscription counts.
+        ({"would_allow": False, "can_optimize": True}, ("t", "https://f", 1), False),
+        ({"would_allow": True}, (None, "https://f", 1), False),
+    ):
+        attach = _attach_namespace(status, fleet)
+        client = SimpleNamespace(_transport=SimpleNamespace())
+        runtime = {}
+        attach(object(), entry, client, runtime)
+        relay = runtime[cloud_mod.RUNTIME_KEY]
+        assert client._transport.cloud_relay is relay
+        assert relay.available() is expected
