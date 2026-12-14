@@ -1150,6 +1150,12 @@ def test_dashboard_merges_discovered_byd_vehicles_with_capacity_profiles():
       const card = {{
         _data: {{
           vehicleConfigs: [{{
+            // Override cleared: the profile's default must not hide the provider value.
+            vehicle_id: 'geely_dev-9',
+            battery_capacity_kwh: null,
+            effective_battery_capacity_kwh: 60,
+            battery_capacity_source: 'default_estimate',
+          }}, {{
             vehicle_id: 'BYD_device-123',
             battery_capacity_kwh: 31.2,
             effective_battery_capacity_kwh: 31.2,
@@ -1159,7 +1165,7 @@ def test_dashboard_merges_discovered_byd_vehicles_with_capacity_profiles():
             {{ vehicle_id: 'byd_device-123', brand: 'byd', effective_battery_capacity_kwh: 29.6, battery_capacity_source: 'provider' }},
             {{ vehicle_id: 'byd_unconfigured', brand: 'byd', effective_battery_capacity_kwh: 82, battery_capacity_source: 'provider' }},
             {{ vehicle_id: '5YJTEST0000000002', brand: 'tesla' }},
-            {{ vehicle_id: 'geely_dev-9', brand: 'geely', effective_battery_capacity_kwh: 60, battery_capacity_source: 'provider' }},
+            {{ vehicle_id: 'geely_dev-9', brand: 'geely', effective_battery_capacity_kwh: 60.2, battery_capacity_source: 'provider' }},
           ],
         }},
         bydVehicles(brand = 'byd') {{{merge.group('body')}\n  }},
@@ -1168,6 +1174,9 @@ def test_dashboard_merges_discovered_byd_vehicles_with_capacity_profiles():
       if (vehicles.length !== 2) throw new Error('BYD discovery was dropped');
       const geely = card.bydVehicles('geely');
       if (geely.length !== 1 || geely[0].vehicle_id !== 'geely_dev-9') throw new Error('Geely discovery was dropped');
+      if (geely[0].effective_battery_capacity_kwh !== 60.2 || geely[0].battery_capacity_source !== 'provider') {{
+        throw new Error('provider capacity was hidden by a profile without an override');
+      }}
       if (vehicles[0].effective_battery_capacity_kwh !== 31.2 || vehicles[0].battery_capacity_source !== 'manual') {{
         throw new Error('persisted BYD capacity was not merged by stable ID');
       }}

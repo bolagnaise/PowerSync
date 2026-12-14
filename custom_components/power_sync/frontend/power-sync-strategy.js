@@ -5586,14 +5586,19 @@ class PowerSyncEVPanel extends HTMLElement {
       .map((vehicle) => {
         const vehicleId = String(vehicle?.vehicle_id || vehicle?.id || '').trim();
         const config = configsByVehicleId.get(vehicleId.toLowerCase()) || {};
+        // Only a manual override in the stored profile outranks the
+        // provider's own capacity on the discovered vehicle row.
+        const manual = config.battery_capacity_kwh != null;
+        const primary = manual ? config : vehicle;
+        const secondary = manual ? vehicle : config;
         return {
           ...vehicle,
           vehicle_id: vehicleId,
           config,
-          effective_battery_capacity_kwh: config.effective_battery_capacity_kwh
-            ?? vehicle.effective_battery_capacity_kwh,
-          battery_capacity_source: config.battery_capacity_source
-            || vehicle.battery_capacity_source
+          effective_battery_capacity_kwh: primary.effective_battery_capacity_kwh
+            ?? secondary.effective_battery_capacity_kwh,
+          battery_capacity_source: primary.battery_capacity_source
+            || secondary.battery_capacity_source
             || 'default_estimate',
         };
       })
