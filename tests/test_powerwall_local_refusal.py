@@ -223,3 +223,34 @@ def test_unknown_firmware_refusal_keeps_its_expiry_across_restarts():
     runtime = _runtime("27.2.0")
     assert policy.restore_local_refusal(runtime, "27.2.0", None, now=50, wall=1000)
     assert policy.local_refusal_active(runtime, now=50 + 10 * day)
+
+
+def test_subscriber_with_remote_service_access_off_gets_that_notice_instead(notice):
+    """The cloud route was refused too: the one fix is Remote Service Access."""
+    module, calls = notice
+    cloud = sys.modules[module.__name__.rsplit(".", 1)[0] + ".cloud_dispatch"]
+    relay = cloud.CloudDispatchRelay(entitled=lambda: True, send=AsyncMock())
+    relay.note_cloud_refused(remote_access=True)
+    hass = SimpleNamespace(data={"power_sync": {"entry1": {cloud.RUNTIME_KEY: relay}}})
+
+    module.async_raise_refusal_notice(hass, "entry1", "auto", "27.2.0")
+    created = [c for c in calls if c[0] == "create"]
+    assert [c[1] for c in created] == [cloud.remote_access_issue_id("entry1")]
+    assert created[0][2]["translation_key"] == "powerwall_remote_service_access_off"
+    # Any older local-refusal notice is replaced.
+    assert ("delete", module.issue_id("entry1"), {}) in calls
+
+    # An accepted command clears both notices.
+    module.async_clear_refusal_notice(hass, "entry1")
+    assert ("delete", cloud.remote_access_issue_id("entry1"), {}) in calls
+
+
+def test_a_failed_relay_keeps_the_local_notice(notice):
+    module, calls = notice
+    cloud = sys.modules[module.__name__.rsplit(".", 1)[0] + ".cloud_dispatch"]
+    relay = cloud.CloudDispatchRelay(entitled=lambda: True, send=AsyncMock())
+    relay.note_cloud_refused()  # relay failed on the way, not Remote Service Access
+    hass = SimpleNamespace(data={"power_sync": {"entry1": {cloud.RUNTIME_KEY: relay}}})
+
+    module.async_raise_refusal_notice(hass, "entry1", "auto", "27.2.0")
+    assert calls[-1][1] == module.issue_id("entry1")

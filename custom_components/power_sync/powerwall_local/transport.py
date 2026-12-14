@@ -60,6 +60,10 @@ _SIGNATURE_TTL_SECONDS = 12
 # Typed gateway refusal of the latest battery dispatch request in this task.
 _LAST_DISPATCH_REFUSAL: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "powerwall_last_dispatch_refusal", default=None)
+# google.rpc PERMISSION_DENIED: "authorized client: operation 1770 not granted".
+_PERMISSION_DENIED = 7
+# Fleet relay answers that mean the command never reached the gateway.
+_RELAY_REJECTED_STATUSES = frozenset({400, 401, 403, 404, 422})
 
 
 def manual_backup_matches_window(snapshot, end_ts, fingerprint=None):
@@ -322,10 +326,32 @@ class TEDAPIv1rTransport:
         # DIN is supplied by the caller from cloud pairing — no Bearer-authed
         # /tedapi/din fetch path remains.
         self._din: str | None = din
+        # Optimiser subscribers only: a CloudDispatchRelay that sends battery
+        # dispatch through Tesla's cloud when the gateway refuses it locally.
+        self.cloud_relay: Any = None
 
     @property
     def din(self) -> str | None:
         return self._din
+
+    @property
+    def dispatch_route(self) -> str:
+        """"cloud" while battery dispatch is relayed by Tesla's cloud, else "local"."""
+        relay = getattr(self, "cloud_relay", None)
+        return "cloud" if relay is not None and relay.active() else "local"
+
+    @property
+    def dispatch_signature_ttl_seconds(self) -> int:
+        """How long after signing the gateway may still accept a dispatch.
+
+        Whenever the cloud route could be used, a local refusal can be
+        followed by a cloud send in the same request, so assume the longer one.
+        """
+        relay = getattr(self, "cloud_relay", None)
+        if relay is not None and relay.available():
+            from .cloud_dispatch import CLOUD_SIGNATURE_TTL_SECONDS
+            return CLOUD_SIGNATURE_TTL_SECONDS
+        return _SIGNATURE_TTL_SECONDS
 
     async def _session(self) -> aiohttp.ClientSession:
         # Fresh session per call keeps connection pooling scoped to the
@@ -861,6 +887,11 @@ class TEDAPIv1rTransport:
         # The typed refusal of this exact request, if the gateway sent one.
         # Task-local, so a concurrent dispatch caller cannot be misattributed.
         _LAST_DISPATCH_REFUSAL.set(None)
+        relay = getattr(self, "cloud_relay", None)
+        if relay is not None and relay.active():
+            return await self._send_battery_dispatch_cloud(
+                relay, din, env, operation, watts, seconds, is_power,
+                before_write=before_write, before_submit=before_submit)
         resp = await self.post_v1r(env.SerializeToString(), din,
             **({"before_send": before_write} if before_write is not None else {}),
             **({"before_submit": before_submit} if before_submit is not None else {}))
@@ -871,9 +902,81 @@ class TEDAPIv1rTransport:
                 resp.fault_name, bool(resp.inner_bytes),
             )
             return False
+        accepted = self._dispatch_reply_accepted(resp.inner_bytes, operation, watts, seconds, is_power)
+        refusal = _LAST_DISPATCH_REFUSAL.get()
+        if (not accepted and relay is not None and isinstance(refusal, dict)
+                and refusal.get("code") == _PERMISSION_DENIED and relay.available()):
+            # Firmware 27.2.0 refuses local dispatch but obeys the same signed
+            # command relayed by Tesla's cloud. Remember it for later requests.
+            _LOGGER.warning(
+                "Gateway refused local battery dispatch as not permitted; sending it through "
+                "Tesla's cloud instead")
+            relay.local_refused = True
+            _LAST_DISPATCH_REFUSAL.set(None)
+            return await self._send_battery_dispatch_cloud(
+                relay, din, env, operation, watts, seconds, is_power,
+                before_write=before_write, before_submit=before_submit)
+        return accepted
+
+    async def _send_battery_dispatch_cloud(self, relay: Any, din: str, env: Any, operation: str,
+                                           watts: float | None, seconds: int | None, is_power: bool, *,
+                                           before_write: Callable[[], None] | None = None,
+                                           before_submit: Callable[[int], Awaitable[None]] | None = None) -> bool:
+        """Relay the signed dispatch through Fleet ``device_command``."""
+        from .cloud_dispatch import CLOUD_SIGNATURE_TTL_SECONDS, envelope_from_reply
+
+        signed = self.build_signed_bytes(env.SerializeToString(), din, ttl_seconds=CLOUD_SIGNATURE_TTL_SECONDS)
+        expires_at = signed_message_pb2.RoutableMessage.FromString(signed).signature_data.rsa_data.expires_at
+        if before_submit is not None:
+            await before_submit(expires_at)
+
+        def fence():
+            self.check_signed_expiry(signed)
+            if before_write is not None:
+                before_write()
+
+        try:
+            status, text = await relay.send(signed, before_send=fence)
+        except asyncio.TimeoutError as err:
+            raise PowerwallUnreachableError("Timed out relaying battery dispatch through Tesla's cloud") from err
+        except aiohttp.ClientError as err:
+            raise PowerwallUnreachableError(f"Tesla cloud relay failed: {err}") from err
+        inner = envelope_from_reply(status, text)
+        if inner is None:
+            _LOGGER.warning(
+                "Battery dispatch %s through Tesla's cloud not acknowledged: watts=%s seconds=%s http=%s body=%s",
+                operation, watts, seconds, status, (text or "")[:300])
+            if status in _RELAY_REJECTED_STATUSES:
+                # The relay refused the request before it reached the gateway
+                # (for example a provider that does not pass signed commands
+                # on). Pause the cloud route and report the local refusal, so
+                # PowerSync uses Tariff as it would without it.
+                relay.note_cloud_refused()
+                _LAST_DISPATCH_REFUSAL.set({
+                    "operation": operation, "code": _PERMISSION_DENIED, "route": "local",
+                    "message": f"local dispatch not permitted; Tesla cloud relay refused it (HTTP {status})",
+                })
+            # Otherwise the gateway may have run it: an unacknowledged command
+            # stays uncertain and keeps its lease bound.
+            return False
+        accepted = self._dispatch_reply_accepted(inner, operation, watts, seconds, is_power)
+        refusal = _LAST_DISPATCH_REFUSAL.get()
+        if accepted:
+            relay.note_cloud_accepted()
+        elif isinstance(refusal, dict) and refusal.get("code") == _PERMISSION_DENIED:
+            # Remote Service Access is off in the Tesla app.
+            relay.note_cloud_refused(remote_access=True)
+            _LAST_DISPATCH_REFUSAL.set({**refusal, "route": "cloud"})
+            _LOGGER.warning(
+                "Gateway refused battery dispatch through Tesla's cloud too; Remote Service Access "
+                "is probably off in the Tesla app")
+        return accepted
+
+    def _dispatch_reply_accepted(self, inner_bytes: bytes, operation: str, watts: float | None,
+                                 seconds: int | None, is_power: bool) -> bool:
         try:
             reply = transport_pb2.MessageEnvelope()
-            reply.ParseFromString(resp.inner_bytes)
+            reply.ParseFromString(inner_bytes)
             accepted = reply.HasField("teg") and reply.teg.HasField(
                 "dispatch_battery_power_response"
             )
