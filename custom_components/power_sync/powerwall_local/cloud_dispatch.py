@@ -6,9 +6,14 @@ is obeyed when Tesla's cloud relays it through the Fleet ``device_command``
 endpoint, provided Remote Service Access is on in the Tesla app (Powerwall >
 Settings > Manage Access). This route is only for optimiser subscribers.
 
-When the cloud route is refused too, Remote Service Access is off. PowerSync
-then uses Tariff, tells the user how to turn access on, and tries the cloud
-again later.
+PowerSync turns Remote Service Access on by itself: before the first cloud
+dispatch it opens a short access window with the gateway's signed
+``configure_remote_service`` command (local first, then through Tesla's
+cloud), and closes it again once the battery is handed back. A window the
+owner opened in the Tesla app is left alone.
+
+When the cloud route is refused anyway, PowerSync uses Tariff, tells the user
+how to turn access on, and tries the cloud again later.
 """
 
 from __future__ import annotations
@@ -30,6 +35,11 @@ CLOUD_LEASE_SECONDS = 90
 CLOUD_RENEW_SECONDS = 30
 # After a cloud refusal (Remote Service Access off), try again after this long.
 CLOUD_REFUSED_RETRY_SECONDS = 3600
+# Remote Service Access window PowerSync opens for cloud dispatch. Long enough
+# for a typical export or charge window; renewed while dispatch continues.
+REMOTE_SERVICE_WINDOW_SECONDS = 1800
+# Reopen when less than this is left, so a lease never outlives the window.
+REMOTE_SERVICE_RENEW_MARGIN_SECONDS = 300
 # The subscription check is cheap but runs on every route decision.
 _ENTITLEMENT_CACHE_SECONDS = 60
 
@@ -47,10 +57,18 @@ class CloudDispatchRelay:
 
     def __init__(self, *, entitled: Callable[[], bool],
                  send: Callable[[bytes], Awaitable[tuple[int | None, str]]],
-                 monotonic: Callable[[], float] = time.monotonic) -> None:
+                 monotonic: Callable[[], float] = time.monotonic,
+                 remote_service_state: Callable[[], tuple[bool, float | None] | None] | None = None,
+                 wall_clock: Callable[[], float] = time.time) -> None:
         self._entitled = entitled
         self._send = send
         self._monotonic = monotonic
+        self._wall_clock = wall_clock
+        # Latest gateway reading of Remote Service Access: (enabled, expiry
+        # epoch seconds or None), or None when unknown.
+        self._remote_service_state = remote_service_state
+        # Wall-clock end of the access window PowerSync opened, if any.
+        self.remote_service_open_until: float | None = None
         self._entitled_cache: tuple[float, bool] | None = None
         # Set once the gateway refuses a local dispatch as not permitted.
         self.local_refused = False
@@ -86,6 +104,44 @@ class CloudDispatchRelay:
     def note_cloud_refused(self, *, remote_access: bool = False) -> None:
         self.refused_until = self._monotonic() + CLOUD_REFUSED_RETRY_SECONDS
         self.remote_access_refused = remote_access
+        if remote_access:
+            # The window we thought was open is not (closed in the Tesla app,
+            # or it never opened): open it again next time.
+            self.remote_service_open_until = None
+
+    def remote_service_needed(self) -> bool:
+        """True when an access window must be opened before a cloud dispatch."""
+        now = self._wall_clock()
+        if (self.remote_service_open_until is not None
+                and self.remote_service_open_until - now > REMOTE_SERVICE_RENEW_MARGIN_SECONDS):
+            return False
+        if self.remote_service_open_until is None and self._owner_window_open(now):
+            return False
+        return True
+
+    def _owner_window_open(self, now: float) -> bool:
+        """The owner turned access on in the Tesla app, with time to spare."""
+        if self._remote_service_state is None:
+            return False
+        try:
+            state = self._remote_service_state()
+        except Exception:  # noqa: BLE001 - an unknown reading is not an open window
+            return False
+        if not state or state[0] is not True:
+            return False
+        expiry = state[1]
+        return expiry is None or expiry - now > REMOTE_SERVICE_RENEW_MARGIN_SECONDS
+
+    def note_remote_service_opened(self, expiry: float | None) -> None:
+        self.remote_service_open_until = (
+            expiry if expiry is not None else self._wall_clock() + REMOTE_SERVICE_WINDOW_SECONDS)
+
+    def note_remote_service_closed(self) -> None:
+        self.remote_service_open_until = None
+
+    @property
+    def remote_service_opened_by_powersync(self) -> bool:
+        return self.remote_service_open_until is not None
 
     def note_cloud_accepted(self) -> None:
         self.refused_until = None
@@ -112,6 +168,27 @@ def envelope_from_reply(status: int | None, text: str) -> bytes | None:
         return base64.b64decode(encoded, validate=True)
     except (ValueError, TypeError):
         return None
+
+
+def remote_service_state_from_dcq(dcq: Any) -> tuple[bool, float | None] | None:
+    """(enabled, expiry epoch) from DeviceControllerQuery ``system.supportMode``."""
+    try:
+        remote = dcq["system"]["supportMode"]["remoteService"]
+    except (KeyError, TypeError):
+        return None
+    if not isinstance(remote, dict) or not isinstance(remote.get("isEnabled"), bool):
+        return None
+    expiry = remote.get("expiryTime")
+    parsed: float | None = None
+    if isinstance(expiry, (int, float)) and not isinstance(expiry, bool) and expiry > 0:
+        parsed = float(expiry)
+    elif isinstance(expiry, str) and expiry:
+        from datetime import datetime
+        try:
+            parsed = datetime.fromisoformat(expiry.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            parsed = None
+    return remote["isEnabled"], parsed
 
 
 def relay_for(runtime: Any) -> CloudDispatchRelay | None:

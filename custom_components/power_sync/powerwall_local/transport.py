@@ -925,6 +925,10 @@ class TEDAPIv1rTransport:
         """Relay the signed dispatch through Fleet ``device_command``."""
         from .cloud_dispatch import CLOUD_SIGNATURE_TTL_SECONDS, envelope_from_reply
 
+        # Firmware 27.2 obeys cloud dispatch only while Remote Service Access
+        # is on: open a window first. Before signing, so the wait for it does
+        # not eat into the dispatch signature.
+        await self._ensure_remote_service(relay, din)
         signed = self.build_signed_bytes(env.SerializeToString(), din, ttl_seconds=CLOUD_SIGNATURE_TTL_SECONDS)
         expires_at = signed_message_pb2.RoutableMessage.FromString(signed).signature_data.rsa_data.expires_at
         if before_submit is not None:
@@ -963,6 +967,9 @@ class TEDAPIv1rTransport:
         refusal = _LAST_DISPATCH_REFUSAL.get()
         if accepted:
             relay.note_cloud_accepted()
+            if not is_power:
+                # The battery is handed back: close the window PowerSync opened.
+                await self._close_remote_service(relay, din)
         elif isinstance(refusal, dict) and refusal.get("code") == _PERMISSION_DENIED:
             # Remote Service Access is off in the Tesla app.
             relay.note_cloud_refused(remote_access=True)
@@ -971,6 +978,96 @@ class TEDAPIv1rTransport:
                 "Gateway refused battery dispatch through Tesla's cloud too; Remote Service Access "
                 "is probably off in the Tesla app")
         return accepted
+
+    def _remote_service_envelope(self, din: str, duration_seconds: int) -> Any:
+        env = transport_pb2.MessageEnvelope()
+        env.delivery_channel = transport_pb2.DELIVERY_CHANNEL_HERMES_COMMAND
+        env.sender.authorized_client = 1
+        env.recipient.din = din
+        env.authorization.configure_remote_service_request.duration_seconds = duration_seconds
+        return env
+
+    @staticmethod
+    def _remote_service_reply(inner_bytes: bytes | None) -> tuple[bool, float | None]:
+        """(accepted, expiry epoch seconds) from a configure_remote_service reply."""
+        if not inner_bytes:
+            return False, None
+        try:
+            reply = transport_pb2.MessageEnvelope()
+            reply.ParseFromString(inner_bytes)
+        except Exception:  # noqa: BLE001 - a malformed reply is not an acknowledgement
+            return False, None
+        if not (reply.HasField("authorization") and reply.authorization.HasField(
+                "configure_remote_service_response")):
+            if reply.HasField("common") and reply.common.HasField("error_response"):
+                status = reply.common.error_response.status
+                _LOGGER.info("Remote Service Access request refused: code=%s message=%r",
+                             status.code, status.message[:200])
+            return False, None
+        response = reply.authorization.configure_remote_service_response
+        expiry = response.expiry_time.seconds if response.HasField("expiry_time") else 0
+        return True, (float(expiry) if expiry > 0 else None)
+
+    async def configure_remote_service(self, din: str, duration_seconds: int, *,
+                                       relay: Any = None) -> tuple[bool, float | None]:
+        """Open (or with 0, close) the gateway's Remote Service Access window.
+
+        Signed with PowerSync's paired key, like battery dispatch. Tries the
+        LAN first, then Tesla's cloud when ``relay`` is given. Returns
+        (accepted, window expiry in epoch seconds if the gateway said).
+        """
+        if type(duration_seconds) is not int or not 0 <= duration_seconds <= 86400:
+            raise ValueError("duration_seconds must be an integer from 0 to 86400")
+        env = self._remote_service_envelope(din, duration_seconds)
+        try:
+            resp = await self.post_v1r(env.SerializeToString(), din)
+            accepted, expiry = self._remote_service_reply(resp.inner_bytes if resp.ok else None)
+            if accepted:
+                return True, expiry
+        except (PowerwallUnreachableError, PowerwallLocalError) as err:
+            _LOGGER.debug("Remote Service Access request over the LAN failed: %s", err)
+        if relay is None:
+            return False, None
+        from .cloud_dispatch import CLOUD_SIGNATURE_TTL_SECONDS, envelope_from_reply
+
+        signed = self.build_signed_bytes(env.SerializeToString(), din, ttl_seconds=CLOUD_SIGNATURE_TTL_SECONDS)
+        try:
+            status, text = await relay.send(signed, before_send=lambda: self.check_signed_expiry(signed))
+        except (asyncio.TimeoutError, aiohttp.ClientError, PowerwallLocalError) as err:
+            _LOGGER.debug("Remote Service Access request through Tesla's cloud failed: %s", err)
+            return False, None
+        return self._remote_service_reply(envelope_from_reply(status, text))
+
+    async def _ensure_remote_service(self, relay: Any, din: str) -> None:
+        """Open an access window for cloud dispatch unless one is already open."""
+        needed = getattr(relay, "remote_service_needed", None)
+        if needed is None or not needed():
+            return
+        from .cloud_dispatch import REMOTE_SERVICE_WINDOW_SECONDS
+        try:
+            accepted, expiry = await self.configure_remote_service(
+                din, REMOTE_SERVICE_WINDOW_SECONDS, relay=relay)
+        except Exception as err:  # noqa: BLE001 - dispatch still tries, and reports a refusal
+            _LOGGER.warning("Could not turn on Remote Service Access: %s", err)
+            return
+        if accepted:
+            relay.note_remote_service_opened(expiry)
+            _LOGGER.info("Turned on Remote Service Access for battery dispatch through Tesla's cloud")
+        else:
+            _LOGGER.warning("Powerwall did not accept PowerSync turning on Remote Service Access")
+
+    async def _close_remote_service(self, relay: Any, din: str) -> None:
+        """Close the access window PowerSync opened; never the owner's own."""
+        if not getattr(relay, "remote_service_opened_by_powersync", False):
+            return
+        try:
+            accepted, _expiry = await self.configure_remote_service(din, 0, relay=relay)
+        except Exception as err:  # noqa: BLE001 - the window still expires on its own
+            _LOGGER.debug("Could not turn off Remote Service Access: %s", err)
+            return
+        if accepted:
+            relay.note_remote_service_closed()
+            _LOGGER.info("Turned Remote Service Access off again after battery dispatch")
 
     def _dispatch_reply_accepted(self, inner_bytes: bytes, operation: str, watts: float | None,
                                  seconds: int | None, is_power: bool) -> bool:
