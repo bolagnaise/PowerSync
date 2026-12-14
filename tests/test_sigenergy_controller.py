@@ -1935,7 +1935,14 @@ def test_sigenergy_token_refresh_persistence_skips_config_entry_reload():
     )
     listener_module = ast.Module(body=[listener], type_ignores=[])
     ast.fix_missing_locations(listener_module)
-    namespace.update({"HomeAssistant": object, "ConfigEntry": object})
+    async def _no_stand_down(*_args):
+        return False
+
+    namespace.update({
+        "HomeAssistant": object,
+        "ConfigEntry": object,
+        "_stand_down_automation_discharge_if_export_blocked": _no_stand_down,
+    })
     exec(compile(listener_module, str(source_path), "exec"), namespace)
     asyncio.run(namespace["_async_options_update_listener"](hass, entry))
 

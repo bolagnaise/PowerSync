@@ -877,6 +877,59 @@ def _is_sigenergy(config_entry: ConfigEntry) -> bool:
     return bool(config_entry.data.get(CONF_SIGENERGY_STATION_ID))
 
 
+def battery_export_blocked(config_entry: ConfigEntry) -> bool:
+    """Return True while the user's Block battery export switch is on."""
+    from ..const import CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT
+
+    return config_entry.options.get(
+        CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT,
+        config_entry.data.get(CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT, False),
+    ) is True
+
+
+async def stand_down_automation_discharge_if_export_blocked(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> bool:
+    """End an automation's running force discharge once export is blocked.
+
+    Ticket 483: automation discharges are automatic battery export, so turning
+    on Block battery export stops one already running. A force discharge the
+    user started themselves keeps running.
+    """
+    from ..const import DOMAIN, SERVICE_RESTORE_NORMAL
+
+    if not battery_export_blocked(entry):
+        return False
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    state = entry_data.get("force_discharge_state") if isinstance(entry_data, dict) else None
+    if not isinstance(state, dict) or not state.get("active"):
+        return False
+    if state.get("source") != "automation":
+        return False
+    _LOGGER.info(
+        "Block battery export is on: ending the automation's force discharge"
+    )
+    try:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_RESTORE_NORMAL,
+            {
+                "entry_id": entry.entry_id,
+                "source": "block_battery_export",
+                "_allow_monitoring_restore": True,
+            },
+            blocking=True,
+        )
+    except Exception as err:  # noqa: BLE001 - never block the options update
+        _LOGGER.warning(
+            "Could not end the automation's force discharge after Block "
+            "battery export was turned on: %s",
+            err,
+        )
+        return False
+    return True
+
+
 def _is_tesla_battery(config_entry: ConfigEntry) -> bool:
     """Return whether the home battery is Tesla, including legacy entries."""
     from ..const import CONF_BATTERY_SYSTEM, BATTERY_SYSTEM_TESLA
@@ -10324,6 +10377,13 @@ async def _action_force_discharge(
     params: Dict[str, Any]
 ) -> bool:
     """Force battery discharge for a specified duration."""
+    if battery_export_blocked(config_entry):
+        # Ticket 483: an automation's discharge is automatic battery export,
+        # so the Block battery export switch skips it like optimizer exports.
+        _LOGGER.info(
+            "Automation force discharge skipped: Block battery export is on"
+        )
+        return None
     # Web app stores as "minutes", mobile app as "duration_minutes", HA automations as "duration"
     duration = params.get("duration") or params.get("duration_minutes") or params.get("minutes", 30)
 

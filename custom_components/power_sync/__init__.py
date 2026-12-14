@@ -54177,10 +54177,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
+async def _stand_down_automation_discharge_if_export_blocked(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> bool:
+    """End an automation's force discharge when Block battery export is on."""
+    from .automations.actions import (
+        stand_down_automation_discharge_if_export_blocked,
+    )
+
+    return await stand_down_automation_discharge_if_export_blocked(hass, entry)
+
+
 async def _async_options_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload integration when options change (unless API-driven)."""
     domain_data = hass.data.get(DOMAIN, {})
     entry_data = domain_data.get(entry.entry_id, {})
+    await _stand_down_automation_discharge_if_export_blocked(hass, entry)
     if entry_data.get("_skip_reload"):
         entry_data.pop("_skip_reload", None)
         _LOGGER.info("Config entry options updated via API — skipping reload")

@@ -112,6 +112,10 @@ def test_octopus_provider_config_returns_persisted_auto_sync_false():
     assert response.payload["config"]["auto_sync"] is False
 
 
+async def _no_stand_down(*_args):
+    return False
+
+
 def _settings_post(class_name):
     source = INIT_PATH.read_text()
     module = ast.parse(source)
@@ -128,6 +132,7 @@ def _settings_post(class_name):
             json_response=lambda payload, status=200: SimpleNamespace(payload=payload, status=status)),
         "resolve_flow_power_happy_hour_end": lambda value: value or "19:30",
         "_parse_json_request": parse_request,
+        "_stand_down_automation_discharge_if_export_blocked": _no_stand_down,
     }
     exec(textwrap.dedent(ast.get_source_segment(source, method)), namespace)
     exec(ast.get_source_segment(source, listener), namespace)

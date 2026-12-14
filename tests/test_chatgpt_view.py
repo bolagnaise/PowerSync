@@ -42,6 +42,10 @@ SETUP_AUTH.body = SETUP.body[SETUP_START:SETUP_END]
 SETUP_AUTH_AST = ast.fix_missing_locations(ast.Module(body=[SETUP_AUTH], type_ignores=[]))
 
 
+async def _no_stand_down(*_args):
+    return False
+
+
 class Request(dict):
     def __init__(self, payload=None, user=None, invalid_json=False):
         super().__init__(hass_user=user)
@@ -146,7 +150,8 @@ def fixture(monkeypatch):
     namespace = {"__name__": prefix + ".power_sync.extracted", "__package__": prefix + ".power_sync",
                  "HomeAssistant": Any, "ConfigEntry": Any, "HomeAssistantView": object, "Any": Any, "web": web,
                  "DOMAIN": "power_sync", "_LOGGER": logging.getLogger("powersync-chatgpt-view-test"),
-                 "async_get_clientsession": lambda hass: "test-session"}
+                 "async_get_clientsession": lambda hass: "test-session",
+                 "_stand_down_automation_discharge_if_export_blocked": _no_stand_down}
     exec(compile(VIEW_AST, str(COMPONENT / "__init__.py"), "exec"), namespace)
     exec(compile(SETUP_AUTH_AST, str(COMPONENT / "__init__.py"), "exec"), namespace)
     view = namespace["OptimizationChatGPTView"](hass)
