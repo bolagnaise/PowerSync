@@ -131,3 +131,13 @@ def test_inconclusive_reply_is_unknown_not_refused():
     assert report["result"] == "unknown"
     assert report["measured"] == "obeyed"
     assert _sent_request(posted, 1).HasField("resume_device_mode")
+
+
+def test_default_envelope_leaves_delivery_channel_unset():
+    _report, posted = _run([_accepted_body(), _accepted_body()], [300.0] + [-1900.0] * 10)
+    env = pb.MessageEnvelope()
+    env.ParseFromString(posted[0][len(b"signed:"):])
+    assert not env.delivery_channel
+    hermes = pb.MessageEnvelope()
+    hermes.ParseFromString(mod.build_dispatch_envelope("D", -1.0, 30, hermes_channel=True))
+    assert hermes.delivery_channel == pb.DELIVERY_CHANNEL_HERMES_COMMAND

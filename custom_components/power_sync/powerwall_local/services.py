@@ -99,6 +99,7 @@ _CLOUD_DISPATCH_TEST_LOCKS: dict[str, asyncio.Lock] = {}
 TEST_CLOUD_DISPATCH_SCHEMA = vol.Schema({
     vol.Optional("power_kw", default=-2.0): vol.All(vol.Coerce(float), vol.Range(min=-5.0, max=5.0)),
     vol.Optional("duration_seconds", default=60): vol.All(vol.Coerce(int), vol.Range(min=30, max=120)),
+    vol.Optional("delivery_channel", default="unset"): vol.In(["unset", "hermes"]),
     vol.Optional("entry_id"): str,
 })
 
@@ -307,7 +308,8 @@ async def _handle_test_cloud_dispatch(hass: HomeAssistant, call: ServiceCall) ->
         report = await run_cloud_dispatch_test(
             din=din, sign=sign, send=send,
             read_battery_w=read_battery_w, power_watts=call.data["power_kw"] * 1000.0,
-            duration_seconds=call.data["duration_seconds"])
+            duration_seconds=call.data["duration_seconds"],
+            hermes_channel=call.data["delivery_channel"] == "hermes")
     return report
 
 

@@ -1519,6 +1519,18 @@ powerwall_test_cloud_dispatch:
           min: 30
           max: 120
           unit_of_measurement: s
+    delivery_channel:
+      name: Envelope delivery channel
+      description: >-
+        unset matches the envelope other cloud clients use; hermes is
+        PowerSync's local envelope (refused on firmware 27.2.0).
+      required: false
+      default: unset
+      selector:
+        select:
+          options:
+            - unset
+            - hermes
     entry_id:
       name: PowerSync entry
       description: Required when more than one PowerSync entry is configured.
