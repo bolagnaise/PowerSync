@@ -32,10 +32,17 @@ SETTLE_SECONDS = 15
 SAMPLE_INTERVAL_SECONDS = 5
 
 
-def build_dispatch_envelope(din: str, power_watts: float | None, duration_seconds: int | None) -> bytes:
-    """Return the same envelope the LAN path sends, for power or resume."""
+def build_dispatch_envelope(din: str, power_watts: float | None, duration_seconds: int | None,
+                            *, hermes_channel: bool = False) -> bytes:
+    """Return the dispatch envelope for power or resume.
+
+    By default ``delivery_channel`` stays unset, matching the envelope other
+    clients relay successfully through Tesla's cloud. ``hermes_channel``
+    reproduces PowerSync's LAN envelope (HERMES_COMMAND).
+    """
     env = transport_pb2.MessageEnvelope()
-    env.delivery_channel = transport_pb2.DELIVERY_CHANNEL_HERMES_COMMAND
+    if hermes_channel:
+        env.delivery_channel = transport_pb2.DELIVERY_CHANNEL_HERMES_COMMAND
     env.sender.authorized_client = 1
     env.recipient.din = din
     request = env.teg.dispatch_battery_power_request
@@ -99,6 +106,7 @@ async def run_cloud_dispatch_test(
     read_battery_w: Callable[[], Awaitable[float | None]],
     power_watts: float,
     duration_seconds: int,
+    hermes_channel: bool = False,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
@@ -130,14 +138,15 @@ async def run_cloud_dispatch_test(
         outcome.update(describe_reply(body))
         return outcome
 
-    report: dict[str, Any] = {"requested_battery_w": power_watts, "duration_seconds": duration_seconds}
+    report: dict[str, Any] = {"requested_battery_w": power_watts, "duration_seconds": duration_seconds,
+                              "delivery_channel": "hermes" if hermes_channel else "unset"}
     report["baseline_battery_w"] = await read_battery_w()
     samples: list[float] = []
     trace: list[float | None] = []
     report["battery_w_during"] = trace
     submitted_at = monotonic()
     try:
-        report["dispatch"] = await post(build_dispatch_envelope(din, power_watts, duration_seconds))
+        report["dispatch"] = await post(build_dispatch_envelope(din, power_watts, duration_seconds, hermes_channel=hermes_channel))
         _LOGGER.warning("Cloud dispatch test: request %.0f W for %d s -> %s",
                         power_watts, duration_seconds, report["dispatch"])
         if "gateway_error" not in report["dispatch"]:
@@ -157,7 +166,7 @@ async def run_cloud_dispatch_test(
     finally:
         # Always hand control back, even when the request looked refused or
         # this task is being cancelled.
-        resume = asyncio.ensure_future(post(build_dispatch_envelope(din, None, None)))
+        resume = asyncio.ensure_future(post(build_dispatch_envelope(din, None, None, hermes_channel=hermes_channel)))
         try:
             report["resume"] = await asyncio.shield(resume)
         except asyncio.CancelledError:

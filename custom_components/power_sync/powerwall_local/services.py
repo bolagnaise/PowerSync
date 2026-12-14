@@ -99,6 +99,8 @@ _CLOUD_DISPATCH_TEST_LOCKS: dict[str, asyncio.Lock] = {}
 TEST_CLOUD_DISPATCH_SCHEMA = vol.Schema({
     vol.Optional("power_kw", default=-2.0): vol.All(vol.Coerce(float), vol.Range(min=-5.0, max=5.0)),
     vol.Optional("duration_seconds", default=60): vol.All(vol.Coerce(int), vol.Range(min=30, max=120)),
+    vol.Optional("delivery_channel", default="unset"): vol.In(["unset", "hermes"]),
+    vol.Optional("route", default="cloud"): vol.In(["cloud", "local"]),
     vol.Optional("entry_id"): str,
 })
 
@@ -300,6 +302,23 @@ async def _handle_test_cloud_dispatch(hass: HomeAssistant, call: ServiceCall) ->
         return await client.post_cloud_routable_message(
             signed, fleet_base=base, fleet_token=token, site_id=site_id)
 
+    if call.data["route"] == "local":
+        # Same envelope over the LAN, signed by the transport itself, so the
+        # delivery-channel variants can be compared on both routes.
+        import base64 as _b64
+        import json as _json
+
+        async def sign(envelope: bytes) -> bytes:  # noqa: F811 - local route signs in post_v1r
+            guard()
+            return envelope
+
+        async def send(envelope: bytes) -> tuple[int | None, str]:  # noqa: F811
+            resp = await client._transport.post_v1r(envelope, din, before_send=guard)
+            if resp.inner_bytes:
+                return 200, _json.dumps({"response": {
+                    "message_envelope_as_bytes": _b64.b64encode(resp.inner_bytes).decode()}})
+            return resp.http_status, f"local v1r ok={resp.ok} fault={getattr(resp, 'fault_name', None)}"
+
     lock = _CLOUD_DISPATCH_TEST_LOCKS.setdefault(din, asyncio.Lock())
     if lock.locked():
         raise HomeAssistantError("A cloud dispatch test is already running for this Powerwall")
@@ -307,7 +326,9 @@ async def _handle_test_cloud_dispatch(hass: HomeAssistant, call: ServiceCall) ->
         report = await run_cloud_dispatch_test(
             din=din, sign=sign, send=send,
             read_battery_w=read_battery_w, power_watts=call.data["power_kw"] * 1000.0,
-            duration_seconds=call.data["duration_seconds"])
+            duration_seconds=call.data["duration_seconds"],
+            hermes_channel=call.data["delivery_channel"] == "hermes")
+    report["route"] = call.data["route"]
     return report
 
 
