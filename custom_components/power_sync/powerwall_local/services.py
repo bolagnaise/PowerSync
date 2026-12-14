@@ -92,6 +92,13 @@ SERVICE_VERIFY_PAIRING = "powerwall_verify_pairing"
 SERVICE_ON_GRID_SOLAR_CURTAILMENT = "powerwall_set_on_grid_solar_curtailment"
 SERVICE_CALIBRATION_DELAY_STATUS = "powerwall_get_battery_calibration_delay_status"
 SERVICE_DELAY_CALIBRATION = "powerwall_delay_battery_calibration"
+SERVICE_TEST_CLOUD_DISPATCH = "powerwall_test_cloud_dispatch"
+
+TEST_CLOUD_DISPATCH_SCHEMA = vol.Schema({
+    vol.Optional("power_kw", default=-2.0): vol.All(vol.Coerce(float), vol.Range(min=-5.0, max=5.0)),
+    vol.Optional("duration_seconds", default=60): vol.All(vol.Coerce(int), vol.Range(min=30, max=120)),
+    vol.Optional("entry_id"): str,
+})
 
 GO_OFF_GRID_SCHEMA = vol.Schema(
     {
@@ -255,6 +262,44 @@ async def _handle_delay_calibration(hass: HomeAssistant, call: ServiceCall) -> d
     return result
 
 
+async def _handle_test_cloud_dispatch(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Send one short battery dispatch through Tesla's cloud and report it."""
+    from ..const import CONF_POWERWALL_LOCAL_DIN, CONF_POWERWALL_LOCAL_PRIVATE_KEY
+    from .cloud_dispatch_test import CLOUD_SIGNATURE_TTL_SECONDS, run_cloud_dispatch_test
+    from .fleet_api_bms import build_signed_routable_message
+    from .views import _get_fleet_api_context
+
+    if not getattr(call.context, "user_id", None):
+        raise HomeAssistantError("The cloud dispatch test can only be run by a person")
+    if call.data["power_kw"] == 0:
+        raise HomeAssistantError("power_kw must not be 0")
+    entry, _coordinator, client, guard = await _paired_client_for_call(hass, call)
+    din = entry.data.get(CONF_POWERWALL_LOCAL_DIN)
+    key = entry.data.get(CONF_POWERWALL_LOCAL_PRIVATE_KEY)
+    token, base, site_id = _get_fleet_api_context(hass, entry)
+    if not (din and key and token and base and site_id):
+        raise HomeAssistantError("The cloud dispatch test needs a paired gateway and Tesla Fleet sign-in")
+    key_bytes = key.encode() if isinstance(key, str) else key
+
+    async def sign(envelope: bytes) -> bytes:
+        guard()
+        return await hass.async_add_executor_job(
+            lambda: build_signed_routable_message(
+                envelope, din, key_bytes, ttl_seconds=CLOUD_SIGNATURE_TTL_SECONDS))
+
+    async def read_battery_w() -> float | None:
+        try:
+            return (await client.get_snapshot()).battery_w
+        except Exception:  # noqa: BLE001 - a missing sample is reported as None
+            return None
+
+    report = await run_cloud_dispatch_test(
+        din=din, fleet_base=base, fleet_token=token, site_id=site_id, sign=sign,
+        read_battery_w=read_battery_w, power_watts=call.data["power_kw"] * 1000.0,
+        duration_seconds=call.data["duration_seconds"])
+    return report
+
+
 async def _handle_go_off_grid(hass: HomeAssistant, call: ServiceCall) -> None:
     entry = _get_entry(hass)
     if entry is None:
@@ -355,6 +400,12 @@ def register_services(hass: HomeAssistant) -> None:
     async def delay_calibration(call: ServiceCall) -> dict:
         return await _handle_delay_calibration(hass, call)
 
+    async def test_cloud_dispatch(call: ServiceCall) -> dict:
+        return await _handle_test_cloud_dispatch(hass, call)
+
+    if not hass.services.has_service(DOMAIN, SERVICE_TEST_CLOUD_DISPATCH):
+        hass.services.async_register(DOMAIN, SERVICE_TEST_CLOUD_DISPATCH, test_cloud_dispatch,
+            schema=TEST_CLOUD_DISPATCH_SCHEMA, supports_response=SupportsResponse.ONLY)
     if not hass.services.has_service(DOMAIN, SERVICE_CALIBRATION_DELAY_STATUS):
         hass.services.async_register(DOMAIN, SERVICE_CALIBRATION_DELAY_STATUS,
             calibration_delay_status, schema=vol.Schema({vol.Optional("entry_id"): str}),
