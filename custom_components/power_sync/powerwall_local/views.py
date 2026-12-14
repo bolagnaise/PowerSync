@@ -148,6 +148,18 @@ def _bind_site_control(hass: HomeAssistant, entry: ConfigEntry, client: Powerwal
     return client
 
 
+def _cloud_dispatch_status(runtime: dict[str, Any]) -> dict[str, Any]:
+    """Battery dispatch route for the app; Remote Service Access off is a fix for the owner."""
+    from .cloud_dispatch import relay_for
+
+    relay = relay_for(runtime)
+    return {
+        "battery_dispatch_route": "cloud" if relay is not None and relay.active() else "local",
+        # Stays true until the Powerwall accepts a command again.
+        "remote_service_access_off": bool(relay is not None and relay.remote_access_refused),
+    }
+
+
 def _attach_cloud_dispatch_relay(hass: HomeAssistant, entry: ConfigEntry, client: PowerwallLocalClient,
                                  runtime: dict[str, Any] | None) -> None:
     """Let optimiser subscribers dispatch through Tesla's cloud when local is refused."""
@@ -1132,7 +1144,8 @@ class PowerwallLocalStatusView(HomeAssistantView):
                 }
             )
         coordinator = await ensure_coordinator(self._hass, entry)
-        local_status = _local_access_status(entry, coordinator)
+        local_status = {**_local_access_status(entry, coordinator),
+                        **_cloud_dispatch_status(_runtime(self._hass, entry))}
         if coordinator is None:
             return web.json_response(
                 {

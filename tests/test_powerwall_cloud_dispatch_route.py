@@ -271,3 +271,23 @@ def test_only_a_valid_subscription_with_fleet_access_enables_the_cloud_route():
         relay = runtime[cloud_mod.RUNTIME_KEY]
         assert client._transport.cloud_relay is relay
         assert relay.available() is expected
+
+
+def test_app_status_reports_the_route_and_remote_service_access():
+    import ast
+    tree = ast.parse((ROOT / "powerwall_local" / "views.py").read_text())
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_cloud_dispatch_status"]
+    ns = {"__package__": f"{_PKG}.powerwall_local", "Any": object}
+    exec(compile(ast.Module(nodes, type_ignores=[]), "views.py", "exec"), ns)
+    status = ns["_cloud_dispatch_status"]
+    assert status({}) == {"battery_dispatch_route": "local", "remote_service_access_off": False}
+
+    relay = cloud_mod.CloudDispatchRelay(entitled=lambda: True, send=AsyncMock())
+    relay.local_refused = True
+    runtime = {cloud_mod.RUNTIME_KEY: relay}
+    assert status(runtime) == {"battery_dispatch_route": "cloud", "remote_service_access_off": False}
+
+    relay.note_cloud_refused(remote_access=True)
+    assert status(runtime) == {"battery_dispatch_route": "local", "remote_service_access_off": True}
+    relay.note_cloud_accepted()
+    assert status(runtime)["remote_service_access_off"] is False
