@@ -118,12 +118,13 @@ class CloudDispatchRelay:
     def remote_service_needed(self) -> bool:
         """True when an access window must be opened before a cloud dispatch."""
         now = self._wall_clock()
-        if (self.remote_service_open_until is not None
-                and self.remote_service_open_until - now > REMOTE_SERVICE_RENEW_MARGIN_SECONDS):
+        if self._owner_window_open(now):
+            # The owner opened or extended a window: use it, and never renew
+            # (shorten) or close it as if it were ours.
+            self.remote_service_open_until = None
             return False
-        if self.remote_service_open_until is None and self._owner_window_open(now):
-            return False
-        return True
+        return (self.remote_service_open_until is None
+                or self.remote_service_open_until - now <= REMOTE_SERVICE_RENEW_MARGIN_SECONDS)
 
     def _owner_window(self) -> tuple[bool, float | None]:
         """(open, expiry) of a window the owner opened, from the latest reading."""

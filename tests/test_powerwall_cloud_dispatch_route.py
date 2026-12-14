@@ -492,3 +492,15 @@ async def test_prepare_opens_the_window_only_on_the_cloud_route():
     assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]
     await transport.prepare_dispatch_route(DIN)
     assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]
+
+
+def test_renewal_leaves_a_window_the_owner_extended():
+    import time
+    reading = {"state": None}
+    relay = cloud_mod.CloudDispatchRelay(entitled=lambda: True, send=AsyncMock(),
+                                         remote_service_state=lambda: reading["state"])
+    relay.note_remote_service_opened(time.time() + 60)  # ours, nearly over
+    assert relay.remote_service_needed() is True
+    reading["state"] = (True, time.time() + 7200)  # owner extended it
+    assert relay.remote_service_needed() is False
+    assert relay.remote_service_opened_by_powersync is False
