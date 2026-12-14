@@ -6405,3 +6405,131 @@ def test_loadpoint_status_hides_recovery_card_for_in_flight_command(monkeypatch)
 
     recovery._IN_FLIGHT_ATTEMPTS.pop("live-start")
     assert blocker() == "ble_recovery"
+
+
+def _geely_entity(entity_id: str, device_id: str, key: str):
+    return SimpleNamespace(
+        entity_id=entity_id,
+        device_id=device_id,
+        domain=entity_id.split(".", 1)[0],
+        platform="geely_connect",
+        unique_id=f"geely_LB37TESTVIN000001_{key}",
+    )
+
+
+def _geely_hass(states_by_key: dict[str, _State], device_id: str = "geely-device-1") -> _Hass:
+    hass = _Hass(
+        list(states_by_key.values()),
+        {state.entity_id: _geely_entity(state.entity_id, device_id, key)
+         for key, state in states_by_key.items()},
+        {device_id: SimpleNamespace(
+            id=device_id, name="My EX5", name_by_user=None, model=None,
+            identifiers={("geely_connect", "LB37TESTVIN000001")},
+        )},
+    )
+    hass.config_entries.async_domains = lambda: ["geely_connect"]
+    return hass
+
+
+@pytest.mark.parametrize(
+    ("connection", "plug", "power", "expected_state", "expected_plugged"),
+    [
+        ("Charging", "on", "6.9", "Charging", True),
+        ("Plugged in", "on", "0", "Stopped", True),
+        ("Disconnected", "off", "0", "Disconnected", False),
+        # DC sessions can leave the connection on "Plugged in": power wins.
+        ("Plugged in", "unavailable", "48.2", "Charging", True),
+    ],
+)
+def test_geely_connect_entities_become_telemetry_only_vehicle(
+    connection, plug, power, expected_state, expected_plugged,
+):
+    power_sync = _power_sync_module()
+    hass = _geely_hass({
+        "battery": _State("sensor.my_ex5_battery", "63"),
+        # Other *_battery sensors must not be read as SOC.
+        "mileage_on_battery": _State("sensor.my_ex5_mileage_on_battery", "41"),
+        "range": _State("sensor.my_ex5_electric_range", "290"),
+        "full_range": _State("sensor.my_ex5_range_at_full_charge", "460",
+                             {"battery_capacity_kwh": 60.2}),
+        "charger_connected": _State("sensor.my_ex5_charger_connection", connection),
+        "bs_charger_plugged_in": _State("binary_sensor.my_ex5_charger_plug", plug),
+        "charge_power": _State("sensor.my_ex5_charging_power", power),
+        "time_to_full_min": _State("sensor.my_ex5_time_to_full_charge", "95"),
+        "bs_connected": _State("binary_sensor.my_ex5_connected", "on"),
+        "car_reported_at": _State("sensor.my_ex5_car_reported_at", "2026-12-14T08:00:00+00:00"),
+        "tracker": _State("device_tracker.my_ex5_location", "home"),
+    })
+    vehicles = power_sync.EVVehiclesView(hass)._get_geely_vehicles()
+    assert len(vehicles) == 1
+    v = vehicles[0]
+    assert v["vehicle_id"] == "geely_geely-device-1"
+    assert v["brand"] == "geely" and v["provider_only"] is True
+    assert v["display_name"] == "My EX5"
+    assert v["battery_level"] == 63
+    assert v["battery_range"] == 290
+    assert v["charging_state"] == expected_state
+    assert v["is_plugged_in"] is expected_plugged
+    assert v["provider_battery_capacity_kwh"] == 60.2
+    assert v["time_to_full_charge"] == 95
+    assert v["is_online"] is True
+    assert v["data_updated_at"] == "2026-12-14T08:00:00+00:00"
+    assert v["location_entity"] == "device_tracker.my_ex5_location"
+    if expected_state == "Charging":
+        assert v["charger_power"] == float(power)
+    else:
+        assert v["charger_power"] is None
+
+
+def test_geely_discovery_is_absent_without_integration_and_ignores_other_devices():
+    power_sync = _power_sync_module()
+    hass = _geely_hass({"battery": _State("sensor.my_ex5_battery", "80")})
+    hass.config_entries.async_domains = lambda: []
+    assert power_sync.EVVehiclesView(hass)._get_geely_vehicles() == []
+
+    hass = _geely_hass({"battery": _State("sensor.my_ex5_battery", "unavailable")})
+    hass.device_registry.devices["other"] = SimpleNamespace(
+        id="other", name="Not a Geely", identifiers={("byd_vehicle", "x")},
+    )
+    vehicles = power_sync.EVVehiclesView(hass)._get_geely_vehicles()
+    assert [v["vehicle_id"] for v in vehicles] == ["geely_geely-device-1"]
+    assert vehicles[0]["battery_level"] is None
+    assert vehicles[0]["charging_state"] == "Disconnected"
+
+
+def test_provider_vehicle_ids_never_become_tesla_profiles():
+    _power_sync_module()
+    from power_sync.ev_provider_vehicles import (
+        is_provider_vehicle_id,
+        provider_brand_for_vehicle_id,
+    )
+    assert provider_brand_for_vehicle_id("geely_abc") == "geely"
+    assert provider_brand_for_vehicle_id("BYD_abc") == "byd"
+    assert provider_brand_for_vehicle_id("5YJ3E1EA7KF000001") is None
+    assert provider_brand_for_vehicle_id("ble_geely_x") is None
+    assert is_provider_vehicle_id("geely_x") and not is_provider_vehicle_id("generic_ev")
+
+
+def test_geely_registry_soc_reaches_zaptec_canonical_display(monkeypatch):
+    """A sole Geely on a Zaptec site supplies the loadpoint display SOC."""
+    power_sync = _power_sync_module()
+    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda entry: None)
+    hass = _geely_hass({
+        "battery": _State("sensor.my_ex5_battery", "58"),
+        "bs_charger_plugged_in": _State("binary_sensor.my_ex5_charger_plug", "off"),
+    })
+    entry = SimpleNamespace(entry_id="geely-display-test", data={}, options={})
+    hass.data["power_sync"][entry.entry_id] = {
+        "zaptec_cached_state": {
+            "charger_operation_mode": "charging",
+            "total_charge_power_w": 7200,
+        },
+    }
+    from power_sync.automations.actions import _dynamic_ev_state
+    runtime_state = {"current_soc": 30, "params": {"charger_type": "zaptec"}}
+    monkeypatch.setitem(_dynamic_ev_state, entry.entry_id, {"zaptec_standalone": runtime_state})
+    response = asyncio.run(power_sync.EVLoadpointStatusView(hass, entry)._async_build_response(None))
+    payload = json.loads(response.body)
+    assert payload["success"] is True, payload
+    assert payload["loadpoints"][0]["soc"] == 58
+    assert runtime_state["current_soc"] == 30

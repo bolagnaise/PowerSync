@@ -243,16 +243,17 @@ def test_policy_only_vehicle_config_save_skips_plan_rebuild():
 
 
 def test_byd_capacity_write_persists_a_provider_only_profile_without_command():
-    """A dashboard capacity write must not make a discovered BYD a Tesla target."""
+    """A capacity write must not make a discovered BYD or Geely a Tesla target."""
     source = INIT_PATH.read_text()
     start = source.index("class VehicleChargingConfigView")
     end = source.index("class SolarSurplusConfigView", start)
     view_source = source[start:end]
 
-    assert 'stable_id.startswith("byd_")' in view_source
-    assert 'data["charger_type"] = "byd"' in view_source
+    assert "provider_brand = provider_brand_for_vehicle_id(stable_id)" in view_source
+    assert 'data["charger_type"] = provider_brand' in view_source
     assert 'data["provider_only"] = True' in view_source
-    assert '"byd" if stable_id.startswith("byd_") else "tesla"' in view_source
+    assert 'provider_brand_for_vehicle_id(stable_id) or "tesla"' in view_source
+    assert '"provider_only", is_provider_vehicle_id(stable_id)' in view_source
     assert '"provider_only": data.get(' in view_source
     assert "_start_charging(" not in view_source
     assert "_stop_charging(" not in view_source

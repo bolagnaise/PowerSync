@@ -12363,11 +12363,18 @@ class PriceLevelChargingExecutor:
         # Method 3: Search known EV integration platforms for battery sensors
         # Uses entity registry platform field to only match real EV integrations
         EV_PLATFORMS = ("byd_vehicle", "kia_uvo", "hyundai_kia_connect", "bmw_connected_drive",
-                        "volkswagencarnet", "mbapi2020", "polestar", "rivian", "myskoda")
+                        "volkswagencarnet", "mbapi2020", "polestar", "rivian", "myskoda",
+                        "geely_connect")
         EV_BATTERY_KEYS = ("_elec_percent", "_battery_level", "_charge_level", "_soc", "_battery")
         try:
             for entity in entity_reg.entities.values():
                 if entity.platform not in EV_PLATFORMS:
+                    continue
+                # Geely Connect names many sensors *_battery (mileage on
+                # battery, battery temperature): accept only its SOC sensor.
+                if entity.platform == "geely_connect" and not str(
+                    entity.unique_id or ""
+                ).endswith("_battery"):
                     continue
                 if not entity.entity_id.startswith("sensor."):
                     continue

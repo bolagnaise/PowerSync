@@ -5574,7 +5574,7 @@ class PowerSyncEVPanel extends HTMLElement {
     return Array.isArray(this._data?.status?.loadpoints) ? this._data.status.loadpoints : [];
   }
 
-  _bydVehicles() {
+  _bydVehicles(brand = 'byd') {
     const configsByVehicleId = new Map(
       (this._data?.vehicleConfigs || []).map((config) => [
         String(config?.vehicle_id || '').trim().toLowerCase(),
@@ -5582,7 +5582,7 @@ class PowerSyncEVPanel extends HTMLElement {
       ]),
     );
     return (this._data?.vehicles || [])
-      .filter((vehicle) => String(vehicle?.brand || '').toLowerCase() === 'byd')
+      .filter((vehicle) => String(vehicle?.brand || '').toLowerCase() === brand)
       .map((vehicle) => {
         const vehicleId = String(vehicle?.vehicle_id || vehicle?.id || '').trim();
         const config = configsByVehicleId.get(vehicleId.toLowerCase()) || {};
@@ -6553,18 +6553,20 @@ class PowerSyncEVPanel extends HTMLElement {
   }
 
   _bydVehiclesHtml() {
-    const vehicles = this._bydVehicles();
-    if (!vehicles.length) return '';
-    return `
-      <div class="byd-vehicles">
-        <div class="byd-title">BYD vehicles</div>
-        <div class="byd-subtitle">Vehicle telemetry and usable-capacity configuration. Charging controls are not available for BYD provider profiles.</div>
-        ${vehicles.map((vehicle) => this._bydVehicleHtml(vehicle)).join('')}
+    return [['byd', 'BYD'], ['geely', 'Geely']].map(([brand, label]) => {
+      const vehicles = this._bydVehicles(brand);
+      if (!vehicles.length) return '';
+      return `
+      <div class="byd-vehicles" data-provider-brand="${brand}">
+        <div class="byd-title">${label} vehicles</div>
+        <div class="byd-subtitle">Vehicle telemetry and usable-capacity configuration. Charging is controlled by your charger, not the ${label} connection.</div>
+        ${vehicles.map((vehicle) => this._bydVehicleHtml(vehicle, label)).join('')}
       </div>
     `;
+    }).join('');
   }
 
-  _bydVehicleHtml(vehicle) {
+  _bydVehicleHtml(vehicle, label = 'BYD') {
     const vehicleId = vehicle.vehicle_id;
     const config = vehicle.config || {};
     const capacity = vehicle.effective_battery_capacity_kwh;
@@ -6578,7 +6580,7 @@ class PowerSyncEVPanel extends HTMLElement {
         <div class="byd-vehicle-head">
           <div>
             <div class="smart-name">${this._escHtml(vehicle.display_name || vehicleId)}</div>
-            <div class="smart-meta">${this._escHtml(vehicle.model || 'BYD')} | ${this._escHtml(online)} | ${this._escHtml(connected)} | ${this._escHtml(charging)}</div>
+            <div class="smart-meta">${this._escHtml(vehicle.model || label)} | ${this._escHtml(online)} | ${this._escHtml(connected)} | ${this._escHtml(charging)}</div>
           </div>
           <div class="pill ${vehicle.is_online ? 'on' : 'warn'}">${this._escHtml(online)}</div>
         </div>

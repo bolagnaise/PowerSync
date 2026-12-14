@@ -110,7 +110,7 @@ def vehicle_ids_match(first: Any, second: Any) -> bool:
 
 
 _GENERATED_VEHICLE_NAME = re.compile(
-    r"^(?:EV|Vehicle \d+|Tesla BLE \(.*\)|BYD Vehicle \d+)$"
+    r"^(?:EV|Vehicle \d+|Tesla BLE \(.*\)|BYD Vehicle \d+|Geely Vehicle \d+)$"
 )
 
 
