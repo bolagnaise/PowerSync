@@ -1066,6 +1066,12 @@ class TEDAPIv1rTransport:
         if relay is not None and relay.active():
             await self._ensure_remote_service(relay, din)
 
+    async def close_remote_service(self, din: str) -> None:
+        """Close a window PowerSync opened when dispatch ended without a resume."""
+        relay = getattr(self, "cloud_relay", None)
+        if relay is not None:
+            await self._close_remote_service(relay, din)
+
     async def _close_remote_service(self, relay: Any, din: str) -> None:
         """Close the access window PowerSync opened; never the owner's own."""
         may_close = getattr(relay, "may_close_remote_service", None)

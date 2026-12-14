@@ -1310,6 +1310,15 @@ class LocalBatteryDispatch:
                     while time.time() < self._lease_possible_until:
                         await asyncio.sleep(min(1, self._lease_possible_until - time.time()))
                 self._resume_confirmed = True
+            elif not retain_intent:
+                # No battery command went out, so no resume will close a
+                # Remote Service Access window opened while preparing.
+                close = getattr(self.client, "close_remote_service", None)
+                if close is not None:
+                    try:
+                        await close()
+                    except Exception as err:  # noqa: BLE001 - the window expires on its own
+                        _LOGGER.debug("Could not close Remote Service Access: %s", err)
             if self._target_basis == "battery_output":
                 while time.time() < self.resume_acceptance_until:
                     await asyncio.sleep(min(1, self.resume_acceptance_until - time.time()))

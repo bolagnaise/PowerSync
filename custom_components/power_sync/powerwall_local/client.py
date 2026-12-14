@@ -569,6 +569,12 @@ class PowerwallLocalClient:
         if prepare is not None:
             await prepare(self._din)
 
+    async def close_remote_service(self) -> None:
+        """Close a Remote Service Access window PowerSync opened, if any."""
+        close = getattr(self._transport, "close_remote_service", None)
+        if close is not None:
+            await close(self._din)
+
     @property
     def last_dispatch_refusal(self) -> dict[str, Any] | None:
         """The gateway's typed refusal of the latest dispatch request, if any."""

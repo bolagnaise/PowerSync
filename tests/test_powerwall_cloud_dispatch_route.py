@@ -504,3 +504,17 @@ def test_renewal_leaves_a_window_the_owner_extended():
     reading["state"] = (True, time.time() + 7200)  # owner extended it
     assert relay.remote_service_needed() is False
     assert relay.remote_service_opened_by_powersync is False
+
+
+@async_test
+async def test_a_window_opened_for_a_dispatch_that_never_started_is_closed():
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _rsa_accepted(), "dispatch": _refused_envelope()}, [])
+    relay.local_refused = True
+    await transport.prepare_dispatch_route(DIN)
+    assert relay.remote_service_opened_by_powersync is True
+    await transport.close_remote_service(DIN)
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS, 0]
+    assert relay.remote_service_opened_by_powersync is False
+    await transport.close_remote_service(DIN)  # nothing of ours left to close
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS, 0]
