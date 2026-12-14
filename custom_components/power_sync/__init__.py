@@ -17790,9 +17790,11 @@ class EVVehiclesView(HomeAssistantView):
             geely_vehicles = self._get_geely_vehicles(start_id=len(vehicles) + 1)
             vehicles.extend(geely_vehicles)
 
-            # Supplement provider vehicles with Zaptec charger state
-            # Their own plug sensors don't reflect Zaptec cable state
-            if byd_vehicles or geely_vehicles:
+            # Supplement BYD vehicles with Zaptec charger state
+            # BYD's charger_connected sensor doesn't reflect Zaptec cable state.
+            # Geely reports its own plug state, so a Zaptec charging another
+            # car must not mark a Geely as plugged in.
+            if byd_vehicles:
                 entries = self._hass.config_entries.async_entries(DOMAIN)
                 for entry in entries:
                     zaptec_state = self._hass.data.get(DOMAIN, {}).get(
@@ -17804,12 +17806,12 @@ class EVVehiclesView(HomeAssistantView):
                     cable_locked = zaptec_state.get("cable_locked", False)
                     if cable_locked or mode in ("charging", "connected_waiting"):
                         for v in vehicles:
-                            if v.get("brand") not in ("byd", "geely"):
+                            if v.get("brand") != "byd":
                                 continue
                             if not v["is_plugged_in"]:
                                 v["is_plugged_in"] = True
                                 _LOGGER.debug(
-                                    "EV provider: Supplemented %s plug status from "
+                                    "EV BYD: Supplemented %s plug status from "
                                     "Zaptec (mode=%s, cable_locked=%s)",
                                     v.get("display_name"), mode, cable_locked,
                                 )

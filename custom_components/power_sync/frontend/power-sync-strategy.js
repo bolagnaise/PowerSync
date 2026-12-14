@@ -7604,9 +7604,13 @@ class PowerSyncEVPanel extends HTMLElement {
     const path = EV_PANEL_PATHS.vehicleConfig;
     return this._settingsWrite('capacity:' + vehicleId, clear ? 'Capacity override cleared' : 'Capacity updated', async request => {
       const read = async () => (await request('GET', path)).configs?.find(item => item.vehicle_id === vehicleId);
-      const latest = await read();
-      if (!opened || !latest) throw new Error('The vehicle capacity is unavailable.');
-      this._checkSetting(local(opened), local(latest), value, 'battery_capacity_kwh');
+      // A discovered BYD/Geely has no stored profile until its first save;
+      // the POST creates a provider-only profile, so treat it as empty.
+      const provider = /^(byd|geely)_/i.test(vehicleId);
+      const latest = (await read()) ?? (provider ? {} : undefined);
+      const before = opened ?? (provider ? {} : undefined);
+      if (!before || !latest) throw new Error('The vehicle capacity is unavailable.');
+      this._checkSetting(local(before), local(latest), value, 'battery_capacity_kwh');
       const ack = (await request('POST', path, { vehicle_id: vehicleId, battery_capacity_kwh: value })).config;
       const confirmed = await read();
       for (const record of [ack, confirmed]) {
