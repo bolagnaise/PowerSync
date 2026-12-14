@@ -34,7 +34,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 from homeassistant.exceptions import ConfigEntryNotReady
 
-from .battery_controller import TRUSTED_FOR_PERSIST
+from .battery_controller import TRUSTED_FOR_PERSIST, was_reserve_recently_written
 from .battery_efficiency import (
     BatteryEfficiencyLearner,
     ResolvedOptimizerParameters,
@@ -16317,6 +16317,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                     and (
                                         current_reserve_trust is None
                                         or current_reserve_trust in TRUSTED_FOR_PERSIST
+                                    )
+                                    # A lagging readback of a value PowerSync wrote
+                                    # itself (final reserve pulse, restore) is not
+                                    # a reserve the user set in the Tesla app.
+                                    and not was_reserve_recently_written(
+                                        self.hass, current_reserve
                                     )
                                 ):
                                     previous_reserve_pct = reserve_pct

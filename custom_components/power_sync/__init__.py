@@ -37863,6 +37863,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             provider,
             entry.data.get(CONF_FLEET_API_BASE_URL),
         )
+        # Remember our own writes so a lagging readback of this value is never
+        # mistaken for a reserve the user set in the Tesla app. Best effort:
+        # bookkeeping must never block the reserve write itself.
+        try:
+            from .optimization.battery_controller import record_reserve_write
+            record_reserve_write(hass, percent)
+        except Exception as err:
+            _LOGGER.debug("Could not record Tesla reserve write: %s", err)
         for attempt in range(1, 4):
             if is_current is not None and not is_current():
                 return False
