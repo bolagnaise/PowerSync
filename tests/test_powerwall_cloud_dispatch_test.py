@@ -24,57 +24,33 @@ def _refused_body():
     return {"response": {"message_envelope_as_bytes": base64.b64encode(env.SerializeToString()).decode()}}
 
 
-class _Resp:
-    def __init__(self, body, status=200):
-        self.status, self._text = status, json.dumps(body)
-
-    async def text(self):
-        return self._text
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-
-class _Session:
-    def __init__(self, bodies, posted):
-        self._bodies, self._posted = bodies, posted
-
-    def post(self, url, json, headers, timeout):
-        self._posted.append((url, json))
-        return _Resp(self._bodies.pop(0))
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-
-def _run(bodies, readings, power_w=-2000.0):
+def _run(bodies, readings, power_w=-2000.0, read_cost=0.0):
     posted = []
     readings = list(readings)
+    clock = [0.0]
 
     async def sign(envelope):
         return b"signed:" + envelope
 
+    async def send(signed):
+        posted.append(signed)
+        return 200, json.dumps(bodies.pop(0))
+
     async def read():
+        clock[0] += read_cost
         return readings.pop(0) if readings else None
 
-    async def no_sleep(_s):
-        return None
+    async def fake_sleep(seconds):
+        clock[0] += seconds
 
     report = asyncio.run(mod.run_cloud_dispatch_test(
-        din="1232100-00-E--TG000000000000", fleet_base="https://fleet.example", fleet_token="t",
-        site_id=42, sign=sign, read_battery_w=read, power_watts=power_w, duration_seconds=60,
-        session_factory=lambda: _Session(bodies, posted), sleep=no_sleep))
+        din="1232100-00-E--TG000000000000", sign=sign, send=send, read_battery_w=read,
+        power_watts=power_w, duration_seconds=60, sleep=fake_sleep, monotonic=lambda: clock[0]))
     return report, posted
 
 
 def _sent_request(posted, index):
-    raw = base64.b64decode(posted[index][1]["data"]["routable_message"])
+    raw = posted[index]
     env = pb.MessageEnvelope()
     env.ParseFromString(raw[len(b"signed:"):])
     return env.teg.dispatch_battery_power_request
@@ -83,7 +59,6 @@ def _sent_request(posted, index):
 def test_obeyed_dispatch_is_reported_and_control_is_handed_back():
     report, posted = _run([_accepted_body(), _accepted_body()], [300.0] + [-1900.0] * 10)
     assert report["result"] == "obeyed"
-    assert posted[0][0] == "https://fleet.example/api/1/energy_sites/42/device_command"
     first = _sent_request(posted, 0)
     assert first.real_power.power_watts == -2000.0 and first.real_power.duration_seconds == 60
     assert _sent_request(posted, 1).HasField("resume_device_mode")
@@ -104,5 +79,48 @@ def test_gateway_refusal_is_reported_and_still_resumes():
 
 def test_baseline_already_at_target_is_unknown():
     report, _ = _run([_accepted_body(), _accepted_body()], [-2100.0] + [-2000.0] * 10)
-    assert report["result"] in {"obeyed", "unknown"}
-    assert mod.judge(-2000.0, -2100.0, [-2900.0]) == "unknown"
+    assert report["result"] == "unknown"
+    assert mod.judge(-2000.0, -2100.0, [-2000.0]) == "unknown"
+
+
+def test_slow_reads_never_sample_after_the_request_expires():
+    report, _ = _run([_accepted_body(), _accepted_body()], [300.0] + [-1900.0] * 20, read_cost=10.0)
+    # Baseline read takes 10 s, settle 15 s, then each sample 10 s + 5 s sleep;
+    # sampling must stop before submission + 55 s.
+    assert 1 <= len(report["battery_w_during"]) <= 2
+    assert report["result"] == "obeyed"
+
+
+def test_cancellation_still_sends_resume():
+    posted = []
+
+    async def sign(envelope):
+        return envelope
+
+    async def send(signed):
+        posted.append(signed)
+        return 200, json.dumps(_accepted_body())
+
+    async def read():
+        return 0.0
+
+    async def scenario():
+        task = asyncio.create_task(mod.run_cloud_dispatch_test(
+            din="1232100-00-E--TG000000000000", sign=sign, send=send, read_battery_w=read,
+            power_watts=-2000.0, duration_seconds=60))
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if posted:
+                break
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    assert len(posted) == 2
+    resume = pb.MessageEnvelope()
+    resume.ParseFromString(posted[1])
+    assert resume.teg.dispatch_battery_power_request.HasField("resume_device_mode")

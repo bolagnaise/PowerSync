@@ -293,8 +293,13 @@ async def _handle_test_cloud_dispatch(hass: HomeAssistant, call: ServiceCall) ->
         except Exception:  # noqa: BLE001 - a missing sample is reported as None
             return None
 
+    async def send(signed: bytes) -> tuple[int | None, str]:
+        guard()
+        return await client.post_cloud_routable_message(
+            signed, fleet_base=base, fleet_token=token, site_id=site_id)
+
     report = await run_cloud_dispatch_test(
-        din=din, fleet_base=base, fleet_token=token, site_id=site_id, sign=sign,
+        din=din, sign=sign, send=send,
         read_battery_w=read_battery_w, power_watts=call.data["power_kw"] * 1000.0,
         duration_seconds=call.data["duration_seconds"])
     return report

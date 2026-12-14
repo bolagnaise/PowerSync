@@ -889,6 +889,34 @@ class PowerwallLocalClient:
             _LOGGER.error("signed_device_command %s error: %s", action, err)
             return False
 
+    async def post_cloud_routable_message(
+        self, signed_bytes: bytes, *, fleet_base: str, fleet_token: str, site_id: int,
+    ) -> tuple[int | None, str]:
+        """Relay one signed mutation through Fleet ``device_command``.
+
+        Used only by the manual cloud dispatch diagnostic. It goes through the
+        same site control fence as the off-grid relay, so another owner or a
+        pending recovery refuses it before anything is sent.
+        """
+        import base64
+        import aiohttp
+
+        url = f"{fleet_base}/api/1/energy_sites/{site_id}/device_command"
+        headers = {"Authorization": f"Bearer {fleet_token}", "Content-Type": "application/json"}
+        payload = {"data": {
+            "target_id": self._din,
+            "routable_message": base64.b64encode(signed_bytes).decode(),
+            "command_timeout_s": 10,
+            "identifier_type": 1,
+        }}
+        async with aiohttp.ClientSession() as sess:
+            control_session = getattr(self, "_control_session", None)
+            if control_session is not None:
+                sess = control_session(sess, before_send=lambda: self._transport.check_signed_expiry(signed_bytes))
+            async with sess.post(url, json=payload, headers=headers,
+                                 timeout=aiohttp.ClientTimeout(total=35)) as resp:
+                return resp.status, await resp.text()
+
     async def fetch_device_controller_json(self) -> dict | None:
         """Fetch Tesla BMS JSON via signed DeviceControllerQuery + Fleet API relay.
 

@@ -20,8 +20,6 @@ import statistics
 import time
 from typing import Any, Awaitable, Callable
 
-import aiohttp
-
 from .energy_device import transport_pb2
 
 _LOGGER = logging.getLogger(__name__)
@@ -83,12 +81,12 @@ def judge(target_w: float, baseline_w: float | None, samples: list[float]) -> st
     """Return obeyed, not_obeyed or unknown from measured battery watts."""
     if not samples or baseline_w is None:
         return "unknown"
-    during = statistics.median(samples)
-    if abs(during - target_w) <= OBEYED_TOLERANCE_W:
-        return "obeyed"
     if abs(baseline_w - target_w) <= OBEYED_TOLERANCE_W:
         # Baseline already matched the request, so the readings prove nothing.
         return "unknown"
+    during = statistics.median(samples)
+    if abs(during - target_w) <= OBEYED_TOLERANCE_W:
+        return "obeyed"
     moved = abs(baseline_w - target_w) - abs(during - target_w)
     return "obeyed" if moved >= OBEYED_TOLERANCE_W else "not_obeyed"
 
@@ -96,41 +94,31 @@ def judge(target_w: float, baseline_w: float | None, samples: list[float]) -> st
 async def run_cloud_dispatch_test(
     *,
     din: str,
-    fleet_base: str,
-    fleet_token: str,
-    site_id: int,
     sign: Callable[[bytes], Awaitable[bytes]],
+    send: Callable[[bytes], Awaitable[tuple[int | None, str]]],
     read_battery_w: Callable[[], Awaitable[float | None]],
     power_watts: float,
     duration_seconds: int,
-    session_factory: Callable[[], aiohttp.ClientSession] = aiohttp.ClientSession,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Send one cloud-relayed dispatch, sample, resume, and report."""
+    """Send one cloud-relayed dispatch, sample, resume, and report.
+
+    ``send`` relays signed bytes through the site's control fence and returns
+    (HTTP status, body text).
+    """
     if not math.isfinite(power_watts):
         raise ValueError("power_watts must be finite")
-    url = f"{fleet_base}/api/1/energy_sites/{site_id}/device_command"
-    headers = {"Authorization": f"Bearer {fleet_token}", "Content-Type": "application/json"}
 
     async def post(envelope: bytes) -> dict[str, Any]:
-        signed = await sign(envelope)
-        payload = {"data": {
-            "target_id": din,
-            "routable_message": base64.b64encode(signed).decode(),
-            "command_timeout_s": 10,
-            "identifier_type": 1,
-        }}
-        started = time.monotonic()
+        started = monotonic()
         try:
-            async with session_factory() as sess:
-                async with sess.post(url, json=payload, headers=headers,
-                                     timeout=aiohttp.ClientTimeout(total=35)) as resp:
-                    text = await resp.text()
-                    status = resp.status
+            status, text = await send(await sign(envelope))
+        except asyncio.CancelledError:
+            raise
         except Exception as err:  # noqa: BLE001 - reported to the caller
             return {"accepted": False, "http_status": None, "detail": f"request error: {err}"}
-        outcome: dict[str, Any] = {"http_status": status,
-                                   "round_trip_s": round(time.monotonic() - started, 1)}
+        outcome: dict[str, Any] = {"http_status": status, "round_trip_s": round(monotonic() - started, 1)}
         if status != 200:
             outcome.update(accepted=False, detail=text[:300])
             return outcome
@@ -144,25 +132,36 @@ async def run_cloud_dispatch_test(
 
     report: dict[str, Any] = {"requested_battery_w": power_watts, "duration_seconds": duration_seconds}
     report["baseline_battery_w"] = await read_battery_w()
-    report["dispatch"] = await post(build_dispatch_envelope(din, power_watts, duration_seconds))
-    _LOGGER.warning("Cloud dispatch test: request %.0f W for %d s -> %s",
-                    power_watts, duration_seconds, report["dispatch"])
     samples: list[float] = []
     trace: list[float | None] = []
-    if report["dispatch"].get("accepted"):
-        await sleep(SETTLE_SECONDS)
-        elapsed = SETTLE_SECONDS
-        while elapsed < duration_seconds - SAMPLE_INTERVAL_SECONDS:
-            watts = await read_battery_w()
-            trace.append(watts)
-            if watts is not None:
-                samples.append(watts)
-            await sleep(SAMPLE_INTERVAL_SECONDS)
-            elapsed += SAMPLE_INTERVAL_SECONDS
     report["battery_w_during"] = trace
-    # Always hand control back, even when the request looked refused.
-    report["resume"] = await post(build_dispatch_envelope(din, None, None))
-    _LOGGER.warning("Cloud dispatch test: resume -> %s", report["resume"])
+    submitted_at = monotonic()
+    try:
+        report["dispatch"] = await post(build_dispatch_envelope(din, power_watts, duration_seconds))
+        _LOGGER.warning("Cloud dispatch test: request %.0f W for %d s -> %s",
+                        power_watts, duration_seconds, report["dispatch"])
+        if report["dispatch"].get("accepted"):
+            # Stop sampling well before the request can expire on its own.
+            deadline = submitted_at + duration_seconds - SAMPLE_INTERVAL_SECONDS
+            await sleep(SETTLE_SECONDS)
+            while monotonic() < deadline:
+                watts = await read_battery_w()
+                if monotonic() >= deadline:
+                    break
+                trace.append(watts)
+                if watts is not None:
+                    samples.append(watts)
+                await sleep(SAMPLE_INTERVAL_SECONDS)
+    finally:
+        # Always hand control back, even when the request looked refused or
+        # this task is being cancelled.
+        resume = asyncio.ensure_future(post(build_dispatch_envelope(din, None, None)))
+        try:
+            report["resume"] = await asyncio.shield(resume)
+        except asyncio.CancelledError:
+            _LOGGER.warning("Cloud dispatch test cancelled; resume still being sent")
+            raise
+        _LOGGER.warning("Cloud dispatch test: resume -> %s", report["resume"])
     if not report["dispatch"].get("accepted"):
         report["result"] = "refused"
     else:
