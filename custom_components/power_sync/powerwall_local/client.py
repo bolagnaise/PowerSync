@@ -563,6 +563,12 @@ class PowerwallLocalClient:
     def dispatch_signature_ttl_seconds(self) -> int:
         return getattr(self._transport, "dispatch_signature_ttl_seconds", 12)
 
+    async def prepare_dispatch_route(self) -> None:
+        """Open Remote Service Access for cloud dispatch before sampling telemetry."""
+        prepare = getattr(self._transport, "prepare_dispatch_route", None)
+        if prepare is not None:
+            await prepare(self._din)
+
     @property
     def last_dispatch_refusal(self) -> dict[str, Any] | None:
         """The gateway's typed refusal of the latest dispatch request, if any."""

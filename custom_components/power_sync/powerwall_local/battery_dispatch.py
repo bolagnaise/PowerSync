@@ -977,6 +977,14 @@ class LocalBatteryDispatch:
             validate_dispatch_config(self._mode, self.config())
         if not self.allowed(self._mode):
             raise ValueError("Local dispatch blocked by control ownership or safety policy")
+        # The cloud route may need Remote Service Access opened first: do it
+        # before sampling, so its round trips don't age the telemetry.
+        prepare = getattr(self.client, "prepare_dispatch_route", None)
+        if prepare is not None:
+            try:
+                await prepare()
+            except Exception as err:  # noqa: BLE001 - the dispatch reports any refusal itself
+                _LOGGER.debug("Could not prepare the battery dispatch route: %s", err)
         # Preparation can age telemetry. At most one successful enable is
         # possible for this owner, so reacquire the whole sample before watts.
         for _ in range(2):

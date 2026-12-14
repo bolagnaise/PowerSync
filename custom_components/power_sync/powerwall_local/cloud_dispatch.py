@@ -40,6 +40,8 @@ CLOUD_REFUSED_RETRY_SECONDS = 3600
 REMOTE_SERVICE_WINDOW_SECONDS = 1800
 # Reopen when less than this is left, so a lease never outlives the window.
 REMOTE_SERVICE_RENEW_MARGIN_SECONDS = 300
+# When the gateway doesn't report the expiry, ours is estimated; allow for that.
+_OWN_EXPIRY_TOLERANCE_SECONDS = 90
 # The subscription check is cheap but runs on every route decision.
 _ENTITLEMENT_CACHE_SECONDS = 60
 
@@ -69,6 +71,10 @@ class CloudDispatchRelay:
         self._remote_service_state = remote_service_state
         # Wall-clock end of the access window PowerSync opened, if any.
         self.remote_service_open_until: float | None = None
+        # Expiries of windows PowerSync opened recently. A gateway reading with
+        # one of these is ours (perhaps a poll from before we closed it), not
+        # a window the owner opened.
+        self._own_expiries: list[float] = []
         self._entitled_cache: tuple[float, bool] | None = None
         # Set once the gateway refuses a local dispatch as not permitted.
         self.local_refused = False
@@ -119,25 +125,46 @@ class CloudDispatchRelay:
             return False
         return True
 
-    def _owner_window_open(self, now: float) -> bool:
-        """The owner turned access on in the Tesla app, with time to spare."""
+    def _owner_window(self) -> tuple[bool, float | None]:
+        """(open, expiry) of a window the owner opened, from the latest reading."""
         if self._remote_service_state is None:
-            return False
+            return False, None
         try:
             state = self._remote_service_state()
         except Exception:  # noqa: BLE001 - an unknown reading is not an open window
-            return False
+            return False, None
         if not state or state[0] is not True:
-            return False
+            return False, None
         expiry = state[1]
-        return expiry is None or expiry - now > REMOTE_SERVICE_RENEW_MARGIN_SECONDS
+        if expiry is not None and self._is_own_expiry(expiry):
+            return False, None
+        return True, expiry
+
+    def _is_own_expiry(self, expiry: float) -> bool:
+        return any(abs(expiry - own) <= _OWN_EXPIRY_TOLERANCE_SECONDS for own in self._own_expiries)
+
+    def _owner_window_open(self, now: float) -> bool:
+        """The owner turned access on in the Tesla app, with time to spare."""
+        open_, expiry = self._owner_window()
+        return open_ and (expiry is None or expiry - now > REMOTE_SERVICE_RENEW_MARGIN_SECONDS)
 
     def note_remote_service_opened(self, expiry: float | None) -> None:
         self.remote_service_open_until = (
             expiry if expiry is not None else self._wall_clock() + REMOTE_SERVICE_WINDOW_SECONDS)
+        self._own_expiries = (self._own_expiries + [self.remote_service_open_until])[-4:]
 
     def note_remote_service_closed(self) -> None:
         self.remote_service_open_until = None
+
+    def may_close_remote_service(self) -> bool:
+        """PowerSync opened the window, and the owner hasn't extended or replaced it since."""
+        if self.remote_service_open_until is None:
+            return False
+        if self._owner_window()[0]:
+            # The owner's own window now: leave it, and forget ours.
+            self.remote_service_open_until = None
+            return False
+        return True
 
     @property
     def remote_service_opened_by_powersync(self) -> bool:

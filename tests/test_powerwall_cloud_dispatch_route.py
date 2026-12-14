@@ -444,3 +444,51 @@ def test_remote_service_state_from_dcq():
     assert enabled is True and expiry == 1797249600.0
     assert read({"system": {"supportMode": {"remoteService": {"isEnabled": True, "expiryTime": 1797249600}}}}) \
         == (True, 1797249600.0)
+
+
+@async_test
+async def test_a_stale_reading_of_our_closed_window_does_not_pass_as_the_owners():
+    import time
+    expiry = int(time.time()) + 1800
+    reading = {"state": None}
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _rsa_accepted(expiry), "dispatch": _refused_envelope()},
+        [(200, _cloud_body(_accepted_envelope()))] * 3, state=lambda: reading["state"])
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    reading["state"] = (True, float(expiry))  # the poll sees our window
+    assert await transport.resume_battery_operation(DIN) is True
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS, 0]
+    # The next poll hasn't run: the reading still shows our (now closed) window.
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS, 0,
+                                              cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]
+
+
+@async_test
+async def test_a_window_the_owner_extended_during_dispatch_is_not_closed():
+    import time
+    expiry = int(time.time()) + 1800
+    reading = {"state": None}
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _rsa_accepted(expiry), "dispatch": _refused_envelope()},
+        [(200, _cloud_body(_accepted_envelope()))] * 2, state=lambda: reading["state"])
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    reading["state"] = (True, time.time() + 86400)  # owner extended it in the Tesla app
+    assert await transport.resume_battery_operation(DIN) is True
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]
+    assert relay.remote_service_opened_by_powersync is False
+
+
+@async_test
+async def test_prepare_opens_the_window_only_on_the_cloud_route():
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _rsa_accepted(), "dispatch": _refused_envelope()}, [])
+    await transport.prepare_dispatch_route(DIN)
+    assert _rsa_requests(transport, sent) == []  # still local
+    relay.local_refused = True
+    await transport.prepare_dispatch_route(DIN)
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]
+    await transport.prepare_dispatch_route(DIN)
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]

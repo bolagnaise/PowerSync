@@ -1056,9 +1056,20 @@ class TEDAPIv1rTransport:
         else:
             _LOGGER.warning("Powerwall did not accept PowerSync turning on Remote Service Access")
 
+    async def prepare_dispatch_route(self, din: str) -> None:
+        """Before telemetry is sampled: open Remote Service Access for the cloud route.
+
+        Callers with a telemetry freshness budget call this first, so the
+        toggle's network round trips don't age their sample.
+        """
+        relay = getattr(self, "cloud_relay", None)
+        if relay is not None and relay.active():
+            await self._ensure_remote_service(relay, din)
+
     async def _close_remote_service(self, relay: Any, din: str) -> None:
         """Close the access window PowerSync opened; never the owner's own."""
-        if not getattr(relay, "remote_service_opened_by_powersync", False):
+        may_close = getattr(relay, "may_close_remote_service", None)
+        if may_close is None or not may_close():
             return
         try:
             accepted, _expiry = await self.configure_remote_service(din, 0, relay=relay)
