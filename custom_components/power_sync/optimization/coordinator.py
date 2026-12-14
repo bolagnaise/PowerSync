@@ -17916,10 +17916,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             load_now = max(0.0, float(load_forecast[0]))
         except (TypeError, ValueError):
             return load_forecast
-        forecast_surplus_kw = max(0.0, solar_now - load_now)
+        # Live telemetry is house-only (non-EV) load. Keep any fixed EV
+        # overlay already in the forecast: a planned car start must stay in
+        # the solve even if it is not drawing yet.
+        fixed_ev = getattr(self, "_fixed_ev_load_forecast_w", None) or []
+        try:
+            ev_now = max(0.0, float(fixed_ev[0]) / 1000.0) if fixed_ev else 0.0
+        except (TypeError, ValueError):
+            ev_now = 0.0
+        ev_now = min(ev_now, load_now)
+        house_now = load_now - ev_now
+        forecast_surplus_kw = max(0.0, solar_now - house_now)
         if live_surplus_kw <= forecast_surplus_kw + 0.1:
             return load_forecast
-        anchored_load = max(0.0, solar_now - live_surplus_kw)
+        anchored_load = max(0.0, solar_now - live_surplus_kw) + ev_now
         if anchored_load >= load_now:
             return load_forecast
         _LOGGER.info(

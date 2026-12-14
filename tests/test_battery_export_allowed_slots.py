@@ -571,6 +571,13 @@ def test_profit_max_live_surplus_anchor_only_lowers_load(opt_module):
         0.0,
         1.0,
     ]
+    # A fixed EV overlay in the forecast is kept: only house load is anchored.
+    coordinator._fixed_ev_load_forecast_w = [7000.0, 0.0]
+    coordinator._get_energy_data = lambda: {"solar_power": 3.0, "load_power": 1.0}
+    assert coordinator._anchor_current_load_to_live_surplus(
+        [3.0, 3.0], [9.0, 1.0]
+    ) == [pytest.approx(8.0), 1.0]
+    coordinator._fixed_ev_load_forecast_w = None
     # Unreadable telemetry: unchanged.
     coordinator._get_energy_data = lambda: {"solar_power": None, "load_power": 0.2}
     assert coordinator._anchor_current_load_to_live_surplus([3.0, 3.0], load) is load
