@@ -9499,7 +9499,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     grid_export_limits_w = [0.0] * len(import_prices)
                     published_grid_export_limits_w = grid_export_limits_w
             self._last_grid_export_limits_w = published_grid_export_limits_w
-            if self.profit_max_mode:
+            production_suppressed_now = bool(
+                solar_forecast
+                and adjusted_solar_forecast
+                and solar_forecast[0] < adjusted_solar_forecast[0] - 0.001
+            )
+            if self.profit_max_mode and not production_suppressed_now:
+                # A planned PV stop zeroes slot 0 solar on purpose; live
+                # surplus then says nothing about house demand.
                 load_forecast = self._anchor_current_load_to_live_surplus(
                     solar_forecast, load_forecast
                 )
@@ -17955,9 +17962,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not isinstance(data, dict):
             return None
         solar_w = self._kw_to_w(data.get("solar_power"))
-        load_w = self._kw_to_w(
-            data.get("site_load_power", data.get("load_power"))
-        )
+        # load_power is the normalised non-EV house load; site_load_power
+        # is gross and would count a running car twice against the EV
+        # overlay the caller preserves.
+        load_w = self._kw_to_w(data.get("load_power"))
         if solar_w is None or load_w is None:
             return None
         if not (math.isfinite(solar_w) and math.isfinite(load_w)):
