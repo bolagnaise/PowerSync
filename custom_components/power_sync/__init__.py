@@ -56137,6 +56137,49 @@ class OptimizationAISummaryView(HomeAssistantView):
         return web.json_response({"success": True, **result})
 
 
+async def _resume_after_withheld_unload(
+    hass: HomeAssistant, entry: ConfigEntry, entry_data: dict
+) -> None:
+    """Reopen what an unload stopped before it was withheld.
+
+    A withheld unload leaves this entry loaded and in charge. Live 2026-12-14
+    a Monitoring Mode reload was withheld for Native Max cleanup after the
+    optimiser had been detached from licensing and Powerwall dispatch marked
+    stopping: Smart Optimization could not be turned back on, Monitoring Mode
+    restore failed and the entry stayed failed_unload until HA restarted.
+    """
+    entry_data["powerwall_local_dispatch_stopping"] = False
+    try:
+        if license_manager := hass.data.get("power_sync_license_manager"):
+            if coordinator := entry_data.get("optimization_coordinator"):
+                license_manager.attach(coordinator)
+            else:
+                license_manager.entry_loaded(entry.entry_id)
+    except Exception:
+        _LOGGER.exception("Could not reattach the optimiser after a withheld unload")
+    try:
+        from . import tesla_ev_auto_recovery as _auto_recovery
+
+        runtime = _auto_recovery.recovery._runtime(hass, entry)
+        worker = runtime.get(_auto_recovery.WORKER_KEY) if runtime is not None else None
+        if worker is not None and getattr(worker, "closed", False):
+            runtime.pop(_auto_recovery.WORKER_KEY, None)
+        _auto_recovery.start(hass, entry)
+    except Exception:
+        _LOGGER.exception("Could not restart Tesla EV auto recovery after a withheld unload")
+    try:
+        from .tesla_native_rate import RUNTIME_KEY as _NATIVE_RATE_KEY
+        from .tesla_native_rate import async_start as _start_tesla_native_rate
+
+        # async_stop left the controller stopping; its timers reject a
+        # stopping controller, so reopen it before restarting them.
+        if controller := entry_data.get(_NATIVE_RATE_KEY):
+            controller.stopping = False
+        await _start_tesla_native_rate(hass, entry)
+    except Exception:
+        _LOGGER.exception("Could not restart Tesla native rate after a withheld unload")
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
@@ -56187,6 +56230,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await stop_local_dispatch_on_unload()
     except Exception:
         _LOGGER.exception("Native Max cleanup is pending; integration unload was withheld")
+        await _resume_after_withheld_unload(hass, entry, entry_data)
         return False
 
     if amber_runtime := entry_data.get("amber_smartshift_coordinator"):
