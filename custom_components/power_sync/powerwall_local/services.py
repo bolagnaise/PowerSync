@@ -93,6 +93,8 @@ SERVICE_ON_GRID_SOLAR_CURTAILMENT = "powerwall_set_on_grid_solar_curtailment"
 SERVICE_CALIBRATION_DELAY_STATUS = "powerwall_get_battery_calibration_delay_status"
 SERVICE_DELAY_CALIBRATION = "powerwall_delay_battery_calibration"
 SERVICE_TEST_CLOUD_DISPATCH = "powerwall_test_cloud_dispatch"
+# One diagnostic experiment per gateway, across entries and reloads.
+_CLOUD_DISPATCH_TEST_LOCKS: dict[str, asyncio.Lock] = {}
 
 TEST_CLOUD_DISPATCH_SCHEMA = vol.Schema({
     vol.Optional("power_kw", default=-2.0): vol.All(vol.Coerce(float), vol.Range(min=-5.0, max=5.0)),
@@ -298,10 +300,14 @@ async def _handle_test_cloud_dispatch(hass: HomeAssistant, call: ServiceCall) ->
         return await client.post_cloud_routable_message(
             signed, fleet_base=base, fleet_token=token, site_id=site_id)
 
-    report = await run_cloud_dispatch_test(
-        din=din, sign=sign, send=send,
-        read_battery_w=read_battery_w, power_watts=call.data["power_kw"] * 1000.0,
-        duration_seconds=call.data["duration_seconds"])
+    lock = _CLOUD_DISPATCH_TEST_LOCKS.setdefault(din, asyncio.Lock())
+    if lock.locked():
+        raise HomeAssistantError("A cloud dispatch test is already running for this Powerwall")
+    async with lock:
+        report = await run_cloud_dispatch_test(
+            din=din, sign=sign, send=send,
+            read_battery_w=read_battery_w, power_watts=call.data["power_kw"] * 1000.0,
+            duration_seconds=call.data["duration_seconds"])
     return report
 
 

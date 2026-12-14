@@ -140,7 +140,9 @@ async def run_cloud_dispatch_test(
         report["dispatch"] = await post(build_dispatch_envelope(din, power_watts, duration_seconds))
         _LOGGER.warning("Cloud dispatch test: request %.0f W for %d s -> %s",
                         power_watts, duration_seconds, report["dispatch"])
-        if report["dispatch"].get("accepted"):
+        if "gateway_error" not in report["dispatch"]:
+            # Sample unless the gateway explicitly refused: a timeout or an
+            # undecodable reply can still mean the command was applied.
             # Stop sampling well before the request can expire on its own.
             deadline = submitted_at + duration_seconds - SAMPLE_INTERVAL_SECONDS
             await sleep(SETTLE_SECONDS)
@@ -162,10 +164,15 @@ async def run_cloud_dispatch_test(
             _LOGGER.warning("Cloud dispatch test cancelled; resume still being sent")
             raise
         _LOGGER.warning("Cloud dispatch test: resume -> %s", report["resume"])
-    if not report["dispatch"].get("accepted"):
+    measured = judge(power_watts, report["baseline_battery_w"], samples)
+    if report["dispatch"].get("accepted"):
+        report["result"] = measured
+    elif "gateway_error" in report["dispatch"]:
         report["result"] = "refused"
     else:
-        report["result"] = judge(power_watts, report["baseline_battery_w"], samples)
+        # Tesla's reply was inconclusive; report the measurement separately.
+        report["result"] = "unknown"
+        report["measured"] = measured
     _LOGGER.warning("Cloud dispatch test result: %s (baseline %s W, during %s)",
                     report["result"], report["baseline_battery_w"], trace)
     return report

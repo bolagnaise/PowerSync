@@ -124,3 +124,10 @@ def test_cancellation_still_sends_resume():
     resume = pb.MessageEnvelope()
     resume.ParseFromString(posted[1])
     assert resume.teg.dispatch_battery_power_request.HasField("resume_device_mode")
+
+
+def test_inconclusive_reply_is_unknown_not_refused():
+    report, posted = _run([{"response": {}}, _accepted_body()], [300.0] + [-1900.0] * 10)
+    assert report["result"] == "unknown"
+    assert report["measured"] == "obeyed"
+    assert _sent_request(posted, 1).HasField("resume_device_mode")
