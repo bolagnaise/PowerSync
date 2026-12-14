@@ -1531,6 +1531,16 @@ powerwall_test_cloud_dispatch:
           options:
             - unset
             - hermes
+    route:
+      name: Route
+      description: cloud sends through Tesla's cloud; local sends the same envelope straight to the gateway.
+      required: false
+      default: cloud
+      selector:
+        select:
+          options:
+            - cloud
+            - local
     entry_id:
       name: PowerSync entry
       description: Required when more than one PowerSync entry is configured.
