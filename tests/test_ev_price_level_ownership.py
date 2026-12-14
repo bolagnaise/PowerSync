@@ -5043,6 +5043,35 @@ def test_solar_surplus_config_falls_back_to_sigenergy_entry_charger():
     assert config["control_strategy"] == "dynamic_rate"
 
 
+def test_provider_capacity_profile_keeps_entry_charger_fallback():
+    """A saved BYD/Geely capacity profile is metadata, not a loadpoint."""
+    class SigenergyEntry(_FakeConfigEntry):
+        options = {
+            "sigenergy_charger_enabled": True,
+            "sigenergy_charger_host": "192.0.2.10",
+            "sigenergy_charger_port": 502,
+            "sigenergy_charger_slave_id": 1,
+            "sigenergy_charger_type": "evac",
+        }
+
+    configs = ev_planner.get_solar_surplus_vehicle_configs(
+        _FakeHass(),
+        SigenergyEntry(),
+        {
+            "solar_surplus_config": {"enabled": True},
+            "vehicle_charging_configs": [{
+                "vehicle_id": "geely_dev-1",
+                "charger_type": "geely",
+                "provider_only": True,
+                "battery_capacity_kwh": 60.2,
+                "solar_charging_enabled": False,
+            }],
+        },
+    )
+
+    assert [config["vehicle_id"] for config in configs] == ["sigenergy_charger"]
+
+
 def test_solar_surplus_config_marks_sigenergy_evdc_native_handoff():
     class SigenergyEntry(_FakeConfigEntry):
         options = {

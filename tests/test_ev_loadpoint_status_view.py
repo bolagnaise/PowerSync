@@ -50,7 +50,7 @@ def _zaptec_display_projection(byd_vehicles, other_observations=(), stored_data=
         'stored_data': stored_data,
         'vehicle_configs': stored_data.get('vehicle_charging_configs', []),
         'self': SimpleNamespace(_hass=object()),
-        'EVVehiclesView': lambda hass: SimpleNamespace(_get_byd_vehicles=lambda: byd_vehicles),
+        'EVVehiclesView': lambda hass: SimpleNamespace(_get_provider_vehicles=lambda: byd_vehicles),
         'resolve_zaptec_display_soc': getattr(display, 'resolve_zaptec_display_soc', None),
         'effective_profile': profiles.effective_profile,
         'profiles_for_loadpoint': profiles.profiles_for_loadpoint,

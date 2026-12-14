@@ -3137,6 +3137,21 @@ def test_ev_panel_setting_forms_patch_and_confirm_selected_vehicle():
             assert.equal(await p.panel._saveVehicleCapacity('ocpp_1',scenario==='clear'),['clear','fraction'].includes(scenario));
             assert.equal(saved.charger_fallback_battery_capacity_kwh,scenario==='clear'?null:60.125);
           }
+          for (const [id, ok] of [['geely_dev',true],['ocpp_new',false]]) {
+            // A discovered provider car's first save creates its profile.
+            const p=makePanel();
+            p.panel._data.vehicleConfigs=[];
+            const input={value:'60.2'};
+            p.panel.shadowRoot.querySelector=()=>input;
+            let saved;
+            p.panel._hass.callApi=async(method,path,payload)=>{
+              if(method==='GET') return {success:true,configs:saved?[saved]:[]};
+              saved={vehicle_id:id,battery_capacity_kwh:payload.battery_capacity_kwh,effective_battery_capacity_kwh:payload.battery_capacity_kwh};
+              return {success:true,config:saved};
+            };
+            assert.equal(await p.panel._saveVehicleCapacity(id,false),ok);
+            assert.equal(saved?.battery_capacity_kwh,ok?60.2:undefined);
+          }
           const d=makePanel();
           const targetField=()=>({smartInput:'generic_ev',smartField:'target_soc'});
           const a=input(targetField(),'number','80');

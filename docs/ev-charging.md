@@ -92,6 +92,18 @@ PowerSync prefers a valid SoC reported by that OCPP connector, then tries your p
 
 The global sensor pair is not assigned automatically when multiple OCPP chargers or a separate generic charger are configured. Native per-connector SoC still works. For multiple cars sharing a generic charger, use the selected vehicle profiles below. See [EV SoC sources](ev-soc-sources.md) for source precedence and limitations.
 
+## Geely cars (Geely Connect)
+
+PowerSync reads Geely cars through the community [Geely Connect](https://github.com/YossiKon/geely-connect) integration, in the same way it reads BYD cars. Install Geely Connect from HACS first and sign in there. PowerSync never asks for or stores your Geely login. It then lists each Geely car under **EV Charging** with its battery level, plug and charging state, range and time to full. If you set **usable battery capacity** in Geely Connect, PowerSync uses it. Otherwise set a capacity override in the EV Charging dashboard.
+
+Geely cars are telemetry only. Geely's cloud has no way to set the charging current or the charge limit, so your charger does the controlling. Use an OCPP, Zaptec, Sigenergy or generic charger, and pick the car's `sensor.<car>_battery` as the charger's **EV battery SoC sensor**, or add the car as a shared-charger vehicle. With a charger that can't be controlled, you can point **Enable generic charger**'s switch at the car's **Charging** switch for on/off control, but there is no amps control or solar following.
+
+Some things to know:
+
+- Geely allows one session per account, so Home Assistant and the Geely phone app sign each other out. That comes from Geely Connect, not PowerSync.
+- A parked Geely stops reporting. PowerSync uses the car's own **Car Reported At** time, so an old battery reading shows as old.
+- Pick a Geely Connect polling mode that updates often enough while charging (Normal or Live).
+
 ## Charging cost per vehicle with OCPP RFID cards
 
 An OCPP charger measures the energy it delivers, but it doesn't report which car is plugged in. The only identifier it sends is the RFID card or app tag used to start the charge. When several cars share one charger, PowerSync uses that card to work out which car each charging session belongs to, so EV charging history can show energy and cost for each car.

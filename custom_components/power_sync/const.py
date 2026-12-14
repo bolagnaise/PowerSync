@@ -454,6 +454,9 @@ TESLA_INTEGRATIONS = [
 # BYD vehicle integration (hass-byd-vehicle)
 BYD_INTEGRATION = "byd_vehicle"
 
+# Geely vehicle integration (YossiKon/geely-connect, telemetry only)
+GEELY_INTEGRATION = "geely_connect"
+
 # Fleet API configuration (direct Tesla API)
 CONF_FLEET_API_ACCESS_TOKEN = "fleet_api_access_token"
 CONF_FLEET_API_REFRESH_TOKEN = "fleet_api_refresh_token"

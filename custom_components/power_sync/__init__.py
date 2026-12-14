@@ -21,6 +21,11 @@ from .settings_metadata import (
     split_optimizer_reserve_values,
 )
 from .registry_compat import is_vehicle_location_tracker, iter_device_entries
+from .ev_provider_vehicles import (
+    PROVIDER_PREFIX_TUPLE,
+    is_provider_vehicle_id,
+    provider_brand_for_vehicle_id,
+)
 from .service_calls import make_service_call
 from .tesla_force_tariff import configured_force_discharge_prices
 from .tesla_calibration import (
@@ -1329,6 +1334,7 @@ from .const import (
     TESLA_INTEGRATIONS,
     # BYD vehicle integration
     BYD_INTEGRATION,
+    GEELY_INTEGRATION,
     # OCPP EV charger configuration
     CONF_OCPP_ENABLED,
     CONF_OCPP_PORT,
@@ -16924,6 +16930,13 @@ class EVStatusView(HomeAssistantView):
                             byd_count += 1
                             break
 
+            # Count Geely Connect vehicles (telemetry only)
+            from .ev_provider_vehicles import provider_device_count
+            geely_available = GEELY_INTEGRATION in self._hass.config_entries.async_domains()
+            geely_count = provider_device_count(
+                iter_device_entries(dr.async_get(self._hass)), GEELY_INTEGRATION
+            ) if geely_available else 0
+
             # Check Zaptec status
             zaptec_status = self._get_zaptec_status()
 
@@ -16943,6 +16956,7 @@ class EVStatusView(HomeAssistantView):
                 or tbt_status.get("available", False)
                 or zaptec_status.get("available", False)
                 or byd_available
+                or geely_available
                 or generic_charger_enabled
             )
 
@@ -16954,13 +16968,14 @@ class EVStatusView(HomeAssistantView):
                 "linked": is_configured,
                 "has_access_token": has_credentials,
                 "token_expires_at": None,
-                "vehicle_count": vehicle_count + byd_count + generic_count,
+                "vehicle_count": vehicle_count + byd_count + geely_count + generic_count,
                 "integration": active_integration,
                 "ev_provider": ev_provider,
                 "tesla_ble": ble_status,
                 "teslemetry_bt": tbt_status,
                 "zaptec": zaptec_status,
                 "byd": {"available": byd_available, "vehicle_count": byd_count},
+                "geely": {"available": geely_available, "vehicle_count": geely_count},
                 "generic_charger": {"available": generic_charger_enabled, "vehicle_count": generic_count},
             })
 
@@ -17034,6 +17049,17 @@ def _get_available_ev_vehicles(hass: HomeAssistant) -> list[dict]:
                         "source": "byd_cloud",
                     })
                     break
+
+    # 4. Geely — scan device registry (Geely Connect)
+    if GEELY_INTEGRATION in hass.config_entries.async_domains():
+        device_registry = dr.async_get(hass)
+        for device in iter_device_entries(device_registry):
+            if any(identifier[0] == GEELY_INTEGRATION for identifier in device.identifiers):
+                vehicles.append({
+                    "id": f"geely_{device.id}",
+                    "display_name": getattr(device, "name_by_user", None) or device.name or f"Geely ({device.id[-4:]})",
+                    "source": "geely_cloud",
+                })
 
     return vehicles
 
@@ -17369,6 +17395,29 @@ class EVVehiclesView(HomeAssistantView):
             else:
                 vehicles.append(ble_vehicle)
                 next_vehicle_index += 1
+
+    def _get_geely_vehicles(self, start_id: int = 1) -> list[dict]:
+        """Get Geely vehicles from the Geely Connect integration (telemetry only)."""
+        try:
+            from .ev_provider_vehicles import discover_geely_vehicles
+
+            vehicles = discover_geely_vehicles(
+                self._hass,
+                dr.async_get(self._hass),
+                er.async_get(self._hass),
+                iter_device_entries(dr.async_get(self._hass)),
+                start_id=start_id,
+            )
+        except Exception as err:  # noqa: BLE001 - discovery must not break the list
+            _LOGGER.debug("EV Geely: discovery failed: %s", err)
+            return []
+        _LOGGER.debug("EV Geely: Found %d Geely vehicle(s)", len(vehicles))
+        return vehicles
+
+    def _get_provider_vehicles(self) -> list[dict]:
+        """All telemetry-only provider vehicles (BYD, Geely)."""
+        byd = self._get_byd_vehicles()
+        return byd + self._get_geely_vehicles(start_id=len(byd) + 1)
 
     def _get_byd_vehicles(self, start_id: int = 1) -> list[dict]:
         """Get BYD vehicles from hass-byd-vehicle integration."""
@@ -17737,8 +17786,14 @@ class EVVehiclesView(HomeAssistantView):
             byd_vehicles = self._get_byd_vehicles(start_id=len(vehicles) + 1)
             vehicles.extend(byd_vehicles)
 
+            # Discover Geely vehicles from the Geely Connect integration
+            geely_vehicles = self._get_geely_vehicles(start_id=len(vehicles) + 1)
+            vehicles.extend(geely_vehicles)
+
             # Supplement BYD vehicles with Zaptec charger state
-            # BYD's charger_connected sensor doesn't reflect Zaptec cable state
+            # BYD's charger_connected sensor doesn't reflect Zaptec cable state.
+            # Geely reports its own plug state, so a Zaptec charging another
+            # car must not mark a Geely as plugged in.
             if byd_vehicles:
                 entries = self._hass.config_entries.async_entries(DOMAIN)
                 for entry in entries:
@@ -17986,6 +18041,15 @@ class EVVehiclesSyncView(HomeAssistantView):
                                     "provider_battery_capacity_kwh"
                                 ),
                             }
+                            # BYD/Geely rows are telemetry only: never a
+                            # Tesla-default charging candidate.
+                            provider_brand = provider_brand_for_vehicle_id(vehicle_id)
+                            if provider_brand:
+                                new_config.update(
+                                    charger_type=provider_brand,
+                                    provider_only=True,
+                                    solar_charging_enabled=False,
+                                )
                             vehicle_configs.append(new_config)
                             configs_added += 1
                             _LOGGER.info(f"Auto-created vehicle config for {vehicle_id}")
@@ -18065,7 +18129,7 @@ class EVVehicleCommandView(HomeAssistantView):
         if vehicle_id in ("generic_ev", "zaptec_standalone", "sigenergy_charger") or (
             vehicle_id and vehicle_id.startswith("ocpp_")
         ) or (
-            vehicle_id and vehicle_id.startswith("byd_")
+            vehicle_id and vehicle_id.startswith(PROVIDER_PREFIX_TUPLE)
         ):
             return vehicle_id
 
@@ -20068,7 +20132,7 @@ class VehicleChargingConfigView(HomeAssistantView):
             charger_type in ("generic", "ocpp")
             or vehicle_id.lower().startswith(("generic_", "ocpp_"))
         ) and not (
-            vehicle_id.lower().startswith(("ble_", "byd_"))
+            vehicle_id.lower().startswith(("ble_", *PROVIDER_PREFIX_TUPLE))
             or (len(vehicle_id) == 17 and vehicle_id.isalnum())
         )
         return resolve_ev_battery_capacity_contract(
@@ -20310,18 +20374,19 @@ class VehicleChargingConfigView(HomeAssistantView):
                         ),
                     }, status=400)
             stable_id = str(vehicle_id).lower()
-            # A BYD discovered through hass-byd-vehicle is telemetry-only in
-            # this configuration path. Capacity metadata must never turn it
-            # into a Tesla control profile merely because no charger type was
-            # supplied by the dashboard.
-            if stable_id.startswith("byd_"):
-                data["charger_type"] = "byd"
+            # A BYD (hass-byd-vehicle) or Geely (Geely Connect) car is
+            # telemetry-only in this configuration path. Capacity metadata
+            # must never turn it into a Tesla control profile merely because
+            # no charger type was supplied by the dashboard.
+            provider_brand = provider_brand_for_vehicle_id(stable_id)
+            if provider_brand:
+                data["charger_type"] = provider_brand
                 data["provider_only"] = True
             anonymous = (
                 charger_type in ("generic", "ocpp")
                 or stable_id.startswith(("generic_", "ocpp_"))
             ) and not (
-                stable_id.startswith(("ble_", "byd_"))
+                stable_id.startswith(("ble_", *PROVIDER_PREFIX_TUPLE))
                 or (len(stable_id) == 17 and stable_id.isalnum())
             )
             if "return_prompt_threshold" in data:
@@ -20378,14 +20443,14 @@ class VehicleChargingConfigView(HomeAssistantView):
                         "charger_type",
                         "generic" if stable_id.startswith("generic_") else (
                             "ocpp" if stable_id.startswith("ocpp_") else (
-                                "byd" if stable_id.startswith("byd_") else "tesla"
+                                provider_brand_for_vehicle_id(stable_id) or "tesla"
                             )
                         ),
                     ),
                     "loadpoint_id": data.get("loadpoint_id"),
                     "external_session_policy": data.get("external_session_policy"),
                     "provider_only": data.get(
-                        "provider_only", stable_id.startswith("byd_")
+                        "provider_only", is_provider_vehicle_id(stable_id)
                     ),
                     "charger_switch_entity": data.get("charger_switch_entity"),
                     "charger_amps_entity": data.get("charger_amps_entity"),
@@ -21500,7 +21565,7 @@ class ChargingScheduleView(HomeAssistantView):
                 or stable_id.startswith(("generic_", "ocpp_"))
                 or matched_config.get("charger_type") in ("generic", "ocpp")
             ) and not (
-                stable_id.startswith(("ble_", "byd_"))
+                stable_id.startswith(("ble_", *PROVIDER_PREFIX_TUPLE))
                 or (len(stable_id) == 17 and stable_id.isalnum())
             )
             resolved_capacity = resolve_ev_battery_capacity(
@@ -23520,7 +23585,7 @@ class EVLoadpointStatusView(HomeAssistantView):
                 _LOGGER.debug("Error checking HACS OCPP integration for loadpoints: %s", err)
 
             if zaptec_cached:
-                zaptec_byd_vehicles = EVVehiclesView(self._hass)._get_byd_vehicles()
+                zaptec_byd_vehicles = EVVehiclesView(self._hass)._get_provider_vehicles()
                 zaptec_observation = next(
                     item for item in observed_vehicles
                     if item.get("charger_id") == "zaptec_standalone"
@@ -23655,7 +23720,7 @@ class EVLoadpointStatusView(HomeAssistantView):
                     charger_type in ("generic", "ocpp")
                     or stable_id.startswith(("generic_", "ocpp_"))
                 ) and not (
-                    stable_id.startswith(("ble_", "byd_"))
+                    stable_id.startswith(("ble_", *PROVIDER_PREFIX_TUPLE))
                     or (len(stable_id) == 17 and stable_id.isalnum())
                 )
                 vehicle_config = with_detected_identity(
@@ -23878,6 +23943,11 @@ class PriceRecommendationView(HomeAssistantView):
                                         pass
                         if ev_battery_soc is not None:
                             break
+                if ev_battery_soc is None:
+                    geely = EVVehiclesView(self._hass)._get_geely_vehicles()
+                    levels = [v["battery_level"] for v in geely if v.get("battery_level") is not None]
+                    if len(levels) == 1:
+                        ev_battery_soc = round(float(levels[0]), 1)
             except Exception:
                 pass
 

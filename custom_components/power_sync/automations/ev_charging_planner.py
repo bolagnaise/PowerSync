@@ -11008,7 +11008,12 @@ def get_solar_surplus_vehicle_configs(
     charging: Scheduled Charging and manual sessions still charge them.
     """
     raw_configs = stored.get("vehicle_charging_configs", [])
-    configs = _safe_vehicle_charging_configs(config_entry, raw_configs)
+    # Telemetry-only provider profiles (BYD/Geely capacity metadata) are not
+    # loadpoints: they must not replace the entry-configured charger fallback.
+    configs = [
+        config for config in _safe_vehicle_charging_configs(config_entry, raw_configs)
+        if config.get("provider_only") is not True
+    ]
     if configs:
         opts = {
             **getattr(config_entry, "data", {}),

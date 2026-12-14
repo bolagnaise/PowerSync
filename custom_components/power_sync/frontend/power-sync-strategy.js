@@ -5574,7 +5574,7 @@ class PowerSyncEVPanel extends HTMLElement {
     return Array.isArray(this._data?.status?.loadpoints) ? this._data.status.loadpoints : [];
   }
 
-  _bydVehicles() {
+  _bydVehicles(brand = 'byd') {
     const configsByVehicleId = new Map(
       (this._data?.vehicleConfigs || []).map((config) => [
         String(config?.vehicle_id || '').trim().toLowerCase(),
@@ -5582,18 +5582,23 @@ class PowerSyncEVPanel extends HTMLElement {
       ]),
     );
     return (this._data?.vehicles || [])
-      .filter((vehicle) => String(vehicle?.brand || '').toLowerCase() === 'byd')
+      .filter((vehicle) => String(vehicle?.brand || '').toLowerCase() === brand)
       .map((vehicle) => {
         const vehicleId = String(vehicle?.vehicle_id || vehicle?.id || '').trim();
         const config = configsByVehicleId.get(vehicleId.toLowerCase()) || {};
+        // Only a manual override in the stored profile outranks the
+        // provider's own capacity on the discovered vehicle row.
+        const manual = config.battery_capacity_kwh != null;
+        const primary = manual ? config : vehicle;
+        const secondary = manual ? vehicle : config;
         return {
           ...vehicle,
           vehicle_id: vehicleId,
           config,
-          effective_battery_capacity_kwh: config.effective_battery_capacity_kwh
-            ?? vehicle.effective_battery_capacity_kwh,
-          battery_capacity_source: config.battery_capacity_source
-            || vehicle.battery_capacity_source
+          effective_battery_capacity_kwh: primary.effective_battery_capacity_kwh
+            ?? secondary.effective_battery_capacity_kwh,
+          battery_capacity_source: primary.battery_capacity_source
+            || secondary.battery_capacity_source
             || 'default_estimate',
         };
       })
@@ -6553,18 +6558,20 @@ class PowerSyncEVPanel extends HTMLElement {
   }
 
   _bydVehiclesHtml() {
-    const vehicles = this._bydVehicles();
-    if (!vehicles.length) return '';
-    return `
-      <div class="byd-vehicles">
-        <div class="byd-title">BYD vehicles</div>
-        <div class="byd-subtitle">Vehicle telemetry and usable-capacity configuration. Charging controls are not available for BYD provider profiles.</div>
-        ${vehicles.map((vehicle) => this._bydVehicleHtml(vehicle)).join('')}
+    return [['byd', 'BYD'], ['geely', 'Geely']].map(([brand, label]) => {
+      const vehicles = this._bydVehicles(brand);
+      if (!vehicles.length) return '';
+      return `
+      <div class="byd-vehicles" data-provider-brand="${brand}">
+        <div class="byd-title">${label} vehicles</div>
+        <div class="byd-subtitle">Vehicle telemetry and usable-capacity configuration. Charging is controlled by your charger, not the ${label} connection.</div>
+        ${vehicles.map((vehicle) => this._bydVehicleHtml(vehicle, label)).join('')}
       </div>
     `;
+    }).join('');
   }
 
-  _bydVehicleHtml(vehicle) {
+  _bydVehicleHtml(vehicle, label = 'BYD') {
     const vehicleId = vehicle.vehicle_id;
     const config = vehicle.config || {};
     const capacity = vehicle.effective_battery_capacity_kwh;
@@ -6578,7 +6585,7 @@ class PowerSyncEVPanel extends HTMLElement {
         <div class="byd-vehicle-head">
           <div>
             <div class="smart-name">${this._escHtml(vehicle.display_name || vehicleId)}</div>
-            <div class="smart-meta">${this._escHtml(vehicle.model || 'BYD')} | ${this._escHtml(online)} | ${this._escHtml(connected)} | ${this._escHtml(charging)}</div>
+            <div class="smart-meta">${this._escHtml(vehicle.model || label)} | ${this._escHtml(online)} | ${this._escHtml(connected)} | ${this._escHtml(charging)}</div>
           </div>
           <div class="pill ${vehicle.is_online ? 'on' : 'warn'}">${this._escHtml(online)}</div>
         </div>
@@ -7602,9 +7609,13 @@ class PowerSyncEVPanel extends HTMLElement {
     const path = EV_PANEL_PATHS.vehicleConfig;
     return this._settingsWrite('capacity:' + vehicleId, clear ? 'Capacity override cleared' : 'Capacity updated', async request => {
       const read = async () => (await request('GET', path)).configs?.find(item => item.vehicle_id === vehicleId);
-      const latest = await read();
-      if (!opened || !latest) throw new Error('The vehicle capacity is unavailable.');
-      this._checkSetting(local(opened), local(latest), value, 'battery_capacity_kwh');
+      // A discovered BYD/Geely has no stored profile until its first save;
+      // the POST creates a provider-only profile, so treat it as empty.
+      const provider = /^(byd|geely)_/i.test(vehicleId);
+      const latest = (await read()) ?? (provider ? {} : undefined);
+      const before = opened ?? (provider ? {} : undefined);
+      if (!before || !latest) throw new Error('The vehicle capacity is unavailable.');
+      this._checkSetting(local(before), local(latest), value, 'battery_capacity_kwh');
       const ack = (await request('POST', path, { vehicle_id: vehicleId, battery_capacity_kwh: value })).config;
       const confirmed = await read();
       for (const record of [ack, confirmed]) {

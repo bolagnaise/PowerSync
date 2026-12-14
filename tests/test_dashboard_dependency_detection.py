@@ -1118,7 +1118,7 @@ def test_dashboard_ev_capacity_editor_uses_vehicle_config_api():
 
 
 def test_dashboard_merges_discovered_byd_vehicles_with_capacity_profiles():
-    """BYD discovery stays visible even before a dashboard profile exists."""
+    """BYD and Geely discovery stays visible even before a dashboard profile exists."""
     source = STRATEGY_PATH.read_text()
     panel_source = source[
         source.index("class PowerSyncEVPanel extends HTMLElement"):
@@ -1127,11 +1127,12 @@ def test_dashboard_merges_discovered_byd_vehicles_with_capacity_profiles():
 
     assert "vehicles: 'power_sync/ev/vehicles'" in source
     assert "this._hass.callApi('GET', EV_PANEL_PATHS.vehicles)" in panel_source
-    assert "_bydVehicles()" in panel_source
-    assert "String(vehicle?.brand || '').toLowerCase() === 'byd'" in panel_source
+    assert "_bydVehicles(brand = 'byd')" in panel_source
+    assert "String(vehicle?.brand || '').toLowerCase() === brand" in panel_source
+    assert "[['byd', 'BYD'], ['geely', 'Geely']]" in panel_source
     assert "configsByVehicleId.get(vehicleId.toLowerCase()) || {}" in panel_source
     assert "this._bydVehiclesHtml()" in panel_source
-    assert "Charging controls are not available for BYD provider profiles." in panel_source
+    assert "Charging is controlled by your charger, not the ${label} connection." in panel_source
     assert "data-capacity-save" in panel_source
     assert "data-action=\"start\"" not in panel_source[
         panel_source.index("  _bydVehiclesHtml() {"):
@@ -1139,7 +1140,7 @@ def test_dashboard_merges_discovered_byd_vehicles_with_capacity_profiles():
     ]
 
     merge = re.search(
-        r"  _bydVehicles\(\) \{(?P<body>.*?)\n  \}\n\n"
+        r"  _bydVehicles\(brand = 'byd'\) \{(?P<body>.*?)\n  \}\n\n"
         r"  _selectedLoadpoint\(\)",
         panel_source,
         re.DOTALL,
@@ -1149,6 +1150,12 @@ def test_dashboard_merges_discovered_byd_vehicles_with_capacity_profiles():
       const card = {{
         _data: {{
           vehicleConfigs: [{{
+            // Override cleared: the profile's default must not hide the provider value.
+            vehicle_id: 'geely_dev-9',
+            battery_capacity_kwh: null,
+            effective_battery_capacity_kwh: 60,
+            battery_capacity_source: 'default_estimate',
+          }}, {{
             vehicle_id: 'BYD_device-123',
             battery_capacity_kwh: 31.2,
             effective_battery_capacity_kwh: 31.2,
@@ -1158,12 +1165,18 @@ def test_dashboard_merges_discovered_byd_vehicles_with_capacity_profiles():
             {{ vehicle_id: 'byd_device-123', brand: 'byd', effective_battery_capacity_kwh: 29.6, battery_capacity_source: 'provider' }},
             {{ vehicle_id: 'byd_unconfigured', brand: 'byd', effective_battery_capacity_kwh: 82, battery_capacity_source: 'provider' }},
             {{ vehicle_id: '5YJTEST0000000002', brand: 'tesla' }},
+            {{ vehicle_id: 'geely_dev-9', brand: 'geely', effective_battery_capacity_kwh: 60.2, battery_capacity_source: 'provider' }},
           ],
         }},
-        bydVehicles() {{{merge.group('body')}\n  }},
+        bydVehicles(brand = 'byd') {{{merge.group('body')}\n  }},
       }};
       const vehicles = card.bydVehicles();
       if (vehicles.length !== 2) throw new Error('BYD discovery was dropped');
+      const geely = card.bydVehicles('geely');
+      if (geely.length !== 1 || geely[0].vehicle_id !== 'geely_dev-9') throw new Error('Geely discovery was dropped');
+      if (geely[0].effective_battery_capacity_kwh !== 60.2 || geely[0].battery_capacity_source !== 'provider') {{
+        throw new Error('provider capacity was hidden by a profile without an override');
+      }}
       if (vehicles[0].effective_battery_capacity_kwh !== 31.2 || vehicles[0].battery_capacity_source !== 'manual') {{
         throw new Error('persisted BYD capacity was not merged by stable ID');
       }}
