@@ -172,6 +172,19 @@ async def test_a_failed_relay_reports_the_local_refusal_without_blaming_remote_a
 
 
 @async_test
+async def test_an_unacknowledged_cloud_command_stays_uncertain():
+    """A 5xx or empty reply may follow a command the gateway ran: no refusal is invented."""
+    transport, relay, _sent, _clock = _transport(cloud_replies=[(502, "bad gateway"), (200, "{}")])
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is False
+    assert _refusal() is None
+    assert transport.dispatch_route == "cloud"  # resume still goes through the cloud
+    assert await transport.resume_battery_operation(DIN) is False
+    assert _refusal() is None
+    assert relay.available() is True
+
+
+@async_test
 async def test_without_a_subscription_the_local_refusal_stands():
     transport, relay, sent, _clock = _transport(entitled=False)
 
@@ -229,6 +242,11 @@ def test_cloud_route_uses_longer_leases_and_renewals():
     dispatch.client = SimpleNamespace(dispatch_route="cloud",
                                       dispatch_signature_ttl_seconds=cloud_mod.CLOUD_SIGNATURE_TTL_SECONDS)
     assert dispatch._lease_seconds() == cloud_mod.CLOUD_LEASE_SECONDS
+    # The first cloud command after a local refusal carries a LAN-sized lease:
+    # renew on the LAN cadence so it doesn't lapse.
+    dispatch._accepted_lease_seconds = battery_dispatch.LEASE_SECONDS
+    assert dispatch._renew_seconds() == battery_dispatch.RENEW_SECONDS
+    dispatch._accepted_lease_seconds = cloud_mod.CLOUD_LEASE_SECONDS
     assert dispatch._renew_seconds() == cloud_mod.CLOUD_RENEW_SECONDS
     assert dispatch._fixed_signature_budget() == cloud_mod.CLOUD_SIGNATURE_TTL_SECONDS + 2
     assert cloud_mod.CLOUD_RENEW_SECONDS < cloud_mod.CLOUD_LEASE_SECONDS

@@ -607,7 +607,13 @@ class LocalBatteryDispatch:
         return CLOUD_LEASE_SECONDS if self._cloud_route() else LEASE_SECONDS
 
     def _renew_seconds(self) -> int:
-        return CLOUD_RENEW_SECONDS if self._cloud_route() else RENEW_SECONDS
+        # Renew on the cloud cadence only when the accepted lease leaves the
+        # same slack as on the LAN. The first cloud command after a local
+        # refusal still carries a LAN-sized lease.
+        accepted = getattr(self, "_accepted_lease_seconds", 0)
+        if self._cloud_route() and accepted - CLOUD_RENEW_SECONDS >= LEASE_SECONDS - RENEW_SECONDS:
+            return CLOUD_RENEW_SECONDS
+        return RENEW_SECONDS
 
     def _permission_refused(self, operation: str) -> bool:
         """The gateway explicitly refused this exact request as not permitted."""
@@ -1072,6 +1078,7 @@ class LocalBatteryDispatch:
             self._pending_watts = None
             # The gateway runs this command until at least this time.
             self._lease_until = submitted_at + remaining
+            self._accepted_lease_seconds = remaining
             self._telemetry_wait_used = False
             self.grid_import_estimate_w = (_number(snapshot.load_w, "home power")
                 - _number(snapshot.solar_w, "solar power") - watts) if self._target_basis == "grid_import" else None

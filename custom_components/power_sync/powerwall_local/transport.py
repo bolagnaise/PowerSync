@@ -62,6 +62,8 @@ _LAST_DISPATCH_REFUSAL: contextvars.ContextVar[dict[str, Any] | None] = contextv
     "powerwall_last_dispatch_refusal", default=None)
 # google.rpc PERMISSION_DENIED: "authorized client: operation 1770 not granted".
 _PERMISSION_DENIED = 7
+# Fleet relay answers that mean the command never reached the gateway.
+_RELAY_REJECTED_STATUSES = frozenset({400, 401, 403, 404, 422})
 
 
 def manual_backup_matches_window(snapshot, end_ts, fingerprint=None):
@@ -944,14 +946,18 @@ class TEDAPIv1rTransport:
             _LOGGER.warning(
                 "Battery dispatch %s through Tesla's cloud not acknowledged: watts=%s seconds=%s http=%s body=%s",
                 operation, watts, seconds, status, (text or "")[:300])
-            # The relay itself failed (for example a provider that does not
-            # pass signed commands on). Pause the cloud route and report the
-            # local refusal, so PowerSync uses Tariff as it would without it.
-            relay.note_cloud_refused()
-            _LAST_DISPATCH_REFUSAL.set({
-                "operation": operation, "code": _PERMISSION_DENIED, "route": "local",
-                "message": f"local dispatch not permitted; Tesla cloud relay unavailable (HTTP {status})",
-            })
+            if status in _RELAY_REJECTED_STATUSES:
+                # The relay refused the request before it reached the gateway
+                # (for example a provider that does not pass signed commands
+                # on). Pause the cloud route and report the local refusal, so
+                # PowerSync uses Tariff as it would without it.
+                relay.note_cloud_refused()
+                _LAST_DISPATCH_REFUSAL.set({
+                    "operation": operation, "code": _PERMISSION_DENIED, "route": "local",
+                    "message": f"local dispatch not permitted; Tesla cloud relay refused it (HTTP {status})",
+                })
+            # Otherwise the gateway may have run it: an unacknowledged command
+            # stays uncertain and keeps its lease bound.
             return False
         accepted = self._dispatch_reply_accepted(inner, operation, watts, seconds, is_power)
         refusal = _LAST_DISPATCH_REFUSAL.get()
