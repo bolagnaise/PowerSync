@@ -18041,6 +18041,15 @@ class EVVehiclesSyncView(HomeAssistantView):
                                     "provider_battery_capacity_kwh"
                                 ),
                             }
+                            # BYD/Geely rows are telemetry only: never a
+                            # Tesla-default charging candidate.
+                            provider_brand = provider_brand_for_vehicle_id(vehicle_id)
+                            if provider_brand:
+                                new_config.update(
+                                    charger_type=provider_brand,
+                                    provider_only=True,
+                                    solar_charging_enabled=False,
+                                )
                             vehicle_configs.append(new_config)
                             configs_added += 1
                             _LOGGER.info(f"Auto-created vehicle config for {vehicle_id}")

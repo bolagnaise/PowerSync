@@ -1096,3 +1096,20 @@ def test_vehicle_sync_refreshes_renamed_vehicle_profile_name():
     assert existing_branch.index('existing["display_name"]') < existing_branch.index(
         "if existing != before:"
     )
+
+
+def test_vehicle_sync_creates_provider_rows_as_telemetry_only():
+    """Sync must not create a Tesla-default charging profile for BYD/Geely."""
+    source = INIT_PATH.read_text()
+    start = source.index("class EVVehiclesSyncView")
+    end = source.index("class EVVehicleCommandView", start)
+    view_source = source[start:end]
+    new_branch = view_source[
+        view_source.index("if vehicle_id and existing is None:"):
+        view_source.index("elif existing is not None:")
+    ]
+    assert "provider_brand = provider_brand_for_vehicle_id(vehicle_id)" in new_branch
+    assert "charger_type=provider_brand" in new_branch
+    assert "provider_only=True" in new_branch
+    assert "solar_charging_enabled=False" in new_branch
+    assert new_branch.index("new_config.update(") < new_branch.index("vehicle_configs.append(new_config)")
