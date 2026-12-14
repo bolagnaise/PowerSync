@@ -95,7 +95,9 @@ def _transport(*, entitled=True, cloud_replies=(), local_envelope=None):
         return replies.pop(0)
 
     clock = _Clock()
-    relay = cloud_mod.CloudDispatchRelay(entitled=lambda: entitled, send=send, monotonic=clock)
+    # Remote Service Access already on (owner's window), unless a test says otherwise.
+    relay = cloud_mod.CloudDispatchRelay(entitled=lambda: entitled, send=send, monotonic=clock,
+                                         remote_service_state=lambda: (True, None))
     transport.cloud_relay = relay
     return transport, relay, sent, clock
 
@@ -309,3 +311,210 @@ def test_app_status_reports_the_route_and_remote_service_access():
     assert status(runtime) == {"battery_dispatch_route": "local", "remote_service_access_off": True}
     relay.note_cloud_accepted()
     assert status(runtime)["remote_service_access_off"] is False
+
+
+# --- Remote Service Access opened and closed automatically ---------------------
+
+def _rsa_accepted(expiry=0) -> bytes:
+    reply = transport_pb2.MessageEnvelope()
+    response = reply.authorization.configure_remote_service_response
+    response.SetInParent()
+    if expiry:
+        response.expiry_time.seconds = expiry
+    return reply.SerializeToString()
+
+
+def _rsa_requests(transport, sent):
+    """Durations of every configure_remote_service request, local and cloud."""
+    signed_pb2 = importlib.import_module(f"{_PKG}.powerwall_local.energy_device").signed_message_pb2
+    envelopes = [call.args[0] for call in transport.post_v1r.await_args_list]
+    envelopes += [signed_pb2.RoutableMessage.FromString(raw).protobuf_message_as_bytes for raw in sent]
+    out = []
+    for raw in envelopes:
+        env = transport_pb2.MessageEnvelope.FromString(raw)
+        if env.HasField("authorization") and env.authorization.HasField("configure_remote_service_request"):
+            out.append(env.authorization.configure_remote_service_request.duration_seconds)
+    return out
+
+
+def _routed_transport(local, cloud, *, state=None):
+    """Local replies chosen per request kind; cloud replies popped in order."""
+    transport, relay, sent, clock = _transport(cloud_replies=cloud)
+
+    async def post_v1r(envelope, din, **kwargs):
+        env = transport_pb2.MessageEnvelope.FromString(envelope)
+        kind = "rsa" if env.HasField("authorization") else "dispatch"
+        return transport_mod.TEDAPIResponse(True, local[kind])
+
+    transport.post_v1r = AsyncMock(side_effect=post_v1r)
+    relay._remote_service_state = state
+    return transport, relay, sent, clock
+
+
+@async_test
+async def test_cloud_dispatch_opens_remote_service_access_locally_then_closes_it():
+    import time
+    expiry = int(time.time()) + 1800
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _rsa_accepted(expiry), "dispatch": _refused_envelope()},
+        [(200, _cloud_body(_accepted_envelope()))] * 3)
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]
+    assert relay.remote_service_open_until == expiry
+    # Renewals inside the window don't reopen it.
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]
+
+    assert await transport.resume_battery_operation(DIN) is True
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS, 0]
+    assert relay.remote_service_open_until is None
+
+
+@async_test
+async def test_remote_service_access_goes_through_the_cloud_when_the_lan_refuses_it():
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _refused_envelope(), "dispatch": _refused_envelope()},
+        [(200, _cloud_body(_rsa_accepted())), (200, _cloud_body(_accepted_envelope()))])
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    # LAN refused, cloud accepted, then the dispatch went through the cloud.
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS] * 2
+    assert len(sent) == 2
+    assert relay.remote_service_opened_by_powersync is True
+
+
+@async_test
+async def test_an_owner_window_is_used_and_never_closed():
+    import time
+    owner = (True, time.time() + 7200)
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _rsa_accepted(), "dispatch": _refused_envelope()},
+        [(200, _cloud_body(_accepted_envelope()))] * 2, state=lambda: owner)
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    assert await transport.resume_battery_operation(DIN) is True
+    assert _rsa_requests(transport, sent) == []
+
+
+@async_test
+async def test_an_owner_window_about_to_expire_is_extended_by_powersync():
+    import time
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _rsa_accepted(), "dispatch": _refused_envelope()},
+        [(200, _cloud_body(_accepted_envelope()))], state=lambda: (True, time.time() + 60))
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]
+
+
+@async_test
+async def test_a_refused_toggle_still_tries_dispatch_and_reports_remote_access_off():
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _refused_envelope(), "dispatch": _refused_envelope()},
+        [(200, _cloud_body(_refused_envelope())), (200, _cloud_body(_refused_envelope()))])
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is False
+    assert relay.remote_access_refused is True
+    assert relay.remote_service_open_until is None
+    assert _refusal()["route"] == "cloud"
+
+
+@async_test
+async def test_a_window_closed_in_the_tesla_app_is_reopened_next_time():
+    import time
+    transport, relay, sent, clock = _routed_transport(
+        {"rsa": _rsa_accepted(int(time.time()) + 1800), "dispatch": _refused_envelope()},
+        [(200, _cloud_body(_refused_envelope())), (200, _cloud_body(_accepted_envelope()))])
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is False
+    assert relay.remote_service_open_until is None  # refusal: the window isn't open
+    clock.now += cloud_mod.CLOUD_REFUSED_RETRY_SECONDS + 1
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS] * 2
+
+
+def test_remote_service_state_from_dcq():
+    read = cloud_mod.remote_service_state_from_dcq
+    assert read(None) is None
+    assert read({"system": {}}) is None
+    assert read({"system": {"supportMode": {"remoteService": {"isEnabled": False}}}}) == (False, None)
+    enabled, expiry = read({"system": {"supportMode": {"remoteService": {
+        "isEnabled": True, "expiryTime": "2026-12-14T12:00:00Z"}}}})
+    assert enabled is True and expiry == 1797249600.0
+    assert read({"system": {"supportMode": {"remoteService": {"isEnabled": True, "expiryTime": 1797249600}}}}) \
+        == (True, 1797249600.0)
+
+
+@async_test
+async def test_a_stale_reading_of_our_closed_window_does_not_pass_as_the_owners():
+    import time
+    expiry = int(time.time()) + 1800
+    reading = {"state": None}
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _rsa_accepted(expiry), "dispatch": _refused_envelope()},
+        [(200, _cloud_body(_accepted_envelope()))] * 3, state=lambda: reading["state"])
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    reading["state"] = (True, float(expiry))  # the poll sees our window
+    assert await transport.resume_battery_operation(DIN) is True
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS, 0]
+    # The next poll hasn't run: the reading still shows our (now closed) window.
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS, 0,
+                                              cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]
+
+
+@async_test
+async def test_a_window_the_owner_extended_during_dispatch_is_not_closed():
+    import time
+    expiry = int(time.time()) + 1800
+    reading = {"state": None}
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _rsa_accepted(expiry), "dispatch": _refused_envelope()},
+        [(200, _cloud_body(_accepted_envelope()))] * 2, state=lambda: reading["state"])
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is True
+    reading["state"] = (True, time.time() + 86400)  # owner extended it in the Tesla app
+    assert await transport.resume_battery_operation(DIN) is True
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]
+    assert relay.remote_service_opened_by_powersync is False
+
+
+@async_test
+async def test_prepare_opens_the_window_only_on_the_cloud_route():
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _rsa_accepted(), "dispatch": _refused_envelope()}, [])
+    await transport.prepare_dispatch_route(DIN)
+    assert _rsa_requests(transport, sent) == []  # still local
+    relay.local_refused = True
+    await transport.prepare_dispatch_route(DIN)
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]
+    await transport.prepare_dispatch_route(DIN)
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]
+
+
+def test_renewal_leaves_a_window_the_owner_extended():
+    import time
+    reading = {"state": None}
+    relay = cloud_mod.CloudDispatchRelay(entitled=lambda: True, send=AsyncMock(),
+                                         remote_service_state=lambda: reading["state"])
+    relay.note_remote_service_opened(time.time() + 60)  # ours, nearly over
+    assert relay.remote_service_needed() is True
+    reading["state"] = (True, time.time() + 7200)  # owner extended it
+    assert relay.remote_service_needed() is False
+    assert relay.remote_service_opened_by_powersync is False
+
+
+@async_test
+async def test_a_window_opened_for_a_dispatch_that_never_started_is_closed():
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _rsa_accepted(), "dispatch": _refused_envelope()}, [])
+    relay.local_refused = True
+    await transport.prepare_dispatch_route(DIN)
+    assert relay.remote_service_opened_by_powersync is True
+    await transport.close_remote_service(DIN)
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS, 0]
+    assert relay.remote_service_opened_by_powersync is False
+    await transport.close_remote_service(DIN)  # nothing of ours left to close
+    assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS, 0]

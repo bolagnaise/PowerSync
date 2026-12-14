@@ -163,7 +163,7 @@ def _cloud_dispatch_status(runtime: dict[str, Any]) -> dict[str, Any]:
 def _attach_cloud_dispatch_relay(hass: HomeAssistant, entry: ConfigEntry, client: PowerwallLocalClient,
                                  runtime: dict[str, Any] | None) -> None:
     """Let optimiser subscribers dispatch through Tesla's cloud when local is refused."""
-    from .cloud_dispatch import RUNTIME_KEY, CloudDispatchRelay
+    from .cloud_dispatch import RUNTIME_KEY, CloudDispatchRelay, remote_service_state_from_dcq
 
     def entitled() -> bool:
         token, base, site_id = _get_fleet_api_context(hass, entry)
@@ -181,7 +181,15 @@ def _attach_cloud_dispatch_relay(hass: HomeAssistant, entry: ConfigEntry, client
         return await client.post_cloud_routable_message(
             signed, fleet_base=base, fleet_token=token, site_id=site_id, before_send=before_send)
 
-    relay = CloudDispatchRelay(entitled=entitled, send=send)
+    def remote_service_state():
+        # The local poll already reads Remote Service Access (DCQ supportMode),
+        # so a window the owner opened in the Tesla app is never closed by us.
+        coordinator = (hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get(_RUNTIME_KEY) or {}).get("coordinator")
+        snapshot = getattr(coordinator, "data", None)
+        raw = getattr(snapshot, "raw", None)
+        return remote_service_state_from_dcq(raw.get("dcq")) if isinstance(raw, dict) else None
+
+    relay = CloudDispatchRelay(entitled=entitled, send=send, remote_service_state=remote_service_state)
     client._transport.cloud_relay = relay
     if isinstance(runtime, dict):
         runtime[RUNTIME_KEY] = relay

@@ -3415,7 +3415,7 @@
     },
     "powerwall_remote_service_access_off": {
       "title": "Turn on Remote Service Access for your Powerwall",
-      "description": "Your Powerwall refused PowerSync's battery commands both on your local network and through Tesla's cloud (\"operation 1770 not granted\"). On Tesla firmware 27.2.0 the gateway only accepts them through Tesla's cloud, and only while Remote Service Access is on.\n\nIn the Tesla app, open your Powerwall, then **Settings > Manage Access**, and turn on **Remote Service Access**.\n\nUntil then PowerSync controls the battery through Tariff, and tries Tesla's cloud again every hour. This notice clears once the Powerwall accepts a command."
+      "description": "Your Powerwall refused PowerSync's battery commands both on your local network and through Tesla's cloud (\"operation 1770 not granted\"). On Tesla firmware 27.2.0 the gateway only accepts them through Tesla's cloud, and only while Remote Service Access is on. PowerSync tries to turn Remote Service Access on by itself, but your Powerwall did not accept that.\n\nIn the Tesla app, open your Powerwall, then **Settings > Manage Access**, and turn on **Remote Service Access**.\n\nUntil then PowerSync controls the battery through Tariff, and tries Tesla's cloud again every hour. This notice clears once the Powerwall accepts a command."
     },
     "powerwall_local_control_refused": {
       "title": "Powerwall refuses local battery control",

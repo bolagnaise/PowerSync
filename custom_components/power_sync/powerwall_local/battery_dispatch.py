@@ -977,6 +977,14 @@ class LocalBatteryDispatch:
             validate_dispatch_config(self._mode, self.config())
         if not self.allowed(self._mode):
             raise ValueError("Local dispatch blocked by control ownership or safety policy")
+        # The cloud route may need Remote Service Access opened first: do it
+        # before sampling, so its round trips don't age the telemetry.
+        prepare = getattr(self.client, "prepare_dispatch_route", None)
+        if prepare is not None:
+            try:
+                await prepare()
+            except Exception as err:  # noqa: BLE001 - the dispatch reports any refusal itself
+                _LOGGER.debug("Could not prepare the battery dispatch route: %s", err)
         # Preparation can age telemetry. At most one successful enable is
         # possible for this owner, so reacquire the whole sample before watts.
         for _ in range(2):
@@ -1302,6 +1310,15 @@ class LocalBatteryDispatch:
                     while time.time() < self._lease_possible_until:
                         await asyncio.sleep(min(1, self._lease_possible_until - time.time()))
                 self._resume_confirmed = True
+            elif not retain_intent:
+                # No battery command went out, so no resume will close a
+                # Remote Service Access window opened while preparing.
+                close = getattr(self.client, "close_remote_service", None)
+                if close is not None:
+                    try:
+                        await close()
+                    except Exception as err:  # noqa: BLE001 - the window expires on its own
+                        _LOGGER.debug("Could not close Remote Service Access: %s", err)
             if self._target_basis == "battery_output":
                 while time.time() < self.resume_acceptance_until:
                     await asyncio.sleep(min(1, self.resume_acceptance_until - time.time()))
