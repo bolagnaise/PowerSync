@@ -1263,7 +1263,11 @@ class NativeMaxChargeAdapter:
                 await write_intent("tariff_confirmed")
                 if pending == "baseline" and previous:
                     return True
-            elif pending == "baseline" and amber_normal(previous) and retry_basis(observed):
+            elif pending == "baseline" and retry_basis(observed) and (
+                    amber_normal(previous) or self._own_force_tariff(observed)):
+                # A snapshot baseline restore journals no normal revision. A
+                # leftover PowerSync force tariff still proves that upload did
+                # not land, and waiting for it would block forever (ticket 244).
                 retry_normal = True
             else:
                 _LOGGER.debug("Native Max normal tariff cleanup waits for an uncertain %s tariff upload; "

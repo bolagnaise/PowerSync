@@ -290,10 +290,15 @@ class NativeMaxChargeSession:
         elif kind == "local_confirmed":
             self.record.pop("local_acceptance_until", None)
         elif kind == "normal_tariff_retry":
+            # A snapshot baseline restore journals no normal revision; the
+            # adapter only retries it over this integration's own force
+            # tariff (ticket 244). Any recorded revision must be normal Amber.
+            prior = self.record.get("normal_tariff")
             if (self.record.get("phase") != "restoring"
                     or self.record.get("tariff_intent") != "baseline"
                     or not isinstance(value, dict) or value.get("code") != "POWER_SYNC:AMBER"
-                    or self.record.get("normal_tariff", {}).get("code") != "POWER_SYNC:AMBER"):
+                    or (prior is not None and (not isinstance(prior, dict)
+                                               or prior.get("code") != "POWER_SYNC:AMBER"))):
                 raise NativeMaxChargeError("Native Max normal tariff retry intent is invalid")
             # Persist the fresh target without a gap in the uncertain normal
             # intent. A crash before POST can retry from normal Amber or the

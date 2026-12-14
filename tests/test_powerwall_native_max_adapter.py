@@ -3850,3 +3850,41 @@ async def test_leftover_powersync_force_tariff_is_replaced_not_waited_on(setup):
         assert s.store.data is None and not s.budget.native_max_claim('site')
     finally:
         await recovered._cancel_watch()
+
+
+@pytest.mark.asyncio
+async def test_leftover_force_tariff_replaced_when_baseline_restore_has_no_normal_revision(setup):
+    """Ticket 244 variant: an uncertain snapshot baseline restore journals no
+    normal tariff revision. A leftover PowerSync force tariff must still be
+    replaced with the live normal tariff instead of waiting forever."""
+    s = setup
+    recovered, fresh = await live_amber_recovery(s)
+    s.store.data['tariff_intent'] = 'baseline'
+    s.store.data.pop('normal_tariff', None)
+    s.state.tariff = {'code': 'DISCHARGE_FORCE_earlier', 'name': 'PowerSync force discharge'}
+    s.adapter.powersync_force_tariff = lambda t: isinstance(t, dict) and 'FORCE' in str(t.get('code'))
+    s.state.events.clear()
+    try:
+        assert await recovered.recover()
+        assert [v for k, v in s.state.events if k == 'tariff'] == [fresh]
+        assert s.store.data is None and not s.budget.native_max_claim('site')
+    finally:
+        await recovered._cancel_watch()
+
+
+@pytest.mark.asyncio
+async def test_foreign_tariff_still_blocks_baseline_restore_without_normal_revision(setup):
+    """The ticket 244 relaxation is limited to PowerSync's own force tariffs."""
+    s = setup
+    recovered, _ = await live_amber_recovery(s)
+    s.store.data['tariff_intent'] = 'baseline'
+    s.store.data.pop('normal_tariff', None)
+    s.state.tariff = {'code': 'OTHER_VENDOR', 'name': 'Someone else'}
+    s.adapter.powersync_force_tariff = lambda t: isinstance(t, dict) and 'FORCE' in str(t.get('code'))
+    s.state.events.clear()
+    try:
+        with pytest.raises(s.m.NativeMaxChargeError): await recovered.recover()
+        assert [v for k, v in s.state.events if k == 'tariff'] == []
+        assert s.store.data['tariff_intent'] == 'baseline'
+    finally:
+        await recovered._cancel_watch()
