@@ -11008,7 +11008,12 @@ def get_solar_surplus_vehicle_configs(
     charging: Scheduled Charging and manual sessions still charge them.
     """
     raw_configs = stored.get("vehicle_charging_configs", [])
-    configs = _safe_vehicle_charging_configs(config_entry, raw_configs)
+    # Telemetry-only provider profiles (BYD/Geely capacity metadata) are not
+    # loadpoints: they must not replace the entry-configured charger fallback.
+    configs = [
+        config for config in _safe_vehicle_charging_configs(config_entry, raw_configs)
+        if config.get("provider_only") is not True
+    ]
     if configs:
         opts = {
             **getattr(config_entry, "data", {}),
@@ -12363,18 +12368,11 @@ class PriceLevelChargingExecutor:
         # Method 3: Search known EV integration platforms for battery sensors
         # Uses entity registry platform field to only match real EV integrations
         EV_PLATFORMS = ("byd_vehicle", "kia_uvo", "hyundai_kia_connect", "bmw_connected_drive",
-                        "volkswagencarnet", "mbapi2020", "polestar", "rivian", "myskoda",
-                        "geely_connect")
+                        "volkswagencarnet", "mbapi2020", "polestar", "rivian", "myskoda")
         EV_BATTERY_KEYS = ("_elec_percent", "_battery_level", "_charge_level", "_soc", "_battery")
         try:
             for entity in entity_reg.entities.values():
                 if entity.platform not in EV_PLATFORMS:
-                    continue
-                # Geely Connect names many sensors *_battery (mileage on
-                # battery, battery temperature): accept only its SOC sensor.
-                if entity.platform == "geely_connect" and str(
-                    entity.unique_id or ""
-                ).split("_", 2)[2:] != ["battery"]:
                     continue
                 if not entity.entity_id.startswith("sensor."):
                     continue
