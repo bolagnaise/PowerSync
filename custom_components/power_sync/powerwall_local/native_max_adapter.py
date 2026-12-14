@@ -1269,6 +1269,17 @@ class NativeMaxChargeAdapter:
                 # leftover PowerSync force tariff still proves that upload did
                 # not land, and waiting for it would block forever (ticket 244).
                 retry_normal = True
+            elif pending == "baseline" and self._owner_tariff(observed):
+                # The owner set their own rate plan (for example in the Tesla
+                # app) while our normal restore was uncertain. Cleanup only
+                # existed to end PowerSync's forcing, which that plan already
+                # did, and it must not overwrite the owner's choice. Release
+                # the tariff field; the normal tariff sync owns it again.
+                _LOGGER.warning(
+                    "Native Max tariff cleanup released: the site's rate plan was changed outside "
+                    "PowerSync (code %s); normal tariff sync takes over", observed.get("code"))
+                await write_intent("tariff_confirmed")
+                return True
             else:
                 _LOGGER.debug("Native Max normal tariff cleanup waits for an uncertain %s tariff upload; "
                               "gateway tariff code is %s", pending,
@@ -1287,6 +1298,16 @@ class NativeMaxChargeAdapter:
         # restart can reconcile that POST without replaying yesterday's rates.
         await write_intent("normal_tariff_retry" if retry_normal else "normal_tariff", tariff)
         return await self._upload(deepcopy(tariff), "baseline", before_normal_upload, write_intent)
+
+    def _owner_tariff(self, observed):
+        """A complete rate plan that no PowerSync controller wrote."""
+        if not isinstance(observed, dict) or not observed or not self.restorable(observed):
+            return False
+        code = observed.get("code")
+        if isinstance(code, str) and code.upper().startswith(("POWER_SYNC", "CHARGE_", "DISCHARGE_")):
+            return False
+        check = self.powersync_force_tariff
+        return not (callable(check) and check(observed) is True)
 
     def _own_force_tariff(self, observed):
         """A PowerSync force tariff left by an earlier session of this entry.

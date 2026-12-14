@@ -1768,7 +1768,7 @@ async def test_amber_failed_normal_upload_retries_fresh_schedule_under_owned_for
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('observed', ['foreign_force', 'foreign_normal', 'missing', 'invalid'])
+@pytest.mark.parametrize('observed', ['foreign_force', 'missing', 'invalid'])
 async def test_amber_pending_normal_retry_preserves_unknown_or_foreign_tariff(setup, observed):
     s = setup
     recovered, old_normal = await live_amber_recovery(s)
@@ -1789,6 +1789,49 @@ async def test_amber_pending_normal_retry_preserves_unknown_or_foreign_tariff(se
         assert s.budget.native_max_claim('site') and not s.state.events
     finally:
         await recovered._cancel_watch()
+
+
+@pytest.mark.asyncio
+async def test_owner_rate_plan_releases_uncertain_normal_restore_without_overwrite(setup):
+    """Ticket 244: Tesla would not keep PowerSync's normal tariff, so the owner
+    entered their own rate plan in the Tesla app. That plan already ended
+    PowerSync's forcing. Cleanup must release the tariff field and battery
+    control rather than wait forever, and must not overwrite the owner's plan."""
+    s = setup
+    recovered, _ = await live_amber_recovery(s)
+    s.state.upload_ok = False
+    try:
+        with pytest.raises(s.m.NativeMaxChargeError): await recovered.recover()
+        await recovered._cancel_watch()
+        owner_plan = {'code': 'OWNER_PLAN', 'name': 'Typed in the Tesla app'}
+        s.state.tariff = deepcopy(owner_plan)
+        s.adapter.restorable = lambda t: isinstance(t, dict) and t.get('code') in {'REAL', 'OWNER_PLAN', 'POWER_SYNC:AMBER'}
+        s.adapter.powersync_force_tariff = lambda t: isinstance(t, dict) and 'FORCE' in str(t.get('code'))
+        async def forbidden(): raise AssertionError('The owner plan must not be overwritten by cleanup')
+        s.adapter.normal_tariff_source = forbidden
+        s.state.events.clear()
+        assert await recovered.recover()
+        assert not [event for event in s.state.events if event[0] == 'tariff']
+        assert s.state.tariff == owner_plan
+        assert s.store.data is None and not s.budget.native_max_claim('site')
+    finally:
+        await recovered._cancel_watch()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('code', ['POWER_SYNC:STATIC_TOU', 'DISCHARGE_10', 'CHARGE_FORCE_other'])
+async def test_powersync_tariff_codes_never_count_as_an_owner_plan(setup, code):
+    """Only a plan no PowerSync controller wrote releases cleanup."""
+    s = setup
+    s.adapter.restorable = lambda t: True
+    s.adapter.powersync_force_tariff = lambda t: False
+    assert not s.adapter._owner_tariff({'code': code, 'name': 'x'})
+    assert s.adapter._owner_tariff({'code': 'OWNER_PLAN', 'name': 'x'})
+    s.adapter.powersync_force_tariff = lambda t: True
+    assert not s.adapter._owner_tariff({'code': 'OWNER_PLAN', 'name': 'x'})
+    s.adapter.restorable = lambda t: False
+    s.adapter.powersync_force_tariff = lambda t: False
+    assert not s.adapter._owner_tariff({'code': 'OWNER_PLAN', 'name': 'x'})
 
 
 @pytest.mark.asyncio
