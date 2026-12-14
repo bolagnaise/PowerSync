@@ -9507,9 +9507,23 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self.profit_max_mode and not production_suppressed_now:
                 # A planned PV stop zeroes slot 0 solar on purpose; live
                 # surplus then says nothing about house demand.
+                load_before_anchor = load_forecast[0] if load_forecast else None
                 load_forecast = self._anchor_current_load_to_live_surplus(
                     solar_forecast, load_forecast
                 )
+                if (
+                    load_before_anchor is not None
+                    and native_home_load_w
+                    and load_forecast[0] < load_before_anchor
+                ):
+                    # Anchoring lowers house demand only; keep the house-only
+                    # series used by the backup/V2X allowance in step.
+                    native_home_load_w = list(native_home_load_w)
+                    native_home_load_w[0] = max(
+                        0.0,
+                        float(native_home_load_w[0] or 0.0)
+                        - (load_before_anchor - load_forecast[0]) * 1000.0,
+                    )
             profit_max_solar_export_slots = self._profit_max_solar_export_slots(
                 import_prices,
                 export_prices,
