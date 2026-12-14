@@ -357,6 +357,11 @@ def runtime_route(runtime, config, direction, *, optimizer=False):
     from ..powerwall_host import local_battery_dispatch_configured
     method = control_method(config)
     state = runtime.get(f"force_{direction}_state", {})
+    if getattr(runtime.get("powerwall_native_max_charge"), "parked", False):
+        # Tesla has not confirmed the normal tariff and Self-Powered holds the
+        # stuck one inert. Tariff forcing would stack on it; only Local V1R
+        # runs (its own fences still refuse low-SOC export).
+        return "local"
     if method == "auto" and state.get("active") and state.get("native_tariff_force"):
         return "tariff"
     if method == "auto" and gateway_fault_active(runtime):

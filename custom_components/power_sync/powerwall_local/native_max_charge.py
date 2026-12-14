@@ -58,6 +58,16 @@ class NativeMaxExportRejected(NativeMaxChargeError):
     """The provider explicitly rejected an export-setting request."""
 
 
+# A tariff-only cleanup that Tesla will not confirm (for example while its
+# rate-plan service reports OpticasterExe) is parked after this long. Parking
+# holds the gateway in Self-Powered, which ignores the stuck tariff, and lets
+# Local V1R control continue. The restore keeps retrying at a slower pace so
+# Tesla's tariff service is not hammered while it is failing.
+TARIFF_PARK_AFTER_SECONDS = 900
+TARIFF_PARK_RETRY_SECONDS = 600
+TARIFF_PARK_MODES = ("self_consumption", "backup")
+
+
 class NativeMaxChargeSession:
     """One restoration owner, protected by the caller's shared site admission.
 
@@ -81,6 +91,7 @@ class NativeMaxChargeSession:
         self._watch_task = None
         self._apply_task = None
         self._clearing = False
+        self._closed = False
 
     def _abort_application(self):
         task = self._apply_task
@@ -89,12 +100,30 @@ class NativeMaxChargeSession:
 
     @property
     def pending(self):
-        return self.record is not None or self._clearing
+        """True while cleanup must exclude new battery control."""
+        return (self.record is not None and not self.parked) or self._clearing
+
+    @property
+    def parked(self):
+        """Only an unconfirmable tariff remains, neutralised by Self-Powered.
+
+        This also covers the final release after a parked tariff confirms:
+        the force ended long ago and Local V1R may own the battery by then.
+        """
+        return bool(self.record and (self.record.get("tariff_parked")
+                                     or self.record.get("settle_skipped")))
 
     def status(self):
         if not self.record:
             return {"active": False, "restore_pending": False}
         r = self.record
+        if self.parked:
+            # No force phase: callers release the force projection, while the
+            # durable journal keeps retrying the tariff in the background.
+            return {"active": False, "restore_pending": False, "tariff_parked": True,
+                    "parked_since": r.get("tariff_parked"), "id": r["id"],
+                    "last_error": r.get("last_error"),
+                    "direction": r["baseline"].get("direction", "charge")}
         return {"active": r["phase"] == "active", "restore_pending": r["phase"] in
                 ("applying", "restoring", "settling", "restored"), "phase": r["phase"],
                 "expires_at": r["expires_at"], "id": r["id"],
@@ -163,6 +192,13 @@ class NativeMaxChargeSession:
                         or (not untracked and data["baseline"].get("export_rule")
                             not in ("never", "pv_only", "battery_ok"))):
                     raise NativeMaxChargeError("Export permission restoration baseline is invalid")
+                for key in ("tariff_unconfirmed_since", "tariff_parked"):
+                    stamp = data.get(key)
+                    if stamp is not None and (type(stamp) not in (int, float) or not math.isfinite(stamp)):
+                        raise NativeMaxChargeError("Native Max tariff parking journal is invalid")
+                if (data.get("tariff_park_mode") not in (None, "autonomous")
+                        or type(data.get("settle_skipped", False)) is not bool):
+                    raise NativeMaxChargeError("Native Max tariff parking journal is invalid")
                 self.record = deepcopy(data)
             self.loaded = True
 
@@ -313,6 +349,12 @@ class NativeMaxChargeSession:
             await self._cancel_watch()
             if self.record:
                 await self._restore_locked()
+            if self.record:
+                # A parked tariff is still on the Powerwall. Tariff forcing
+                # must not replace its journal; Local V1R stays available.
+                self._resume_parked_watch()
+                raise NativeMaxChargeError(
+                    "Native Max tariff restore is parked; tariff control is unavailable")
             if generation != self._generation or self.clock() >= deadline:
                 raise NativeMaxChargeError("Native Max request expired before acquisition")
             preparation = (getattr(self.adapter, "direction", "charge") == "discharge")
@@ -466,13 +508,21 @@ class NativeMaxChargeSession:
             baseline["_expires_at"] = self.record["expires_at"]
             if await self.adapter.restore(baseline, before_restore,
                     write_intent=self._write_intent) is not True:
+                if await self._park_tariff(restore_fence):
+                    return
                 raise NativeMaxChargeError("Native Max restore was not confirmed")
+            was_parked = self.parked
+            await self._unpark_tariff(restore_fence)
             if (self.record.get("tariff_intent") or self.record.get("export_intent")
                     or self.record.get("export_conflict")):
                 raise NativeMaxChargeError("Native Max provider submission remains uncertain")
             self.record["phase"] = "settling"
+            if was_parked:
+                # Forcing ended long before; Local V1R may be dispatching now,
+                # so a physical settling sample would only mistake its power.
+                self.record["settle_skipped"] = True
             await self._save()
-        if self.record["phase"] == "settling":
+        if self.record["phase"] == "settling" and not self.record.get("settle_skipped"):
             if await self.adapter.settled(deepcopy(self.record["baseline"])) is not True:
                 raise NativeMaxRestorePending("Native Max settings restored; physical settling is pending")
         restore_limits = getattr(self.adapter, "restore_limits", None)
@@ -489,6 +539,101 @@ class NativeMaxChargeSession:
             raise NativeMaxChargeError("Native Max site release was not confirmed")
         await self._clear_record()
         _LOGGER.info("Native Max restore completed; battery control is available again")
+
+    def _only_tariff_unreleased(self):
+        r = self.record
+        baseline = r["baseline"]
+        cleanup = r.get("cleanup", {})
+        required = ["reserve_released"]
+        if r.get("grid_charge_intent") is True:
+            required.append("grid_released")
+        if baseline.get("direction", "charge") == "discharge":
+            required.append("export_released")
+        # A disarmed autonomous mode is already Self-Powered and is restored
+        # by the adapter once the tariff is released.
+        mode_ok = cleanup.get("mode_released") is True or cleanup.get("mode_disarmed") is True
+        return (mode_ok and all(cleanup.get(key) is True for key in required)
+                and cleanup.get("tariff_released") is not True
+                and not r.get("kick_pending") and not r.get("export_intent")
+                and not r.get("export_conflict") and r.get("tariff_intent") != "forcing")
+
+    async def _park_tariff(self, fence):
+        """Park an unconfirmable tariff-only cleanup behind Self-Powered.
+
+        Returns True when the journal is (or already was) parked. Parking never
+        claims the tariff is restored: the journal is kept and retried, and
+        only Local V1R control is released while it waits.
+        """
+        r = self.record
+        if r.get("tariff_parked"):
+            return True
+        if r["phase"] != "restoring" or not self._only_tariff_unreleased():
+            return False
+        allowed = getattr(self.adapter, "tariff_park_allowed", None)
+        read_mode = getattr(self.adapter, "read_operation_mode", None)
+        write_mode = getattr(self.adapter, "write_operation_mode", None)
+        if not callable(allowed) or not callable(read_mode) or not callable(write_mode):
+            return False
+        now = self.clock()
+        since = r.get("tariff_unconfirmed_since")
+        if since is None:
+            r["tariff_unconfirmed_since"] = since = now
+            await self._save()
+            fence()
+        if now - since < TARIFF_PARK_AFTER_SECONDS or allowed() is not True:
+            return False
+        mode = await read_mode()
+        fence()
+        if mode == "autonomous" and not r.get("cleanup", {}).get("mode_disarmed"):
+            # Own the later restoration before the write can land.
+            r["tariff_park_mode"] = "autonomous"
+            await self._save()
+            fence()
+            await self._write_intent("wait_local")
+            await write_mode("self_consumption", "autonomous", fence, write_intent=self._write_intent)
+            mode = await read_mode()
+            fence()
+        if mode not in TARIFF_PARK_MODES:
+            _LOGGER.warning("Native Max tariff restore could not be parked: Powerwall mode is %s", mode)
+            return False
+        r["tariff_parked"] = now
+        await self._save()
+        _LOGGER.warning(
+            "Native Max tariff restore parked: Tesla has not confirmed the normal tariff for %d min. "
+            "The Powerwall is held in Self-Powered so the stuck tariff has no effect, and Local V1R "
+            "control continues. The restore retries every %d min.",
+            int((now - since) // 60), TARIFF_PARK_RETRY_SECONDS // 60)
+        return True
+
+    async def _unpark_tariff(self, fence):
+        """After the tariff is confirmed, return an owned Self-Powered switch."""
+        r = self.record
+        if r.get("tariff_park_mode"):
+            read_mode = getattr(self.adapter, "read_operation_mode", None)
+            write_mode = getattr(self.adapter, "write_operation_mode", None)
+            if not callable(read_mode) or not callable(write_mode):
+                raise NativeMaxRestorePending("Native Max parked operation mode cannot be restored")
+            mode = await read_mode()
+            fence()
+            if mode == "self_consumption":
+                await self._write_intent("wait_local")
+                await write_mode(r["tariff_park_mode"], "self_consumption", fence,
+                                 write_intent=self._write_intent)
+                mode = await read_mode()
+                fence()
+                if mode == "self_consumption":
+                    raise NativeMaxRestorePending("Native Max parked operation mode restore is pending")
+            if mode is None:
+                raise NativeMaxRestorePending("Native Max parked operation mode readback is pending")
+            # Restored, or changed by the owner since: relinquish it either way.
+        if any(key in r for key in ("tariff_park_mode", "tariff_parked", "tariff_unconfirmed_since")):
+            was_parked = "tariff_parked" in r
+            for key in ("tariff_park_mode", "tariff_parked", "tariff_unconfirmed_since"):
+                r.pop(key, None)
+            await self._save()
+            fence()
+            if was_parked:
+                _LOGGER.info("Native Max parked tariff restore confirmed; operation mode returned")
 
     async def _retire_after_pairing_change(self):
         """Retire a proven completed charge; never transfer old write authority."""
@@ -575,11 +720,22 @@ class NativeMaxChargeSession:
             try:
                 await self._restore_locked()
             except BaseException:
-                if self.record:
+                if self.record and not self._closed:
                     self._watch_task = _monitor_task(
                         self._watch(self.record["id"], self._generation))
                 raise
+            self._resume_parked_watch()
         return not self.pending
+
+    def _resume_parked_watch(self):
+        if self.parked and not self._closed and (not self._watch_task or self._watch_task.done()):
+            self._watch_task = _monitor_task(
+                self._watch(self.record["id"], self._generation))
+
+    async def close(self):
+        """Stop background retries on unload; the durable journal is kept."""
+        self._closed = True
+        await self._cancel_watch()
 
     async def recover(self):
         """Restore a previous process's intent; never issue a charge request."""
@@ -602,6 +758,16 @@ class NativeMaxChargeSession:
                     await asyncio.sleep(max(0, self.interval - 1))
                     continue
                 if r["phase"] in ("prepared", "applying") and not expired:
+                    continue
+                if self.parked:
+                    # Parked cleanup owns no force phase; retry it slowly.
+                    await asyncio.sleep(max(TARIFF_PARK_RETRY_SECONDS - 1, 0))
+                    if not self.record or self.record["id"] != token or not self.parked:
+                        continue
+                    async with self._lock:
+                        if self.record and self.record["id"] == token:
+                            restoring = True
+                            await self._restore_locked()
                     continue
                 self._generation += 1
                 self._abort_application()

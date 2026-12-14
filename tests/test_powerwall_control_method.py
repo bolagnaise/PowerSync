@@ -1134,3 +1134,15 @@ def test_permission_refusal_is_found_through_the_exception_chain():
         assert policy.is_permission_refusal(outer)
     assert not policy.is_permission_refusal(RuntimeError("timeout"))
     assert not policy.is_permission_refusal(None)
+
+
+def test_parked_native_tariff_routes_only_local_v1r():
+    """Ticket 244: a tariff Tesla will not confirm is never stacked with tariff forcing."""
+    runtime = {"powerwall_native_max_charge": SimpleNamespace(parked=True),
+               "force_discharge_state": {"active": True, "native_tariff_force": True}}
+    for method in ("tariff", "local", "auto"):
+        for optimizer in (False, True):
+            assert policy.runtime_route(runtime, config(tesla_control_method=method), "discharge",
+                                        optimizer=optimizer) == "local"
+    runtime["powerwall_native_max_charge"] = SimpleNamespace(parked=False)
+    assert policy.runtime_route(runtime, config(tesla_control_method="tariff"), "discharge") == "tariff"

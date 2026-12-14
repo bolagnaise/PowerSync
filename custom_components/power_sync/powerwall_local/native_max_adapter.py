@@ -53,7 +53,8 @@ class NativeMaxChargeAdapter:
                  settle_interval=5, direction="charge", clock=time.time,
                  read_export_rule=None, write_export_rule=None,
                  reconcile_managed=None, reconcile_timeout=20,
-                 normal_tariff_source=None, normal_tariff_allowed=None):
+                 normal_tariff_source=None, normal_tariff_allowed=None,
+                 tariff_park_allowed=None):
         self.client, self.identity = client, identity
         self.current_identity, self.policy, self.config = current_identity, policy, config
         self.read_tariff, self.upload, self.restorable = read_tariff, upload, restorable
@@ -63,6 +64,9 @@ class NativeMaxChargeAdapter:
         self.tariff_matches = tariff_matches or (lambda expected, observed: expected == observed)
         self.normal_tariff_source = normal_tariff_source
         self.normal_tariff_allowed = normal_tariff_allowed
+        # Callable: may an unconfirmable tariff-only cleanup be parked behind
+        # Self-Powered so Local V1R control continues? None disables parking.
+        self.tariff_park_allowed = tariff_park_allowed
         self.token = None
         self._grid_charge_ready = False
         self._snapshot = None
@@ -840,6 +844,46 @@ class NativeMaxChargeAdapter:
                 or not isinstance(tariff, dict) or not tariff):
             return None
         return bool(self.restorable(tariff))
+
+    async def read_operation_mode(self):
+        """Fresh gateway operation mode, or None when unreadable."""
+        if self.current_identity() != self.identity:
+            return None
+        try:
+            config = await self.client._transport.read_config(self.client._din)
+        except Exception as err:
+            _LOGGER.debug("Native Max operation mode read failed (%s)", type(err).__name__)
+            return None
+        mode = config.get("default_real_mode") if isinstance(config, dict) else None
+        return mode if mode in ("autonomous", "self_consumption", "backup") else None
+
+    async def write_operation_mode(self, target, expected, fence, *, write_intent):
+        """Locally switch the operation mode only while it still reads ``expected``.
+
+        Used to park and unpark a tariff cleanup that Tesla will not confirm.
+        Every other config field is preserved by the transport's merge.
+        """
+        if target not in ("autonomous", "self_consumption") or expected not in ("autonomous", "self_consumption"):
+            raise NativeMaxChargeError("Native Max operation mode change is invalid")
+        def checked():
+            if self.current_identity() != self.identity or not self.client.local_access_enabled:
+                raise NativeMaxChargeError("Native Max paired cleanup identity changed")
+            fence()
+        checked()
+        def owned(config):
+            return isinstance(config, dict) and config.get("default_real_mode") == expected
+        try:
+            written = await self._mutate(self.client._transport.write_config(self.client._din,
+                {"default_real_mode": target}, before_write=checked, validate_config=owned,
+                before_submit=lambda until: write_intent("local", until)))
+        except BaseException:
+            await write_intent("wait_local")
+            raise
+        if written and await self.read_operation_mode() == target:
+            await write_intent("local_confirmed")
+            return True
+        await write_intent("wait_local")
+        return False
 
     def _grid_value(self, config):
         reader = getattr(self.client, "native_grid_charging_reading", None)

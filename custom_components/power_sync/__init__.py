@@ -31097,6 +31097,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     "⏭️  Battery/cloud tariff sync deferred - Force charge "
                     "active; refreshing display tariff schedule only"
                 )
+        if (not build_only and getattr(
+                (sync_runtime or {}).get("powerwall_native_max_charge"),
+                "parked", False)):
+            # Tesla is not confirming tariff writes. The parked restore retries
+            # the live Amber tariff every 10 minutes; extra 5-minute uploads
+            # would only keep hammering Tesla's failing rate-plan service.
+            skip_battery_tariff_sync = True
+            _LOGGER.info(
+                "⏭️  Battery/cloud tariff sync deferred - parked tariff restore owns "
+                "Tesla tariff uploads; refreshing display tariff schedule only"
+            )
         if force_restore_sync_override:
             _LOGGER.info(
                 "Allowing one Tesla TOU sync during active force cleanup - %s",
@@ -38466,6 +38477,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return True
 
     _native_max_context = {"call": None, "direction": "charge", "targetless": False}
+    _native_max_parked_seen = [False]
     _native_max_store = Store(hass, 1, f"{DOMAIN}.native_max_charge.{entry.entry_id}")
 
     async def _stop_native_max_charge():
@@ -38629,6 +38641,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             direction = status.get("direction", adapter.direction)
             state = force_charge_state if direction == "charge" else force_discharge_state
             phase = status.get("phase")
+            if status.get("tariff_parked") or (not phase and _native_max_parked_seen[0]):
+                # A parked tariff cleanup no longer forces anything. Release
+                # its own projection once; Local V1R may own these states.
+                _native_max_parked_seen[0] = bool(status.get("tariff_parked"))
+                _local_powerwall_runtime.pop("native_max_recovery_unavailable", None)
+                if state.get("native_tariff_force") or state.get("native_max_charge"):
+                    state.update(active=False, expires_at=None, hardware_expires_at=None,
+                                 power_w=0, command_status=None)
+                    state.pop("native_max_charge", None)
+                    state.pop("native_tariff_force", None)
+                    await persist_force_mode_state()
+                    async_dispatcher_send(hass, f"{DOMAIN}_force_{direction}_state", {
+                        "active": False, "expires_at": None,
+                        "duration": state.get("duration"), "command_status": None})
+                return
             active = phase in ("applying", "active", "restoring", "settling", "restored")
             source = "user" if _native_max_context["call"] is None else _control_call_source(_native_max_context["call"])
             state.update(active=active, native_tariff_force=bool(phase),
@@ -38674,6 +38701,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 and not _is_monitoring_mode()
             )
 
+        def tariff_park_allowed():
+            from .powerwall_local.control_method import control_method
+            from .powerwall_host import local_battery_dispatch_configured
+            config = {**entry.data, **entry.options}
+            return (_local_powerwall_generation_current()
+                    and active_battery_system == BATTERY_SYSTEM_TESLA
+                    and control_method(config) == "local"
+                    and local_battery_dispatch_configured(config)
+                    and not _is_monitoring_mode())
+
         async def normal_tariff_source():
             configured = site_config()
             result = await _handle_sync_tou_internal(None, build_only=True)
@@ -38690,7 +38727,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             read_export_rule=read_export_rule, write_export_rule=write_export_rule,
             reconcile_managed=reconcile_managed,
             normal_tariff_source=normal_tariff_source,
-            normal_tariff_allowed=normal_tariff_allowed)
+            normal_tariff_allowed=normal_tariff_allowed,
+            tariff_park_allowed=tariff_park_allowed)
         current = NativeMaxChargeSession(adapter, _native_max_store, changed=changed)
         await current.load()
         if not _local_powerwall_generation_current():
@@ -38892,6 +38930,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if control_method({**current_entry.data, **current_entry.options}) == method:
             return
         native = _local_powerwall_runtime.get("powerwall_native_max_charge")
+        if method != "local" and getattr(native, "parked", False):
+            raise HomeAssistantError(
+                "Tesla has not accepted the normal tariff yet, so only Local V1R control is available. "
+                "PowerSync keeps retrying the tariff restore")
         if native and native.pending:
             native.revoke()
         async with _local_powerwall_route_lock:
@@ -56224,9 +56266,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     async def stop_local_dispatch_on_unload():
         if native_max := entry_data.get("powerwall_native_max_charge"):
-            # Native tariff control has no short hardware lease. Keep this
-            # entry/client loaded when its exact restoration is unconfirmed.
-            await native_max.stop()
+            if getattr(native_max, "parked", False):
+                # Already neutralised by Self-Powered; the next setup resumes
+                # the saved tariff restore without withholding this unload.
+                await native_max.close()
+            else:
+                # Native tariff control has no short hardware lease. Keep this
+                # entry/client loaded when its exact restoration is unconfirmed.
+                await native_max.stop()
         if local_dispatch := entry_data.get("powerwall_battery_dispatch"):
             try:
                 await local_dispatch.stop()
