@@ -56168,8 +56168,13 @@ async def _resume_after_withheld_unload(
     except Exception:
         _LOGGER.exception("Could not restart Tesla EV auto recovery after a withheld unload")
     try:
+        from .tesla_native_rate import RUNTIME_KEY as _NATIVE_RATE_KEY
         from .tesla_native_rate import async_start as _start_tesla_native_rate
 
+        # async_stop left the controller stopping; its timers reject a
+        # stopping controller, so reopen it before restarting them.
+        if controller := entry_data.get(_NATIVE_RATE_KEY):
+            controller.stopping = False
         await _start_tesla_native_rate(hass, entry)
     except Exception:
         _LOGGER.exception("Could not restart Tesla native rate after a withheld unload")

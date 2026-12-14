@@ -48,6 +48,7 @@ def _load(started):
         started.append("rate")
 
     rate.async_start = async_start
+    rate.RUNTIME_KEY = "native_rate"
     pkg = types.ModuleType("fake_pkg")
     pkg.__path__ = []
     sys.modules["fake_pkg"] = pkg
@@ -70,13 +71,19 @@ def test_withheld_unload_reattaches_optimiser_and_restarts_workers():
     coordinator = object()
     hass = types.SimpleNamespace(data={"power_sync_license_manager": manager})
     entry = types.SimpleNamespace(entry_id="entry-1")
-    entry_data = {"powerwall_local_dispatch_stopping": True, "optimization_coordinator": coordinator}
+    controller = types.SimpleNamespace(stopping=True)
+    entry_data = {
+        "powerwall_local_dispatch_stopping": True,
+        "optimization_coordinator": coordinator,
+        "native_rate": controller,
+    }
 
     asyncio.run(resume(hass, entry, entry_data))
 
     assert entry_data["powerwall_local_dispatch_stopping"] is False
     assert manager.calls == [("attach", coordinator)]
     assert started == ["auto", "rate"]
+    assert controller.stopping is False
     assert not isinstance(runtime["_worker"], _Worker)
 
 
