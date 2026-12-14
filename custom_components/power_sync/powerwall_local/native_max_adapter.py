@@ -54,7 +54,7 @@ class NativeMaxChargeAdapter:
                  read_export_rule=None, write_export_rule=None,
                  reconcile_managed=None, reconcile_timeout=20,
                  normal_tariff_source=None, normal_tariff_allowed=None,
-                 tariff_park_allowed=None):
+                 tariff_park_allowed=None, powersync_force_tariff=None):
         self.client, self.identity = client, identity
         self.current_identity, self.policy, self.config = current_identity, policy, config
         self.read_tariff, self.upload, self.restorable = read_tariff, upload, restorable
@@ -67,6 +67,9 @@ class NativeMaxChargeAdapter:
         # Callable: may an unconfirmable tariff-only cleanup be parked behind
         # Self-Powered so Local V1R control continues? None disables parking.
         self.tariff_park_allowed = tariff_park_allowed
+        # Callable: is a readback one of this integration's own temporary
+        # force tariffs (any session's)? Cleanup may replace those.
+        self.powersync_force_tariff = powersync_force_tariff
         self.token = None
         self._grid_charge_ready = False
         self._snapshot = None
@@ -1200,7 +1203,7 @@ class NativeMaxChargeAdapter:
 
         def retry_basis(observed):
             return (self._matches(baseline["forcing_tariff"], observed)
-                    or amber_normal(observed))
+                    or amber_normal(observed) or self._own_force_tariff(observed))
 
         # Optimizer refreshes may shorten the journal's stop deadline without
         # extending or replacing its durable site lease. Pin that exact lease
@@ -1280,6 +1283,17 @@ class NativeMaxChargeAdapter:
         # restart can reconcile that POST without replaying yesterday's rates.
         await write_intent("normal_tariff_retry" if retry_normal else "normal_tariff", tariff)
         return await self._upload(deepcopy(tariff), "baseline", before_normal_upload, write_intent)
+
+    def _own_force_tariff(self, observed):
+        """A PowerSync force tariff left by an earlier session of this entry.
+
+        Its own cleanup cannot finish while this one holds control, so waiting
+        for it would block forever (ticket 244). Replacing it with the live
+        normal tariff is the restore both sessions want.
+        """
+        check = self.powersync_force_tariff
+        return (callable(check) and isinstance(observed, dict) and bool(observed)
+                and check(observed) is True and not self.restorable(observed))
 
     def _log_restore_blocked(self, reason, **details):
         """Say which cleanup step is still unconfirmed, once per distinct cause.
@@ -1514,7 +1528,9 @@ class NativeMaxChargeAdapter:
         if not live_tariff and not progress.get("tariff_released") and not pending_tariff:
             async def before_tariff_restore():
                 observed = await self.read_tariff()
-                if isinstance(observed, dict) and observed and not self._matches(baseline["forcing_tariff"], observed):
+                if (isinstance(observed, dict) and observed
+                        and not self._matches(baseline["forcing_tariff"], observed)
+                        and not self._own_force_tariff(observed)):
                     raise NativeMaxChargeError("Native Max tariff changed before restore")
                 return await cleanup_fence()
             try:

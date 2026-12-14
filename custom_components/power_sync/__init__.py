@@ -38728,7 +38728,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             reconcile_managed=reconcile_managed,
             normal_tariff_source=normal_tariff_source,
             normal_tariff_allowed=normal_tariff_allowed,
-            tariff_park_allowed=tariff_park_allowed)
+            tariff_park_allowed=tariff_park_allowed,
+            powersync_force_tariff=_is_powersync_force_tariff)
         current = NativeMaxChargeSession(adapter, _native_max_store, changed=changed)
         await current.load()
         if not _local_powerwall_generation_current():

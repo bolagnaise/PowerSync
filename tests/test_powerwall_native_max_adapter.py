@@ -3823,3 +3823,30 @@ async def test_slow_watch_read_keeps_free_window_charge_with_managed_ev(setup):
     finally:
         s.adapter.client.get_snapshot = original
         await s.session.stop()
+
+
+@pytest.mark.asyncio
+async def test_leftover_powersync_force_tariff_is_replaced_not_waited_on(setup):
+    """Ticket 244: an earlier PowerSync force tariff left on the Powerwall made
+    cleanup wait forever without sending anything. It is this integration's
+    own temporary tariff, so cleanup replaces it with the normal tariff."""
+    s = setup
+    recovered, old_normal = await live_amber_recovery(s)
+    s.state.upload_ok = False
+    try:
+        with pytest.raises(s.m.NativeMaxChargeError): await recovered.recover()
+        await recovered._cancel_watch()
+        leftover = {'code': 'DISCHARGE_FORCE_earlier', 'name': 'PowerSync force discharge'}
+        s.state.tariff = deepcopy(leftover)
+        s.adapter.restorable = lambda t: isinstance(t, dict) and t.get('code') in {'REAL', 'POWER_SYNC:AMBER'}
+        s.adapter.powersync_force_tariff = lambda t: isinstance(t, dict) and 'FORCE' in str(t.get('code'))
+        fresh = {**old_normal, 'name': 'Current prices'}
+        async def source(): return deepcopy(fresh), lambda: True
+        s.adapter.normal_tariff_source = source
+        s.state.upload_ok = True
+        s.state.events.clear()
+        assert await recovered.recover()
+        assert [v for k, v in s.state.events if k == 'tariff'] == [fresh]
+        assert s.store.data is None and not s.budget.native_max_claim('site')
+    finally:
+        await recovered._cancel_watch()
