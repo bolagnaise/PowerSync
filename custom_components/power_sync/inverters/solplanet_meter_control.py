@@ -221,9 +221,14 @@ class SolplanetMeterOwnership:
                 matches_target = _is_zero_export_config(current)
                 if not (matches_baseline or matches_target):
                     raise ValueError("Solplanet meter settings changed externally")
-                if saved["phase"] == "applying" and matches_baseline:
+                if matches_baseline:
+                    # The meter is back on its baseline mode (an interrupted
+                    # apply, or a firmware/reboot reset); its live fields are
+                    # the truth to restore later.
                     baseline = current
-                    target = zero_export_config(current)
+                # Build the target from live settings so re-applying never
+                # writes back stale unrelated fields from the original snapshot.
+                target = zero_export_config(current)
             journal = {
                 "version": 1, "owner": self._identity[0], "upstream": self._identity[1],
                 "meter": self._identity[2], "baseline": deepcopy(baseline),

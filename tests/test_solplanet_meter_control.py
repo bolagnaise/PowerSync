@@ -201,6 +201,21 @@ async def test_firmware_normalization_of_zero_export_auxiliaries_is_recoverable(
 
 
 @pytest.mark.asyncio
+async def test_reapply_after_meter_reset_keeps_live_unrelated_fields():
+    owner, store, client = build()
+    await owner.curtail(allow)
+    client.current = {**BASELINE, "slop": 12}
+
+    await owner.curtail(allow)
+    assert client.current == {**meter.zero_export_config(BASELINE), "slop": 12}
+    assert store.data["baseline"] == {**BASELINE, "slop": 12}
+
+    assert await owner.restore()
+    assert client.current == {**BASELINE, "slop": 12}
+    assert store.data == {}
+
+
+@pytest.mark.asyncio
 async def test_external_change_blocks_restore_and_keeps_journal():
     owner, store, client = build()
     await owner.curtail(allow)
