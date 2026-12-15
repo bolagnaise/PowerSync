@@ -4648,9 +4648,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if export_price_allows_battery_export(live_export_c / 100.0, floor):
             return None
         if getattr(self, "_live_floor_flip_key", None) == live:
-            # This interval's price already triggered its re-solve.
+            # This interval's price already started its re-solve.
             return None
-        self._live_floor_flip_key = live
         return (
             f"live export {live_export_c:.1f}c below minimum export price "
             f"{floor * 100:.1f}c"
@@ -7163,6 +7162,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             task = getattr(self, "_price_reoptimize_task", None)
             if task is not None and not task.done():
                 return
+            # Consumed only once the re-solve starts, so a below-floor price
+            # that arrives during another solve is retried on the next poll.
+            self._live_floor_flip_key = self._live_current_export_row()
             _LOGGER.info(
                 "Price update: live price moved against the active optimizer %s (%s); re-solving now",
                 force_state.get("type", "mode"), flip,

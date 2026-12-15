@@ -132,6 +132,19 @@ def test_same_price_in_the_next_interval_still_resolves():
     assert len(started) == 1
 
 
+def test_below_floor_price_during_a_running_solve_is_retried():
+    # Codex review: a price seen while another re-solve runs is not consumed.
+    obj, started = _harness()
+    running = SimpleNamespace(finished=False)
+    obj._price_reoptimize_task = SimpleNamespace(done=lambda: running.finished)
+    obj.price_coordinator.data = _localvolts(16.7)
+    obj._on_price_update()
+    assert started == []
+    running.finished = True
+    obj._on_price_update()
+    assert [name for _, name in started] == ["powersync_price_flip_reoptimize"]
+
+
 def test_flow_power_wholesale_rows_do_not_override_the_contract_rate():
     obj, started = _harness()
     obj.price_coordinator = FlowPowerKWatchPriceCoordinator(data=_localvolts(5.0))
