@@ -24610,3 +24610,137 @@ def test_dynamic_stop_push_drops_redundant_ev_prefix(monkeypatch):
         )
     ) is True
     assert pushes == ["Betty reached target 80%"]
+
+
+# Discord #245: Smart Schedule planned 4 kW of solar for the car and none for
+# the home battery (84%), but in self-consumption the battery took the 6.4 kW
+# of spare solar, so live control counted that charge against the car and
+# reported "Surplus: 0.0kW" while the plan showed the car charging.
+_TICKET_245_LIVE = {
+    "battery_soc": 84,
+    "grid_power": 18,
+    "battery_power": -6353,
+    "solar_power": 7787,
+    "load_power": 963,
+}
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"surplus_calculation": "direct"},
+        {
+            "surplus_calculation": "grid_based",
+            "allow_parallel_charging": True,
+            "max_battery_charge_rate_kw": 10.0,
+        },
+        {
+            "surplus_calculation": "direct",
+            "allow_parallel_charging": True,
+            "max_battery_charge_rate_kw": 10.0,
+        },
+    ],
+)
+def test_smart_schedule_plan_without_battery_charge_releases_battery_solar(config):
+    config = {"household_buffer_kw": 0.5, "min_battery_soc": 0, **config}
+
+    # Without an optimizer allocation the battery keeps its share as before.
+    assert actions._calculate_solar_surplus(dict(_TICKET_245_LIVE), 0.0, config) == 0
+    # A plan that still charges the battery keeps the existing reserve.
+    assert actions._calculate_solar_surplus(
+        dict(_TICKET_245_LIVE), 0.0, config, planned_battery_charge_kw=3.0,
+    ) == 0
+
+    released = actions._calculate_solar_surplus(
+        dict(_TICKET_245_LIVE), 0.0, config, planned_battery_charge_kw=0.0,
+    )
+    if config["surplus_calculation"] == "direct":
+        # Only the 0.018 kW the grid supplies stays withheld.
+        assert released == pytest.approx(7.787 - 0.963 - 0.018 - 0.5)
+    else:
+        assert released == pytest.approx(-0.018 + 6.353 - 0.5)
+
+
+def test_plan_released_battery_solar_still_excludes_battery_discharge():
+    """Releasing the battery's charge never turns battery output into solar."""
+    live = {"battery_soc": 84, "battery_power": 2000, "grid_power": -6000,
+            "solar_power": 5000, "load_power": 1000}
+    for method in ("grid_based", "direct"):
+        config = {"surplus_calculation": method, "household_buffer_kw": 0.5,
+                  "min_battery_soc": 0}
+        assert actions._calculate_solar_surplus(
+            dict(live), 0.0, config, planned_battery_charge_kw=0.0,
+        ) == pytest.approx(5.0 - 1.0 - 0.5)
+
+
+def test_plan_released_battery_solar_never_releases_grid_charging():
+    """A battery charging from the grid despite the plan is not solar."""
+    live = {"battery_soc": 84, "battery_power": -5000, "grid_power": 3000,
+            "solar_power": 3000, "load_power": 1000}
+    config = {"surplus_calculation": "direct", "household_buffer_kw": 0.5,
+              "min_battery_soc": 0}
+    assert actions._calculate_solar_surplus(
+        dict(live), 0.0, config, planned_battery_charge_kw=0.0,
+    ) == 0
+
+
+@pytest.mark.parametrize(
+    ("owner_mode", "planned_ev_kw", "expected_battery_kw"),
+    [
+        ("smart_schedule_solar_surplus", 3.9664, 0.0),
+        ("smart_schedule_solar_surplus", None, None),
+        ("smart_schedule_solar_surplus", 0.0, None),
+        ("solar_surplus", 3.9664, None),
+    ],
+)
+def test_smart_schedule_solar_update_passes_planned_battery_charge(
+    monkeypatch, owner_mode, planned_ev_kw, expected_battery_kw,
+):
+    loadpoint = "generic_ev"
+    seen: list = []
+
+    def record_surplus(*args, **kwargs):
+        seen.append(kwargs.get("planned_battery_charge_kw", "missing"))
+        return 0.0
+
+    async def keep_session(*args, **kwargs):
+        return False
+
+    async def live_status(*args, **kwargs):
+        return {**_TICKET_245_LIVE, "ev_power": 0}
+
+    monkeypatch.setattr(actions, "_release_dynamic_tesla_if_away", keep_session)
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", keep_session)
+    monkeypatch.setattr(actions, "_get_tesla_live_status", live_status)
+    monkeypatch.setattr(actions, "_get_current_ev_export_price", lambda *a: 11.8)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, "_calculate_solar_surplus", record_surplus)
+    monkeypatch.setattr(actions, "_optimizer_planned_battery_charge_kw", lambda *a: 0.0)
+    monkeypatch.setattr(
+        actions, "_optimizer_planned_ev_charge_kw", lambda *a, **k: planned_ev_kw
+    )
+    state = {
+        "active": True,
+        "current_amps": 0,
+        "target_amps": 0,
+        "params": {
+            "vehicle_vin": loadpoint,
+            "vehicle_id": loadpoint,
+            "dynamic_mode": "solar_surplus",
+            "owner_mode": owner_mode,
+            "charger_type": "generic",
+            "charger_amps_entity": "number.charger_maximum_current",
+            "min_charge_amps": 6,
+            "max_charge_amps": 32,
+            "voltage": 230,
+            "phases": 1,
+            "min_battery_soc": 0,
+            "pause_below_soc": 0,
+            "surplus_calculation": "direct",
+        },
+    }
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {"entry-1": {loadpoint: state}})
+
+    asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", loadpoint))
+
+    assert seen and seen[0] == expected_battery_kw

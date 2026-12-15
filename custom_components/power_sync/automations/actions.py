@@ -14338,6 +14338,7 @@ def _calculate_solar_surplus(
     *,
     calibration_drain: bool = False,
     reserve_key: str | None = None,
+    planned_battery_charge_kw: float | None = None,
 ) -> float:
     """
     Calculate available solar surplus for EV charging.
@@ -14352,6 +14353,11 @@ def _calculate_solar_surplus(
         live_status: Dict with solar_power, grid_power, battery_power, load_power (all in W)
         current_ev_power_kw: Current EV charging power in kW (sum of all EVs currently charging)
         config: Dict with surplus_calculation method and household_buffer_kw
+        planned_battery_charge_kw: The optimizer's planned home-battery charge
+            for this slot, passed only when it also planned this car's solar
+            charge. When that plan gives the battery no charge, the battery's
+            measured charge is solar the plan assigned to the car, so it is
+            neither counted as load nor withheld as a parallel reserve.
 
     Returns:
         Available surplus in kW (always >= 0)
@@ -14378,6 +14384,20 @@ def _calculate_solar_surplus(
         return 0.0
 
     load_kw = (live_status.get("load_power") or 0) / 1000
+
+    # Smart Schedule: the optimizer planned this slot's solar for the car and
+    # none for the home battery. In self-consumption the battery soaks up that
+    # solar until the car starts, so holding the battery's own charge back
+    # (direct method or parallel reserve) kept the car from ever starting
+    # while the plan showed it charging. Discord #245.
+    from ..solar_surplus_config import BATTERY_CHARGING_THRESHOLD_KW
+
+    plan_releases_battery_charge = (
+        isinstance(planned_battery_charge_kw, (int, float))
+        and not isinstance(planned_battery_charge_kw, bool)
+        and math.isfinite(planned_battery_charge_kw)
+        and planned_battery_charge_kw <= BATTERY_CHARGING_THRESHOLD_KW
+    )
 
     if method == "grid_based":
         # AmpPilot style: what's being exported + EV power + battery charge
@@ -14420,8 +14440,12 @@ def _calculate_solar_surplus(
         # to energy that is actually being exported.
         discharge_penalty_kw = 0.0 if calibration_drain else battery_discharge_kw
         surplus = -grid_kw + ev_term_kw + battery_charge_kw - discharge_penalty_kw
-        battery_reserve_kw = _parallel_battery_reserve_kw(
-            live_status, config, method, battery_charge_kw, reserve_key
+        battery_reserve_kw = (
+            0.0
+            if plan_releases_battery_charge
+            else _parallel_battery_reserve_kw(
+                live_status, config, method, battery_charge_kw, reserve_key
+            )
         )
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
         _LOGGER.debug(
@@ -14446,12 +14470,23 @@ def _calculate_solar_surplus(
             if live_status.get("home_load_basis") == "excludes_ev"
             else load_kw - current_ev_power_kw
         ))
-        surplus = solar_kw - real_household_load_kw - battery_charge_kw
+        # Only the solar-fed part of the battery's charge is released; charge
+        # the grid is supplying stays withheld so it never reads as solar.
+        withheld_battery_charge_kw = (
+            min(battery_charge_kw, max(0.0, grid_kw))
+            if plan_releases_battery_charge
+            else battery_charge_kw
+        )
+        surplus = solar_kw - real_household_load_kw - withheld_battery_charge_kw
         if calibration_drain and grid_kw <= config.get("grid_import_tolerance_kw", 0.1):
             # Calibration discharge is otherwise exported; offer it to the EV.
             surplus += max(0.0, battery_kw)
-        battery_reserve_kw = _parallel_battery_reserve_kw(
-            live_status, config, method, battery_charge_kw, reserve_key
+        battery_reserve_kw = (
+            0.0
+            if plan_releases_battery_charge
+            else _parallel_battery_reserve_kw(
+                live_status, config, method, battery_charge_kw, reserve_key
+            )
         )
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
         _LOGGER.debug(
@@ -18993,6 +19028,22 @@ async def _dynamic_ev_update_surplus(
                 ),
             )
 
+    # Smart Schedule's solar window follows the optimizer's allocation: when
+    # it planned this car's solar charge, its planned home-battery charge for
+    # the slot decides how much of the battery's measured charge is withheld.
+    smart_schedule_planned_battery_kw = None
+    if params.get("owner_mode") == "smart_schedule_solar_surplus":
+        smart_schedule_planned_ev_kw = _optimizer_planned_ev_charge_kw(
+            hass, config_entry, vehicle_id
+        )
+        if (
+            smart_schedule_planned_ev_kw is not None
+            and smart_schedule_planned_ev_kw > 0
+        ):
+            smart_schedule_planned_battery_kw = (
+                _optimizer_planned_battery_charge_kw(hass, config_entry)
+            )
+
     # Calculate available surplus after the household buffer and any configured
     # parallel battery reserve.
     raw_surplus_kw = _calculate_solar_surplus(
@@ -19002,6 +19053,7 @@ async def _dynamic_ev_update_surplus(
         hass,
         calibration_drain=calibration_drain,
         reserve_key=entry_id,
+        planned_battery_charge_kw=smart_schedule_planned_battery_kw,
     )
 
     # Check if parallel charging is possible below the battery floor. At this
