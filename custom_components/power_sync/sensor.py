@@ -266,10 +266,7 @@ from .flow_power_pricing import (
 )
 from .network_envelope import HANetworkEnvelopeManager, NetworkExportEnvelope
 from .tesla_alerts import powerwall_alert_attributes, split_powerwall_alerts
-from . import (
-    get_current_price_from_tariff_schedule,
-    get_current_prices_for_curtailment,
-)
+from . import get_current_price_from_tariff_schedule
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -5913,6 +5910,8 @@ class SolarCurtailmentSensor(SensorEntity):
 
     def _get_feedin_price(self) -> float | None:
         """Get the feed-in price from the same sources used for control."""
+        from . import get_current_prices_for_curtailment
+
         entry_data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
         price_coordinators = tuple(
             entry_data.get(key)

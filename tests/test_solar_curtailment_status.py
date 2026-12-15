@@ -7,7 +7,8 @@ import re
 from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 
@@ -83,7 +84,7 @@ def _load_effective_configuration_helper():
     return namespace[helper.name]
 
 
-def test_sensor_feed_in_price_uses_tariff_fallback_without_amber():
+def test_sensor_feed_in_price_uses_tariff_fallback_without_amber(monkeypatch):
     tree = ast.parse(SENSOR_PATH.read_text())
     sensor_class = next(
         node
@@ -103,13 +104,22 @@ def test_sensor_feed_in_price_uses_tariff_fallback_without_amber():
         if isinstance(node, ast.FunctionDef)
         and node.name == "get_current_prices_for_curtailment"
     )
+    package_name = "curtailment_sensor_test_package"
     namespace = {
         "Any": Any,
         "DOMAIN": "power_sync",
+        "__name__": f"{package_name}.sensor",
+        "__package__": package_name,
         "get_current_price_from_tariff_schedule": lambda _tariff: (31.0, 5.0, "PEAK"),
     }
     module = ast.fix_missing_locations(ast.Module(body=[resolver, price_getter], type_ignores=[]))
     exec(compile(module, str(SENSOR_PATH), "exec"), namespace)
+    package = ModuleType(package_name)
+    package.__path__ = []
+    package.get_current_prices_for_curtailment = namespace[
+        "get_current_prices_for_curtailment"
+    ]
+    monkeypatch.setitem(sys.modules, package_name, package)
 
     entry_data = {"tariff_schedule": {"tou_periods": {"PEAK": []}}}
     sensor = SimpleNamespace(
