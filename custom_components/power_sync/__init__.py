@@ -1652,6 +1652,22 @@ def _kw_from_ev_power(value: Any, unit: Any = None) -> float:
     return power / 1000 if abs(power) > 100 else power
 
 
+_TESLA_DC_ONLY_POWER_RE = re.compile(r"[._]dc_charg(?:e|er|ing)_power(?:_\d+)?$")
+
+
+def _is_tesla_charge_power_entity(entity_id: str) -> bool:
+    """Return whether a Tesla device sensor reports the car's charging power.
+
+    Teslemetry also exposes a DC-only charging power sensor. During a home AC
+    session it streams 0 kW, so letting it compete with the total charger
+    power sensor would hide a real AC charging load.
+    """
+    eid = entity_id.lower()
+    if not ("charger_power" in eid or "charging_power" in eid or "charge_power" in eid):
+        return False
+    return _TESLA_DC_ONLY_POWER_RE.search(eid) is None
+
+
 def _kw_from_power_state(state: Any) -> float:
     if not state or state.state in ("unknown", "unavailable"):
         return 0.0
@@ -2632,11 +2648,7 @@ def _get_ev_vehicle_status(hass, entry) -> dict:
             if not state or state.state in ("unknown", "unavailable"):
                 continue
 
-            if (
-                "charger_power" in eid
-                or "charging_power" in eid
-                or "charge_power" in eid
-            ):
+            if _is_tesla_charge_power_entity(eid):
                 candidate_power_kw = _kw_from_power_state(state)
                 candidate_at = _ev_power_observed_at(state)
                 if (
@@ -2940,7 +2952,7 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
             if not entity.entity_id.startswith("sensor."):
                 continue
 
-            if "charger_power" in eid or "charging_power" in eid or "charge_power" in eid:
+            if _is_tesla_charge_power_entity(eid):
                 val = _kw_from_power_state(state)
                 candidate_observed_at = _ev_power_observed_at(state)
                 if not measured_power_seen:

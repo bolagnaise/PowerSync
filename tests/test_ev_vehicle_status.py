@@ -6544,3 +6544,64 @@ def test_geely_unique_id_keys_are_exact():
     assert geely_unique_id_key("geely_LB37TESTVIN000001_bs_charger_plugged_in") == "bs_charger_plugged_in"
     assert geely_unique_id_key("byd_x_battery") is None
     assert geely_unique_id_key("geely__battery") is None
+
+
+@pytest.mark.parametrize("dc_entity", [
+    "sensor.tsl43_dc_charging_power",
+    "sensor.tsl43_dc_charging_power_2",
+])
+def test_fresher_zero_dc_charging_power_cannot_hide_ac_charging_load(dc_entity):
+    """Ticket 364: Teslemetry's DC-only sensor streams 0 kW during home AC charging.
+
+    Its newer 0 kW sample won as the car's charging power, so a 5 kW session
+    showed as Charging at 0.00 kW and was missing from the EV load.
+    """
+    power_sync = _power_sync_module()
+    from power_sync.automations.loadpoint_status import build_loadpoint_status
+
+    now = datetime.now(timezone.utc)
+    ac_at = now - timedelta(seconds=60)
+    dc_at = now - timedelta(seconds=5)
+    hass = _tesla_hass([
+        _State("binary_sensor.tsl43_status", "on",
+               {"device_class": "connectivity"}, last_updated=now),
+        _State("sensor.tsl43_charging", "charging",
+               last_updated=ac_at, last_reported=ac_at),
+        _State("binary_sensor.tsl43_charge_cable", "on", last_updated=ac_at),
+        _State("sensor.tsl43_charger_power", "5", {"unit_of_measurement": "kW"},
+               last_updated=ac_at, last_reported=ac_at),
+        _State(dc_entity, "0", {"unit_of_measurement": "kW"},
+               last_updated=dc_at, last_reported=dc_at),
+    ])
+
+    vehicle = power_sync._get_ev_vehicles_status(hass, _Entry())[0]
+    assert vehicle["is_charging"] is True
+    assert vehicle["ev_power_kw"] == 5.0
+    assert vehicle["power_available"] is True
+    assert power_sync._get_ev_vehicle_status(hass, _Entry())["ev_power_kw"] == 5.0
+    assert power_sync._get_external_tesla_ev_power_kw(hass, _Entry()) == 5.0
+
+    loadpoint = build_loadpoint_status({}, [vehicle])[0]
+    assert loadpoint["actual_charging"] is True
+    assert loadpoint["current_power_kw"] == 5.0
+
+
+def test_tesla_charge_power_matcher_keeps_total_power_and_skips_dc_only():
+    power_sync = _power_sync_module()
+    matcher = power_sync._is_tesla_charge_power_entity
+    for entity_id in (
+        "sensor.tsl43_charger_power",
+        "sensor.tsl43_charger_power_2",
+        "sensor.charger_power",
+        "sensor.model_y_charging_power",
+        "sensor.model_y_charge_power",
+    ):
+        assert matcher(entity_id) is True
+    for entity_id in (
+        "sensor.tsl43_dc_charging_power",
+        "sensor.tsl43_dc_charging_power_2",
+        "sensor.dc_charging_power",
+        "sensor.tsl43_dc_charger_power",
+        "sensor.tsl43_charge_rate",
+    ):
+        assert matcher(entity_id) is False
