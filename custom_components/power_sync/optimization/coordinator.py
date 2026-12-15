@@ -276,6 +276,11 @@ POWERWALL_AUTO_FAST_WINDOW = timedelta(minutes=15)
 # Live price move (c/kWh) against an active optimiser force that warrants an
 # immediate re-solve on a fast (local/Automatic) Powerwall actuator.
 POWERWALL_PRICE_FLIP_CENTS = 10.0
+# Providers whose current feed-in row is the price an export settles at.
+# Flow Power rows are wholesale; its contract rate replaces them later.
+LIVE_SETTLEMENT_EXPORT_PROVIDERS = frozenset(
+    {"AmberPriceCoordinator", "LocalvoltsPriceCoordinator"}
+)
 OPTIMIZER_FORCE_DISCHARGE_MIN_COMMITMENT = timedelta(minutes=20)
 TESLA_STALE_GRID_CHARGE_RESTORE_COOLDOWN = timedelta(minutes=5)
 TESLA_GRID_CHARGE_SAMPLE_MAX_AGE = timedelta(minutes=2)
@@ -4582,16 +4587,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         minutes = max(1, int(getattr(self._config, "interval_minutes", 5) or 5))
         return start <= dt_util.utcnow() < start + timedelta(minutes=minutes)
 
-    def _live_current_export_c(self) -> float | None:
-        """Live feed-in value in c/kWh, only while its interval contains now.
+    def _live_current_export_row(self) -> tuple[Any, float] | None:
+        """Live feed-in (interval end, value in c/kWh) while it covers now.
 
-        A provider may keep the previous interval's row briefly after its
+        Only providers whose current row is the settlement price qualify. A
+        provider may keep the previous interval's row briefly after its
         boundary (Localvolts allow 60 s); that price is not the current one.
         """
-        data = getattr(getattr(self, "price_coordinator", None), "data", None)
+        source = getattr(self, "price_coordinator", None)
+        if type(source).__name__ not in LIVE_SETTLEMENT_EXPORT_PROVIDERS:
+            return None
+        data = getattr(source, "data", None)
         rows = data.get("current") if isinstance(data, dict) else None
         now = dt_util.utcnow()
-        exported = None
+        found = None
         for row in rows if isinstance(rows, list) else ():
             if (
                 not isinstance(row, dict)
@@ -4601,15 +4610,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             start = self._as_utc_datetime(row.get("startTime"))
             end = self._as_utc_datetime(row.get("endTime") or row.get("nemTime"))
-            if start is not None and end is not None and not start <= now < end:
+            if start is None or end is None or not start <= now < end:
                 continue
             try:
                 value = float(row.get("perKwh"))
             except (TypeError, ValueError):
                 continue
             if math.isfinite(value):
-                exported = -value  # Amber feedIn: negative perKwh = paid to export
-        return exported
+                # Amber feedIn: negative perKwh = paid to export.
+                found = (end, -value)
+        return found
+
+    def _live_current_export_c(self) -> float | None:
+        """Live settlement feed-in value in c/kWh for the interval in progress."""
+        row = self._live_current_export_row()
+        return row[1] if row is not None else None
 
     def _live_export_below_min_price(self, force_state) -> str | None:
         """Describe a live feed-in price under the minimum export floor.
@@ -4626,14 +4641,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         if floor <= 0:
             return None
-        live_export_c = self._live_current_export_c()
-        if live_export_c is None:
+        live = self._live_current_export_row()
+        if live is None:
             return None
-        if getattr(self, "_solve_live_prices_c", None) == self._live_current_prices_c():
-            # The latest solve already planned against this live price.
-            return None
+        live_export_c = live[1]
         if export_price_allows_battery_export(live_export_c / 100.0, floor):
             return None
+        if getattr(self, "_live_floor_flip_key", None) == live:
+            # This interval's price already triggered its re-solve.
+            return None
+        self._live_floor_flip_key = live
         return (
             f"live export {live_export_c:.1f}c below minimum export price "
             f"{floor * 100:.1f}c"

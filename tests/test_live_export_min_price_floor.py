@@ -34,7 +34,7 @@ normalize_min_export_price = _POLICY["normalize_min_export_price"]
 export_price_allows_battery_export = _POLICY["export_price_allows_battery_export"]
 METHODS = (
     "_powerwall_control_method", "_live_current_prices_c", "_powerwall_price_flip",
-    "_live_current_export_c", "_live_export_below_min_price", "_action_covers_now",
+    "_live_current_export_row", "_live_current_export_c", "_live_export_below_min_price", "_action_covers_now",
     "_as_utc_datetime", "_on_price_update",
 )
 NOW = datetime(2026, 12, 15, 9, 8, tzinfo=timezone.utc)
@@ -44,6 +44,21 @@ START = NOW.replace(minute=5)
 class _StripImports(ast.NodeTransformer):
     def visit_ImportFrom(self, node):
         return ast.copy_location(ast.Pass(), node)
+
+
+class LocalvoltsPriceCoordinator(SimpleNamespace):
+    pass
+
+
+class FlowPowerKWatchPriceCoordinator(SimpleNamespace):
+    pass
+
+
+def _constant(name):
+    tree = ast.parse(SOURCE.read_text())
+    node = next(n for n in tree.body if isinstance(n, ast.Assign)
+                and any(getattr(t, "id", None) == name for t in n.targets))
+    return eval(compile(ast.Expression(node.value), str(SOURCE), "eval"))
 
 
 def _localvolts(export_c, start=START):
@@ -67,6 +82,7 @@ def _harness(floor=0.18, battery_system="goodwe"):
         "math": math, "time": time, "datetime": datetime, "timedelta": timedelta, "Any": object,
         "_LOGGER": logging.getLogger("ticket-246-test"),
         "POWERWALL_PRICE_FLIP_CENTS": 10.0,
+        "LIVE_SETTLEMENT_EXPORT_PROVIDERS": _constant("LIVE_SETTLEMENT_EXPORT_PROVIDERS"),
         "normalize_min_export_price": normalize_min_export_price,
         "export_price_allows_battery_export": export_price_allows_battery_export,
         "dt_util": SimpleNamespace(now=lambda: NOW, utcnow=lambda: NOW, UTC=timezone.utc),
@@ -83,7 +99,7 @@ def _harness(floor=0.18, battery_system="goodwe"):
     obj._get_active_force_state = lambda: {"active": True, "source": "optimizer", "type": "discharge"}
     # The boundary solve saw last interval's price, then planned this one on
     # the 20.1c forecast.
-    obj.price_coordinator = SimpleNamespace(data=_localvolts(20.1, START - timedelta(minutes=5)))
+    obj.price_coordinator = LocalvoltsPriceCoordinator(data=_localvolts(20.1, START - timedelta(minutes=5)))
     obj._solve_live_prices_c = obj._live_current_prices_c()
     obj._price_update_generation_key = lambda: ("t",)
     started = []
@@ -105,6 +121,25 @@ def test_live_price_below_floor_resolves_an_active_goodwe_export_once():
     assert len(started) == 1
 
 
+def test_same_price_in_the_next_interval_still_resolves():
+    # Codex review: equal prices in consecutive intervals are not proof the
+    # new interval was planned against its live price.
+    obj, started = _harness()
+    obj.price_coordinator.data = _localvolts(16.7, START - timedelta(minutes=5))
+    obj._solve_live_prices_c = obj._live_current_prices_c()
+    obj.price_coordinator.data = _localvolts(16.7)
+    obj._on_price_update()
+    assert len(started) == 1
+
+
+def test_flow_power_wholesale_rows_do_not_override_the_contract_rate():
+    obj, started = _harness()
+    obj.price_coordinator = FlowPowerKWatchPriceCoordinator(data=_localvolts(5.0))
+    assert obj._live_current_export_c() is None
+    obj._on_price_update()
+    assert started == []
+
+
 @pytest.mark.parametrize("case", ["above_floor", "floor_off", "charge", "stale_row"])
 def test_live_price_floor_leaves_other_cases_alone(case):
     obj, started = _harness(floor=0.0 if case == "floor_off" else 0.18)
@@ -113,7 +148,6 @@ def test_live_price_floor_leaves_other_cases_alone(case):
     if case == "stale_row":
         # The previous interval's row, retained just past its end, is not now.
         obj.price_coordinator.data = _localvolts(16.7, START - timedelta(minutes=5))
-        obj._solve_live_prices_c = None
     else:
         obj.price_coordinator.data = _localvolts(19.0 if case == "above_floor" else 16.7)
     obj._on_price_update()

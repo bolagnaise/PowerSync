@@ -21,7 +21,7 @@ METHODS = (
     "_powerwall_local_telemetry_fresh", "_powerwall_force_on_local_dispatch",
     "_powerwall_remaining_block", "_powerwall_auto_fast_window", "_live_current_prices_c",
     "_powerwall_price_flip", "_on_price_update", "_live_export_below_min_price",
-    "_live_current_export_c", "_as_utc_datetime",
+    "_live_current_export_row", "_live_current_export_c", "_as_utc_datetime",
 )
 NOW = datetime(2026, 12, 4, 13, 2, tzinfo=timezone.utc)
 
@@ -55,6 +55,7 @@ def _harness(method="auto", paired=True, low_soc=False):
         "optimizer_low_soc_export": lambda runtime: low_soc,
         "gateway_fault_active": lambda runtime: runtime.get("powerwall_local_gateway_fault_until", 0) > time.monotonic(),
         "dt_util": SimpleNamespace(now=lambda: NOW, utcnow=lambda: NOW, UTC=timezone.utc),
+        "LIVE_SETTLEMENT_EXPORT_PROVIDERS": frozenset({"AmberPriceCoordinator"}),
         "normalize_min_export_price": lambda value: max(0.0, float(value or 0.0)),
         "export_price_allows_battery_export": lambda price, floor: price > 0 and price >= floor,
     }
