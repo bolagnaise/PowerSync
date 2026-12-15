@@ -1470,3 +1470,24 @@ def test_aemo_spike_parked_restore_stays_released_after_reload():
 
     assert manager._in_spike_mode is False and manager._parked_restore == parked
     assert session.post_calls == [] and upload_calls == []
+
+
+def test_aemo_spike_parked_retry_defers_when_live_mode_is_unreadable():
+    session = _FakeSession(
+        tariff_rate_response=_FakeResponse(200, {"response": {}}),
+        site_info_response=_FakeResponse(503, {}),
+    )
+    upload_calls: list = []
+    manager = _held_aemo_manager(session, upload_calls, send_results=[True])
+    manager._in_spike_mode = False
+    manager._restore_pending = False
+    manager._park_mode_applied = True
+    manager._restore_failing_since = _FakeDtUtil.utcnow().timestamp() - 3600
+    manager._parked_restore = {"since": 0, "retry_at": _FakeDtUtil.utcnow().timestamp() - 1}
+
+    asyncio.run(manager.check_and_handle_spike())
+
+    assert upload_calls == [] and session.post_calls == []
+    assert manager._saved_operation_mode == "backup", "the restore obligation is kept"
+    assert manager._in_spike_mode is False
+    assert manager._parked_restore["retry_at"] > _FakeDtUtil.utcnow().timestamp()

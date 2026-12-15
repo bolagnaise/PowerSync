@@ -5604,9 +5604,16 @@ class AEMOSpikeManager:
 
             # After a park the site was released: keep any mode the owner or
             # an automation set since then instead of overwriting it.
-            keep_owner_mode = getattr(self, "_park_mode_applied", False) and (
-                await self._live_operation_mode(session, api_base, headers)
-            ) != "self_consumption"
+            keep_owner_mode = False
+            if getattr(self, "_park_mode_applied", False):
+                live_mode = await self._live_operation_mode(session, api_base, headers)
+                if live_mode is None:
+                    # An unreadable mode is no evidence of an owner change.
+                    _LOGGER.warning("Cannot read live Tesla mode for parked spike restore; retrying later")
+                    self._note_restore_failure(False)
+                    await self._persist_event_state()
+                    return
+                keep_owner_mode = live_mode != "self_consumption"
 
             # Step 1: Switch to self_consumption mode first (helps tariff apply)
             if not keep_owner_mode:
