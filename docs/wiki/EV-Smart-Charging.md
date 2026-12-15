@@ -210,6 +210,8 @@ From v2.12.1901, **Solar + home battery** (previously **Limit grid import**) nev
 
 From v2.12.2116, when a Smart Schedule solar window plans solar for the car and no charging for the home battery, live charging may use solar that is currently going into the home battery, up to the planned car power. This applies with either **Measure spare solar using** option and with **Charge the car and home battery together**. Battery discharge and battery charging supplied by the grid are never counted as solar. When the plan also charges the home battery, and in standalone Solar Surplus charging, the battery's charge stays withheld as before.
 
+From v2.12.2120, this also applies when the plan charges the home battery as well as the car: only the battery's planned charge is withheld, and the rest of the solar going into the battery is available to the car, up to the planned car power. In standalone Solar Surplus charging, the battery's charge stays withheld as before.
+
 Deadlines, price/demand limits, vehicle availability and charger power bounds apply to each slot. A home-battery preservation change prompts execution without waiting for the next plan. Multiple qualifying sessions can maintain the hold. PowerSync reapplies a needed hold after a manual battery force action or an intervening optimizer charge. For example, GoodWe can use `charge_pv` during the charge interval and `conserve` after it. A rejected hold stays eligible for retry. FoxESS uses **Backup** for a supported hold, subject to confirmation.
 
 ### Forecast-only EV load
