@@ -5832,7 +5832,7 @@ class SolarCurtailmentSensor(SensorEntity):
             _handle_curtailment_update,
         )
 
-        # Also subscribe to Amber coordinator updates so state updates when prices change
+        # Also subscribe to price coordinator updates so state updates when prices change
         entry_data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
         amber_coordinator = entry_data.get("amber_coordinator")
         if amber_coordinator:
@@ -5841,6 +5841,14 @@ class SolarCurtailmentSensor(SensorEntity):
             )
         else:
             self._unsub_amber = None
+
+        localvolts_coordinator = entry_data.get("localvolts_coordinator")
+        if localvolts_coordinator:
+            self._unsub_localvolts = localvolts_coordinator.async_add_listener(
+                _handle_curtailment_update
+            )
+        else:
+            self._unsub_localvolts = None
 
         foxess_coordinator = entry_data.get("foxess_coordinator")
         if self._is_foxess() and foxess_coordinator:
@@ -5875,6 +5883,8 @@ class SolarCurtailmentSensor(SensorEntity):
             self._unsub_dispatcher()
         if hasattr(self, '_unsub_amber') and self._unsub_amber:
             self._unsub_amber()
+        if hasattr(self, '_unsub_localvolts') and self._unsub_localvolts:
+            self._unsub_localvolts()
         if hasattr(self, '_unsub_foxess') and self._unsub_foxess:
             self._unsub_foxess()
         if hasattr(self, '_unsub_sigenergy') and self._unsub_sigenergy:

@@ -542,6 +542,13 @@ def test_sigenergy_status_uses_live_readback_and_listens_for_updates():
     assert '"control_owner": "curtailment" if owned_by_powersync else "external"' in source
 
 
+def test_status_listens_to_localvolts_price_updates():
+    source = SENSOR_PATH.read_text()
+    assert 'localvolts_coordinator = entry_data.get("localvolts_coordinator")' in source
+    assert 'self._unsub_localvolts = localvolts_coordinator.async_add_listener(' in source
+    assert "if hasattr(self, '_unsub_localvolts') and self._unsub_localvolts:" in source
+
+
 def test_status_marker_consults_every_brand_control_state_key():
     """No brand that can command curtailment may be missing from the marker."""
     source = SENSOR_PATH.read_text()
