@@ -5001,7 +5001,14 @@ class AEMOSpikeManager:
     3. Upload a spike tariff optimized for export
     4. Wait for price to normalize
     5. Restore the saved tariff and operation mode
+
+    A restore Tesla keeps refusing parks after ``_RESTORE_PARK_AFTER_S``:
+    with Self-Powered confirmed, the site is released to other controls and
+    the restore is retried every ``_RESTORE_PARK_RETRY_S``.
     """
+
+    _RESTORE_PARK_AFTER_S = 15 * 60
+    _RESTORE_PARK_RETRY_S = 10 * 60
 
     def __init__(
         self,
@@ -5031,6 +5038,9 @@ class AEMOSpikeManager:
         self._saved_operation_mode: str | None = None
         self._last_price: float | None = None
         self._last_check: datetime | None = None
+        self._restore_failing_since: float | None = None
+        self._parked_restore: dict | None = None
+        self._park_mode_applied = False
 
         # OB-41: dedicated store so spike-mode state (and the baseline it
         # owes a restore from) survives a reload — this class is a top-level
@@ -5092,11 +5102,14 @@ class AEMOSpikeManager:
         store = getattr(self, "_store", None)
         if store is None:
             return
-        if self._in_spike_mode:
+        if self._in_spike_mode or getattr(self, "_parked_restore", None):
             await store.async_save({
                 "in_event": True,
                 "saved_tariff": self._saved_tariff,
                 "saved_operation_mode": self._saved_operation_mode,
+                "restore_failing_since": getattr(self, "_restore_failing_since", None),
+                "parked_restore": getattr(self, "_parked_restore", None),
+                "park_mode_applied": getattr(self, "_park_mode_applied", False),
             })
         else:
             await store.async_save(None)
@@ -5127,6 +5140,13 @@ class AEMOSpikeManager:
         )
         self._saved_tariff = stored.get("saved_tariff")
         self._saved_operation_mode = stored.get("saved_operation_mode")
+        self._restore_failing_since = stored.get("restore_failing_since")
+        self._park_mode_applied = bool(stored.get("park_mode_applied"))
+        if isinstance(stored.get("parked_restore"), dict):
+            # Released before the reload: keep the site released and retry
+            # on the parked schedule rather than retaking it now.
+            self._parked_restore = stored["parked_restore"]
+            return
         self._in_spike_mode = True
         self._restore_pending = True
         await self._exit_spike_mode(0.0)
@@ -5224,12 +5244,20 @@ class AEMOSpikeManager:
         """Retire in-flight checks before restoring any event we own."""
         self._stopped = True
         async with self._control_lock():
+            if getattr(self, "_parked_restore", None):
+                # Try the parked restore once more; a failure parks again and
+                # the persisted obligation is retried after the next setup.
+                self._parked_restore = None
+                self._in_spike_mode = True
+                self._restore_pending = True
             if self._in_spike_mode:
                 await self._exit_spike_mode(0.0)
 
     async def _check_and_handle_spike(self) -> None:
         if getattr(self, "_recovery_unreadable", False):
             await self.restore_or_exit()
+            return
+        if await self._retry_parked_restore():
             return
         if not self._spike_commands_allowed() or getattr(self, "_restore_pending", False):
             if self._in_spike_mode:
@@ -5272,6 +5300,84 @@ class AEMOSpikeManager:
                 current_price,
                 self.threshold,
             )
+
+    async def _retry_parked_restore(self) -> bool:
+        """Hold spike decisions while parked; retake the site only to retry."""
+        parked = getattr(self, "_parked_restore", None)
+        if not parked:
+            return False
+        now = dt_util.utcnow().timestamp()
+        if now < float(parked.get("retry_at") or 0):
+            return True
+        if not self._event_guard(restoring=True)():
+            # Another control owns the site now; retry after it.
+            self._parked_restore = {**parked, "retry_at": now + self._RESTORE_PARK_RETRY_S}
+            await self._persist_event_state()
+            return True
+        self._parked_restore = None
+        self._in_spike_mode = True
+        self._restore_pending = True
+        await self._exit_spike_mode(0.0)
+        return True
+
+    def _note_restore_failure(self, self_powered: bool) -> None:
+        """Past the bound, release a refused restore once Self-Powered holds."""
+        now = dt_util.utcnow().timestamp()
+        if getattr(self, "_restore_failing_since", None) is None:
+            self._restore_failing_since = now
+        if now - self._restore_failing_since < self._RESTORE_PARK_AFTER_S:
+            return
+        if not getattr(self, "_park_mode_applied", False):
+            if not self_powered:
+                # The battery may still follow the spike tariff: keep owning.
+                return
+            self._park_mode_applied = True
+        self._parked_restore = {
+            "since": self._restore_failing_since,
+            "retry_at": now + self._RESTORE_PARK_RETRY_S,
+        }
+        self._in_spike_mode = False
+        self._restore_pending = False
+        _LOGGER.warning(
+            "AEMO spike restore still failing after %d min; site left in "
+            "Self-Powered and released, retrying every %d min",
+            self._RESTORE_PARK_AFTER_S // 60,
+            self._RESTORE_PARK_RETRY_S // 60,
+        )
+
+    async def _live_real_tesla_plan(self, session, api_base: str, headers: dict) -> bool:
+        """True when Tesla holds a complete plan PowerSync did not upload."""
+        try:
+            async with session.get(
+                f"{api_base}/api/1/energy_sites/{self.site_id}/tariff_rate",
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as response:
+                if response.status != 200:
+                    return False
+                data = await response.json()
+        except Exception as err:
+            _LOGGER.debug("Could not read live Tesla tariff: %s", err)
+            return False
+        payload = data.get("response") if isinstance(data, dict) else None
+        live = _extract_tesla_tariff_content(payload if isinstance(payload, dict) else data)
+        return bool(live and live.get("energy_charges") and _select_restorable_tesla_tariff(live))
+
+    async def _live_operation_mode(self, session, api_base: str, headers: dict) -> str | None:
+        try:
+            async with session.get(
+                f"{api_base}/api/1/energy_sites/{self.site_id}/site_info",
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as response:
+                if response.status != 200:
+                    return None
+                data = await response.json()
+        except Exception as err:
+            _LOGGER.debug("Could not read live Tesla operation mode: %s", err)
+            return None
+        mode = (data.get("response") or {}).get("default_real_mode") if isinstance(data, dict) else None
+        return mode if isinstance(mode, str) else None
 
     async def _enter_spike_mode(self, current_price: float) -> None:
         async with self._event_route_lock():
@@ -5480,6 +5586,8 @@ class AEMOSpikeManager:
             self.threshold,
         )
 
+        attempted = False
+        self_powered = False
         try:
             # Get fresh token in case it was refreshed by tesla_fleet integration
             current_token, current_provider = self._get_current_token()
@@ -5492,24 +5600,37 @@ class AEMOSpikeManager:
                 "Content-Type": "application/json",
             }
             api_base = get_tesla_api_base_url(current_provider, self.entry.data.get(CONF_FLEET_API_BASE_URL))
+            attempted = True
+
+            # After a park the site was released: keep any mode the owner or
+            # an automation set since then instead of overwriting it.
+            keep_owner_mode = getattr(self, "_park_mode_applied", False) and (
+                await self._live_operation_mode(session, api_base, headers)
+            ) != "self_consumption"
 
             # Step 1: Switch to self_consumption mode first (helps tariff apply)
-            _LOGGER.info("Switching to self_consumption mode before tariff restore...")
-            async with session.post(
-                f"{api_base}/api/1/energy_sites/{self.site_id}/operation",
-                headers=headers,
-                json={"default_real_mode": "self_consumption"},
-                timeout=aiohttp.ClientTimeout(total=30),
-                _power_sync_is_current=current,
-                _power_sync_entry_id=self.entry.entry_id,
-            ) as response:
-                if response.status == 200:
-                    _LOGGER.info("Switched to self_consumption mode")
+            if not keep_owner_mode:
+                _LOGGER.info("Switching to self_consumption mode before tariff restore...")
+                async with session.post(
+                    f"{api_base}/api/1/energy_sites/{self.site_id}/operation",
+                    headers=headers,
+                    json={"default_real_mode": "self_consumption"},
+                    timeout=aiohttp.ClientTimeout(total=30),
+                    _power_sync_is_current=current,
+                    _power_sync_entry_id=self.entry.entry_id,
+                ) as response:
+                    if response.status == 200:
+                        self_powered = True
+                        _LOGGER.info("Switched to self_consumption mode")
 
-            # Step 2: Restore saved tariff
+            # Step 2: Restore saved tariff. A complete non-PowerSync plan
+            # already live (the spike tariff never landed, or the owner
+            # changed plan) needs no re-upload.
             restore_tariff = _select_restorable_tesla_tariff(self._saved_tariff)
             restore_ok = bool(restore_tariff)
-            if restore_tariff:
+            if restore_tariff and await self._live_real_tesla_plan(session, api_base, headers):
+                _LOGGER.info("A real tariff is already live at Tesla; skipping tariff re-upload")
+            elif restore_tariff:
                 _LOGGER.info("Restoring saved tariff...")
                 success = await send_tariff_to_tesla(
                     self.hass,
@@ -5521,9 +5642,11 @@ class AEMOSpikeManager:
                     is_current=current,
                     entry_id=self.entry.entry_id,
                 )
-                restore_ok = success
+                restore_ok = success or await self._live_real_tesla_plan(session, api_base, headers)
                 if success:
                     _LOGGER.info("Restored saved tariff successfully")
+                elif restore_ok:
+                    _LOGGER.warning("Tariff upload unconfirmed, but a real tariff is live; restore complete")
                 else:
                     _LOGGER.error("Failed to restore saved tariff")
             elif self._saved_tariff:
@@ -5536,7 +5659,7 @@ class AEMOSpikeManager:
 
             # Do not re-enable autonomous export while the spike tariff is
             # still live. A failed tariff restore retains the retry obligation.
-            if restore_ok:
+            if restore_ok and not keep_owner_mode:
                 await asyncio.sleep(5)
                 restore_mode = self._saved_operation_mode or "autonomous"
                 restore_current = self._event_guard(restoring=True, exporting=restore_mode == "autonomous")
@@ -5564,11 +5687,15 @@ class AEMOSpikeManager:
                 # the next spike, restoring this now-stale value instead.
                 self._saved_tariff = None
                 self._saved_operation_mode = None
+                self._restore_failing_since = None
+                self._parked_restore = None
+                self._park_mode_applied = False
                 _LOGGER.info("SPIKE MODE ENDED: Normal operation restored")
             else:
                 _LOGGER.warning(
                     "Tariff restore failed — will retry exit next cycle"
                 )
+                self._note_restore_failure(self_powered)
 
             # OB-41: persist either way — a successful exit persists the
             # cleared state so a reload afterwards finds no owed restore; a
@@ -5578,6 +5705,9 @@ class AEMOSpikeManager:
 
         except Exception as e:
             _LOGGER.error("Error exiting spike mode: %s", e, exc_info=True)
+            if attempted and self._in_spike_mode:
+                self._note_restore_failure(self_powered)
+                await self._persist_event_state()
 
     def _create_spike_tariff(self, current_aemo_price_mwh: float) -> dict:
         """
