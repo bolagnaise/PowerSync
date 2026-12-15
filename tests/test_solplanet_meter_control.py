@@ -190,6 +190,17 @@ async def test_unrelated_live_meter_changes_are_preserved_during_restore():
 
 
 @pytest.mark.asyncio
+async def test_firmware_normalization_of_zero_export_auxiliaries_is_recoverable():
+    owner, store, client = build()
+    await owner.curtail(allow)
+    client.current.update(abs=1, powerDiff=9, lostTime=60, lostPowerMax=7)
+
+    assert await owner.restore()
+    assert client.current == BASELINE
+    assert store.data == {}
+
+
+@pytest.mark.asyncio
 async def test_external_change_blocks_restore_and_keeps_journal():
     owner, store, client = build()
     await owner.curtail(allow)

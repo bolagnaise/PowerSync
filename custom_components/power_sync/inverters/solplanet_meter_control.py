@@ -130,6 +130,32 @@ def _export_control_settings(config: dict[str, int]) -> dict[str, int]:
     return {key: config[key] for key in _OWNED_EXPORT_KEYS if key in config}
 
 
+def _is_zero_export_config(config: dict[str, int]) -> bool:
+    """Return whether the live control mode represents a zero power target."""
+    return (
+        config.get("regulate") == 10
+        and config.get("ctrlType") == 0
+        and config.get("limitType") == 0
+        and config.get("target") == 0
+    )
+
+
+def _matches_control_mode(config: dict[str, int], expected: dict[str, int]) -> bool:
+    """Compare the effective mode while ignoring firmware-normalized auxiliaries."""
+    if config.get("regulate") != expected.get("regulate"):
+        return False
+    if expected.get("regulate") != 10:
+        return True
+    if config.get("ctrlType") != expected.get("ctrlType"):
+        return False
+    if expected.get("ctrlType") != 0:
+        return True
+    if config.get("limitType") != expected.get("limitType"):
+        return False
+    target_key = "target" if expected.get("limitType") == 0 else "targetPer"
+    return config.get(target_key) == expected.get(target_key)
+
+
 def _restore_export_controls(current: dict[str, int], baseline: dict[str, int]) -> dict[str, int]:
     """Restore owned export fields while preserving unrelated live meter data."""
     restored = deepcopy(current)
@@ -191,15 +217,11 @@ class SolplanetMeterOwnership:
                 baseline, target = saved["baseline"], saved["target"]
                 if saved["phase"] == "restoring":
                     raise ValueError("Solplanet meter restore is incomplete")
-                current_controls = _export_control_settings(current)
-                baseline_controls = _export_control_settings(baseline)
-                target_controls = _export_control_settings(target)
-                if current_controls not in (baseline_controls, target_controls):
+                matches_baseline = _matches_control_mode(current, baseline)
+                matches_target = _is_zero_export_config(current)
+                if not (matches_baseline or matches_target):
                     raise ValueError("Solplanet meter settings changed externally")
-                if (
-                    saved["phase"] == "applying"
-                    and current_controls == baseline_controls
-                ):
+                if saved["phase"] == "applying" and matches_baseline:
                     baseline = current
                     target = zero_export_config(current)
             journal = {
@@ -222,12 +244,11 @@ class SolplanetMeterOwnership:
                 return True
             current = validate_meter_config(await self._backend.read())
             baseline, target = saved["baseline"], saved["target"]
-            current_controls = _export_control_settings(current)
-            baseline_controls = _export_control_settings(baseline)
-            target_controls = _export_control_settings(target)
-            if current_controls not in (baseline_controls, target_controls):
+            matches_baseline = _matches_control_mode(current, baseline)
+            matches_target = _is_zero_export_config(current)
+            if not (matches_baseline or matches_target):
                 raise ValueError("Solplanet meter settings changed externally; restore deferred")
-            if current_controls != baseline_controls:
+            if matches_target and not matches_baseline:
                 desired = _restore_export_controls(current, baseline)
                 saved["phase"] = "restoring"
                 await self._store.async_save(saved)
