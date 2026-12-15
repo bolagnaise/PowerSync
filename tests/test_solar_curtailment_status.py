@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 
@@ -80,6 +81,43 @@ def _load_effective_configuration_helper():
     module = ast.fix_missing_locations(ast.Module(body=[helper], type_ignores=[]))
     exec(compile(module, str(CURTAILMENT_CONFIG_PATH), "exec"), namespace)
     return namespace[helper.name]
+
+
+def test_sensor_feed_in_price_uses_tariff_fallback_without_amber():
+    tree = ast.parse(SENSOR_PATH.read_text())
+    sensor_class = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "SolarCurtailmentSensor"
+    )
+    price_getter = next(
+        node
+        for node in sensor_class.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_get_feedin_price"
+    )
+
+    init_tree = ast.parse(INIT_PATH.read_text())
+    resolver = next(
+        node
+        for node in init_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "get_current_prices_for_curtailment"
+    )
+    namespace = {
+        "Any": Any,
+        "DOMAIN": "power_sync",
+        "get_current_price_from_tariff_schedule": lambda _tariff: (31.0, 5.0, "PEAK"),
+    }
+    module = ast.fix_missing_locations(ast.Module(body=[resolver, price_getter], type_ignores=[]))
+    exec(compile(module, str(SENSOR_PATH), "exec"), namespace)
+
+    entry_data = {"tariff_schedule": {"tou_periods": {"PEAK": []}}}
+    sensor = SimpleNamespace(
+        hass=SimpleNamespace(data={"power_sync": {"entry": entry_data}}),
+        _entry=SimpleNamespace(entry_id="entry"),
+    )
+
+    assert namespace["_get_feedin_price"](sensor) == -5.0
 
 
 def test_reported_material_export_is_pending_not_active():
