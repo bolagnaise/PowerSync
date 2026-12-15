@@ -7,6 +7,8 @@ import re
 from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 
@@ -80,6 +82,52 @@ def _load_effective_configuration_helper():
     module = ast.fix_missing_locations(ast.Module(body=[helper], type_ignores=[]))
     exec(compile(module, str(CURTAILMENT_CONFIG_PATH), "exec"), namespace)
     return namespace[helper.name]
+
+
+def test_sensor_feed_in_price_uses_tariff_fallback_without_amber(monkeypatch):
+    tree = ast.parse(SENSOR_PATH.read_text())
+    sensor_class = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "SolarCurtailmentSensor"
+    )
+    price_getter = next(
+        node
+        for node in sensor_class.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_get_feedin_price"
+    )
+
+    init_tree = ast.parse(INIT_PATH.read_text())
+    resolver = next(
+        node
+        for node in init_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "get_current_prices_for_curtailment"
+    )
+    package_name = "curtailment_sensor_test_package"
+    namespace = {
+        "Any": Any,
+        "DOMAIN": "power_sync",
+        "__name__": f"{package_name}.sensor",
+        "__package__": package_name,
+        "get_current_price_from_tariff_schedule": lambda _tariff: (31.0, 5.0, "PEAK"),
+    }
+    module = ast.fix_missing_locations(ast.Module(body=[resolver, price_getter], type_ignores=[]))
+    exec(compile(module, str(SENSOR_PATH), "exec"), namespace)
+    package = ModuleType(package_name)
+    package.__path__ = []
+    package.get_current_prices_for_curtailment = namespace[
+        "get_current_prices_for_curtailment"
+    ]
+    monkeypatch.setitem(sys.modules, package_name, package)
+
+    entry_data = {"tariff_schedule": {"tou_periods": {"PEAK": []}}}
+    sensor = SimpleNamespace(
+        hass=SimpleNamespace(data={"power_sync": {"entry": entry_data}}),
+        _entry=SimpleNamespace(entry_id="entry"),
+    )
+
+    assert namespace["_get_feedin_price"](sensor) == -5.0
 
 
 def test_reported_material_export_is_pending_not_active():
@@ -502,6 +550,13 @@ def test_sigenergy_status_uses_live_readback_and_listens_for_updates():
     assert 'coordinator_data.get("export_limit_kw")' in source
     assert 'self._unsub_sigenergy = sigenergy_coordinator.async_add_listener(' in source
     assert '"control_owner": "curtailment" if owned_by_powersync else "external"' in source
+
+
+def test_status_listens_to_localvolts_price_updates():
+    source = SENSOR_PATH.read_text()
+    assert 'localvolts_coordinator = entry_data.get("localvolts_coordinator")' in source
+    assert 'self._unsub_localvolts = localvolts_coordinator.async_add_listener(' in source
+    assert "if hasattr(self, '_unsub_localvolts') and self._unsub_localvolts:" in source
 
 
 def test_status_marker_consults_every_brand_control_state_key():

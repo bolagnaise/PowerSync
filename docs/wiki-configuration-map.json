@@ -20,7 +20,7 @@
       "switch.py": "d985b6bb9ede0abe5a6bfa72ddd59534cc403b049e0bddf5d2fe2de39cfbb39b",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
       "number.py": "40580ccd7a21f43aa78d46c101c83f1da6a6eaf2f178d2ea8e2ecd299da14263",
-      "sensor.py": "c76b56de6c2820f154d80a348c729b1670f4eeee202d4889ed8396d1e1712d64",
+      "sensor.py": "1b457c915b5cd747a1e3d6f046bdb5a67a1a94386895a90fd21cd750a12d7fff",
       "binary_sensor.py": "2a35b3dadb1a63f97f5ec8a1094c470d563717b87cceeb844b252894ccb049ae",
       "button.py": "69368d0dc0f8a1a9e336fed0da117103676670003db81d3360fc24bc0e6123b0",
       "automations/actions.py": "c0dd9acad055e6cb24a45de318cd3e1e19e14730ed72ecb1c72fd7253f481b65",

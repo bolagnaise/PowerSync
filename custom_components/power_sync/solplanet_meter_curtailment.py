@@ -31,9 +31,21 @@ def solplanet_meter_devices(
         if isinstance(runtime_data, dict)
         else {}
     )
+    entries_for_config_entry = getattr(dr, "async_entries_for_config_entry", None)
+    if callable(entries_for_config_entry):
+        devices = entries_for_config_entry(registry, solplanet_entry_id)
+    else:
+        from .registry_compat import iter_device_entries
+
+        devices = iter_device_entries(registry)
+
     meters: dict[str, dict[str, str]] = {}
-    for device in registry.devices.values():
-        if solplanet_entry_id not in device.config_entries:
+    for device in devices:
+        device_entry_id = getattr(device, "config_entry_id", None)
+        if device_entry_id is None:
+            if solplanet_entry_id not in getattr(device, "config_entries", ()):
+                continue
+        elif device_entry_id != solplanet_entry_id:
             continue
         meter_isn = next(
             (

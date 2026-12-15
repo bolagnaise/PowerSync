@@ -36,6 +36,7 @@ def test_discovers_only_meters_from_selected_solplanet_entry(monkeypatch):
     devices = [
         SimpleNamespace(
             id="grid-meter",
+            config_entry_id="selected-entry",
             config_entries={"selected-entry"},
             identifiers={("solplanet", "meter_grid-serial")},
             name_by_user=None,
@@ -43,6 +44,7 @@ def test_discovers_only_meters_from_selected_solplanet_entry(monkeypatch):
         ),
         SimpleNamespace(
             id="battery",
+            config_entry_id="selected-entry",
             config_entries={"selected-entry"},
             identifiers={("solplanet", "battery-battery-serial")},
             name_by_user=None,
@@ -50,6 +52,7 @@ def test_discovers_only_meters_from_selected_solplanet_entry(monkeypatch):
         ),
         SimpleNamespace(
             id="sub-meter",
+            config_entry_id="selected-entry",
             config_entries={"selected-entry"},
             identifiers={("solplanet", "meter_submeter-serial")},
             name_by_user=None,
@@ -57,15 +60,21 @@ def test_discovers_only_meters_from_selected_solplanet_entry(monkeypatch):
         ),
         SimpleNamespace(
             id="other-meter",
+            config_entry_id="other-entry",
             config_entries={"other-entry"},
             identifiers={("solplanet", "meter_other-serial")},
             name_by_user=None,
             name="Other gateway meter",
         ),
     ]
-    registry = SimpleNamespace(devices={device.id: device for device in devices})
+    registry = SimpleNamespace()
     device_registry = types.ModuleType("homeassistant.helpers.device_registry")
     device_registry.async_get = lambda _hass: registry
+    device_registry.async_entries_for_config_entry = (
+        lambda _registry, entry_id: [
+            device for device in devices if device.config_entry_id == entry_id
+        ]
+    )
     helpers = types.ModuleType("homeassistant.helpers")
     helpers.device_registry = device_registry
     homeassistant = types.ModuleType("homeassistant")
