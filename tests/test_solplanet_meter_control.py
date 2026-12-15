@@ -216,6 +216,25 @@ async def test_reapply_after_meter_reset_keeps_live_unrelated_fields():
 
 
 @pytest.mark.asyncio
+async def test_zero_target_baseline_auxiliaries_are_restored():
+    zero_baseline = {
+        "regulate": 10, "ctrlType": 0, "abs": 0, "limitType": 0, "target": 0,
+        "powerDiff": 20, "lostTime": 90, "lostPowerMax": 1000, "slop": 3,
+    }
+    owner, store, client = build()
+    client.current = dict(zero_baseline)
+
+    await owner.curtail(allow)
+    assert client.current["lostTime"] == 30
+    await owner.curtail(allow)
+    assert store.data["baseline"] == zero_baseline
+
+    assert await owner.restore()
+    assert client.current == zero_baseline
+    assert store.data == {}
+
+
+@pytest.mark.asyncio
 async def test_external_change_blocks_restore_and_keeps_journal():
     owner, store, client = build()
     await owner.curtail(allow)

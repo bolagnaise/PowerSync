@@ -221,10 +221,11 @@ class SolplanetMeterOwnership:
                 matches_target = _is_zero_export_config(current)
                 if not (matches_baseline or matches_target):
                     raise ValueError("Solplanet meter settings changed externally")
-                if matches_baseline:
+                if matches_baseline and not matches_target:
                     # The meter is back on its baseline mode (an interrupted
                     # apply, or a firmware/reboot reset); its live fields are
-                    # the truth to restore later.
+                    # the truth to restore later. A zero-export reading may be
+                    # our own target, so it never replaces the saved snapshot.
                     baseline = current
                 # Build the target from live settings so re-applying never
                 # writes back stale unrelated fields from the original snapshot.
@@ -253,7 +254,9 @@ class SolplanetMeterOwnership:
             matches_target = _is_zero_export_config(current)
             if not (matches_baseline or matches_target):
                 raise ValueError("Solplanet meter settings changed externally; restore deferred")
-            if matches_target and not matches_baseline:
+            if _export_control_settings(current) != _export_control_settings(baseline):
+                # Restore every owned field, including auxiliaries a zero-target
+                # baseline shares its control mode with.
                 desired = _restore_export_controls(current, baseline)
                 saved["phase"] = "restoring"
                 await self._store.async_save(saved)
