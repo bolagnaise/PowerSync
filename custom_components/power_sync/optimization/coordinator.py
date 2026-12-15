@@ -276,6 +276,11 @@ POWERWALL_AUTO_FAST_WINDOW = timedelta(minutes=15)
 # Live price move (c/kWh) against an active optimiser force that warrants an
 # immediate re-solve on a fast (local/Automatic) Powerwall actuator.
 POWERWALL_PRICE_FLIP_CENTS = 10.0
+# Providers whose current feed-in row is the price an export settles at.
+# Flow Power rows are wholesale; its contract rate replaces them later.
+LIVE_SETTLEMENT_EXPORT_PROVIDERS = frozenset(
+    {"AmberPriceCoordinator", "LocalvoltsPriceCoordinator"}
+)
 OPTIMIZER_FORCE_DISCHARGE_MIN_COMMITMENT = timedelta(minutes=20)
 TESLA_STALE_GRID_CHARGE_RESTORE_COOLDOWN = timedelta(minutes=5)
 TESLA_GRID_CHARGE_SAMPLE_MAX_AGE = timedelta(minutes=2)
@@ -4574,6 +4579,82 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return f"export {baseline[1]:.1f}c -> {live[1]:.1f}c"
         return None
 
+    def _action_covers_now(self, action: Any | None) -> bool:
+        """Return whether an action's planned interval contains now."""
+        start = self._as_utc_datetime(getattr(action, "timestamp", None))
+        if start is None:
+            return False
+        minutes = max(1, int(getattr(self._config, "interval_minutes", 5) or 5))
+        return start <= dt_util.utcnow() < start + timedelta(minutes=minutes)
+
+    def _live_current_export_row(self) -> tuple[Any, float] | None:
+        """Live feed-in (interval end, value in c/kWh) while it covers now.
+
+        Only providers whose current row is the settlement price qualify. A
+        provider may keep the previous interval's row briefly after its
+        boundary (Localvolts allow 60 s); that price is not the current one.
+        """
+        source = getattr(self, "price_coordinator", None)
+        if type(source).__name__ not in LIVE_SETTLEMENT_EXPORT_PROVIDERS:
+            return None
+        data = getattr(source, "data", None)
+        rows = data.get("current") if isinstance(data, dict) else None
+        now = dt_util.utcnow()
+        found = None
+        for row in rows if isinstance(rows, list) else ():
+            if (
+                not isinstance(row, dict)
+                or row.get("channelType") != "feedIn"
+                or row.get("type", "CurrentInterval") != "CurrentInterval"
+            ):
+                continue
+            start = self._as_utc_datetime(row.get("startTime"))
+            end = self._as_utc_datetime(row.get("endTime") or row.get("nemTime"))
+            if start is None or end is None or not start <= now < end:
+                continue
+            try:
+                value = float(row.get("perKwh"))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                # Amber feedIn: negative perKwh = paid to export.
+                found = (end, -value)
+        return found
+
+    def _live_current_export_c(self) -> float | None:
+        """Live settlement feed-in value in c/kWh for the interval in progress."""
+        row = self._live_current_export_row()
+        return row[1] if row is not None else None
+
+    def _live_export_below_min_price(self, force_state) -> str | None:
+        """Describe a live feed-in price under the minimum export floor.
+
+        Localvolts publish each 5-minute price after the boundary solve, so
+        that solve plans the interval on its forecast. An optimizer export
+        running on a forecast above the floor must stop once the real price
+        lands below it, whatever the battery (ticket #246).
+        """
+        if force_state.get("type") != "discharge":
+            return None
+        floor = normalize_min_export_price(
+            getattr(getattr(self, "_config", None), "min_export_price", 0.0)
+        )
+        if floor <= 0:
+            return None
+        live = self._live_current_export_row()
+        if live is None:
+            return None
+        live_export_c = live[1]
+        if export_price_allows_battery_export(live_export_c / 100.0, floor):
+            return None
+        if getattr(self, "_live_floor_flip_key", None) == live:
+            # This interval's price already started its re-solve.
+            return None
+        return (
+            f"live export {live_export_c:.1f}c below minimum export price "
+            f"{floor * 100:.1f}c"
+        )
+
     def _powerwall_plan_uses_tariff(self, direction):
         routes = getattr(self, "_powerwall_plan_routes", None)
         if routes is not None:
@@ -7070,6 +7151,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         force_state = self._get_active_force_state()
         if force_state.get("active") and force_state.get("source") == "optimizer":
             flip = self._powerwall_price_flip(force_state)
+            floor_flip = None if flip else self._live_export_below_min_price(force_state)
+            flip = flip or floor_flip
             if flip is None:
                 _LOGGER.info(
                     "Price update: skipping LP re-optimization while optimizer force %s is active",
@@ -7079,6 +7162,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             task = getattr(self, "_price_reoptimize_task", None)
             if task is not None and not task.done():
                 return
+            # Consumed only once the re-solve starts, so a below-floor price
+            # that arrives during another solve is retried on the next poll.
+            self._live_floor_flip_key = self._live_current_export_row()
             _LOGGER.info(
                 "Price update: live price moved against the active optimizer %s (%s); re-solving now",
                 force_state.get("type", "mode"), flip,
@@ -7088,8 +7174,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._solve_live_prices_c = self._live_current_prices_c()
             self._last_price_triggered_optimization = dt_util.utcnow()
             self._last_price_triggered_generation = self._price_update_generation_key()
+            # A floor breach queues behind any solve holding the lock rather
+            # than being dropped, since its interval key is now consumed.
             self._price_reoptimize_task = self.hass.async_create_background_task(
-                self._run_optimization(execution_trigger="price_flip"), "powersync_price_flip_reoptimize"
+                self._run_optimization(
+                    execution_trigger="price_flip",
+                    **({"force": True} if floor_flip else {}),
+                ),
+                "powersync_price_flip_reoptimize",
             )
             return
 
@@ -14245,6 +14337,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     real_export_prices,
                     action,
                 )
+                live_export_c = (
+                    self._live_current_export_c()
+                    if min_export_price > 0
+                    and self._action_covers_now(action)
+                    and self._zerohero_config() is None
+                    else None
+                )
+                if (
+                    live_export_c is not None
+                    and real_export_price is not None
+                    and live_export_c / 100.0 < real_export_price
+                ):
+                    # The plan may still carry the forecast for this interval
+                    # while the published live price is lower (ticket #246).
+                    real_export_price = live_export_c / 100.0
                 if not export_price_allows_battery_export(
                     real_export_price,
                     min_export_price,
