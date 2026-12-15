@@ -1491,3 +1491,21 @@ def test_aemo_spike_parked_retry_defers_when_live_mode_is_unreadable():
     assert manager._saved_operation_mode == "backup", "the restore obligation is kept"
     assert manager._in_spike_mode is False
     assert manager._parked_restore["retry_at"] > _FakeDtUtil.utcnow().timestamp()
+
+
+def test_aemo_spike_parked_retry_without_token_stays_released():
+    session = _exit_session(send_result=True)
+    upload_calls: list = []
+    manager = _held_aemo_manager(session, upload_calls, send_results=[True])
+    manager._in_spike_mode = False
+    manager._restore_pending = False
+    manager._park_mode_applied = True
+    manager._token_getter = lambda: (None, "teslemetry")
+    manager._parked_restore = {"since": 0, "retry_at": _FakeDtUtil.utcnow().timestamp() - 1}
+
+    asyncio.run(manager.check_and_handle_spike())
+
+    assert upload_calls == [] and session.post_calls == []
+    assert manager._in_spike_mode is False and manager._restore_pending is False
+    assert manager._parked_restore["retry_at"] > _FakeDtUtil.utcnow().timestamp()
+    assert manager._store.save_calls[-1]["parked_restore"]

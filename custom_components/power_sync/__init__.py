@@ -5244,7 +5244,8 @@ class AEMOSpikeManager:
         """Retire in-flight checks before restoring any event we own."""
         self._stopped = True
         async with self._control_lock():
-            if getattr(self, "_parked_restore", None):
+            parked = getattr(self, "_parked_restore", None)
+            if parked:
                 # Try the parked restore once more; a failure parks again and
                 # the persisted obligation is retried after the next setup.
                 self._parked_restore = None
@@ -5252,6 +5253,8 @@ class AEMOSpikeManager:
                 self._restore_pending = True
             if self._in_spike_mode:
                 await self._exit_spike_mode(0.0)
+            if parked:
+                await self._keep_parked_if_not_attempted(parked)
 
     async def _check_and_handle_spike(self) -> None:
         if getattr(self, "_recovery_unreadable", False):
@@ -5318,7 +5321,19 @@ class AEMOSpikeManager:
         self._in_spike_mode = True
         self._restore_pending = True
         await self._exit_spike_mode(0.0)
+        await self._keep_parked_if_not_attempted(parked)
         return True
+
+    async def _keep_parked_if_not_attempted(self, parked: dict) -> None:
+        """A retry that never reached Tesla (no token, superseded) re-parks."""
+        if self._in_spike_mode and not getattr(self, "_parked_restore", None):
+            self._parked_restore = {
+                **parked,
+                "retry_at": dt_util.utcnow().timestamp() + self._RESTORE_PARK_RETRY_S,
+            }
+            self._in_spike_mode = False
+            self._restore_pending = False
+            await self._persist_event_state()
 
     def _note_restore_failure(self, self_powered: bool) -> None:
         """Past the bound, release a refused restore once Self-Powered holds."""
