@@ -177,6 +177,19 @@ async def test_restart_recovers_write_succeeded_before_connection_failure():
 
 
 @pytest.mark.asyncio
+async def test_unrelated_live_meter_changes_are_preserved_during_restore():
+    owner, store, client = build()
+    await owner.curtail(allow)
+    client.current.update(g100State=0, slop=12, maxOutCurr=18)
+
+    assert await owner.restore()
+    assert client.current == {
+        **BASELINE, "g100State": 0, "slop": 12, "maxOutCurr": 18,
+    }
+    assert store.data == {}
+
+
+@pytest.mark.asyncio
 async def test_external_change_blocks_restore_and_keeps_journal():
     owner, store, client = build()
     await owner.curtail(allow)

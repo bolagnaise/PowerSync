@@ -119,6 +119,28 @@ def validate_meter_config(value: Any) -> dict[str, int]:
     return config
 
 
+_OWNED_EXPORT_KEYS = (
+    "regulate", "ctrlType", "abs", "limitType", "target",
+    "powerDiff", "lostTime", "lostPowerMax",
+)
+
+
+def _export_control_settings(config: dict[str, int]) -> dict[str, int]:
+    """Return only the meter fields owned by PowerSync curtailment."""
+    return {key: config[key] for key in _OWNED_EXPORT_KEYS if key in config}
+
+
+def _restore_export_controls(current: dict[str, int], baseline: dict[str, int]) -> dict[str, int]:
+    """Restore owned export fields while preserving unrelated live meter data."""
+    restored = deepcopy(current)
+    for key in _OWNED_EXPORT_KEYS:
+        if key in baseline:
+            restored[key] = baseline[key]
+        else:
+            restored.pop(key, None)
+    return validate_meter_config(restored)
+
+
 def zero_export_config(baseline: dict[str, int]) -> dict[str, int]:
     """Preserve unrelated settings, replacing only the power-mode export controls."""
     target = validate_meter_config(baseline)
@@ -169,15 +191,24 @@ class SolplanetMeterOwnership:
                 baseline, target = saved["baseline"], saved["target"]
                 if saved["phase"] == "restoring":
                     raise ValueError("Solplanet meter restore is incomplete")
-                if current != target and (saved["phase"] != "applying" or current != baseline):
+                current_controls = _export_control_settings(current)
+                baseline_controls = _export_control_settings(baseline)
+                target_controls = _export_control_settings(target)
+                if current_controls not in (baseline_controls, target_controls):
                     raise ValueError("Solplanet meter settings changed externally")
+                if (
+                    saved["phase"] == "applying"
+                    and current_controls == baseline_controls
+                ):
+                    baseline = current
+                    target = zero_export_config(current)
             journal = {
                 "version": 1, "owner": self._identity[0], "upstream": self._identity[1],
                 "meter": self._identity[2], "baseline": deepcopy(baseline),
                 "target": deepcopy(target), "phase": "applying",
             }
             await self._store.async_save(journal)
-            if current != target:
+            if _export_control_settings(current) != _export_control_settings(target):
                 await self._backend.compare_and_write(current, target, authorize=authorize)
             journal["phase"] = "active"
             await self._store.async_save(journal)
@@ -191,14 +222,18 @@ class SolplanetMeterOwnership:
                 return True
             current = validate_meter_config(await self._backend.read())
             baseline, target = saved["baseline"], saved["target"]
-            if saved["phase"] == "active" and current not in (baseline, target):
+            current_controls = _export_control_settings(current)
+            baseline_controls = _export_control_settings(baseline)
+            target_controls = _export_control_settings(target)
+            if current_controls not in (baseline_controls, target_controls):
                 raise ValueError("Solplanet meter settings changed externally; restore deferred")
-            if current not in (baseline, target):
-                raise ValueError("Solplanet meter settings changed externally; restore deferred")
-            if current != baseline:
+            if current_controls != baseline_controls:
+                desired = _restore_export_controls(current, baseline)
                 saved["phase"] = "restoring"
                 await self._store.async_save(saved)
-                await self._backend.compare_and_write(current, baseline, authorize=authorize)
+                await self._backend.compare_and_write(
+                    current, desired, authorize=authorize,
+                )
             await self._store.async_save({})
             return True
 
