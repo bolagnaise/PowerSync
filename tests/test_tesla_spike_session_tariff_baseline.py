@@ -1353,3 +1353,159 @@ def test_aemo_spike_manager_restore_or_exit_noop_when_nothing_persisted():
 
     assert upload_calls == []
     assert manager._in_spike_mode is False
+
+
+# ---------------------------------------------------------------------------
+# A spike restore Tesla keeps refusing must not hold the site indefinitely.
+# ---------------------------------------------------------------------------
+
+REAL_PLAN = {**GENUINE_TARIFF, "energy_charges": {"Summer": {"rates": {"ON_PEAK": 0.4}}}}
+
+
+def _held_aemo_manager(session, upload_calls, *, send_results, failing_for_s=0):
+    namespace = _build_namespace(session, upload_calls, send_results=send_results)
+    manager = _make_aemo_manager(namespace, saved_tariff=dict(GENUINE_TARIFF))
+    manager._saved_operation_mode = "backup"
+    manager._in_spike_mode = True
+    manager._restore_pending = True
+    manager._restore_failing_since = (
+        _FakeDtUtil.utcnow().timestamp() - failing_for_s if failing_for_s else None
+    )
+    manager._parked_restore = None
+    manager._park_mode_applied = False
+    manager._store = _FakeStore()
+    manager._aemo_client = _FakeAemoClient(result=(False, 50.0, None))
+    return manager
+
+
+def test_aemo_spike_restore_skips_upload_when_real_plan_is_live():
+    session = _FakeSession(
+        tariff_rate_response=_FakeResponse(200, {"response": {"tariff_content_v2": REAL_PLAN}}),
+        site_info_response=_FakeResponse(200, {"response": {}}),
+    )
+    upload_calls: list = []
+    manager = _held_aemo_manager(session, upload_calls, send_results=[])
+
+    asyncio.run(manager._exit_spike_mode(50.0))
+
+    assert upload_calls == []
+    assert manager._in_spike_mode is False and manager._restore_pending is False
+    assert session.post_calls[-1][1] == {"default_real_mode": "backup"}
+
+
+def test_aemo_spike_refused_restore_parks_in_self_powered_after_bound():
+    session = _exit_session(send_result=False)
+    upload_calls: list = []
+    manager = _held_aemo_manager(session, upload_calls, send_results=[False, False])
+
+    asyncio.run(manager._exit_spike_mode(50.0))
+    assert manager._in_spike_mode is True, "a first failure keeps owning and retrying"
+    assert manager._restore_failing_since is not None
+
+    manager._restore_failing_since -= 15 * 60 + 1
+    asyncio.run(manager._exit_spike_mode(50.0))
+
+    assert session.post_calls[-1][1] == {"default_real_mode": "self_consumption"}
+    assert manager._in_spike_mode is False and manager._restore_pending is False
+    assert manager._parked_restore["retry_at"] > _FakeDtUtil.utcnow().timestamp()
+    assert manager._saved_tariff == GENUINE_TARIFF, "the baseline is kept for retries"
+    persisted = manager._store.save_calls[-1]
+    assert persisted["in_event"] is True and persisted["parked_restore"]
+
+    # Parked: no spike decisions or writes until the retry is due.
+    posts = len(session.post_calls)
+    asyncio.run(manager.check_and_handle_spike())
+    assert len(session.post_calls) == posts and upload_calls == [GENUINE_TARIFF] * 2
+    assert manager._aemo_client.calls == 0
+
+
+def test_aemo_spike_restore_keeps_ownership_until_self_powered_is_confirmed():
+    session = _FakeSession(
+        tariff_rate_response=_FakeResponse(200, {"response": {}}),
+        site_info_response=_FakeResponse(200, {"response": {}}),
+        post_status=500,
+    )
+    upload_calls: list = []
+    manager = _held_aemo_manager(session, upload_calls, send_results=[False], failing_for_s=15 * 60 + 1)
+
+    asyncio.run(manager._exit_spike_mode(50.0))
+
+    assert manager._parked_restore is None
+    assert manager._in_spike_mode is True and manager._restore_pending is True
+
+
+def test_aemo_spike_parked_retry_keeps_mode_owner_set_while_released():
+    session = _FakeSession(
+        tariff_rate_response=_FakeResponse(200, {"response": {}}),
+        site_info_response=_FakeResponse(200, {"response": {"default_real_mode": "autonomous"}}),
+    )
+    upload_calls: list = []
+    manager = _held_aemo_manager(session, upload_calls, send_results=[True])
+    manager._in_spike_mode = False
+    manager._restore_pending = False
+    manager._park_mode_applied = True
+    manager._parked_restore = {"since": 0, "retry_at": _FakeDtUtil.utcnow().timestamp() - 1}
+
+    asyncio.run(manager.check_and_handle_spike())
+
+    assert upload_calls == [GENUINE_TARIFF]
+    assert session.post_calls == [], "no mode write over the owner's mode"
+    assert manager._in_spike_mode is False and manager._parked_restore is None
+    assert manager._park_mode_applied is False and manager._saved_tariff is None
+
+
+def test_aemo_spike_parked_restore_stays_released_after_reload():
+    session = _exit_session(send_result=True)
+    upload_calls: list = []
+    manager = _held_aemo_manager(session, upload_calls, send_results=[])
+    manager._in_spike_mode = False
+    manager._restore_pending = False
+    parked = {"since": 1.0, "retry_at": _FakeDtUtil.utcnow().timestamp() + 600}
+    manager._store = _FakeStore(initial={
+        "in_event": True, "saved_tariff": GENUINE_TARIFF, "saved_operation_mode": "backup",
+        "restore_failing_since": 1.0, "parked_restore": parked, "park_mode_applied": True,
+    })
+
+    asyncio.run(manager.restore_or_exit())
+
+    assert manager._in_spike_mode is False and manager._parked_restore == parked
+    assert session.post_calls == [] and upload_calls == []
+
+
+def test_aemo_spike_parked_retry_defers_when_live_mode_is_unreadable():
+    session = _FakeSession(
+        tariff_rate_response=_FakeResponse(200, {"response": {}}),
+        site_info_response=_FakeResponse(503, {}),
+    )
+    upload_calls: list = []
+    manager = _held_aemo_manager(session, upload_calls, send_results=[True])
+    manager._in_spike_mode = False
+    manager._restore_pending = False
+    manager._park_mode_applied = True
+    manager._restore_failing_since = _FakeDtUtil.utcnow().timestamp() - 3600
+    manager._parked_restore = {"since": 0, "retry_at": _FakeDtUtil.utcnow().timestamp() - 1}
+
+    asyncio.run(manager.check_and_handle_spike())
+
+    assert upload_calls == [] and session.post_calls == []
+    assert manager._saved_operation_mode == "backup", "the restore obligation is kept"
+    assert manager._in_spike_mode is False
+    assert manager._parked_restore["retry_at"] > _FakeDtUtil.utcnow().timestamp()
+
+
+def test_aemo_spike_parked_retry_without_token_stays_released():
+    session = _exit_session(send_result=True)
+    upload_calls: list = []
+    manager = _held_aemo_manager(session, upload_calls, send_results=[True])
+    manager._in_spike_mode = False
+    manager._restore_pending = False
+    manager._park_mode_applied = True
+    manager._token_getter = lambda: (None, "teslemetry")
+    manager._parked_restore = {"since": 0, "retry_at": _FakeDtUtil.utcnow().timestamp() - 1}
+
+    asyncio.run(manager.check_and_handle_spike())
+
+    assert upload_calls == [] and session.post_calls == []
+    assert manager._in_spike_mode is False and manager._restore_pending is False
+    assert manager._parked_restore["retry_at"] > _FakeDtUtil.utcnow().timestamp()
+    assert manager._store.save_calls[-1]["parked_restore"]
