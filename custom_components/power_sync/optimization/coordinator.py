@@ -7150,9 +7150,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         force_state = self._get_active_force_state()
         if force_state.get("active") and force_state.get("source") == "optimizer":
-            flip = self._powerwall_price_flip(force_state) or (
-                self._live_export_below_min_price(force_state)
-            )
+            flip = self._powerwall_price_flip(force_state)
+            floor_flip = None if flip else self._live_export_below_min_price(force_state)
+            flip = flip or floor_flip
             if flip is None:
                 _LOGGER.info(
                     "Price update: skipping LP re-optimization while optimizer force %s is active",
@@ -7174,8 +7174,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._solve_live_prices_c = self._live_current_prices_c()
             self._last_price_triggered_optimization = dt_util.utcnow()
             self._last_price_triggered_generation = self._price_update_generation_key()
+            # A floor breach queues behind any solve holding the lock rather
+            # than being dropped, since its interval key is now consumed.
             self._price_reoptimize_task = self.hass.async_create_background_task(
-                self._run_optimization(execution_trigger="price_flip"), "powersync_price_flip_reoptimize"
+                self._run_optimization(
+                    execution_trigger="price_flip",
+                    **({"force": True} if floor_flip else {}),
+                ),
+                "powersync_price_flip_reoptimize",
             )
             return
 

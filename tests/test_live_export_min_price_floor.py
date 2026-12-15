@@ -115,7 +115,8 @@ def test_live_price_below_floor_resolves_an_active_goodwe_export_once():
     obj.price_coordinator.data = _localvolts(16.7)
     obj._on_price_update()
     assert [name for _, name in started] == ["powersync_price_flip_reoptimize"]
-    assert started[0][0] == ("run", {"execution_trigger": "price_flip"})
+    # Queued behind any solve holding the lock, never dropped.
+    assert started[0][0] == ("run", {"execution_trigger": "price_flip", "force": True})
     # The re-solve recorded this live price; repeated polls do not churn.
     obj._on_price_update()
     assert len(started) == 1
