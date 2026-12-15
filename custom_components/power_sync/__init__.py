@@ -8390,6 +8390,46 @@ def _find_calendar_energy_summary_source(
     return None, None, None
 
 
+def _tesla_calendar_battery_charge_wh(entry_data: dict[str, Any]) -> float:
+    """Return battery charge Wh from a Tesla calendar_history energy row.
+
+    Tesla reports battery charging only by source (grid, solar, generator).
+    An aggregate ``battery_energy_imported`` is used when a row carries one.
+    """
+    total = entry_data.get("battery_energy_imported")
+    if total is not None:
+        return total
+    return (
+        (entry_data.get("battery_energy_imported_from_grid") or 0)
+        + (entry_data.get("battery_energy_imported_from_solar") or 0)
+        + (entry_data.get("battery_energy_imported_from_generator") or 0)
+    )
+
+
+def _tesla_calendar_time_series_entry(entry_data: dict[str, Any]) -> dict[str, Any]:
+    """Shape one Tesla calendar_history energy row for the dashboard and app."""
+    return {
+        "timestamp": entry_data.get("timestamp", ""),
+        # Normalized fields for compatibility
+        "solar_generation": entry_data.get("solar_energy_exported", 0),
+        "battery_discharge": entry_data.get("battery_energy_exported", 0),
+        "battery_charge": _tesla_calendar_battery_charge_wh(entry_data),
+        "grid_import": entry_data.get("grid_energy_imported", 0),
+        "grid_export": entry_data.get("grid_energy_exported_from_solar", 0) + entry_data.get("grid_energy_exported_from_battery", 0),
+        "home_consumption": entry_data.get("consumer_energy_imported_from_grid", 0) + entry_data.get("consumer_energy_imported_from_solar", 0) + entry_data.get("consumer_energy_imported_from_battery", 0),
+        # Detailed breakdown fields from Tesla API (for detail screens)
+        "solar_energy_exported": entry_data.get("solar_energy_exported", 0),
+        "battery_energy_exported": entry_data.get("battery_energy_exported", 0),
+        "battery_energy_imported_from_grid": entry_data.get("battery_energy_imported_from_grid", 0),
+        "battery_energy_imported_from_solar": entry_data.get("battery_energy_imported_from_solar", 0),
+        "consumer_energy_imported_from_grid": entry_data.get("consumer_energy_imported_from_grid", 0),
+        "consumer_energy_imported_from_solar": entry_data.get("consumer_energy_imported_from_solar", 0),
+        "consumer_energy_imported_from_battery": entry_data.get("consumer_energy_imported_from_battery", 0),
+        "grid_energy_exported_from_solar": entry_data.get("grid_energy_exported_from_solar", 0),
+        "grid_energy_exported_from_battery": entry_data.get("grid_energy_exported_from_battery", 0),
+    }
+
+
 def _energy_summary_wh(energy_data: dict[str, Any], key: str) -> float:
     """Read a kWh value from energy_summary and convert it to Wh."""
     try:
@@ -9315,28 +9355,10 @@ class CalendarHistoryView(HomeAssistantView):
                 "error": "Failed to fetch calendar history from Tesla API",
             }, 500
 
-        time_series = []
-        for entry_data in history.get("time_series", []):
-            time_series.append({
-                "timestamp": entry_data.get("timestamp", ""),
-                # Normalized fields for compatibility
-                "solar_generation": entry_data.get("solar_energy_exported", 0),
-                "battery_discharge": entry_data.get("battery_energy_exported", 0),
-                "battery_charge": entry_data.get("battery_energy_imported", 0),
-                "grid_import": entry_data.get("grid_energy_imported", 0),
-                "grid_export": entry_data.get("grid_energy_exported_from_solar", 0) + entry_data.get("grid_energy_exported_from_battery", 0),
-                "home_consumption": entry_data.get("consumer_energy_imported_from_grid", 0) + entry_data.get("consumer_energy_imported_from_solar", 0) + entry_data.get("consumer_energy_imported_from_battery", 0),
-                # Detailed breakdown fields from Tesla API (for detail screens)
-                "solar_energy_exported": entry_data.get("solar_energy_exported", 0),
-                "battery_energy_exported": entry_data.get("battery_energy_exported", 0),
-                "battery_energy_imported_from_grid": entry_data.get("battery_energy_imported_from_grid", 0),
-                "battery_energy_imported_from_solar": entry_data.get("battery_energy_imported_from_solar", 0),
-                "consumer_energy_imported_from_grid": entry_data.get("consumer_energy_imported_from_grid", 0),
-                "consumer_energy_imported_from_solar": entry_data.get("consumer_energy_imported_from_solar", 0),
-                "consumer_energy_imported_from_battery": entry_data.get("consumer_energy_imported_from_battery", 0),
-                "grid_energy_exported_from_solar": entry_data.get("grid_energy_exported_from_solar", 0),
-                "grid_energy_exported_from_battery": entry_data.get("grid_energy_exported_from_battery", 0),
-            })
+        time_series = [
+            _tesla_calendar_time_series_entry(entry_data)
+            for entry_data in history.get("time_series", [])
+        ]
 
         result = {
             "success": True,
@@ -50621,28 +50643,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         # Transform time_series to match mobile app format
         # Include both normalized fields AND detailed Tesla breakdown fields
-        time_series = []
-        for entry_data in history.get("time_series", []):
-            time_series.append({
-                "timestamp": entry_data.get("timestamp", ""),
-                # Normalized fields for compatibility
-                "solar_generation": entry_data.get("solar_energy_exported", 0),
-                "battery_discharge": entry_data.get("battery_energy_exported", 0),
-                "battery_charge": entry_data.get("battery_energy_imported", 0),
-                "grid_import": entry_data.get("grid_energy_imported", 0),
-                "grid_export": entry_data.get("grid_energy_exported_from_solar", 0) + entry_data.get("grid_energy_exported_from_battery", 0),
-                "home_consumption": entry_data.get("consumer_energy_imported_from_grid", 0) + entry_data.get("consumer_energy_imported_from_solar", 0) + entry_data.get("consumer_energy_imported_from_battery", 0),
-                # Detailed breakdown fields from Tesla API (for detail screens)
-                "solar_energy_exported": entry_data.get("solar_energy_exported", 0),
-                "battery_energy_exported": entry_data.get("battery_energy_exported", 0),
-                "battery_energy_imported_from_grid": entry_data.get("battery_energy_imported_from_grid", 0),
-                "battery_energy_imported_from_solar": entry_data.get("battery_energy_imported_from_solar", 0),
-                "consumer_energy_imported_from_grid": entry_data.get("consumer_energy_imported_from_grid", 0),
-                "consumer_energy_imported_from_solar": entry_data.get("consumer_energy_imported_from_solar", 0),
-                "consumer_energy_imported_from_battery": entry_data.get("consumer_energy_imported_from_battery", 0),
-                "grid_energy_exported_from_solar": entry_data.get("grid_energy_exported_from_solar", 0),
-                "grid_energy_exported_from_battery": entry_data.get("grid_energy_exported_from_battery", 0),
-            })
+        time_series = [
+            _tesla_calendar_time_series_entry(entry_data)
+            for entry_data in history.get("time_series", [])
+        ]
 
         result = {
             "success": True,
