@@ -24646,11 +24646,15 @@ def test_smart_schedule_plan_without_battery_charge_releases_battery_solar(confi
 
     # Without an optimizer allocation the battery keeps its share as before.
     assert actions._calculate_solar_surplus(dict(_TICKET_245_LIVE), 0.0, config) == 0
-    # A plan that still charges the battery keeps the existing reserve.
+
+    # A plan that also charges the battery withholds only its 3 kW share.
     assert actions._calculate_solar_surplus(
         dict(_TICKET_245_LIVE), 0.0, config, planned_battery_charge_kw=3.0,
-    ) == 0
-
+    ) == pytest.approx(
+        7.787 - 0.963 - 0.018 - 3.0 - 0.5
+        if config["surplus_calculation"] == "direct"
+        else -0.018 + 6.353 - 3.0 - 0.5
+    )
     released = actions._calculate_solar_surplus(
         dict(_TICKET_245_LIVE), 0.0, config, planned_battery_charge_kw=0.0,
     )
@@ -24659,6 +24663,94 @@ def test_smart_schedule_plan_without_battery_charge_releases_battery_solar(confi
         assert released == pytest.approx(7.787 - 0.963 - 0.018 - 0.5)
     else:
         assert released == pytest.approx(-0.018 + 6.353 - 0.5)
+
+
+# Discord #245 retest on 2.12.2118 (10:07 AEDT): the plan gave the slot
+# 0.69 kW of battery charge and 2.53 kW for the car, but with the battery
+# taking 4.0 kW of self-consumption solar live control still withheld all of
+# it and reported "Surplus: 0.0kW", because only a zero battery plan released
+# anything.
+_TICKET_245_RETEST = {
+    "battery_soc": 36,
+    "grid_power": 0,
+    "battery_power": -4000,
+    "solar_power": 4500,
+    "load_power": 300,
+}
+
+
+@pytest.mark.parametrize(
+    ("config", "expected_kw"),
+    [
+        ({"surplus_calculation": "direct"}, 4.5 - 0.3 - 0.6934 - 0.5),
+        (
+            {
+                "surplus_calculation": "direct",
+                "allow_parallel_charging": True,
+                "max_battery_charge_rate_kw": 10.0,
+            },
+            4.5 - 0.3 - 0.6934 - 0.5,
+        ),
+        (
+            {
+                "surplus_calculation": "grid_based",
+                "allow_parallel_charging": True,
+                "max_battery_charge_rate_kw": 10.0,
+            },
+            4.0 - 0.6934 - 0.5,
+        ),
+    ],
+)
+def test_smart_schedule_plan_withholds_only_planned_battery_share(config, expected_kw):
+    config = {"household_buffer_kw": 0.5, "min_battery_soc": 0, **config}
+
+    assert actions._calculate_solar_surplus(dict(_TICKET_245_RETEST), 0.0, config) == 0
+    assert actions._calculate_solar_surplus(
+        dict(_TICKET_245_RETEST), 0.0, config, planned_battery_charge_kw=0.6934,
+    ) == pytest.approx(expected_kw)
+
+
+def test_plan_battery_share_never_withholds_more_than_settings():
+    """A plan larger than the setting's reserve does not lower the surplus."""
+    live = dict(_TICKET_245_RETEST)
+    config = {"surplus_calculation": "grid_based", "household_buffer_kw": 0.5,
+              "min_battery_soc": 0}
+    without_plan = actions._calculate_solar_surplus(dict(live), 0.0, config)
+    assert without_plan == pytest.approx(4.0 - 0.5)
+    assert actions._calculate_solar_surplus(
+        dict(live), 0.0, config, planned_battery_charge_kw=3.0,
+    ) == pytest.approx(without_plan)
+    # Direct: a battery plan above the measured charge withholds it all, as before.
+    config["surplus_calculation"] = "direct"
+    assert actions._calculate_solar_surplus(
+        dict(live), 0.0, config, planned_battery_charge_kw=6.0,
+    ) == actions._calculate_solar_surplus(dict(live), 0.0, config) == 0
+
+
+@pytest.mark.parametrize("method", ["direct", "grid_based"])
+def test_plan_battery_share_kept_below_min_soc_before_battery_draws(method):
+    """Below the minimum the plan's share stays reserved even if idle."""
+    live = {"battery_soc": 10, "battery_power": 0, "grid_power": -3000,
+            "solar_power": 3300, "load_power": 300}
+    config = {"surplus_calculation": method, "household_buffer_kw": 0.5,
+              "min_battery_soc": 20, "allow_parallel_charging": True,
+              "max_battery_charge_rate_kw": 5.0}
+    assert actions._calculate_solar_surplus(dict(live), 0.0, config) == 0
+    assert actions._calculate_solar_surplus(
+        dict(live), 0.0, config, planned_battery_charge_kw=2.0,
+    ) == pytest.approx(3.0 - 2.0 - 0.5)
+
+
+def test_plan_battery_share_keeps_grid_fed_charge_withheld():
+    # 5 kW solar + 1 kW import = 1 kW home + 5 kW battery charge.
+    live = {"battery_soc": 50, "battery_power": -5000, "grid_power": 1000,
+            "solar_power": 5000, "load_power": 1000}
+    config = {"surplus_calculation": "direct", "household_buffer_kw": 0.0,
+              "min_battery_soc": 0}
+    # Withheld: 1 kW grid-fed + 1 kW planned share of the 4 kW solar-fed charge.
+    assert actions._calculate_solar_surplus(
+        dict(live), 0.0, config, planned_battery_charge_kw=1.0,
+    ) == pytest.approx(5.0 - 1.0 - 2.0)
 
 
 def test_plan_released_battery_solar_still_excludes_battery_discharge():

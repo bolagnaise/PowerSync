@@ -14355,9 +14355,11 @@ def _calculate_solar_surplus(
         config: Dict with surplus_calculation method and household_buffer_kw
         planned_battery_charge_kw: The optimizer's planned home-battery charge
             for this slot, passed only when it also planned this car's solar
-            charge. When that plan gives the battery no charge, the battery's
-            measured charge is solar the plan assigned to the car, so it is
-            neither counted as load nor withheld as a parallel reserve.
+            charge. Only the plan's battery share of the measured solar-fed
+            battery charge is withheld (none when the plan gives the battery
+            no charge); the rest is solar the plan assigned to the car. Grid-fed
+            battery charge stays withheld, and the result is never lower than
+            without a plan.
 
     Returns:
         Available surplus in kW (always >= 0)
@@ -14392,12 +14394,23 @@ def _calculate_solar_surplus(
     # while the plan showed it charging. Discord #245.
     from ..solar_surplus_config import BATTERY_CHARGING_THRESHOLD_KW
 
-    plan_releases_battery_charge = (
+    # When the plan also gives the battery a share, only that share is
+    # withheld: a 0.69 kW battery plan beside a 2.53 kW car plan withheld the
+    # battery's whole 4 kW self-consumption charge, so the car stayed at
+    # "Surplus: 0.0kW" (Discord #245, 2.12.2118). The plan only ever releases;
+    # it never withholds more than the settings alone would.
+    plan_battery_budget_kw = None
+    if (
         isinstance(planned_battery_charge_kw, (int, float))
         and not isinstance(planned_battery_charge_kw, bool)
         and math.isfinite(planned_battery_charge_kw)
-        and planned_battery_charge_kw <= BATTERY_CHARGING_THRESHOLD_KW
-    )
+    ):
+        plan_battery_budget_kw = (
+            0.0
+            if planned_battery_charge_kw <= BATTERY_CHARGING_THRESHOLD_KW
+            else float(planned_battery_charge_kw)
+        )
+    plan_releases_battery_charge = plan_battery_budget_kw is not None
 
     if method == "grid_based":
         # AmpPilot style: what's being exported + EV power + battery charge
@@ -14440,13 +14453,11 @@ def _calculate_solar_surplus(
         # to energy that is actually being exported.
         discharge_penalty_kw = 0.0 if calibration_drain else battery_discharge_kw
         surplus = -grid_kw + ev_term_kw + battery_charge_kw - discharge_penalty_kw
-        battery_reserve_kw = (
-            0.0
-            if plan_releases_battery_charge
-            else _parallel_battery_reserve_kw(
-                live_status, config, method, battery_charge_kw, reserve_key
-            )
+        battery_reserve_kw = _parallel_battery_reserve_kw(
+            live_status, config, method, battery_charge_kw, reserve_key
         )
+        if plan_releases_battery_charge:
+            battery_reserve_kw = min(battery_reserve_kw, plan_battery_budget_kw)
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
         _LOGGER.debug(
             f"Surplus calc (grid_based): grid={grid_kw:.2f}kW, ev={ev_term_kw:.2f}kW "
@@ -14472,22 +14483,24 @@ def _calculate_solar_surplus(
         ))
         # Only the solar-fed part of the battery's charge is released; charge
         # the grid is supplying stays withheld so it never reads as solar.
-        withheld_battery_charge_kw = (
-            min(battery_charge_kw, max(0.0, grid_kw))
-            if plan_releases_battery_charge
-            else battery_charge_kw
+        battery_reserve_kw = _parallel_battery_reserve_kw(
+            live_status, config, method, battery_charge_kw, reserve_key
         )
+        withheld_battery_charge_kw = battery_charge_kw
+        if plan_releases_battery_charge:
+            # The battery keeps up to its planned share (charge the grid is
+            # supplying always stays withheld), never more than the measured
+            # charge plus the settings' reserve would withhold.
+            grid_fed_battery_kw = min(battery_charge_kw, max(0.0, grid_kw))
+            withheld_battery_charge_kw = min(
+                battery_charge_kw + battery_reserve_kw,
+                grid_fed_battery_kw + plan_battery_budget_kw,
+            )
+            battery_reserve_kw = 0.0
         surplus = solar_kw - real_household_load_kw - withheld_battery_charge_kw
         if calibration_drain and grid_kw <= config.get("grid_import_tolerance_kw", 0.1):
             # Calibration discharge is otherwise exported; offer it to the EV.
             surplus += max(0.0, battery_kw)
-        battery_reserve_kw = (
-            0.0
-            if plan_releases_battery_charge
-            else _parallel_battery_reserve_kw(
-                live_status, config, method, battery_charge_kw, reserve_key
-            )
-        )
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
         _LOGGER.debug(
             f"Surplus calc (direct): solar={solar_kw:.2f}kW, load={load_kw:.2f}kW (real={real_household_load_kw:.2f}kW), "
