@@ -55,6 +55,7 @@ class ManualControlProjection:
     required_charge_kw: list[float]
     required_discharge_kw: list[float]
     active_slots: list[bool]
+    command_discharge_kw: float = 0.0
 
     @property
     def slot_count(self) -> int:
@@ -67,6 +68,7 @@ class ManualControlProjection:
             "mode_slots": list(self.mode_slots),
             "required_charge_kw": list(self.required_charge_kw),
             "required_discharge_kw": list(self.required_discharge_kw),
+            "command_discharge_kw": self.command_discharge_kw,
         }
 
     def status_payload(self) -> dict[str, Any]:
@@ -179,4 +181,7 @@ def build_manual_control_projection(
         required_charge_kw=required_charge_kw,
         required_discharge_kw=required_discharge_kw,
         active_slots=active_slots,
+        command_discharge_kw=(
+            discharge_kw if control_type in {"discharge", "export"} else 0.0
+        ),
     )

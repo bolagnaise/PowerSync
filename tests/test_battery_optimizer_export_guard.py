@@ -6866,3 +6866,60 @@ def test_full_battery_with_curtailed_midday_solar_keeps_evening_export(
     # Old behaviour exported 12.5 kWh and held ~54% overnight.
     assert exported_kwh > 20.0
     assert actions[window[-1]].soc < 0.35
+
+
+@pytest.mark.parametrize("command_w", [21_000, 10_000])
+@pytest.mark.parametrize("with_command", [True, False])
+def test_manual_discharge_above_site_export_limit_stays_feasible(
+    battery_optimizer_module, command_w, with_command,
+):
+    """Ticket #244: a manual discharge above the export limit must still plan.
+
+    Pinning the commanded 21 kW behind a 5 kW site export limit made the LP
+    infeasible, so the plan fell back to the native self-consumption hold and
+    showed the battery barely moving while the hardware exported 5 kW.
+    """
+    if not battery_optimizer_module.HIGHS_AVAILABLE:
+        pytest.skip("requires HiGHS LP solver")
+    from power_sync.optimization.manual_control import (
+        build_manual_control_projection,
+    )
+
+    n = 96  # 8 h of 5-minute slots
+    start = datetime(2026, 12, 16, 11, 10, tzinfo=timezone.utc)
+    timestamps = [start + timedelta(minutes=5 * idx) for idx in range(n)]
+    optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=67_500, max_charge_w=10_000, max_discharge_w=command_w,
+        max_grid_export_w=5_000, backup_reserve=0.1, hardware_reserve=0.1,
+        efficiency=0.92, interval_minutes=5, horizon_hours=8,
+        terminal_weight=0.3, allow_greedy_fallback=False,
+    )
+    projection = build_manual_control_projection(
+        {
+            "active": True, "type": "discharge", "source": "user",
+            "expires_at": start + timedelta(hours=6), "power_w": command_w,
+        },
+        timestamps, current_soc=0.685, capacity_wh=67_500,
+        max_charge_w=10_000, max_discharge_w=command_w, hardware_reserve=0.1,
+        efficiency=0.92, interval_minutes=5,
+    )
+    payload = projection.optimizer_payload()
+    if not with_command:
+        payload.pop("command_discharge_kw")
+    result = optimizer.optimize(
+        import_prices=[0.25] * n, export_prices=[0.16] * n,
+        solar_forecast=[0.0] * n, load_forecast=[1.0] * n, current_soc=0.685,
+        allow_battery_export=[True] * n, allow_grid_charge=True,
+        grid_charge_allowed=[True] * n, schedule_timestamps=timestamps,
+        manual_control=payload,
+    )
+
+    assert result.feasible
+    assert (result.lp_stats or {}).get("fallback_reason") is None
+    assert max(result.grid_export_w) <= 5_000 + 0.1
+    socs = [action.soc for action in result.schedule.actions]
+    # The executable 6 kW (5 kW export + 1 kW home) is planned in the first hour.
+    assert socs[12] < 0.685 - 0.08
+    if with_command:
+        # Re-projected at the executable rate, the timer runs to the floor.
+        assert socs[72] == pytest.approx(0.1, abs=0.005)

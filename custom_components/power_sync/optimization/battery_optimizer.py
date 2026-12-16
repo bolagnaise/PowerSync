@@ -1999,6 +1999,14 @@ class BatteryOptimizer:
             if self._active_grid_export_limits_w is not None
             else None
         )
+        manual_required_discharge_kw = self._cap_manual_export_to_site_limit(
+            manual_mode_slots,
+            manual_required_discharge_kw,
+            manual_control,
+            solar_forecast,
+            load_forecast,
+            current_soc,
+        )
         self._prevent_simultaneous_grid_flow = bool(prevent_simultaneous_grid_flow)
         if export_reserve_floor is not None:
             if isinstance(export_reserve_floor, list):
@@ -2531,6 +2539,59 @@ class BatteryOptimizer:
                     value = 0.0
                 target.append(value if math.isfinite(value) and value > 0 else 0.0)
         return modes, charge, discharge
+
+    def _cap_manual_export_to_site_limit(
+        self,
+        modes: list[str | None],
+        required_discharge_kw: list[float],
+        manual_control: dict[str, Any] | None,
+        solar_forecast: list[float],
+        load_forecast: list[float],
+        current_soc: float,
+    ) -> list[float]:
+        """Fit a fixed manual discharge to what the site can actually export.
+
+        A user discharge commanded above the site export limit (for example
+        the 21 kW device maximum behind a 5 kW limit) cannot be pinned in the
+        LP: the battery output beyond net load plus the export limit has
+        nowhere to go, the solve is infeasible, and the plan collapses to the
+        native self-consumption hold. The hardware itself is clamped by the
+        export limit, so project that executable rate and re-walk the SOC so
+        later slots keep discharging until the timer or the floor ends it.
+        """
+        if not any(mode == "export" for mode in modes):
+            return required_discharge_kw
+        payload = manual_control if isinstance(manual_control, dict) else {}
+        try:
+            command_kw = float(payload.get("command_discharge_kw") or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            command_kw = 0.0
+        if not math.isfinite(command_kw) or command_kw <= 0:
+            command_kw = 0.0
+        capped = list(required_discharge_kw)
+        cap = max(0.0, float(self.capacity_kwh or 0.0))
+        eff = max(1e-6, min(1.0, float(self.efficiency or 1.0)))
+        dt = self.dt_hours
+        reserve = max(0.0, min(1.0, float(self.hardware_reserve or 0.0)))
+        soc = max(0.0, min(1.0, float(current_soc or 0.0)))
+        for idx, mode in enumerate(modes):
+            if mode != "export":
+                continue
+            limit_kw = self._grid_export_limit_kw_for_range(idx, idx + 1)
+            kw = command_kw if command_kw > 0 else capped[idx]
+            if limit_kw is not None:
+                net_load_kw = max(
+                    0.0,
+                    float(load_forecast[idx] or 0.0)
+                    - float(solar_forecast[idx] or 0.0),
+                )
+                kw = min(kw, max(0.0, limit_kw) + net_load_kw)
+            if command_kw > 0 and cap > 0:
+                available_kwh = max(0.0, (soc - reserve) * cap * eff)
+                kw = min(kw, available_kwh / dt)
+                soc = max(reserve, soc - kw * dt / eff / cap)
+            capped[idx] = max(0.0, min(kw, self.max_discharge_kw))
+        return capped
 
     def _normalize_cost_neutral_slots(
         self,
@@ -7868,6 +7929,12 @@ class BatteryOptimizer:
                 continue
             if p_manual_control[t] and p_mode[t] == "export":
                 upper = self.max_discharge_kw
+                if period_grid_export_limits_kw[t] is not None:
+                    upper = min(
+                        upper,
+                        period_grid_export_limits_kw[t]
+                        + max(0.0, p_load[t] - p_solar[t]),
+                    )
                 fixed_discharge = min(upper, p_required_discharge[t])
                 bounds.append((fixed_discharge, fixed_discharge))
                 continue
