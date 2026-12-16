@@ -175,6 +175,7 @@ from ..zerohero import (
     zerohero_is_in_window,
     zerohero_window_end_for,
     zerocharge_is_in_window,
+    zerocharge_effective_cap_kwh,
     zerocharge_monthly_cap_kwh,
     zerocharge_period_key,
 )
@@ -6202,7 +6203,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             current_import_cap = max(
                 0.0,
-                zerocharge_monthly_cap_kwh(config, current_period)
+                zerocharge_effective_cap_kwh(config, current_period)
                 - current_import_used,
             )
             import_groups: list[str | None] = [None] * n
@@ -6214,7 +6215,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 remaining_import_cap = (
                     current_import_cap
                     if tariff_day == current_period
-                    else zerocharge_monthly_cap_kwh(config, ts)
+                    else zerocharge_effective_cap_kwh(config, ts)
                 )
                 if remaining_import_cap <= 1e-9:
                     continue
@@ -6332,7 +6333,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "zerocharge_window_start": config.zerocharge_start,
             "zerocharge_window_end": config.zerocharge_end,
             "zerocharge_import_cap_kwh": round(config.zerocharge_import_cap_kwh, 4),
-            "zerocharge_import_cap_mode": "daily_average_monthly_pool",
+            "zerocharge_import_cap_mode": "fair_use_guide",
             "zerocharge_period_key": zerocharge_period,
             "zerocharge_monthly_cap_kwh": round(
                 zerocharge_monthly_cap_kwh(config, zerocharge_period)

@@ -263,7 +263,7 @@
           "globird_zerohero_import_limit_kw": "No-import threshold",
           "globird_zerocharge_start": "Custom ZeroCharge start",
           "globird_zerocharge_end": "Custom ZeroCharge end",
-          "globird_zerocharge_import_cap_kwh": "ZeroCharge daily-average allowance"
+          "globird_zerocharge_import_cap_kwh": "ZeroCharge daily fair-use guide (kWh)"
         },
         "data_description": {
           "globird_plan": "Choose FOUR4FREE automatic when PowerSync receives a complete tariff schedule from Tesla or another imported source. Choose FOUR4FREE manual/custom to enter the exact account rates and periods from your GloBird Welcome Pack. Both FOUR4FREE modes stay outside ZeroHero caps and credits. Choose the matching ZeroHero contract, including the pre-Jul 2026 and Jul 2026 variants with 10c on the first 15 kWh, for its separate settlement rules.",
@@ -275,7 +275,7 @@
           "globird_zerohero_import_limit_kw": "Only used when GloBird plan is ZeroHero custom. Jul 2026 uses 0.03 kWh per hour over 18:00-21:00, giving a 0.09 kWh total import allowance for the evening credit.",
           "globird_zerocharge_start": "Only used when GloBird plan is ZeroHero custom. Jul 2026 free import starts at 12:00.",
           "globird_zerocharge_end": "Only used when GloBird plan is ZeroHero custom. Jul 2026 free import ends at 15:00.",
-          "globird_zerocharge_import_cap_kwh": "Only used when GloBird plan is ZeroHero custom. This is the configured daily-average kWh allowance. PowerSync multiplies it by the number of days in the local calendar month to form the ZeroCharge free-import pool."
+          "globird_zerocharge_import_cap_kwh": "Only used when GloBird plan is ZeroHero custom. This is GloBird's daily fair-use guide, not a cap. PowerSync treats every kWh in the ZeroCharge window as free and never stops charging at it; the guide is only shown for reference."
         },
         "submit": "Next"
       },
@@ -2754,7 +2754,7 @@
           "globird_zerohero_import_limit_kw": "No-import threshold",
           "globird_zerocharge_start": "Custom ZeroCharge start",
           "globird_zerocharge_end": "Custom ZeroCharge end",
-          "globird_zerocharge_import_cap_kwh": "ZeroCharge daily-average allowance",
+          "globird_zerocharge_import_cap_kwh": "ZeroCharge daily fair-use guide (kWh)",
           "aemo_spike_enabled": "Enable spike detection",
           "aemo_region": "NEM region",
           "aemo_spike_threshold": "Spike threshold",
@@ -2770,7 +2770,7 @@
           "globird_zerohero_import_limit_kw": "Only used when GloBird plan is ZeroHero custom. Jul 2026 uses 0.03 kWh per hour over 18:00-21:00, giving a 0.09 kWh total import allowance for the evening credit.",
           "globird_zerocharge_start": "Only used when GloBird plan is ZeroHero custom. Jul 2026 free import starts at 12:00.",
           "globird_zerocharge_end": "Only used when GloBird plan is ZeroHero custom. Jul 2026 free import ends at 15:00.",
-          "globird_zerocharge_import_cap_kwh": "Only used when GloBird plan is ZeroHero custom. This is the configured daily-average kWh allowance. PowerSync multiplies it by the number of days in the local calendar month to form the ZeroCharge free-import pool.",
+          "globird_zerocharge_import_cap_kwh": "Only used when GloBird plan is ZeroHero custom. This is GloBird's daily fair-use guide, not a cap. PowerSync treats every kWh in the ZeroCharge window as free and never stops charging at it; the guide is only shown for reference.",
           "aemo_spike_enabled": "Required for GloBird and AEMO VPP plans that include spike export payments. Disable if your plan does not pay for spike exports.",
           "aemo_region": "Your NEM region determines which AEMO price feed is monitored. Check your electricity bill if unsure.",
           "aemo_spike_threshold": "Battery exports when the AEMO wholesale price exceeds this value. Default 3,000 in the selected market price unit matches most GloBird and VPP plans. Only change if your plan specifies a different threshold.",
