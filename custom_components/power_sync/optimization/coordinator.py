@@ -25040,7 +25040,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             remaining_zerocharge_kwh = max(
                 0.0,
-                zerocharge_monthly_cap_kwh(zerohero_config, current_period)
+                zerocharge_effective_cap_kwh(zerohero_config, current_period)
                 - current_import_used,
             )
             timestamps = self._price_timestamps(len(import_prices))
@@ -25050,7 +25050,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 remaining_zerocharge_kwh = (
                     remaining_zerocharge_kwh
                     if tariff_day == current_period
-                    else zerocharge_monthly_cap_kwh(zerohero_config, timestamp)
+                    else zerocharge_effective_cap_kwh(zerohero_config, timestamp)
                 )
                 zerocharge_slots.append(
                     remaining_zerocharge_kwh > 1e-6
