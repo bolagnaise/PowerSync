@@ -449,7 +449,9 @@ auto-migrate existing saved ZeroHero settings.
 
 Base import and feed-in rates still come from the Tesla tariff or PowerSync
 custom tariff. ZeroHero Super Export is modeled separately as a capped export
-top-up, and ZeroCharge is modeled separately as a capped free-import window.
+top-up, and ZeroCharge is modeled separately as a free-import window. GloBird
+calls ZeroCharge's 50 kWh a day a fair-use guide, not a cap, so every kWh in the
+window is free and PowerSync never stops charging at it.
 If your tariff already shows the Super Export rate across the evening window,
 PowerSync still pays it only on the daily bucket (for example 15 kWh). Window
 export beyond the bucket is valued at the tariff's feed-in rate just before the

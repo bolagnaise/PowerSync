@@ -263,7 +263,9 @@ def test_credit_is_included_when_window_stays_under_threshold():
     assert result.credit_value == pytest.approx(1.0)
 
 
-def test_zerocharge_import_credit_applies_only_to_capped_window_imports():
+def test_zerocharge_is_fair_use_so_every_window_import_is_free():
+    # 50 kWh a day is GloBird's fair-use guide, not a cap: imports past the
+    # monthly guide still earn the free-import credit.
     config = zerohero.zerohero_config_from_settings(
         {"globird_plan": "zerohero_jul_2026"}
     )
@@ -278,7 +280,7 @@ def test_zerocharge_import_credit_applies_only_to_capped_window_imports():
     )
 
     assert used == pytest.approx(1600.0)
-    assert credit == pytest.approx(5.0)
+    assert credit == pytest.approx(30.0 * 0.50 + 30.0 * 0.60)
 
 
 def test_zerocharge_monthly_pool_allows_50kwh_early_in_month():

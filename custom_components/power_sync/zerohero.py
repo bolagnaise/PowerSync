@@ -4,9 +4,10 @@ ZeroHero is not a simple TOU export rate.  The Super Export rate applies only
 to a capped daily export bucket, and the daily credit depends on keeping import
 under a small allowance during the evening window.
 
-ZeroCharge's configured cap is a daily-average allowance.  It forms a single
-pool for each local calendar month; the helper functions below deliberately use
-the timestamp's local calendar rather than a fixed 24-hour window.
+ZeroCharge's configured 50 kWh a day is GloBird's fair-use guide, pooled over
+the bill, not a cap (Ben, 2026-12-11; HA follows Cloud since 2026-12-16).  The
+window is free for every kWh: the monthly pool is still reported as a guide,
+but settlement and the optimizer never stop charging at it.
 """
 from __future__ import annotations
 
@@ -494,6 +495,21 @@ def zerocharge_monthly_cap_kwh(
 # Short alias useful to callers that describe the allowance as a month cap.
 zerocharge_month_cap_kwh = zerocharge_monthly_cap_kwh
 
+# A per-day bound no home can import in a three-hour window: it keeps the
+# optimizer's group constraint in place but never binds.
+ZEROCHARGE_FAIR_USE_KWH_PER_DAY = 1000.0
+
+
+def zerocharge_effective_cap_kwh(
+    config: ZeroHeroConfig,
+    ts: datetime | str,
+) -> float:
+    """Return the ZeroCharge kWh priced free in a month: fair use, never capped."""
+    guide = zerocharge_monthly_cap_kwh(config, ts)
+    if guide <= 0 or config.zerocharge_import_cap_kwh <= 0:
+        return 0.0
+    return guide / config.zerocharge_import_cap_kwh * ZEROCHARGE_FAIR_USE_KWH_PER_DAY
+
 
 def _is_in_window(ts: datetime, start_value: str, end_value: str) -> bool:
     """Return True when a timestamp is inside a local HH:MM window."""
@@ -545,7 +561,7 @@ def settle_zerocharge_imports(
         imported = max(0.0, import_kwh[idx] if idx < len(import_kwh) else 0.0)
         price = max(0.0, import_prices[idx] if idx < len(import_prices) else 0.0)
         used = used_by_period.get(period, 0.0)
-        remaining = max(0.0, zerocharge_monthly_cap_kwh(config, ts) - used)
+        remaining = max(0.0, zerocharge_effective_cap_kwh(config, ts) - used)
         eligible = min(imported, remaining)
         used += imported
         used_by_period[period] = used
