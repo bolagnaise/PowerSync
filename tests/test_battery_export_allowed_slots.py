@@ -3180,16 +3180,17 @@ def test_globird_zerocharge_limits_grid_charge_to_configured_window(
 
     assert allowed == [True, True, False, False, False, False]
 
+    # 1550 kWh is July's fair-use guide, not a cap: charging stays allowed.
     coordinator._actual_zerocharge_import_kwh_today = 1550.0
     assert coordinator._grid_charge_allowed_slots(
         import_prices=[0.0] * 6,
         solar_forecast=[0.0] * 6,
         load_forecast=[0.0] * 6,
         current_soc=0.50,
-    ) == [False] * 6
+    ) == [True, True, False, False, False, False]
 
 
-def test_globird_zerocharge_monthly_exhaustion_blocks_tomorrows_allowance(
+def test_globird_zerocharge_past_monthly_guide_still_allows_tomorrow(
     opt_module,
     monkeypatch,
 ):
@@ -3227,7 +3228,7 @@ def test_globird_zerocharge_monthly_exhaustion_blocks_tomorrows_allowance(
         if timestamp.date() == tomorrow and 11 <= timestamp.hour < 14
     ]
     assert len(tomorrow_zerocharge) == 36
-    assert all(not allowed[idx] for idx in tomorrow_zerocharge)
+    assert all(allowed[idx] for idx in tomorrow_zerocharge), 'fair use: the guide never blocks charging'
 
 
 def test_globird_zerocharge_uses_one_month_pool_for_multiple_local_days(
@@ -3259,9 +3260,10 @@ def test_globird_zerocharge_uses_one_month_pool_for_multiple_local_days(
     coordinator._apply_zerohero_optimizer_inputs(import_prices, export_prices)
 
     month_key = "2026-08"
-    assert coordinator._last_zerocharge_bonus_cap_kwh == pytest.approx(1500.0)
+    # Fair use: the free-import bound is 1000 kWh a day, far above the guide.
+    assert coordinator._last_zerocharge_bonus_cap_kwh == pytest.approx(30950.0)
     assert coordinator._last_import_bonus_caps_by_group == {
-        month_key: pytest.approx(1500.0),
+        month_key: pytest.approx(30950.0),
     }
     active_groups = {
         group
@@ -3297,7 +3299,7 @@ def test_globird_zerocharge_keeps_month_to_date_pool_across_local_days(
     )
 
     assert coordinator._last_import_bonus_caps_by_group == {
-        "2026-08": pytest.approx(1537.5),
+        "2026-08": pytest.approx(30987.5),
     }
 
 
@@ -3328,7 +3330,7 @@ def test_globird_overnight_zerocharge_stays_in_same_month_at_midnight(opt_module
     }
     assert active_groups == {"2026-08"}
     assert coordinator._last_import_bonus_caps_by_group == {
-        "2026-08": pytest.approx(1550.0),
+        "2026-08": pytest.approx(31000.0),
     }
 
 
@@ -3352,8 +3354,8 @@ def test_globird_zerocharge_splits_august_and_september_pools(opt_module):
     )
 
     assert coordinator._last_import_bonus_caps_by_group == {
-        "2026-08": pytest.approx(1550.0),
-        "2026-09": pytest.approx(1500.0),
+        "2026-08": pytest.approx(31000.0),
+        "2026-09": pytest.approx(30000.0),
     }
 
 
@@ -3387,8 +3389,8 @@ def test_globird_zerocharge_stale_forecast_does_not_reset_current_month_state(
     assert coordinator._actual_zerocharge_period_key == "2026-09"
     assert coordinator._actual_zerocharge_import_kwh_month == pytest.approx(100.0)
     assert coordinator._last_import_bonus_caps_by_group == {
-        "2026-08": pytest.approx(1550.0),
-        "2026-09": pytest.approx(1400.0),
+        "2026-08": pytest.approx(31000.0),
+        "2026-09": pytest.approx(29900.0),
     }
 
 
