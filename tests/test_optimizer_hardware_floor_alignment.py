@@ -1573,6 +1573,97 @@ def test_disable_idle_deadline_retry_keeps_projected_plan_when_base_slots_drift(
     )
 
 
+def test_non_converged_projection_keeps_plan_that_drifts_below_deadline(
+    battery_optimizer_module,
+    monkeypatch,
+):
+    """Ticket #206: a cycling projection that lands just under Charge By Time.
+
+    Every command-mode pass is a feasible HiGHS solve, but the passes never
+    settle and the projected plan reaches 99.48% at the deadline against the
+    99.5% effective target. That projection drift discarded the whole plan for
+    a self-consumption hold, which cancelled an active export and never
+    grid-charges toward the deadline. A converged plan with the same drift is
+    kept, so the non-converged plan must be kept too.
+    """
+    import random
+
+    module = battery_optimizer_module
+    _select_backend(module, monkeypatch, "highs")
+    monkeypatch.setattr(
+        module.BatteryOptimizer,
+        "_mode_constraints_match",
+        staticmethod(lambda *_args: False),
+    )
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=13_500,
+        max_charge_w=5_000,
+        max_discharge_w=9_000,
+        efficiency=0.92,
+        backup_reserve=0.20,
+        hardware_reserve=0.05,
+        interval_minutes=5,
+        horizon_hours=24,
+        terminal_weight=0.0,
+    )
+    optimizer.allow_greedy_fallback = False
+    deadline = 17 * 12
+    optimizer.pre_window_slot = deadline
+    optimizer.pre_window_soc_target = 1.0
+
+    def five_minute(hourly):
+        return [value for value in hourly for _ in range(12)]
+
+    grid_charge_allowed = five_minute([
+        False, True, True, False, False, False, False, True, False, True,
+        False, True, True, True, True, False, False, False, False, True,
+        False, False, False, True,
+    ])
+    # No grid charging in the two hours before the deadline.
+    grid_charge_allowed[deadline - 24:deadline] = [False] * 24
+    rng = random.Random(0)
+    load = [round(rng.uniform(0.3, 2.5), 2) for _ in range(24 * 12)]
+
+    result = optimizer.optimize(
+        import_prices=five_minute([
+            0.456, 0.089, 0.391, 0.274, 0.322, 0.421, 0.283, 0.442, 0.265,
+            0.223, 0.219, 0.189, 0.252, 0.393, 0.388, 0.185, 0.264, 0.161,
+            0.148, 0.347, 0.292, 0.243, 0.419, 0.297,
+        ]),
+        export_prices=five_minute([
+            0.099, 0.287, 0.2, 0.032, 0.022, 0.29, 0.14, 0.086, 0.019, 0.061,
+            0.287, 0.024, 0.109, 0.255, 0.1, 0.091, 0.036, 0.277, 0.115,
+            0.017, 0.065, 0.204, 0.217, 0.143,
+        ]),
+        solar_forecast=five_minute([
+            0.0, 0.15, 0.0, 0.88, 0.62, 0.0, 0.0, 0.0, 1.69, 0.0, 0.0, 3.53,
+            1.45, 3.94, 1.08, 1.24, 0.0, 1.68, 0.0, 2.2, 0.0, 2.43, 1.59, 2.07,
+        ]),
+        load_forecast=load,
+        current_soc=0.47,
+        allow_battery_export=[True] * (24 * 12),
+        allow_grid_charge=True,
+        grid_charge_allowed=grid_charge_allowed,
+        disable_idle=False,
+    )
+
+    target = result.lp_stats["pre_window_effective_target"]
+    actions = result.schedule.actions
+    # The reported variant: the projection misses the deadline by a fraction.
+    assert target == pytest.approx(0.995)
+    assert target - 0.01 < actions[deadline - 1].soc < (
+        target - module.MODE_PROJECTION_DEADLINE_TOLERANCE_SOC
+    )
+    assert result.solver_used == "highs"
+    assert result.feasible and not result.degraded
+    assert result.lp_stats["mode_iterations"] == module.MODE_PROJECTION_MAX_ITERATIONS
+    assert result.lp_stats["mode_converged"] is False
+    assert result.lp_stats["fallback_reason"] == "mode_non_convergence_projected_highs"
+    assert result.lp_stats["deadline_unmet_after_mode_projection"] is True
+    assert any(action.action == "charge" for action in actions[:deadline])
+    assert any(action.action == "export" for action in actions)
+
+
 @pytest.mark.parametrize("cost_neutral_enabled", [False, True])
 def test_disable_idle_deadline_projection_uses_effective_runtime_action(
     battery_optimizer_module,

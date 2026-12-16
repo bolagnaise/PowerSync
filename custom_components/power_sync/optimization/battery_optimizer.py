@@ -4440,6 +4440,12 @@ class BatteryOptimizer:
                         for vehicle, series in plan.ev_charge_by_vehicle_w.items()
                     }
 
+                def deadline_soc(plan: OptimizerResult) -> float:
+                    actions = plan.schedule.actions or []
+                    if not deadline_slot or deadline_slot > len(actions):
+                        return 0.0
+                    return float(actions[deadline_slot - 1].soc)
+
                 last_ev = ev_kwh(last_result)
                 last_meets_deadline = self._schedule_meets_effective_deadline(
                     last_result.schedule, last_result.lp_stats
@@ -4457,10 +4463,13 @@ class BatteryOptimizer:
                             for vehicle, kwh in last_ev.items()
                         )
                         and (
-                            not last_meets_deadline
-                            or self._schedule_meets_effective_deadline(
+                            self._schedule_meets_effective_deadline(
                                 plan.schedule, plan.lp_stats
                             )
+                            if last_meets_deadline
+                            # A miss keeps the plan, so a cheaper pass must
+                            # not land further below the deadline target.
+                            else deadline_soc(plan) >= deadline_soc(last_result)
                         )
                         and cost(plan) < best_cost
                     ):
@@ -4732,16 +4741,12 @@ class BatteryOptimizer:
                     return _retain_deadline_plan(
                         last_result, MODE_PROJECTION_MAX_ITERATIONS
                     )
-                last_result.feasible = False
-                last_result.lp_stats.update(
-                    {
-                        "fallback_reason": (
-                            "mode_non_convergence_executable_deadline"
-                        ),
-                        "deadline_unmet_after_mode_projection": True,
-                    }
-                )
-                last_result.reserve_recommendation = {}
+                # Every pass here was a feasible HiGHS solve, so the miss is
+                # the command-mode projection, not an unreachable target. Keep
+                # the projected plan, as the converged case does: the
+                # self-consumption hold never grid-charges toward the deadline
+                # and would also cancel every planned export (ticket #206).
+                last_result.lp_stats["deadline_unmet_after_mode_projection"] = True
             return _finish_projection(last_result)
         finally:
             if _soc_below_reserve:

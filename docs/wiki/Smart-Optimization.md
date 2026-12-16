@@ -740,7 +740,11 @@ home load leaves too little charging time or headroom. PowerSync can keep a
 usable plan for the rest of the day when the solver verifies that plan at a
 lower reachable charge level. If the 5-minute plan then lands a fraction of a
 percent below that lower level, PowerSync keeps the earlier plan that reached
-it rather than dropping to a self-consumption hold without grid charging. The 24-hour Action Plan and battery-power graph
+it rather than dropping to a self-consumption hold without grid charging. The
+same applies when the plan's battery modes do not settle within the solver's
+passes and the final 5-minute plan lands just short of the Charge By Time
+target: PowerSync keeps that plan, including any planned exports and grid
+charging, instead of switching to a self-consumption hold. The 24-hour Action Plan and battery-power graph
 show those periods as self-consumption and battery-to-home power.
 
 ## Controlled Calibration (Tesla Powerwall)
