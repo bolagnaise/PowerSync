@@ -12847,6 +12847,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return external_state
 
         state = getattr(self, "_optimizer_force_state", None)
+        if (
+            getattr(self, "battery_system", "") == "tesla"
+            and force_state_getter
+            and not shared_force_state.get("active")
+            and isinstance(state, dict)
+            and state.get("active")
+        ):
+            # Tesla optimizer forces are only confirmed through the shared
+            # service state. Once a manual call, restore or native revoke has
+            # cleared it, the old tariff expiry no longer proves the force is
+            # applied; retire the lease so the next cycle re-issues instead of
+            # only extending it (ticket 236).
+            self._clear_optimizer_force_state()
+            return {"active": False}
         optimizer_state_matches = (
             isinstance(state, dict)
             and state.get("active")
