@@ -3931,3 +3931,42 @@ async def test_foreign_tariff_still_blocks_baseline_restore_without_normal_revis
         assert s.store.data['tariff_intent'] == 'baseline'
     finally:
         await recovered._cancel_watch()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('later_rule, allowed', [('battery_ok', True), ('pv_only', True), (None, False), ('invalid', False)])
+async def test_slow_gateway_refresh_cannot_expire_valid_cloud_export_proof(setup, later_rule, allowed):
+    """Ticket #236: a slow DCQ refresh after the cloud read must not deny export."""
+    s = setup
+    cloud_export_fallback(s, 'battery_ok')
+    client = s.adapter.client
+    plain_snapshot = type(client).get_snapshot
+    async def slow_snapshot(self):
+        snapshot = await plain_snapshot(self)
+        s.state.at += 4.0
+        return snapshot
+    async def elapse(seconds):
+        # Concurrent awaits overlap: the clock ends at the slowest finish.
+        start = s.state.at
+        await asyncio.sleep(0)
+        s.state.at = max(s.state.at, start + seconds)
+    async def cloud_read():
+        s.state.cloud_reads += 1
+        rule = s.state.cloud_export_rule
+        await elapse(2.0)
+        return rule
+    async def slow_refresh(config):
+        if s.state.cloud_reads == 1:
+            s.state.cloud_export_rule = later_rule
+        await elapse(4.0)
+        return await plain_snapshot(client)
+    type(client).get_snapshot = slow_snapshot
+    client.get_control_snapshot = slow_refresh
+    s.adapter.read_export_rule = cloud_read
+    try:
+        assert await s.adapter.guard() is allowed
+        assert (s.adapter.guard_denial_reason is None) is allowed
+        assert s.state.cloud_reads == 2
+    finally:
+        type(client).get_snapshot = plain_snapshot
+    assert not s.state.events

@@ -556,9 +556,20 @@ class NativeMaxChargeAdapter:
                 started = self.monotonic()
                 raw = self._snapshot.raw.get("config") if isinstance(self._snapshot.raw, dict) else None
                 refresh = getattr(self.client, "get_control_snapshot", None)
-                self._snapshot = await asyncio.wait_for(
+                sample = asyncio.wait_for(
                     refresh(raw) if isinstance(raw, dict) and callable(refresh)
                     else self.client.get_snapshot(), timeout=10)
+                if self.direction == "discharge":
+                    # A slow refresh can outlive the cloud permission proof
+                    # taken before it (ticket #236). Re-read it alongside the
+                    # refresh so both proofs share one window; adverse or
+                    # failed reads still deny.
+                    self._snapshot, _ = await asyncio.gather(
+                        sample, self._observe_export_rule(raw), return_exceptions=True)
+                    if isinstance(self._snapshot, BaseException):
+                        raise self._snapshot
+                else:
+                    self._snapshot = await sample
                 self._observed_at = self._sample_started(self._snapshot, started)
             self.guard_denial_reason = "native_max_policy_denied"
             permitted = self._forcing_permitted(preparing=preparing)
