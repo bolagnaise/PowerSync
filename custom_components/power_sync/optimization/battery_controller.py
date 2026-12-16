@@ -59,6 +59,42 @@ ReserveReading = collections.namedtuple("ReserveReading", "percent trust source"
 TRUSTED_FOR_PERSIST = frozenset({ReserveTrust.LIVE, ReserveTrust.CLOUD_FRESH})
 
 
+# Reserve values PowerSync wrote itself (temporary pulses, discharge zero,
+# restores). Tesla's cloud site_info can keep returning an earlier value, and
+# the cached reading stays "fresh" for TESLA_SITE_INFO_MAX_AGE_SECONDS, so a
+# readback that matches one of our own recent writes is not evidence of a
+# change made by the user. Window = cache max age plus a 5 minute margin.
+RECENT_RESERVE_WRITE_WINDOW_SECONDS = TESLA_SITE_INFO_MAX_AGE_SECONDS + 300
+_RECENT_RESERVE_WRITES_KEY = "power_sync_recent_reserve_writes"
+
+
+def record_reserve_write(hass: Any, percent: int) -> None:
+    """Remember a reserve value PowerSync is about to write to the hardware."""
+    data = getattr(hass, "data", None)
+    if not isinstance(data, dict):
+        return
+    now = time.monotonic()
+    writes = [
+        (stamp, value)
+        for stamp, value in data.get(_RECENT_RESERVE_WRITES_KEY, [])
+        if now - stamp <= RECENT_RESERVE_WRITE_WINDOW_SECONDS
+    ]
+    writes.append((now, int(percent)))
+    data[_RECENT_RESERVE_WRITES_KEY] = writes
+
+
+def was_reserve_recently_written(hass: Any, percent: int | None) -> bool:
+    """True if PowerSync wrote this reserve value within the recent window."""
+    data = getattr(hass, "data", None)
+    if percent is None or not isinstance(data, dict):
+        return False
+    now = time.monotonic()
+    return any(
+        value == int(percent) and 0 <= now - stamp <= RECENT_RESERVE_WRITE_WINDOW_SECONDS
+        for stamp, value in data.get(_RECENT_RESERVE_WRITES_KEY, [])
+    )
+
+
 def _coerce_reserve_percent(value: Any) -> int | None:
     try:
         reserve = int(round(float(value)))
