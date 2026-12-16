@@ -108,6 +108,11 @@ LIFETIME_TOTAL_KEYS = (
     "lifetime_battery_discharged_kwh",
     "lifetime_home_kwh",
 )
+LIFETIME_DAY_ANCHOR_KEY = "day_anchor"
+# Longest offline gap replayed from Tesla Day history before re-seeding.
+LIFETIME_DAY_CATCHUP_MAX_DAYS = 31
+# Bound Tesla calendar_history calls per hourly lifetime refresh.
+LIFETIME_DAY_FETCHES_PER_REFRESH = 4
 
 
 _TERMINAL_GRID_STATUS_VALUES = {
@@ -3450,6 +3455,9 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
         self._lifetime_last_fetch: float = 0
         self._lifetime_fetch_failed: bool = False
         self._lifetime_totals_restored: bool = False
+        # Site-local day whose Tesla day totals were last folded into the
+        # lifetime counters: {"date": "YYYY-MM-DD", "values": {key: kWh}}.
+        self._lifetime_day_anchor: dict[str, Any] | None = None
         self._lifetime_totals_store = Store(
             hass,
             LIFETIME_TOTALS_STORE_VERSION,
@@ -3919,15 +3927,35 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
             return
 
         self._lifetime_totals = totals
+        anchor = data.get(LIFETIME_DAY_ANCHOR_KEY) if isinstance(data, dict) else None
+        if isinstance(anchor, dict) and isinstance(anchor.get("date"), str):
+            try:
+                date.fromisoformat(anchor["date"])
+            except ValueError:
+                anchor = None
+            else:
+                self._lifetime_day_anchor = {
+                    "date": anchor["date"],
+                    "values": self._coerce_lifetime_totals(anchor.get("values")),
+                }
         _LOGGER.info("Restored Tesla lifetime totals from storage")
 
     async def async_flush_lifetime_totals(self) -> None:
         """Persist lifetime totals so recorder-safe maxima survive restarts."""
         if not self._lifetime_totals or not hasattr(self._lifetime_totals_store, "async_save"):
             return
-        await self._lifetime_totals_store.async_save(
-            {key: round(value, 3) for key, value in self._lifetime_totals.items()}
-        )
+        payload: dict[str, Any] = {
+            key: round(value, 3) for key, value in self._lifetime_totals.items()
+        }
+        if self._lifetime_day_anchor:
+            payload[LIFETIME_DAY_ANCHOR_KEY] = {
+                "date": self._lifetime_day_anchor["date"],
+                "values": {
+                    key: round(value, 3)
+                    for key, value in self._lifetime_day_anchor["values"].items()
+                },
+            }
+        await self._lifetime_totals_store.async_save(payload)
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from Tesla API (Teslemetry or Fleet API)."""
@@ -5309,20 +5337,13 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
             _LOGGER.error(f"Error fetching calendar history: {err}")
             return None
 
-    async def async_refresh_lifetime_totals(self) -> dict[str, float] | None:
-        """Sum calendar_history period=lifetime into a small dict of kWh totals.
-
-        Tesla returns Wh per bucket (yearly bins from install date). Result is
-        cached in ``self._lifetime_totals`` so sensors return the last good value
-        between refreshes; on permanent failure (e.g. unsupported endpoint),
-        ``_lifetime_fetch_failed`` short-circuits subsequent calls.
-        """
-        history = await self.async_get_calendar_history(period="lifetime")
-        if not history:
-            return self._lifetime_totals
-
+    @staticmethod
+    def _sum_calendar_energy_totals(time_series: Any) -> dict[str, float]:
+        """Sum Tesla calendar_history energy rows (Wh) into lifetime keys (kWh)."""
         totals = {key: 0.0 for key in LIFETIME_TOTAL_KEYS}
-        for ts in history.get("time_series", []) or []:
+        for ts in time_series or []:
+            if not isinstance(ts, dict):
+                continue
             totals["lifetime_solar_kwh"] += (ts.get("solar_energy_exported") or 0)
             totals["lifetime_grid_import_kwh"] += (ts.get("grid_energy_imported") or 0)
             totals["lifetime_grid_export_kwh"] += (
@@ -5341,14 +5362,104 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
             )
 
         # Tesla returns Wh; convert to kWh
-        for k in totals:
-            totals[k] = round(totals[k] / 1000.0, 3)
+        return {key: round(value / 1000.0, 3) for key, value in totals.items()}
 
-        totals = self._clamp_lifetime_totals(totals)
-        self._lifetime_totals = totals
-        self._lifetime_last_fetch = time.monotonic()
-        await self.async_flush_lifetime_totals()
-        return totals
+    async def _async_calendar_energy_totals(
+        self, period: str, end_date: str | None = None
+    ) -> dict[str, float] | None:
+        """Fetch one calendar_history period and sum it, or None on failure."""
+        history = await self.async_get_calendar_history(period=period, end_date=end_date)
+        if not history:
+            return None
+        return self._sum_calendar_energy_totals(history.get("time_series"))
+
+    async def _async_site_today(self) -> date:
+        """Return today's date in the Tesla site's installation time zone."""
+        from zoneinfo import ZoneInfo
+
+        tz_name = "Australia/Brisbane"
+        site_info = await self.async_get_site_info()
+        if site_info:
+            tz_name = site_info.get("installation_time_zone") or tz_name
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = ZoneInfo("Australia/Brisbane")
+        return datetime.now(tz).date()
+
+    async def async_refresh_lifetime_totals(self) -> dict[str, float] | None:
+        """Advance the lifetime kWh counters from Tesla's day-by-day history.
+
+        Tesla's ``period=lifetime`` aggregate can grow more slowly than its own
+        Day totals (#480), so it only seeds the counters. After that, the growth
+        of each site-local day's ``period=day`` totals is added, including the
+        remainder of days that ended between refreshes. Values are cached in
+        ``self._lifetime_totals`` and persisted with the day anchor.
+        """
+        today = await self._async_site_today()
+        anchor = self._lifetime_day_anchor
+        anchor_date: date | None = None
+        if anchor:
+            try:
+                anchor_date = date.fromisoformat(anchor["date"])
+            except (KeyError, TypeError, ValueError):
+                anchor_date = None
+            if anchor_date is not None and (
+                anchor_date > today
+                or (today - anchor_date).days > LIFETIME_DAY_CATCHUP_MAX_DAYS
+            ):
+                _LOGGER.warning(
+                    "Lifetime totals day anchor %s is outside the catch-up window "
+                    "(today %s); re-seeding from Tesla's lifetime history",
+                    anchor_date,
+                    today,
+                )
+                anchor_date = None
+
+        if anchor_date is None or not self._lifetime_totals:
+            seed = await self._async_calendar_energy_totals("lifetime")
+            if seed is None:
+                return self._lifetime_totals
+            today_values = await self._async_calendar_energy_totals(
+                "day", today.isoformat()
+            )
+            if today_values is None:
+                return self._lifetime_totals
+            # Tesla's lifetime aggregate already includes today so far, so the
+            # new anchor starts from today's current values without adding them.
+            self._lifetime_totals = self._clamp_lifetime_totals(seed)
+            self._lifetime_day_anchor = {"date": today.isoformat(), "values": today_values}
+            self._lifetime_last_fetch = time.monotonic()
+            await self.async_flush_lifetime_totals()
+            return self._lifetime_totals
+
+        totals = dict(self._lifetime_totals)
+        anchor_values = dict(anchor.get("values") or {})
+        day = anchor_date
+        fetches = 0
+        while fetches < LIFETIME_DAY_FETCHES_PER_REFRESH:
+            values = await self._async_calendar_energy_totals("day", day.isoformat())
+            fetches += 1
+            if values is None:
+                break
+            for key in LIFETIME_TOTAL_KEYS:
+                value = values.get(key, 0.0)
+                seen = anchor_values.get(key, 0.0) if day == anchor_date else 0.0
+                if value > seen:
+                    totals[key] = round(totals.get(key, 0.0) + value - seen, 3)
+                values[key] = max(value, seen)
+            anchor_values = values
+            anchor_date = day
+            self._lifetime_day_anchor = {"date": day.isoformat(), "values": values}
+            if day >= today:
+                break
+            day = day + timedelta(days=1)
+
+        if fetches and self._lifetime_day_anchor is not anchor:
+            self._lifetime_totals = self._clamp_lifetime_totals(totals)
+            self._lifetime_last_fetch = time.monotonic()
+            await self.async_flush_lifetime_totals()
+        return self._lifetime_totals
 
 
 class DemandChargeCoordinator(DataUpdateCoordinator):

@@ -698,6 +698,150 @@ def test_tesla_lifetime_totals_clamp_prevents_recorder_decrease():
     assert clamped["lifetime_grid_export_kwh"] == 604.96
 
 
+class _FakeLifetimeStore:
+    def __init__(self, data=None) -> None:
+        self.data = data
+        self.saved = []
+
+    async def async_load(self):
+        return self.data
+
+    async def async_save(self, data):
+        self.saved.append(data)
+        self.data = data
+
+
+def _tesla_day_row(discharged_wh, from_solar_wh, from_grid_wh, home_wh=0):
+    return {
+        "timestamp": "2026-12-13T00:00:00+10:00",
+        "battery_energy_exported": discharged_wh,
+        "battery_energy_imported_from_solar": from_solar_wh,
+        "battery_energy_imported_from_grid": from_grid_wh,
+        "consumer_energy_imported_from_battery": home_wh,
+    }
+
+
+def _lifetime_tesla(monkeypatch, history, today, store=None):
+    tesla = coordinator.TeslaEnergyCoordinator(
+        _FakeHass(),
+        "site-1",
+        "token",
+        entry_id="entry-1",
+    )
+    tesla._lifetime_totals_store = store or _FakeLifetimeStore()
+    calls = []
+
+    async def fake_history(period="day", kind="energy", end_date=None):
+        calls.append((period, end_date))
+        rows = history.get((period, end_date))
+        if rows is None:
+            return None
+        return {"period": period, "time_series": rows}
+
+    async def fake_today():
+        return today[0]
+
+    monkeypatch.setattr(tesla, "async_get_calendar_history", fake_history)
+    monkeypatch.setattr(tesla, "_async_site_today", fake_today)
+    return tesla, calls
+
+
+def test_tesla_lifetime_battery_totals_follow_day_history_not_lifetime_aggregate(monkeypatch):
+    """#480: Tesla's lifetime aggregate grows ~22% slower than its Day totals."""
+    from datetime import date as _date
+
+    history = {
+        # Tesla's lifetime aggregate (low) seeds the counters once.
+        ("lifetime", None): [_tesla_day_row(4_154_600, 3_400_000, 894_600)],
+        ("day", "2026-12-13"): [_tesla_day_row(2_000, 1_000, 500)],
+    }
+    today = [_date(2026, 12, 13)]
+    store = _FakeLifetimeStore()
+    tesla, calls = _lifetime_tesla(monkeypatch, history, today, store)
+
+    seeded = asyncio.run(tesla.async_refresh_lifetime_totals())
+    assert seeded["lifetime_battery_discharged_kwh"] == 4154.6
+    assert seeded["lifetime_battery_charged_kwh"] == 4294.6
+    assert store.saved[-1]["day_anchor"]["date"] == "2026-12-13"
+
+    # Later the same day Tesla's Day view reaches 30 kWh discharged.
+    history[("day", "2026-12-13")] = [_tesla_day_row(30_000, 20_000, 8_000)]
+    totals = asyncio.run(tesla.async_refresh_lifetime_totals())
+    assert totals["lifetime_battery_discharged_kwh"] == pytest.approx(4154.6 + 28.0)
+    assert totals["lifetime_battery_charged_kwh"] == pytest.approx(4294.6 + 26.5)
+
+    # The day closes at Tesla's 50.5 / 44.7 kWh after the last refresh; the next
+    # refresh on 14 Dec adds the rest of 13 Dec plus 14 Dec so far.
+    history[("day", "2026-12-13")] = [_tesla_day_row(50_500, 26_600, 18_100)]
+    history[("day", "2026-12-14")] = [_tesla_day_row(1_500, 0, 1_000)]
+    today[0] = _date(2026, 12, 14)
+    totals = asyncio.run(tesla.async_refresh_lifetime_totals())
+    assert totals["lifetime_battery_discharged_kwh"] == pytest.approx(4154.6 + (50.5 - 2.0) + 1.5)
+    assert totals["lifetime_battery_charged_kwh"] == pytest.approx(4294.6 + (44.7 - 1.5) + 1.0)
+    assert ("lifetime", None) in calls and calls.count(("lifetime", None)) == 1
+    assert store.saved[-1]["day_anchor"] == {
+        "date": "2026-12-14",
+        "values": {
+            key: pytest.approx(value)
+            for key, value in tesla._sum_calendar_energy_totals(
+                history[("day", "2026-12-14")]
+            ).items()
+        },
+    }
+
+
+def test_tesla_lifetime_day_totals_survive_restart_and_failed_fetch(monkeypatch):
+    from datetime import date as _date
+
+    persisted = {key: 100.0 for key in coordinator.LIFETIME_TOTAL_KEYS}
+    persisted["day_anchor"] = {
+        "date": "2026-12-13",
+        "values": {"lifetime_battery_discharged_kwh": 10.0},
+    }
+    store = _FakeLifetimeStore(persisted)
+    history = {}
+    today = [_date(2026, 12, 13)]
+    tesla, calls = _lifetime_tesla(monkeypatch, history, today, store)
+    asyncio.run(tesla.async_restore_lifetime_totals())
+
+    # A failed Day fetch leaves the counters unchanged and does not re-seed.
+    assert asyncio.run(tesla.async_refresh_lifetime_totals())[
+        "lifetime_battery_discharged_kwh"
+    ] == 100.0
+    assert calls == [("day", "2026-12-13")]
+    assert store.saved == []
+
+    # A downward Tesla revision never decreases the counter or double-counts.
+    history[("day", "2026-12-13")] = [_tesla_day_row(9_000, 0, 0)]
+    assert asyncio.run(tesla.async_refresh_lifetime_totals())[
+        "lifetime_battery_discharged_kwh"
+    ] == 100.0
+    history[("day", "2026-12-13")] = [_tesla_day_row(12_000, 0, 0)]
+    assert asyncio.run(tesla.async_refresh_lifetime_totals())[
+        "lifetime_battery_discharged_kwh"
+    ] == pytest.approx(102.0)
+
+
+def test_tesla_lifetime_day_anchor_outside_window_reseeds_monotonic(monkeypatch):
+    from datetime import date as _date
+
+    persisted = {key: 5000.0 for key in coordinator.LIFETIME_TOTAL_KEYS}
+    persisted["day_anchor"] = {"date": "2026-10-01", "values": {}}
+    store = _FakeLifetimeStore(persisted)
+    history = {
+        ("lifetime", None): [_tesla_day_row(4_200_000, 3_400_000, 890_000)],
+        ("day", "2026-12-16"): [_tesla_day_row(3_000, 0, 0)],
+    }
+    tesla, calls = _lifetime_tesla(monkeypatch, history, [_date(2026, 12, 16)], store)
+    asyncio.run(tesla.async_restore_lifetime_totals())
+
+    totals = asyncio.run(tesla.async_refresh_lifetime_totals())
+
+    assert calls == [("lifetime", None), ("day", "2026-12-16")]
+    assert totals["lifetime_battery_discharged_kwh"] == 5000.0
+    assert store.saved[-1]["day_anchor"]["date"] == "2026-12-16"
+
+
 def test_tesla_lifetime_totals_coerces_persisted_values():
     tesla = coordinator.TeslaEnergyCoordinator(
         _FakeHass(),
