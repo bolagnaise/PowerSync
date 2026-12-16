@@ -1840,8 +1840,14 @@ def observe_recorded_ev_stop(
     if not charging:
         confirm_powersync_ev_stop(hass, config_entry, vehicle_id, observed_at=observed_at)
         return
-    from ..action_events import observe_ev_stop
     vid = _ownership_loadpoint_id(hass, config_entry, vehicle_id)
+    if (powersync_start_in_progress(hass, config_entry, vehicle_id)
+            or powersync_start_in_progress(hass, config_entry, vid)):
+        # PowerSync's own start can make the car charge before the start
+        # claims its lease and replaces the last command. That charge is the
+        # start, not an earlier stop failing (ticket #247).
+        return
+    from ..action_events import observe_ev_stop
     commands = get_ev_last_commands(hass, config_entry)
     for candidate_id in _candidate_vehicle_ids(vid, commands):
         command = commands.get(candidate_id)

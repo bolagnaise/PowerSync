@@ -967,6 +967,42 @@ def test_fresh_continuing_charge_after_accepted_stop_emits_safety_event(monkeypa
     assert ev_ownership.get_ev_last_commands(hass, entry)["car"]["success"] is True
 
 
+def test_powersync_start_in_progress_is_not_reported_as_failed_stop(monkeypatch):
+    """Ticket #247: Scheduled stopped the car at 13:21, then restarted it at
+    13:36. The car began charging before the start claimed its lease, so the
+    unsettled 13:21 stop was still the last command and the new charge raised
+    a false "still reports charging 90 seconds after the stop" alert."""
+    from unittest.mock import Mock
+    hass, entry = _Hass(), _Entry()
+    hass.bus = SimpleNamespace(async_fire=Mock())
+    vehicle_id = "5YJTEST0000000001"
+    monkeypatch.setattr(ev_ownership, "_now_iso", lambda: (
+        datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat())
+    ev_ownership.record_ev_command(
+        hass, entry, vehicle_id, command="stop_scheduled", success=True,
+    )
+    runtime = hass.data["power_sync"][entry.entry_id]
+    runtime[ev_ownership.EV_STARTS_IN_PROGRESS_KEY] = {vehicle_id: 1}
+
+    ev_ownership.observe_recorded_ev_stop(
+        hass, entry, vehicle_id, observed_at=datetime.now(timezone.utc), charging=True,
+    )
+
+    failures = [c.args[1] for c in hass.bus.async_fire.call_args_list
+                if c.args[0] == "power_sync_ev_stop_failed"]
+    assert failures == []
+    assert runtime.get("ev_stop_alerts", {}) == {}
+
+    # Without a running PowerSync start the same charge is still a failed stop.
+    runtime[ev_ownership.EV_STARTS_IN_PROGRESS_KEY] = {}
+    ev_ownership.observe_recorded_ev_stop(
+        hass, entry, vehicle_id, observed_at=datetime.now(timezone.utc), charging=True,
+    )
+    failures = [c.args[1] for c in hass.bus.async_fire.call_args_list
+                if c.args[0] == "power_sync_ev_stop_failed"]
+    assert len(failures) == 1
+
+
 def test_future_stop_observation_cannot_clear_provisional_lease_or_emit_confirmation():
     from unittest.mock import Mock
     hass, entry = _Hass(), _Entry()
