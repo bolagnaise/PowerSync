@@ -2336,8 +2336,16 @@ def test_new_cars_learn_from_trips_but_saved_cars_keep_their_settings():
 
 def test_tesla_target_suggestion_respects_the_50_percent_charge_limit_floor(monkeypatch):
     executor, _saved = _suggestion_executor(
-        monkeypatch, points=_commute_points(use=15.0), settings=_w3rt1e_settings(target_soc=100))
+        monkeypatch, points=_commute_points(use=15.0), settings=_w3rt1e_settings(target_soc=30))
     result = executor.setting_suggestions("VIN8420")
     # 15% daily use + 15% reserve would be 30%, below what a Tesla accepts.
     targets = [s["suggested"] for s in result["suggestions"] if s["kind"] == "target_soc"]
     assert targets == [50]
+
+
+def test_learned_target_never_lowers_a_tesla_owner_target(monkeypatch):
+    """Live 2026-12-16: Learn moved TESSY 80 -> 50% and it skipped charging at 61%."""
+    executor, _saved = _suggestion_executor(
+        monkeypatch, points=_commute_points(use=15.0), settings=_w3rt1e_settings(target_soc=80))
+    result = executor.setting_suggestions("VIN8420")
+    assert not [s for s in result["suggestions"] if s["kind"] == "target_soc"]

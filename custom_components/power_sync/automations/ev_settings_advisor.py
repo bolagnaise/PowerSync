@@ -24,8 +24,10 @@ Rules
   return, unknown SOC, charging while away) is left out rather than
   undercounted. The suggestion is the 80th percentile of daily use plus
   ``RESERVE_SOC``, rounded up to 5 and clamped to [``MIN_TARGET_SOC``, 100],
-  from at least ``MIN_USE_SAMPLES`` days, and only when it differs from the
-  saved target by ``MIN_TARGET_CHANGE``.
+  from at least ``MIN_USE_SAMPLES`` days, and only when it is at least
+  ``MIN_TARGET_CHANGE`` above the saved target. Learning only ever raises the
+  target: the saved target is the owner's floor (a learned 50% left a car at
+  61% uncharged overnight, Dec 2026), so a lower routine is never suggested.
 * Policy conflict: "Solar + home battery" without grid after the floor has no
   grid fallback. When even a full home battery above its floor cannot lift
   the car from its typical plug-in SOC to the target, the conflict is
@@ -259,7 +261,8 @@ def suggest_settings(
     if len(uses) >= MIN_USE_SAMPLES:
         need = _percentile(uses, 0.8) + RESERVE_SOC
         target = int(min(100, max(min_target_soc, math.ceil(need / 5) * 5)))
-        if saved_target is None or abs(target - saved_target) >= MIN_TARGET_CHANGE:
+        # Only raise: the owner's saved target is a floor learning never lowers.
+        if saved_target is None or target - saved_target >= MIN_TARGET_CHANGE:
             suggestions.append({
                 "kind": "target_soc",
                 "current": saved_target,

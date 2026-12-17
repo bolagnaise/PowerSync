@@ -97,7 +97,7 @@ def test_irregular_departures_are_not_suggested():
 
 def test_target_soc_follows_real_daily_use_with_reserve():
     result = advisor.suggest_settings(
-        _commutes(use=20.0), _settings(target_soc=90), tz=BRISBANE, car_capacity_kwh=86,
+        _commutes(use=20.0), _settings(target_soc=20), tz=BRISBANE, car_capacity_kwh=86,
     )
     target = next(s for s in result["suggestions"] if s["kind"] == "target_soc")
     # 20% daily use + 15% reserve = 35% -> rounded up to 5.
@@ -124,7 +124,7 @@ def test_several_trips_in_one_day_are_one_days_use():
             points.append(Point(day.replace(hour=back), soc, True))
 
     result = advisor.suggest_settings(
-        points, _settings(target_soc=90), tz=BRISBANE, car_capacity_kwh=86,
+        points, _settings(target_soc=20), tz=BRISBANE, car_capacity_kwh=86,
     )
 
     target = next(s for s in result["suggestions"] if s["kind"] == "target_soc")
@@ -234,7 +234,7 @@ def test_no_conflict_when_grid_is_allowed_or_target_is_reachable(overrides):
 
 
 def test_apply_builds_an_update_without_touching_saved_settings():
-    settings = _settings(target_soc=90)
+    settings = _settings(target_soc=20)
     snapshot = {k: (dict(v) if isinstance(v, dict) else v) for k, v in settings.items()}
     result = advisor.suggest_settings(_commutes(), settings, tz=BRISBANE, car_capacity_kwh=86)
     update = advisor.apply_suggestions(settings, result)
@@ -269,12 +269,37 @@ def test_bad_inputs_are_ignored():
 def test_tesla_target_suggestion_never_goes_below_its_50_percent_limit():
     """Live 2026-11-30: a 35% suggestion failed every day on both Teslas."""
     result = advisor.suggest_settings(
-        _commutes(use=20.0), _settings(target_soc=90), tz=BRISBANE,
+        _commutes(use=20.0), _settings(target_soc=30), tz=BRISBANE,
         car_capacity_kwh=86, min_target_soc=50,
     )
     target = next(s for s in result["suggestions"] if s["kind"] == "target_soc")
     assert target["suggested"] == 50
-    assert advisor.apply_suggestions(_settings(target_soc=90), result)["target_soc"] == 50
+    assert advisor.apply_suggestions(_settings(target_soc=30), result)["target_soc"] == 50
+
+
+@pytest.mark.parametrize("saved", [80, 90, 50, 45])
+def test_learning_never_lowers_the_saved_target(saved):
+    """Live 2026-12-16: Learn set TESSY 80 -> 50% and it sat at 61% all night.
+
+    The owner's saved target is a floor. A lighter routine than the target
+    allows (or a raise smaller than MIN_TARGET_CHANGE) suggests nothing.
+    """
+    result = advisor.suggest_settings(
+        _commutes(use=16.0), _settings(target_soc=saved), tz=BRISBANE,
+        car_capacity_kwh=86, min_target_soc=50,
+    )
+    assert not [s for s in result["suggestions"] if s["kind"] == "target_soc"]
+    assert "target_soc" not in advisor.apply_suggestions(_settings(target_soc=saved), result)
+
+
+def test_learning_still_raises_a_target_below_daily_use():
+    result = advisor.suggest_settings(
+        _commutes(use=50.0, start_soc=90.0), _settings(target_soc=50), tz=BRISBANE,
+        car_capacity_kwh=86, min_target_soc=50,
+    )
+    target = next(s for s in result["suggestions"] if s["kind"] == "target_soc")
+    # 50% daily use + 15% reserve = 65%, above the saved 50%.
+    assert target["current"] == 50 and target["suggested"] == 65
 
 
 def test_tesla_conflict_does_not_offer_an_unsettable_target():
