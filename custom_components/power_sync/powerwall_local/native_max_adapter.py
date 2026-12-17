@@ -328,7 +328,8 @@ class NativeMaxChargeAdapter:
         key = ("optimization_max_grid_import_w" if self.direction == "charge"
                else "optimization_max_grid_export_w")
         software = config.get(key)
-        if software in (None, 0):
+        # Import: only blank is unset; a saved 0 W means no grid import.
+        if software is None or (software == 0 and self.direction != "charge"):
             return True
         return (not unconstrained and type(software) in (int, float) and math.isfinite(software)
                 and software > 0 and native_limit <= software)

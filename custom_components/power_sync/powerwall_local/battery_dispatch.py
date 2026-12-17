@@ -232,7 +232,8 @@ def manual_power_limits_kw(snapshot: Any, config: dict, learned_discharge_w: flo
         charge = min(charge, _number(learned_charge_w, "gateway charge limit"))
     discharge = export_discharge_ceiling_w(config, learned_discharge_w)
     user_import = config.get("optimization_max_grid_import_w")
-    if user_import not in (None, 0):
+    # A saved 0 W means no grid import; only blank is unset.
+    if user_import is not None:
         site_import = min(site_import if site_import is not None else math.inf, _number(user_import, "import limit"))
     if site_import is not None:
         charge = min(charge, site_import - load + solar)
@@ -297,7 +298,7 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict,
         )
     imported, exported = site_grid_limits_w(snapshot, config)
     software_import = config.get("optimization_max_grid_import_w")
-    if software_import not in (None, 0):
+    if software_import is not None:
         value = _number(software_import, "site import limit")
         imported = value if imported is None else min(imported, value)
     site_info = (getattr(snapshot, "raw", {}) or {}).get("config", {}).get("site_info", {})
@@ -440,8 +441,8 @@ def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, ta
         raise GridChargingPermissionError("Grid charging is disabled", "configured_grid_charging_disabled")
     maximum = min(TIMED_DISPATCH_MAX_W, _number(config.get("optimization_max_charge_w", 5000), "charge limit"))
     import_limit = config.get("optimization_max_grid_import_w")
-    # Existing setup uses None/zero for an automatic (unset) site import cap.
-    headroom = maximum if import_limit in (None, 0) else _number(import_limit, "grid import limit") - load + solar
+    # Blank is an automatic (unset) site import cap; a saved 0 W means no grid import.
+    headroom = maximum if import_limit is None else _number(import_limit, "grid import limit") - load + solar
     if site_import is not None:
         headroom = min(headroom, site_import - load + solar)
     reservation = _number(config.get("native_ev_unobserved_w", 0), "native EV reservation")

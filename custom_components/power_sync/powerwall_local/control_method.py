@@ -210,7 +210,8 @@ def select_route(config, direction, snapshot=None, *, local_available=False, loc
         elif direction == "charge":
             configured = config.get("optimization_max_grid_import_w")
             bound = min(imported if imported is not None else math.inf,
-                        configured if configured not in (None, 0) else math.inf)
+                        # A saved 0 W means no grid import; only blank is unset.
+                        configured if configured is not None else math.inf)
             required = min(maximum, max(0, bound - load + solar))
             inverter_flow = required
         else:

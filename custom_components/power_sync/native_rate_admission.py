@@ -323,7 +323,8 @@ def site_import_cap_w(entry, runtime):
         if isinstance(info, dict) and info.get("max_site_meter_power_ac") is not None:
             cap = site_grid_limits_w(snapshot)[0]
             configured = {**entry.data, **entry.options}.get("optimization_max_grid_import_w")
-            if configured not in (None, 0):
+            # A saved 0 W is a real limit (no grid import); blank is unset.
+            if configured not in (None, ""):
                 cap = min(cap if cap is not None else math.inf, _number(configured))
             elif cap is None:
                 # The gateway explicitly reports no import limit and PowerSync
@@ -362,7 +363,8 @@ def tariff_charge_needs_no_ev_headroom(entry, runtime):
         return False
     software = []
     configured = {**entry.data, **entry.options}.get("optimization_max_grid_import_w")
-    if _limit_set(configured):
+    # A saved 0 W is a real limit (no grid import); blank is unset.
+    if configured not in (None, ""):
         software.append(_number(configured))
     if recorded := runtime.get("native_site_limits_state"):
         from .powerwall_local.native_site_limits import recorded_limits_w, identity_for_entry

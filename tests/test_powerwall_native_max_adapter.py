@@ -3760,7 +3760,7 @@ async def test_no_limit_site_lets_native_max_run_with_managed_ev(setup):
     """
     s = setup
     s.state.config['site_info']['max_site_meter_power_ac'] = 1e9  # Tesla "unset"
-    s.settings['optimization_max_grid_import_w'] = 0  # HA zero = no software cap
+    s.settings['optimization_max_grid_import_w'] = None  # blank = no software cap
     await s.budget.admit_managed(
         'VIN', {'site': 'site', 'identity': 'provider:car', 'reserved_w': 11000},
         {}, lambda: True,
@@ -3781,7 +3781,7 @@ async def test_no_limit_site_lets_native_max_run_with_managed_ev(setup):
 async def test_no_limit_coexistence_still_needs_fresh_explicit_no_cap_evidence(setup, variant):
     s = setup
     s.state.config['site_info']['max_site_meter_power_ac'] = 1e9
-    s.settings['optimization_max_grid_import_w'] = 0
+    s.settings['optimization_max_grid_import_w'] = None
     if variant == 'software_cap':
         # A PowerSync cap that Tesla's full-rate charge cannot enforce.
         s.settings['optimization_max_grid_import_w'] = 30000
@@ -3821,7 +3821,7 @@ async def test_slow_watch_read_keeps_free_window_charge_with_managed_ev(setup):
     """
     s = setup
     s.state.config['site_info']['max_site_meter_power_ac'] = 1e9
-    s.settings['optimization_max_grid_import_w'] = 0
+    s.settings['optimization_max_grid_import_w'] = None
     await s.budget.admit_managed(
         'VIN', {'site': 'site', 'identity': 'provider:car', 'reserved_w': 11000},
         {}, lambda: True,

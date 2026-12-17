@@ -57,8 +57,10 @@ def native_max_charge_eligibility(*, source: str, requested_power_w,
     if software_import_max_w is not None:
         if configured is None or configured < 0:
             return denied("software_import_limit_invalid")
-        # Home Assistant's zero setting explicitly means no software cap.
-        if configured > 0 and (imported is None or imported > configured):
+        # A saved 0 W means no grid import, so full-rate grid charging is off.
+        if configured == 0:
+            return denied("software_import_limit_blocks_charge")
+        if imported is None or imported > configured:
             return denied("software_import_limit_requires_local_control")
     pending = _number(pending_ev_w)
     if (ev_coexistence is not True

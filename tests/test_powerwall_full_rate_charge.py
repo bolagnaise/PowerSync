@@ -56,9 +56,12 @@ def test_native_max_cannot_erase_current_permissions_or_site_limits(changes,reas
     assert not result.eligible and result.reason==reason
 
 
-def test_explicit_unlimited_import_and_configured_zero_setting():
+def test_blank_import_limit_is_unlimited_and_zero_blocks_charging():
     assert eligible(native_import_max_w=None,software_import_max_w=None).eligible
-    assert eligible(native_import_max_w=None,software_import_max_w=0).eligible
+    # A saved 0 W means no grid import, so full-rate grid charging is refused.
+    blocked = eligible(native_import_max_w=None,software_import_max_w=0)
+    assert not blocked.eligible
+    assert blocked.reason == "software_import_limit_blocks_charge"
 
 
 def test_verified_native_site_controller_can_coexist_with_ev_demand():
