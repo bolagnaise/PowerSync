@@ -1955,6 +1955,77 @@ def test_solar_configuration_stays_in_existing_ev_mode_without_changing_session_
     assert out["calls"][0][2]["policy"] == "solar_only"
 
 
+def test_ev_panel_shared_circuit_matches_the_app_and_saves_with_readback():
+    script = (
+        "const fs = require('fs'); const vm = require('vm');"
+        + BROWSER_STUBS
+        + "vm.createContext(context);"
+        + f"vm.runInContext(fs.readFileSync({json.dumps(str(STRATEGY_PATH))}, 'utf8'), context);"
+        + r"""
+  const Panel = vm.runInContext('PowerSyncEVPanel', context);
+  const from = vm.runInContext('_sharedCircuitFrom', context);
+  const ok = value => ({ status: 'fulfilled', value });
+  const parsed = {
+    on: from(ok({ success: true, shared_circuit_supported: true, settings: { shared_circuit_enabled: true, shared_circuit_limit_amps: 32 } })),
+    old: from(ok({ success: true, settings: { shared_circuit_enabled: false } })),
+    failed: from({ status: 'rejected', reason: new Error('404') }),
+  };
+  const panel = new Panel();
+  panel._data = { sharedCircuit: { enabled: false, limit: 32 } };
+  const off = panel._sharedCircuitHtml(2);
+  const none = panel._sharedCircuitHtml(0);
+  panel._data = { sharedCircuit: { enabled: true, limit: 32 } };
+  const on = panel._sharedCircuitHtml(2);
+  const keptWithoutCars = panel._sharedCircuitHtml(0);
+  panel._sharedCircuitDraft = '3';
+  const invalid = panel._sharedCircuitHtml(2);
+  panel._sharedCircuitDraft = null;
+  let stored = { shared_circuit_enabled: false, shared_circuit_limit_amps: 32, phase_type: 'single' };
+  const posts = [];
+  panel._hass = { callApi: async (method, path, body) => {
+    if (method === 'POST') { posts.push([path, body]); stored = { ...stored, ...body }; }
+    return { success: true, shared_circuit_supported: true, settings: stored };
+  } };
+  panel._loadData = async () => {};
+  panel._cacheKey = () => 'k';
+  panel._scheduleRender = () => {};
+  (async () => {
+    const saved = await panel._saveSharedCircuit({ shared_circuit_enabled: true });
+    const notice = panel._notice;
+    stored.shared_circuit_limit_amps = 40;  // Home Assistant ignores the write.
+    panel._hass.callApi = async (method, path, body) => {
+      if (method === 'POST') posts.push([path, body]);
+      return { success: true, settings: { ...stored, shared_circuit_limit_amps: 32 } };
+    };
+    const rejected = await panel._saveSharedCircuit({ shared_circuit_limit_amps: 40 });
+    console.log(JSON.stringify({ parsed, off, none, on, keptWithoutCars, invalid, saved, notice, rejected, error: panel._notice, posts }));
+  })();
+"""
+    )
+    out = _run(script)
+    assert out["parsed"] == {"on": {"enabled": True, "limit": 32}, "old": None, "failed": None}
+    assert "Chargers share one circuit" in out["off"]
+    assert "Share one circuit" in out["off"]
+    assert "Splits one circuit's limit between cars." in out["off"]
+    assert 'role="switch"' in out["off"] and "checked" not in out["off"]
+    assert "data-shared-circuit-limit" not in out["off"]
+    assert ">Off<" in out["off"]
+    assert out["none"] == ""
+    assert "On · 32 A shared" in out["on"]
+    assert "checked" in out["on"] and "Circuit limit (A)" in out["on"]
+    assert "Breaker or load-sharing limit, whichever is lower." in out["on"]
+    assert "data-shared-circuit-limit" in out["keptWithoutCars"]
+    assert "Enter a whole number from 6 to 400 A." in out["invalid"]
+    assert out["saved"] is True
+    assert "confirmed by Home Assistant" in out["notice"]["message"]
+    assert out["rejected"] is False
+    assert out["error"]["type"] == "error"
+    assert out["posts"] == [
+        ["power_sync/ev/home_power/settings", {"shared_circuit_enabled": True}],
+        ["power_sync/ev/home_power/settings", {"shared_circuit_limit_amps": 40}],
+    ]
+
+
 def test_custom_duration_plus_moves_one_minute():
     out = _run_board(r"""
   const card = new T.PsControlsCard(), calls = [];

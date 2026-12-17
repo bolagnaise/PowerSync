@@ -5231,6 +5231,7 @@ const EV_PANEL_PATHS = {
   autoSuggestions: 'power_sync/ev/auto_schedule/suggestions',
   autoToggle: 'power_sync/ev/auto_schedule/toggle',
   sharedCharger: 'power_sync/ev/shared_charger',
+  homePower: 'power_sync/ev/home_power/settings',
   vehicleConfig: 'power_sync/ev/vehicle_config',
   vehicles: 'power_sync/ev/vehicles',
   boost: 'power_sync/ev/boost',
@@ -5292,6 +5293,18 @@ const EV_SMART_FIELDS = {
 // Grid may be used by Any source ('cheapest'), or by Solar + home battery after the floor.
 function evSmartUsesGrid(chargeFrom, gridAfterFloor) {
   return chargeFrom === 'cheapest' || (chargeFrom === 'solar_battery' && gridAfterFloor === true);
+}
+
+// Bounds match MIN/MAX_SHARED_CIRCUIT_LIMIT_AMPS in automations/ev_phase_allocator.py.
+const SHARED_CIRCUIT_MIN_AMPS = 6;
+const SHARED_CIRCUIT_MAX_AMPS = 400;
+
+function _sharedCircuitFrom(result) {
+  const body = result?.status === 'fulfilled' ? result.value : null;
+  const settings = body?.success === false ? null : body?.settings;
+  if (!settings || body.shared_circuit_supported !== true) return null;
+  const limit = Number(settings.shared_circuit_limit_amps);
+  return { enabled: settings.shared_circuit_enabled === true, limit: Number.isFinite(limit) ? limit : 32 };
 }
 
 class PowerSyncEVPanel extends HTMLElement {
@@ -5486,7 +5499,7 @@ class PowerSyncEVPanel extends HTMLElement {
       throw new Error(status.error || 'EV status API unavailable');
     }
 
-    const [solar, price, scheduled, autoStatus, vehicleConfig, vehicles, sharedCharger, autoSettings, optimization] = await Promise.allSettled([
+    const [solar, price, scheduled, autoStatus, vehicleConfig, vehicles, sharedCharger, autoSettings, optimization, homePower] = await Promise.allSettled([
       this._hass.callApi('GET', EV_PANEL_PATHS.solar),
       this._hass.callApi('GET', EV_PANEL_PATHS.price),
       this._hass.callApi('GET', EV_PANEL_PATHS.scheduled),
@@ -5496,6 +5509,7 @@ class PowerSyncEVPanel extends HTMLElement {
       this._hass.callApi('GET', EV_PANEL_PATHS.sharedCharger),
       this._hass.callApi('GET', EV_PANEL_PATHS.autoSettings),
       this._hass.callApi('GET', EV_PANEL_PATHS.optimization),
+      this._hass.callApi('GET', EV_PANEL_PATHS.homePower),
     ]);
 
     const modeErrors = [];
@@ -5532,6 +5546,8 @@ class PowerSyncEVPanel extends HTMLElement {
       sharedCharger: unwrap(sharedCharger, 'shared_charger', null),
       // Optional: older integrations have no ev_return; never an error.
       evReturn: optimization.status === 'fulfilled' ? (optimization.value?.ev_return || {}) : {},
+      // Optional: integrations without the shared circuit setting hide the card.
+      sharedCircuit: _sharedCircuitFrom(homePower),
       modeErrors,
       fetchedAt: new Date().toISOString(),
     };
@@ -6114,6 +6130,100 @@ class PowerSyncEVPanel extends HTMLElement {
           font-weight: 600;
           line-height: 1.35;
         }
+        .circuit-card {
+          margin: 0 0 14px;
+        }
+        .circuit-card .mode-head {
+          grid-template-columns: auto minmax(0, 1fr) auto;
+        }
+        .circuit-summary {
+          color: var(--secondary-text-color);
+          font-size: 12px;
+          font-weight: 700;
+          white-space: nowrap;
+        }
+        label.circuit-row {
+          margin: 0;
+          text-transform: none;
+          line-height: 1.2;
+          cursor: pointer;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          min-height: 44px;
+        }
+        .circuit-row .circuit-label {
+          display: block;
+          color: var(--primary-text-color);
+          font-size: 14px;
+          font-weight: 700;
+        }
+        .circuit-row .circuit-sub {
+          margin-top: 2px;
+          color: var(--secondary-text-color);
+          font-size: 12px;
+          font-weight: 500;
+          line-height: 1.35;
+        }
+        input.circuit-switch {
+          box-sizing: border-box;
+          min-height: 28px;
+          padding: 0;
+          appearance: none;
+          -webkit-appearance: none;
+          position: relative;
+          flex: none;
+          width: 46px;
+          height: 28px;
+          margin: 0;
+          border: 0;
+          border-radius: 14px;
+          background: rgba(127, 127, 127, 0.35);
+          cursor: pointer;
+          transition: background 0.15s ease;
+        }
+        input.circuit-switch::after {
+          content: "";
+          position: absolute;
+          top: 3px;
+          left: 3px;
+          width: 22px;
+          height: 22px;
+          border-radius: 50%;
+          background: #fff;
+          box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+          transition: transform 0.15s ease;
+        }
+        input.circuit-switch:checked {
+          background: var(--success-color, #43a047);
+        }
+        input.circuit-switch:checked::after {
+          transform: translateX(18px);
+        }
+        input.circuit-switch:focus-visible {
+          outline: 2px solid var(--primary-color, #03a9f4);
+          outline-offset: 2px;
+        }
+        input.circuit-switch:disabled {
+          opacity: 0.5;
+          cursor: wait;
+        }
+        .circuit-limit {
+          display: flex;
+          align-items: flex-end;
+          gap: 8px;
+          margin-top: 8px;
+          padding-top: 10px;
+          border-top: 1px solid var(--divider-color);
+        }
+        .circuit-limit .field {
+          flex: 1;
+          min-width: 0;
+        }
+        .circuit-limit .command {
+          min-height: 38px;
+        }
         .byd-vehicle {
           display: grid;
           gap: 9px;
@@ -6292,6 +6402,7 @@ class PowerSyncEVPanel extends HTMLElement {
         ${this._sharedChargerHtml()}
         ${this._awayCarsHtml()}
         ${this._bydVehiclesHtml()}
+        ${this._sharedCircuitHtml(loadpoints.length)}
         ${this._modeSectionsHtml()}
       </ha-card>
     `;
@@ -6440,6 +6551,61 @@ class PowerSyncEVPanel extends HTMLElement {
     const label = presentation.status === 'active' ? 'Smart Schedule window active' : 'Next Smart Schedule window';
     const source = this._title(window.source || 'unknown');
     return `<div class="planned-window" role="status" aria-label="${this._escAttr(`${label}: ${this._formatPlannedWindowTime(window.start_time)} to ${this._formatPlannedWindowTime(window.end_time)}, ${source}. Planned information only; it does not confirm a charger command.`)}">${this._escHtml(label)}: ${this._escHtml(this._formatPlannedWindowTime(window.start_time))}–${this._escHtml(this._formatPlannedWindowTime(window.end_time))} (${this._escHtml(source)}). Planned information only; charger measurements remain authoritative.</div>`;
+  }
+
+  // Mirrors the mobile app's Home Power card "Chargers share one circuit":
+  // one switch, and the circuit limit once it is on.
+  _sharedCircuitHtml(loadpointCount) {
+    const circuit = this._data?.sharedCircuit;
+    if (!circuit || (!loadpointCount && !circuit.enabled)) return '';
+    const busy = !!this._savingKey;
+    const summary = circuit.enabled ? `On · ${circuit.limit} A shared` : 'Off';
+    const draft = this._sharedCircuitDraft ?? String(circuit.limit);
+    const limit = Number(draft);
+    const valid = Number.isInteger(limit) && limit >= SHARED_CIRCUIT_MIN_AMPS && limit <= SHARED_CIRCUIT_MAX_AMPS;
+    return `
+      <div class="mode-card circuit-card" data-shared-circuit>
+        <div class="mode-head">
+          <ha-icon icon="mdi:transit-connection-variant"></ha-icon>
+          <div class="mode-title">Chargers share one circuit</div>
+          <div class="circuit-summary">${this._escHtml(summary)}</div>
+        </div>
+        <label class="circuit-row" for="shared-circuit-enabled">
+          <span>
+            <span class="circuit-label">Share one circuit</span>
+            <div class="circuit-sub">Splits one circuit's limit between cars.</div>
+          </span>
+          <input id="shared-circuit-enabled" class="circuit-switch" type="checkbox" role="switch" data-shared-circuit-toggle
+            aria-label="Chargers share one circuit" ${circuit.enabled ? 'checked' : ''} ${busy ? 'disabled' : ''}>
+        </label>
+        ${circuit.enabled ? `
+          <div class="circuit-limit">
+            <div class="field">
+              <label for="shared-circuit-limit">Circuit limit (A)</label>
+              <input id="shared-circuit-limit" type="number" inputmode="numeric" min="${SHARED_CIRCUIT_MIN_AMPS}" max="${SHARED_CIRCUIT_MAX_AMPS}" step="1"
+                data-shared-circuit-limit value="${this._escAttr(draft)}" aria-invalid="${valid ? 'false' : 'true'}" aria-describedby="shared-circuit-limit-help" ${busy ? 'disabled' : ''}>
+            </div>
+            <button class="command primary" data-shared-circuit-save ${busy || !valid || limit === circuit.limit ? 'disabled' : ''}>Save</button>
+          </div>
+          <div class="field-help" id="shared-circuit-limit-help">${valid
+            ? 'Breaker or load-sharing limit, whichever is lower.'
+            : `Enter a whole number from ${SHARED_CIRCUIT_MIN_AMPS} to ${SHARED_CIRCUIT_MAX_AMPS} A.`}</div>` : ''}
+      </div>`;
+  }
+
+  async _saveSharedCircuit(patch) {
+    const path = EV_PANEL_PATHS.homePower;
+    const message = Object.hasOwn(patch, 'shared_circuit_enabled')
+      ? `Chargers share one circuit turned ${patch.shared_circuit_enabled ? 'on' : 'off'} and confirmed by Home Assistant.`
+      : `Shared circuit limit set to ${patch.shared_circuit_limit_amps} A and confirmed by Home Assistant.`;
+    const saved = await this._settingsWrite('shared-circuit', message, async request => {
+      this._requirePatch((await request('POST', path, patch)).settings, patch);
+      const confirmed = (await request('GET', path)).settings;
+      this._requirePatch(confirmed, patch);
+      return confirmed;
+    });
+    if (saved) this._sharedCircuitDraft = null;
+    return saved;
   }
 
   _sharedChargerHtml() {
@@ -7186,6 +7352,32 @@ class PowerSyncEVPanel extends HTMLElement {
     this.shadowRoot.querySelectorAll('[data-shared-save]').forEach((button) => {
       button.addEventListener('click', () => this._saveSharedVehicle(button.dataset.sharedSave === 'new', sharedAtRender));
     });
+    this.shadowRoot.querySelector('[data-shared-circuit-toggle]')?.addEventListener('change', (event) => {
+      this._saveSharedCircuit({ shared_circuit_enabled: event.target.checked });
+    });
+    const circuitLimit = this.shadowRoot.querySelector('[data-shared-circuit-limit]');
+    const circuitSave = this.shadowRoot.querySelector('[data-shared-circuit-save]');
+    const circuitLimitValue = () => {
+      const limit = Number(circuitLimit?.value);
+      return Number.isInteger(limit) && limit >= SHARED_CIRCUIT_MIN_AMPS && limit <= SHARED_CIRCUIT_MAX_AMPS ? limit : null;
+    };
+    // Update in place while typing so a re-render never steals focus.
+    circuitLimit?.addEventListener('input', () => {
+      this._sharedCircuitDraft = circuitLimit.value;
+      const limit = circuitLimitValue();
+      circuitLimit.setAttribute('aria-invalid', limit === null ? 'true' : 'false');
+      const help = this.shadowRoot.getElementById('shared-circuit-limit-help');
+      if (help) help.textContent = limit === null
+        ? `Enter a whole number from ${SHARED_CIRCUIT_MIN_AMPS} to ${SHARED_CIRCUIT_MAX_AMPS} A.`
+        : 'Breaker or load-sharing limit, whichever is lower.';
+      if (circuitSave) circuitSave.disabled = !!this._savingKey || limit === null || limit === this._data?.sharedCircuit?.limit;
+    });
+    const saveCircuitLimit = () => {
+      const limit = circuitLimitValue();
+      if (limit !== null && limit !== this._data?.sharedCircuit?.limit) this._saveSharedCircuit({ shared_circuit_limit_amps: limit });
+    };
+    circuitSave?.addEventListener('click', saveCircuitLimit);
+    circuitLimit?.addEventListener('keydown', (event) => { if (event.key === 'Enter') saveCircuitLimit(); });
     this.shadowRoot.querySelectorAll('[data-suggestion-accept]').forEach((button) => {
       button.addEventListener('click', () => {
         const vehicleId = button.dataset.suggestionAccept;
