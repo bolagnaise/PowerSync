@@ -2259,6 +2259,53 @@ def test_auto_apply_runs_once_a_day_only_when_opted_in(monkeypatch, opted_in):
     assert set(update) <= {"departure_times", "target_soc"}
 
 
+def test_car_set_limit_is_marked_and_cleared_by_an_app_edit():
+    from power_sync.automations.tesla_target_sync import (
+        TargetLink, reconcile, target_set_on_car,
+    )
+    from dataclasses import asdict
+    # In sync at 50%; the owner raises the limit to 80% on the car.
+    synced = TargetLink(baseline=50, observed_at=100)
+    target, link, send = reconcile(50, synced, 80, 200, 201)
+    assert (target, send, link.car_edit_at) == (80, False, 201)
+    # Later matching reports keep the mark.
+    _, kept, _ = reconcile(80, link, 80, 300, 301)
+    assert kept.car_edit_at == 201
+    # Restored from storage (and tolerated by an older journal without it).
+    profile = _NS(_tesla_target_link=asdict(kept))
+    assert target_set_on_car(profile)
+    assert TargetLink.restore({k: v for k, v in asdict(kept).items() if k != "car_edit_at"}).car_edit_at == 0
+    assert not target_set_on_car(_NS(_tesla_target_link={}))
+    # Any app edit takes ownership back, and its acknowledgement keeps it.
+    edited = kept.app_edit(80, 400)
+    assert edited.car_edit_at == 0
+    from dataclasses import replace
+    _, acked, _ = reconcile(70, replace(edited, sent_at=401, attempts=1), 70, 402, 402)
+    assert acked.car_edit_at == 0 and acked.baseline == 70
+
+
+def test_auto_apply_never_overrides_a_limit_set_on_the_car(monkeypatch):
+    """Live 2026-12-18: after a restart Learn re-saved 50% over TESSY's car-set 80%."""
+    from dataclasses import asdict
+    from power_sync.automations.tesla_target_sync import TargetLink
+    settings = _w3rt1e_settings(
+        auto_apply_suggestions=True, target_soc=50, charge_from="cheapest")
+    settings._tesla_target_link = asdict(TargetLink(baseline=50, observed_at=1, car_edit_at=1))
+    executor, saved = _suggestion_executor(
+        monkeypatch, points=_commute_points(use=50.0, start_soc=90.0), settings=settings)
+    assert any(s["kind"] == "target_soc" for s in executor.setting_suggestions("VIN8420")["suggestions"])
+    asyncio.run(executor._auto_apply_setting_suggestions())
+    assert all("target_soc" not in update for _vehicle, update in saved)
+    assert executor._settings["VIN8420"].target_soc == 50
+    # Without a car-side change the same raise is auto-applied.
+    settings2 = _w3rt1e_settings(
+        auto_apply_suggestions=True, target_soc=50, charge_from="cheapest")
+    executor2, saved2 = _suggestion_executor(
+        monkeypatch, points=_commute_points(use=50.0, start_soc=90.0), settings=settings2)
+    asyncio.run(executor2._auto_apply_setting_suggestions())
+    assert any(update.get("target_soc", 0) > 50 for _vehicle, update in saved2)
+
+
 def _suggestions_view(hass, entry):
     tree = ast.parse((ROOT / "__init__.py").read_text())
     views = [n for n in tree.body if isinstance(n, ast.ClassDef)
@@ -2349,3 +2396,38 @@ def test_learned_target_never_lowers_a_tesla_owner_target(monkeypatch):
         monkeypatch, points=_commute_points(use=15.0), settings=_w3rt1e_settings(target_soc=80))
     result = executor.setting_suggestions("VIN8420")
     assert not [s for s in result["suggestions"] if s["kind"] == "target_soc"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("honour_eager_flag", [True, False])
+async def test_target_sync_keeps_running_after_a_tick_finishes_eagerly(honour_eager_flag):
+    """Live 2026-12-17: TESSY's car-set 80% was ignored until the next HA restart.
+
+    HA starts tasks eagerly. A tick with nothing to await finished inside
+    async_create_task, its cleanup ran first, and the finished task was then
+    stored, so every later request() saw the car as busy and did nothing.
+    """
+    from power_sync.automations import tesla_target_sync as sync
+
+    loop = asyncio.get_running_loop()
+
+    def create_task(coro, name=None, eager_start=True):
+        eager = eager_start or not honour_eager_flag
+        return asyncio.Task(coro, loop=loop, eager_start=eager)
+
+    manager = object.__new__(sync.TeslaTargetSync)
+    manager.hass = types.SimpleNamespace(async_create_task=create_task)
+    manager.tasks, manager.dirty, manager.closed = {}, set(), False
+    manager.supports = lambda vin: True
+    ticks = []
+
+    async def tick(vin):
+        ticks.append(vin)  # nothing to send: no await
+
+    manager._tick = tick
+    for _ in range(3):
+        manager.request("VIN")
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    assert ticks == ["VIN", "VIN", "VIN"]
+    assert not manager.tasks or all(not t.done() for t in manager.tasks.values())

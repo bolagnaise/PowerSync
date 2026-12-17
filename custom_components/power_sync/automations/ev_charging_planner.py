@@ -7287,8 +7287,19 @@ class AutoScheduleExecutor:
             if applied_on.get(vehicle_id) == today:
                 continue
             applied_on[vehicle_id] = today
+            # A limit the owner set on the car beats a learned target; only an
+            # explicit accept in the app may replace it.
+            from .tesla_target_sync import target_set_on_car
+
+            kinds = (
+                ["departure_time", "remove_departure"]
+                if target_set_on_car(settings)
+                else None
+            )
             try:
-                outcome = await self.async_apply_setting_suggestions(store, vehicle_id)
+                outcome = await self.async_apply_setting_suggestions(
+                    store, vehicle_id, kinds=kinds
+                )
             except Exception as err:  # noqa: BLE001 - advisory only
                 _LOGGER.warning(
                     "Smart Schedule: could not auto-apply suggestions for %s: %s",

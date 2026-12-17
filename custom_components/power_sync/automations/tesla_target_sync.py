@@ -38,6 +38,10 @@ class TargetLink:
     attempts: int = 0
     superseded: tuple[int, ...] = ()
     superseded_until: float = 0
+    # When the current target was adopted from a limit set on the car itself
+    # (Tesla app or screen); cleared by any app edit. Learn's daily auto-apply
+    # never overrides a car-set target.
+    car_edit_at: float = 0
 
     @classmethod
     def restore(cls, raw):
@@ -47,7 +51,8 @@ class TargetLink:
             link = cls(**{**raw, "superseded": tuple(raw.get("superseded", ()))})
             if (link.baseline is None or valid_target(link.baseline)) and all(
                 type(t) in (int, float) and math.isfinite(t) and t >= 0
-                for t in (link.observed_at, link.edited_at, link.sent_at, link.superseded_until)
+                for t in (link.observed_at, link.edited_at, link.sent_at, link.superseded_until,
+                          link.car_edit_at)
             ) and type(link.attempts) is int and link.attempts >= 0 and all(valid_target(t) for t in link.superseded):
                 return link
         except (TypeError, ValueError):
@@ -59,7 +64,7 @@ class TargetLink:
         if self.sent_at and valid_target(previous_target) and now - self.sent_at < 900:
             superseded = tuple(dict.fromkeys((*superseded, int(previous_target))))
         return replace(self, edited_at=now, sent_at=0, attempts=0, superseded=superseded,
-                       superseded_until=now + 900 if superseded else 0)
+                       superseded_until=now + 900 if superseded else 0, car_edit_at=0)
 
 
 def reconcile(target, link, observed, observed_at, now):
@@ -79,7 +84,8 @@ def reconcile(target, link, observed, observed_at, now):
             return target, link, False
         if link.edited_at or link.baseline != observed:
             link = TargetLink(baseline=observed, observed_at=observed_at,
-                              superseded=link.superseded, superseded_until=link.superseded_until)
+                              superseded=link.superseded, superseded_until=link.superseded_until,
+                              car_edit_at=0 if link.edited_at else link.car_edit_at)
         return target, link, False
     if observed in link.superseded and now < link.superseded_until and observed_at > link.observed_at:
         # A submitted older request can reach the vehicle after a newer ACK.
@@ -94,15 +100,23 @@ def reconcile(target, link, observed, observed_at, now):
             # if it reaches the car afterwards.
             pending = tuple(dict.fromkeys((*link.superseded, target)))
             return observed, TargetLink(baseline=observed, observed_at=observed_at,
-                                        superseded=pending, superseded_until=now + 900), False
+                                        superseded=pending, superseded_until=now + 900,
+                                        car_edit_at=now), False
         return observed, TargetLink(baseline=observed, observed_at=observed_at,
-                                    superseded=link.superseded, superseded_until=link.superseded_until), False
+                                    superseded=link.superseded, superseded_until=link.superseded_until,
+                                    car_edit_at=now), False
     if not link.edited_at:
         return target, link, False
     delay = min(900, 60 * 2 ** min(4, max(0, link.attempts - 1)))
     if observed_at <= link.sent_at or (link.sent_at and now - link.sent_at < delay):
         return target, link, False
     return target, link, True
+
+
+def target_set_on_car(profile) -> bool:
+    """True while a profile's target is a limit the owner set on the car itself."""
+    raw = getattr(profile, "_tesla_target_link", None)
+    return bool(raw) and TargetLink.restore(raw).car_edit_at > 0
 
 
 class TeslaTargetSync:
@@ -165,8 +179,18 @@ class TeslaTargetSync:
         if self.closed or not self.supports(vin):
             return
         self.dirty.add(vin)
-        if vin not in self.tasks:
-            self.tasks[vin] = self.hass.async_create_task(self._run(vin))
+        running = self.tasks.get(vin)
+        if running is not None and not running.done():
+            return
+        # HA starts tasks eagerly: a tick with nothing to await can finish
+        # before async_create_task returns, so its cleanup ran before this
+        # assignment. Storing that finished task marked the car busy forever
+        # and stopped every later sync until HA restarted (TESSY, Dec 2026).
+        task = self.hass.async_create_task(self._run(vin), eager_start=False)
+        if task.done():
+            self.tasks.pop(vin, None)
+        else:
+            self.tasks[vin] = task
 
     async def _run(self, vin):
         try:
@@ -176,7 +200,8 @@ class TeslaTargetSync:
         except Exception:
             _LOGGER.exception("Could not synchronize Tesla Smart Schedule target")
         finally:
-            self.tasks.pop(vin, None)
+            if self.tasks.get(vin) is asyncio.current_task():
+                self.tasks.pop(vin, None)
 
     def write_block(self):
         config = {**self.entry.data, **self.entry.options}
