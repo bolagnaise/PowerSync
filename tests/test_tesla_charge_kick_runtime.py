@@ -18,7 +18,7 @@ def kick_harness(monkeypatch):
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == '_tesla_charge_kick')
 
     async def run(failure=None, failing_bounce=2, supersede=None, charging=False,
-                  full=False, restore_fails=False):
+                  full=False, restore_fails=False, solar_only=False):
         mode = 'autonomous'
         bounce = 0
         elapsed = 0
@@ -64,6 +64,11 @@ def kick_harness(monkeypatch):
         async def live_status():
             nonlocal polls
             polls += 1
+            if solar_only:
+                # Ticket-236: force charge accepted, battery absorbing only the
+                # solar surplus with no grid import.
+                return {'battery_power': -2100, 'grid_power': 0, 'solar_power': 2814,
+                        'battery_soc': 7}
             return {'battery_power': -1000 if charging else 0,
                     'battery_soc': 100 if full else 50}
 
@@ -173,3 +178,16 @@ def test_successful_kick_controls(kick_harness, charging, full):
     else:
         assert len(result.writes) == 4
         assert len(result.pushes) == 1 and 'within 5 minutes' in result.pushes[0]
+
+
+def test_solar_surplus_only_charging_does_not_skip_kick(kick_harness):
+    """Solar-only charging with no grid import must still bounce the gateway."""
+    result = asyncio.run(kick_harness(solar_only=True))
+    assert result.writes[:2] == [(1, 'self_consumption'), (1, 'autonomous')]
+    assert result.mode == 'autonomous'
+    assert not result.restores and not result.pushes
+
+
+def test_grid_import_charging_still_skips_kick(kick_harness):
+    result = asyncio.run(kick_harness(charging=True))
+    assert not result.writes

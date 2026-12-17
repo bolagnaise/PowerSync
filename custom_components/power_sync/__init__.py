@@ -29263,7 +29263,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 return
             if status and status.get("battery_power") is not None:
                 bp = status["battery_power"]
-                if bp < -200:
+                grid_w = status.get("grid_power")
+                # Charging that only absorbs the solar surplus (grid balanced
+                # near zero) does not show the gateway has acted on the
+                # backup_reserve=100% grid charge, so it must not skip the kick.
+                solar_surplus_only = (
+                    grid_w is not None
+                    and abs(grid_w) <= 200
+                    and (status.get("solar_power") or 0) > 200
+                )
+                if bp < -200 and solar_surplus_only:
+                    _LOGGER.info(
+                        "Charge kick (%s): battery charging %dW from solar surplus only "
+                        "(grid %dW), kicking to start grid charging",
+                        reason, abs(int(bp)), int(grid_w),
+                    )
+                elif bp < -200:
                     _LOGGER.info(
                         "Charge kick (%s): already charging (%dW), skipping",
                         reason, abs(int(bp)),
