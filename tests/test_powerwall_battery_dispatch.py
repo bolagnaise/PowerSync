@@ -725,7 +725,7 @@ def test_saved_percentage_reserve_cap_and_hardware_floor():
             module.battery_watts('discharge',500,snapshot(soc=50),config(**changes))
     with pytest.raises(ValueError,match='charge ceiling'):
         module.battery_watts('charge',500,snapshot(soc=50),config(optimization_grid_charge_soc_cap=40))
-    assert module.battery_watts('charge',500,snapshot(),config(optimization_max_grid_import_w=0)) == -500
+    assert module.battery_watts('charge',500,snapshot(),config(optimization_max_grid_import_w=None)) == -500
     assert module.battery_watts('discharge',5000,snapshot(),config(optimization_max_grid_export_w=1000)) == 1800
     with pytest.raises(ValueError):
         module.battery_watts('discharge',500,snapshot(),config(optimization_max_grid_export_w=0))

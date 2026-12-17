@@ -167,7 +167,7 @@ def test_charge_by_time_config_migration_preserves_legacy_profit_max_targets():
     init_source = INIT_PATH.read_text()
     config_flow_source = (ROOT / "custom_components" / "power_sync" / "config_flow.py").read_text()
 
-    assert "VERSION = 10" in config_flow_source
+    assert "VERSION = 11" in config_flow_source
     assert "if config_entry.version == 6:" in init_source
     assert "CONF_CHARGE_BY_TIME_ENABLED" in init_source
     assert "_read_legacy(CONF_PROFIT_MAX_ENABLED, False)" in init_source

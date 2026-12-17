@@ -2201,7 +2201,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
     async def async_step_amber_smartshift_reauth(self, user_input=None):
         return await AmberSetupMixin.async_step_amber_smartshift_reauth(self, user_input)
 
-    VERSION = 10
+    VERSION = 11
 
     def __init__(self) -> None:
         """Initialize the config flow."""
@@ -3791,10 +3791,9 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
             max_grid_export_w = _form_optional_kw_to_w(
                 user_input.get(CONF_OPTIMIZATION_MAX_GRID_EXPORT_W)
             )
-            max_grid_import_w = _form_kw_to_w(
-                user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
-                0,
-            )
+            max_grid_import_w = _form_optional_kw_to_w(
+                    user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
+                )
             self._optimization_provider = OPT_PROVIDER_POWERSYNC
             self._ml_options.update(
                 {
@@ -3900,9 +3899,8 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                             mode=NumberSelectorMode.BOX,
                         )
                     ),
-                    vol.Required(
+                    vol.Optional(
                         CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
-                        default=0,
                     ): NumberSelector(
                         NumberSelectorConfig(
                             min=0,
@@ -4089,10 +4087,9 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                         user_input.get(CONF_OPTIMIZATION_MAX_DISCHARGE_W),
                         default_discharge_kw,
                     ),
-                    CONF_OPTIMIZATION_MAX_GRID_IMPORT_W: _form_kw_to_w(
-                        user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
-                        0,
-                    ),
+                    CONF_OPTIMIZATION_MAX_GRID_IMPORT_W: _form_optional_kw_to_w(
+                    user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
+                ),
                     CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE: (
                         _form_optional_cents_to_price(
                             user_input.get(CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE)
@@ -4291,10 +4288,9 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                     mode=NumberSelectorMode.BOX,
                 )
             ),
-            vol.Required(
-                CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
-                default=0,
-            ): NumberSelector(
+            vol.Optional(
+                        CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
+                    ): NumberSelector(
                 NumberSelectorConfig(
                     min=0,
                     max=100,
@@ -9973,10 +9969,9 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             max_grid_export_w = _form_optional_kw_to_w(
                 user_input.get(CONF_OPTIMIZATION_MAX_GRID_EXPORT_W)
             )
-            max_grid_import_w = _form_kw_to_w(
-                user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
-                0,
-            )
+            max_grid_import_w = _form_optional_kw_to_w(
+                    user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
+                )
             updates = {
                 CONF_BATTERY_SYSTEM: BATTERY_SYSTEM_CUSTOM,
                 CONF_CUSTOM_BATTERY_LEVEL_ENTITY: user_input[
@@ -10035,9 +10030,8 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         current_max_grid_export_kw = _stored_optional_w_to_kw(
             self._get_option(CONF_OPTIMIZATION_MAX_GRID_EXPORT_W)
         )
-        current_max_grid_import_kw = _stored_w_to_kw(
-            self._get_option(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, 0),
-            0,
+        current_max_grid_import_kw = _stored_optional_w_to_kw(
+            self._get_option(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
         )
         current_backup_reserve = _stored_ratio_to_percent(
             self._get_option(
@@ -10139,9 +10133,13 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                             mode=NumberSelectorMode.BOX,
                         )
                     ),
-                    vol.Required(
+                    vol.Optional(
                         CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
-                        default=current_max_grid_import_kw,
+                        description=(
+                            {"suggested_value": current_max_grid_import_kw}
+                            if current_max_grid_import_kw is not None
+                            else None
+                        ),
                     ): NumberSelector(
                         NumberSelectorConfig(
                             min=0,
@@ -13157,9 +13155,8 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 max_grid_export_w = _form_optional_kw_to_w(
                     user_input.get(CONF_OPTIMIZATION_MAX_GRID_EXPORT_W)
                 )
-                max_grid_import_w = _form_kw_to_w(
-                    user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
-                    0,
+                max_grid_import_w = _form_optional_kw_to_w(
+                    user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
                 )
                 max_grid_charge_price = _form_optional_cents_to_price(
                     user_input.get(CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE)
@@ -13261,8 +13258,13 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 else:
                     new_data[CONF_OPTIMIZATION_MAX_GRID_EXPORT_W] = max_grid_export_w
                     new_options[CONF_OPTIMIZATION_MAX_GRID_EXPORT_W] = max_grid_export_w
-                new_data[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = max_grid_import_w
-                new_options[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = max_grid_import_w
+                # Blank uses the battery's own limit; 0 kW means no grid import.
+                if max_grid_import_w is None:
+                    new_data.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                    new_options.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                else:
+                    new_data[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = max_grid_import_w
+                    new_options[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = max_grid_import_w
                 if max_grid_charge_price is None:
                     new_data.pop(CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE, None)
                     new_options.pop(CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE, None)
@@ -13422,16 +13424,19 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                             max_grid_export_w
                         )
                 if CONF_OPTIMIZATION_MAX_GRID_IMPORT_W in submitted_fields:
-                    max_grid_import_w = _form_kw_to_w(
-                        user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
-                        0,
-                    )
-                    new_data[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = (
-                        max_grid_import_w
-                    )
-                    new_options[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = (
-                        max_grid_import_w
-                    )
+                    max_grid_import_w = _form_optional_kw_to_w(
+                    user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
+                )
+                    if max_grid_import_w is None:
+                        new_data.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                        new_options.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                    else:
+                        new_data[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = (
+                            max_grid_import_w
+                        )
+                        new_options[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = (
+                            max_grid_import_w
+                        )
 
             entry_data = self.hass.data.get(DOMAIN, {}).get(
                 self.config_entry.entry_id
@@ -13517,7 +13522,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     "max_charge_w": charge_w,
                     "max_discharge_w": discharge_w,
                     "max_grid_export_w": max_grid_export_w,
-                    "max_grid_import_w": max_grid_import_w,
+                    "max_grid_import_limit_w": max_grid_import_w,
                     # Coordinator/mobile settings contract uses cents/kWh;
                     # 0 clears the cap.
                     "max_grid_charge_price": (
@@ -13572,7 +13577,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                         "max_charge_w": CONF_OPTIMIZATION_MAX_CHARGE_W,
                         "max_discharge_w": CONF_OPTIMIZATION_MAX_DISCHARGE_W,
                         "max_grid_export_w": CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
-                        "max_grid_import_w": CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
+                        "max_grid_import_limit_w": CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
                         "max_grid_charge_price": (
                             CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE
                         ),
@@ -13725,15 +13730,11 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 self.config_entry.data.get(CONF_OPTIMIZATION_MAX_GRID_EXPORT_W),
             )
         )
-        current_max_grid_import_kw = _stored_w_to_kw(
+        current_max_grid_import_kw = _stored_optional_w_to_kw(
             self._get_option(
                 CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
-                self.config_entry.data.get(
-                    CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
-                    0,
-                ),
-            ),
-            0,
+                self.config_entry.data.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
+            )
         )
         current_allow_grid_charge = self._get_option(
             CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
@@ -14220,10 +14221,14 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     min=0, max=100, step=0.1, unit_of_measurement="kW",
                     mode=NumberSelectorMode.BOX,
                 )),
-                vol.Required(
-                    CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
-                    default=current_max_grid_import_kw,
-                ): NumberSelector(NumberSelectorConfig(
+                vol.Optional(
+                        CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
+                        description=(
+                            {"suggested_value": current_max_grid_import_kw}
+                            if current_max_grid_import_kw is not None
+                            else None
+                        ),
+                    ): NumberSelector(NumberSelectorConfig(
                     min=0, max=100, step=0.1, unit_of_measurement="kW",
                     mode=NumberSelectorMode.BOX,
                 )),

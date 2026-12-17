@@ -434,7 +434,8 @@ class NativeRatePorts:
         info = (getattr(snapshot, "raw", {}) or {}).get("config", {}).get("site_info", {}) if snapshot else {}
         known_limit = isinstance(info, dict) and info.get("max_site_meter_power_ac") is not None
         user_limit = config.get("optimization_max_grid_import_w")
-        if user_limit not in (None, 0) and known_limit:
+        # A saved 0 W is a real limit (no grid import); blank is unset.
+        if user_limit not in (None, "") and known_limit:
             site_limit = min(site_limit if site_limit is not None else math.inf, _finite(user_limit))
         if self.coexistence_reason() is not None or self.runtime.get("powerwall_settings_pending"):
             # Cleanup can reduce current but cannot increase it into unknown

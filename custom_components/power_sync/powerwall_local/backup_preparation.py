@@ -22,7 +22,8 @@ def validate_backup_preparation(config, snapshot):
                                   (exported, "optimization_max_grid_export_w", "native_site_export_cap_w")):
         bounds = [config.get(recorded)]
         configured = config.get(key)
-        if configured is not None and (key.endswith("export_w") or configured != 0):
+        # A saved import limit of 0 W means no grid import, so it is a limit too.
+        if configured is not None:
             bounds.append(configured)
         for value in bounds:
             if value is not None and (native is None or native > _number(value, "site limit")):

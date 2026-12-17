@@ -3905,7 +3905,7 @@ def test_optimization_enabled_toggle_is_translated_in_config_and_options():
             assert step["data"]["hardware_backup_reserve"] == "Hardware backup reserve"
             assert "temporary hold or force-control modes" in step["data_description"]["hardware_backup_reserve"]
             assert step["data"]["optimization_max_grid_import_w"] == "Maximum grid import"
-            assert "no site import cap" in step["data_description"]["optimization_max_grid_import_w"]
+            assert "no grid import is allowed" in step["data_description"]["optimization_max_grid_import_w"]
             assert step["data"]["optimization_max_grid_export_w"] == "Maximum grid export"
             assert "DNSP export cap" in step["data_description"]["optimization_max_grid_export_w"]
             keys = list(step["data"])

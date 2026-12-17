@@ -124,7 +124,8 @@ def native_max_coexistence_proof(hass, entry, runtime, site, budget):
         software_key = ('optimization_max_grid_import_w' if direction == 'charge'
                         else 'optimization_max_grid_export_w')
         software_limit = config.get(software_key)
-        if software_limit in (None, 0):
+        # Import: blank is unset and a saved 0 W means no grid import.
+        if software_limit in (None, '') or (direction != 'charge' and software_limit == 0):
             software_limit = math.inf
         info = ((getattr(snapshot, 'raw', {}) or {}).get('config', {}) or {}).get('site_info')
         if (direction == 'charge' and hardware_limit is None and software_limit == math.inf

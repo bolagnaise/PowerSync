@@ -438,7 +438,8 @@ async def test_up_to_start_rejects_charge_and_non_output_bases():
 
 
 @pytest.mark.parametrize("gateway_import", [1e9, 2e9])
-@pytest.mark.parametrize("software_import", [None, 0])
+# Blank is "no PowerSync limit"; a saved 0 W now means no grid import.
+@pytest.mark.parametrize("software_import", [None])
 @pytest.mark.parametrize("mode", ["charge", "discharge"])
 def test_zero_hold_runs_on_a_site_with_no_import_limit_anywhere(gateway_import, software_import, mode):
     # Ticket 488: many sites have no gateway or PowerSync import limit. A 0 W

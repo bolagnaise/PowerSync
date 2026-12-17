@@ -3027,7 +3027,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         max_grid_import_w = getattr(self._config, "max_grid_import_w", None)
         try:
             max_grid_import_kw = (
-                float(max_grid_import_w) / 1000.0 if max_grid_import_w else None
+                float(max_grid_import_w) / 1000.0
+                if max_grid_import_w is not None
+                else None
             )
         except (TypeError, ValueError):
             max_grid_import_kw = None
@@ -4725,7 +4727,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _effective_charge_and_import_limits(self) -> tuple[float, float | None]:
         limits = self._local_powerwall_plan_limits()
         charge = min(self._config.max_charge_w, limits.get("max_charge_w", math.inf))
-        imported = self._normalize_optional_power_w(self._config.max_grid_import_w)
+        # A saved 0 W is a real limit (no grid import); only blank defers to the battery.
+        try:
+            imported = int(float(self._config.max_grid_import_w))
+        except (TypeError, ValueError):
+            imported = None
+        if imported is not None and imported < 0:
+            imported = None
         native = limits.get("max_grid_import_w")
         if native is not None:
             imported = min(imported, native) if imported is not None else native
@@ -24857,7 +24865,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if key == "interval_minutes":
                 value = FIXED_OPTIMIZATION_INTERVAL_MINUTES
             if key == "max_grid_import_w":
+                # Legacy contract (mobile app, services): 0 clears the limit.
                 value = self._normalize_optional_power_w(value)
+            if key == "max_grid_import_limit_w":
+                # Blank uses the battery's own limit; 0 W means no grid import.
+                key = "max_grid_import_w"
+                value = self._normalize_optional_export_power_w(value)
             if key == "max_grid_export_w":
                 value = self._normalize_optional_export_power_w(value)
             if key == "max_grid_charge_price":
@@ -24883,6 +24896,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 max_charge_w=self._config.max_charge_w,
                 max_discharge_w=self._config.max_discharge_w,
                 max_grid_import_w=self._config.max_grid_import_w,
+                strict_grid_import_limit=self._config.max_grid_import_w == 0,
                 max_grid_export_w=self._config.max_grid_export_w,
                 backup_reserve=self._config.backup_reserve,
                 grid_charge_soc_cap=self._config.grid_charge_soc_cap,
@@ -26695,7 +26709,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Handle config updates
         config_keys = [
             "battery_capacity_wh", "max_charge_w", "max_discharge_w",
-            "max_grid_import_w", "max_grid_export_w",
+            "max_grid_import_w", "max_grid_import_limit_w", "max_grid_export_w",
             "max_grid_charge_price", "min_export_price", "grid_charge_soc_cap",
             "grid_charge_blackout_windows",
             "allow_grid_charge", "block_battery_export",
@@ -26919,6 +26933,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         new_data.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
                     else:
                         new_options[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = grid_import_w
+                if "max_grid_import_limit_w" in settings:
+                    grid_import_limit_w = self._normalize_optional_export_power_w(
+                        settings["max_grid_import_limit_w"]
+                    )
+                    if grid_import_limit_w is None:
+                        new_options.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                        new_data.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                    else:
+                        new_options[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = grid_import_limit_w
                 if "max_grid_export_w" in settings:
                     grid_export_w = self._normalize_optional_export_power_w(
                         settings["max_grid_export_w"]

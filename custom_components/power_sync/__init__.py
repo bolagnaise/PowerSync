@@ -6877,6 +6877,26 @@ def _migrate_curtailment_export_threshold_v9(
     return new_data, new_options
 
 
+def _migrate_grid_import_limit_zero_v10(
+    data: Mapping[str, Any],
+    options: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Clear a saved grid import limit of 0, which meant "no limit" before version 11."""
+
+    def _cleared(source: Mapping[str, Any]) -> dict[str, Any]:
+        result = dict(source)
+        if CONF_OPTIMIZATION_MAX_GRID_IMPORT_W in result:
+            try:
+                unset = float(result[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W]) <= 0
+            except (TypeError, ValueError):
+                unset = True
+            if unset:
+                result.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
+        return result
+
+    return _cleared(data), _cleared(options)
+
+
 async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
     """Migrate old entry to new format."""
     _LOGGER.info("Migrating PowerSync config entry from version %s", config_entry.version)
@@ -7108,6 +7128,24 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) ->
         )
         _LOGGER.info(
             "Migration to version 10 complete (negative export curtailment default)"
+        )
+
+    if config_entry.version == 10:
+        # A grid import limit of 0 used to mean "no limit". It now means "no
+        # grid import", and blank uses the battery's own limit, so a saved 0
+        # becomes blank and existing setups behave as before.
+        new_data, new_options = _migrate_grid_import_limit_zero_v10(
+            config_entry.data,
+            config_entry.options,
+        )
+        hass.config_entries.async_update_entry(
+            config_entry,
+            data=new_data,
+            options=new_options,
+            version=11,
+        )
+        _LOGGER.info(
+            "Migration to version 11 complete (grid import limit 0 cleared to blank)"
         )
 
     # Within-version migration: foxess_cloud_password → foxess_cloud_api_key
@@ -53645,7 +53683,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             saved_max_discharge_w = _nonnegative_optional_int_setting(
                 CONF_OPTIMIZATION_MAX_DISCHARGE_W
             )
-            saved_max_grid_import_w = _positive_int_setting(
+            saved_max_grid_import_w = _nonnegative_optional_int_setting(
                 CONF_OPTIMIZATION_MAX_GRID_IMPORT_W
             )
             saved_max_grid_export_w = _nonnegative_optional_int_setting(
@@ -53770,7 +53808,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             configured_discharge_limit_kw,
                         )
                     )
-            optimizer_config_updates["max_grid_import_w"] = saved_max_grid_import_w
+            # Blank uses the battery's own limit; a saved 0 W means no grid import.
+            optimizer_config_updates["max_grid_import_limit_w"] = saved_max_grid_import_w
             optimizer_config_updates["max_grid_export_w"] = saved_max_grid_export_w
             optimizer_config_updates["max_grid_charge_price"] = (
                 saved_max_grid_charge_price
@@ -55048,6 +55087,10 @@ class OptimizationSettingsView(HomeAssistantView):
                         if config_entry
                         else 0
                     ),
+                    # None = the battery's own limit, 0 = no grid import.
+                    "max_grid_import_limit_w": _entry_optional_nonnegative_int_setting(
+                        CONF_OPTIMIZATION_MAX_GRID_IMPORT_W
+                    ),
                     "max_grid_charge_price": _entry_price_cents_setting(
                         CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE
                     ),
@@ -56063,6 +56106,24 @@ class OptimizationSettingsView(HomeAssistantView):
                     if export_cap_w is not None and export_cap_w >= 0:
                         new_options[CONF_OPTIMIZATION_MAX_GRID_EXPORT_W] = export_cap_w
                         changes.append(f"Set max_grid_export_w to {export_cap_w}")
+
+            if "max_grid_import_limit_w" in settings:
+                # None clears the limit (battery's own limit); 0 W means no grid import.
+                raw_import_limit = settings.get("max_grid_import_limit_w")
+                try:
+                    import_limit_w = (
+                        None if raw_import_limit in (None, "", [])
+                        else int(float(raw_import_limit))
+                    )
+                except (TypeError, ValueError):
+                    import_limit_w = -1
+                if import_limit_w is None:
+                    new_data.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                    new_options.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                    changes.append("Cleared max_grid_import_limit_w")
+                elif import_limit_w >= 0:
+                    new_options[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = import_limit_w
+                    changes.append(f"Set max_grid_import_limit_w to {import_limit_w}")
 
             spec_key_map = {
                 "battery_capacity_wh": CONF_OPTIMIZATION_BATTERY_CAPACITY_WH,
