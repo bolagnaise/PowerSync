@@ -1836,6 +1836,28 @@ def test_real_vin_preserves_explicit_ocpp_backend():
     ) == "ocpp"
 
 
+def test_disabled_sigenergy_charger_falls_back_from_saved_vin_profile():
+    """Ticket 478: a Tesla schedule saved with the Sigenergy charger kept
+    sending Modbus amp commands after the charger was disabled."""
+    settings = ev_planner.AutoScheduleSettings(
+        vehicle_id="LRWYTEST000000001",
+        charger_type="sigenergy",
+    )
+
+    assert ev_planner._effective_auto_schedule_charger_type(
+        settings,
+        {"sigenergy_charger_enabled": False},
+    ) == "tesla"
+    assert ev_planner._effective_auto_schedule_charger_type(
+        settings,
+        {},
+    ) == "tesla"
+    assert ev_planner._effective_auto_schedule_charger_type(
+        settings,
+        {"sigenergy_charger_enabled": True},
+    ) == "sigenergy"
+
+
 def test_stale_synthetic_ocpp_start_uses_configured_generic_backend(monkeypatch):
     captured = {}
     fake_actions = types.ModuleType("power_sync.automations.actions")

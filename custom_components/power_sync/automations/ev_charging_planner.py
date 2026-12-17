@@ -10455,6 +10455,8 @@ def _effective_auto_schedule_charger_type(
     opts: Mapping[str, Any],
 ) -> str:
     """Return the physical charger backend for Smart Schedule actions."""
+    from ..const import CONF_SIGENERGY_CHARGER_ENABLED
+
     configured_charger_type = _configured_charger_type(opts)
     vehicle_id = str(settings.vehicle_id or "_default").lower()
     configured_synthetic_ids = {
@@ -10480,6 +10482,10 @@ def _effective_auto_schedule_charger_type(
 
     charger_type = str(settings.charger_type or "").lower()
     if not charger_type or charger_type == "tesla":
+        return configured_charger_type
+    if charger_type == "sigenergy" and not opts.get(CONF_SIGENERGY_CHARGER_ENABLED):
+        # A schedule or vehicle profile saved while the Sigenergy charger was
+        # enabled must not keep driving it over Modbus once it is disabled.
         return configured_charger_type
     return charger_type
 
