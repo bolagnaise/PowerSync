@@ -9,13 +9,13 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "0f99fd266d3e232311fb5091ecf5c4a3013869bd3eb734c454c541ad3f48b40a",
+      "config_flow.py": "77b1f3805888e00ba6fc38012c5680f7e37eccde7531cf145e3881afa43aeeaa",
       "const.py": "3fa5fd820cf59750d087290c90f02f630ce0bcd09b1e06f8a632e8b7372977ad",
       "battery_backend/profiles.py": "3b97c299bc1c344041d289b09a1cdf7f4d9889c397be449a9b264b761696c80f",
       "battery_backend/discovery.py": "93d1076c674c458dcfb4a180501e6e86087de5f4c4715b94fee8614783440e79",
       "settings_metadata.py": "d2443be19209667762cf7750dd90099525d4cdbde5cce453eefdfafb6cf5a743",
-      "strings.json": "d2adf0bbe9465bee877ede01bf679d420b83cd2218ec9ac16684e98053ba170f",
-      "translations/en.json": "d2adf0bbe9465bee877ede01bf679d420b83cd2218ec9ac16684e98053ba170f",
+      "strings.json": "88c130f3f7f024299e8da049e545965080bbda5f930b9ee6652c18a412314ba7",
+      "translations/en.json": "88c130f3f7f024299e8da049e545965080bbda5f930b9ee6652c18a412314ba7",
       "services.yaml": "b018bf3f334bcd76dd36dc2a284cc5799fddf0346cbe6720e1cb858afad05cd1",
       "switch.py": "d985b6bb9ede0abe5a6bfa72ddd59534cc403b049e0bddf5d2fe2de39cfbb39b",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
