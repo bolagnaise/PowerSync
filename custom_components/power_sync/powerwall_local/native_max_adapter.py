@@ -1110,7 +1110,14 @@ class NativeMaxChargeAdapter:
         # coexisting/forcing proof; get_control_snapshot(raw) deliberately
         # leaves config provenance unknown and cannot authorize this boundary.
         started = self.monotonic()
-        fresh = await asyncio.wait_for(self.client.get_snapshot(), timeout=10)
+        sample = asyncio.wait_for(self.client.get_snapshot(), timeout=10)
+        # The cap write and its slow readback can outlive the cloud export
+        # proof taken before them (ticket #236). Re-read it alongside the
+        # snapshot so both proofs share one window; adverse reads still deny.
+        fresh, _ = await asyncio.gather(
+            sample, self._observe_export_rule(current), return_exceptions=True)
+        if isinstance(fresh, BaseException):
+            raise fresh
         fresh_config = fresh.raw.get("config") if isinstance(fresh.raw, dict) else None
         if fresh_config != current:
             return False
