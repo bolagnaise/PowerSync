@@ -144,6 +144,10 @@ Smart Schedule's **Suggested from this car's trips** card shows how much battery
 
 A sleeping car often reports no location overnight. A departure after that still counts. If the car charged overnight, the trip starts from the first battery reading after it left. Before this, each trip was treated as a separate day, and overnight departures were missed, so a car using about 20% a day could show 3.5%. The suggested target is still the higher daily use plus a 15% reserve, and never below the car's minimum (50% for Tesla).
 
+Learning only raises the target. The target you set is the floor, so a week of short trips never lowers it. Before this, Learn could set a Tesla to 50% and a car sitting at 61% would skip charging overnight.
+
+If you change the charge limit on a Tesla itself (Tesla app or the car's screen), PowerSync takes that limit as the Smart Schedule target, and Learn's daily update leaves the target alone until you next set it in PowerSync. Tesla target sync also keeps running after Home Assistant starts. Before this, it could stop a few seconds after each start, so a limit changed on the car was ignored, and a target changed in PowerSync was not sent to the car, until the next restart.
+
 ## Tesla Fleet and Teslemetry for the same car
 
 When a car is exposed by both the Tesla Fleet integration and the Teslemetry integration, PowerSync sends its cloud commands and wake-ups through Tesla Fleet, which does not use Teslemetry command credits. Teslemetry is used for that car only when its Fleet controls are unavailable. Telemetry such as charging state and cable status is still read from whichever integration reports it more reliably. A paired Tesla BLE bridge stays first when it is available.
