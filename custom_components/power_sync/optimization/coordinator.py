@@ -1245,13 +1245,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
     def _scheduled_ev_preserve_active(self) -> bool:
-        """Return True when scheduled EV charging requested no-discharge mode."""
+        """Return True when an EV mode or manual Start requested no-discharge mode."""
         state = (
             self.hass.data.get("power_sync", {})
             .get(self.entry_id, {})
             .get("scheduled_ev_preserve_state", {})
         )
-        return bool(state.get("active"))
+        if state.get("active"):
+            return True
+        # A manual Start with "Keep home battery for the house" holds the
+        # battery while its session runs, independently of the EV modes.
+        try:
+            from ..automations.actions import manual_ev_preserve_active
+        except ImportError:
+            return False
+        return manual_ev_preserve_active(self.entry_id)
 
     def request_ev_preservation_refresh(self) -> None:
         """Apply an EV preserve transition without waiting for the next LP slot."""
@@ -21384,7 +21392,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
             vehicles: list[SolarSurplusVehicle] = []
             scheduled_vehicles: list[SolarSurplusVehicle] = []
-            manual_vehicles: list[tuple[SolarSurplusVehicle, float, Any]] = []
+            manual_vehicles: list[tuple[SolarSurplusVehicle, float, Any, bool]] = []
             # Scheduled Charging and manual sessions charge cars that opted
             # out of solar charging too; only Solar Surplus honours that flag.
             for vehicle_config in get_solar_surplus_vehicle_configs(
@@ -21518,9 +21526,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if manual_amps > 0:
                     # The live controller clamps the request into the
                     # charger's effective range; forecast what it delivers.
+                    manual_params = session.get("params") or {}
                     manual_vehicles.append((
                         facts, max(float(min_amps), min(manual_amps, float(max_amps))) * step_kw,
-                        (session.get("params") or {}).get("expires_at"),
+                        manual_params.get("expires_at"),
+                        manual_params.get("preserve_home_battery") is True,
                     ))
                 elif surplus_enabled and solar_opt_in:
                     vehicles.append(facts)
@@ -21650,7 +21660,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             if plan is not None:
                 plans.append(plan)
-        for vehicle, power_kw, expires_at in manual_vehicles:
+        for vehicle, power_kw, expires_at, *extra in manual_vehicles:
+            preserve = bool(extra and extra[0])
             if canonical.get(vehicle.vehicle_id, vehicle.vehicle_id) in owned:
                 continue
             # A timed quick charge stops itself at expires_at.
@@ -21666,6 +21677,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 vehicle, power_kw=power_kw, n_slots=n_slots,
                 interval_minutes=self._config.interval_minutes,
                 stop_slots=stop_slots,
+                preserve=preserve,
             )
             if plan is not None:
                 plans.append(plan)

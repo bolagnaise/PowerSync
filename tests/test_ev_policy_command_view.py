@@ -52,7 +52,7 @@ def test_start_policy_charging_uses_mapping_and_owner_guard():
     method_source = source[method_start:source.index("    async def _start_charging(", method_start)]
 
     assert "from .ev_policy import build_ev_policy_action" in method_source
-    assert "build_ev_policy_action(policy, duration_minutes)" in method_source
+    assert "build_ev_policy_action(policy, duration_minutes, preserve_home_battery)" in method_source
     assert "if action.action_type == \"start_ev_charging\":" in method_source
     assert "self._active_non_manual_owner_message(vehicle_vin)" in method_source
     assert "\"start_ev_charging_dynamic\"" not in method_source
@@ -225,6 +225,9 @@ def test_dynamic_policy_response_distinguishes_acceptance_from_charging(policy, 
             # transport hold or waiting for solar; it need not issue Start.
             return accepted, ""
 
+        def _apply_manual_preserve_home_battery(self, *_args):
+            pass
+
         def _schedule_policy_quick_stop(self, vehicle, duration, source, *, stops_at):
             deadlines.append((vehicle, duration, source, stops_at))
             return stops_at.isoformat()
@@ -278,7 +281,7 @@ def test_known_manual_command_rejection_is_a_resolved_application_response():
         def _get_vin_from_vehicle_id(_vehicle_id):
             return "generic_ev"
 
-        async def _start_policy_charging(self, _policy, _vehicle, _duration):
+        async def _start_policy_charging(self, _policy, _vehicle, _duration, _preserve=None):
             return False, "Generic Charger switch service for switch.garage_ev failed"
 
     response = asyncio.run(post(_View(), _Request(), "generic_ev"))
@@ -983,6 +986,9 @@ def test_manual_start_deadline_is_captured_before_slow_readiness_and_reused_for_
             clock[0] = now + timedelta(minutes=3)
             return True, ""
 
+        def _apply_manual_preserve_home_battery(self, *_args):
+            pass
+
         def _schedule_manual_quick_stop(self, *_args, **kwargs):
             captured["stops_at"] = kwargs["stops_at"]
             return kwargs["stops_at"].isoformat()
@@ -1088,6 +1094,9 @@ def test_policy_start_deadline_is_passed_to_dynamic_action_and_not_extended():
             clock[0] = now + timedelta(minutes=2)
             return True, ""
 
+        def _apply_manual_preserve_home_battery(self, *_args):
+            pass
+
         def _schedule_policy_quick_stop(self, *_args, **kwargs):
             captured["stops_at"] = kwargs["stops_at"]
             return kwargs["stops_at"].isoformat()
@@ -1127,12 +1136,15 @@ def test_full_policy_start_passes_its_deadline_to_manual_start():
     captured = {}
 
     class View:
-        async def _start_charging(self, vehicle, duration, source_mode, *, stops_at):
+        async def _start_charging(
+            self, vehicle, duration, source_mode, *, stops_at, preserve_home_battery,
+        ):
             captured.update(
                 vehicle=vehicle,
                 duration=duration,
                 source_mode=source_mode,
                 stops_at=stops_at,
+                preserve_home_battery=preserve_home_battery,
             )
             return True, "started"
 
@@ -1144,7 +1156,163 @@ def test_full_policy_start_passes_its_deadline_to_manual_start():
         "duration": 1,
         "source_mode": "grid_allowed",
         "stops_at": now + timedelta(minutes=1),
+        "preserve_home_battery": False,
     }
+
+
+def test_full_policy_keep_home_battery_reaches_the_manual_session_params():
+    """Ticket 492: a manual Start can keep the home battery for the house."""
+    now = datetime(2026, 12, 18, 9, 0, tzinfo=timezone.utc)
+
+    class _Dt:
+        UTC = timezone.utc
+
+        @staticmethod
+        def utcnow():
+            return now
+
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "ev_policy_for_ticket_492", INIT_PATH.parent / "ev_policy.py"
+    )
+    ev_policy = importlib.util.module_from_spec(spec)
+    import sys
+    sys.modules[spec.name] = ev_policy
+    try:
+        spec.loader.exec_module(ev_policy)
+    finally:
+        sys.modules.pop(spec.name, None)
+    real_build = ev_policy.build_ev_policy_action
+
+    start = _command_view_method(
+        "_start_policy_charging",
+        {"dt_util": _Dt, "timedelta": timedelta, "build_ev_policy_action": real_build},
+    )
+    start_charging = _command_view_method(
+        "_start_charging", {"dt_util": _Dt, "timedelta": timedelta, "_LOGGER": SimpleNamespace(info=lambda *a: None)},
+    )
+    captured = {}
+    refreshes = []
+
+    class View:
+        _start_charging = start_charging
+
+        @staticmethod
+        def _manual_action_params(_vehicle):
+            return {"charger_type": "tesla"}
+
+        @staticmethod
+        def _active_non_manual_owner_message(_vehicle):
+            return None
+
+        async def _loadpoint_ready_for_manual_start(self, _vehicle, _params):
+            return True, ""
+
+        async def _execute_manual_ev_action(self, action, _vehicle, params, _reason):
+            captured["action"] = action
+            captured["params"] = params
+            return True, ""
+
+        def _apply_manual_preserve_home_battery(self, *_args):
+            pass
+
+        def _schedule_manual_quick_stop(self, *_args, **kwargs):
+            return kwargs["stops_at"].isoformat()
+
+        def _manual_loadpoint_id(self, vehicle):
+            return vehicle
+
+        def _apply_manual_preserve_home_battery(self, vehicle, preserve):
+            refreshes.append((vehicle, preserve))
+
+    success, _message = asyncio.run(start(View(), "full_grid_solar", "VIN", 60, True))
+
+    assert success is True
+    assert captured["action"] == "start_ev_charging"
+    assert captured["params"]["preserve_home_battery"] is True
+    assert captured["params"]["source_mode"] == "grid_allowed"
+    assert refreshes == [("VIN", True)]
+
+    captured.clear()
+    refreshes.clear()
+    success, _message = asyncio.run(start(View(), "full_grid_solar", "VIN", 60, None))
+    assert success is True
+    assert "preserve_home_battery" not in captured["params"]
+    # The unticked Start is applied too, so it can turn a running hold off.
+    assert refreshes == [("VIN", False)]
+
+
+def test_a_second_start_applies_its_keep_home_battery_choice_to_the_running_session():
+    """A repeated Start keeps the running session, so apply the latest choice."""
+    session = {"active": True, "params": {"owner_mode": "manual"}}
+    lease = {"owner_mode": "manual", "resume_params": {"preserve_home_battery": True}}
+    actions = SimpleNamespace(_dynamic_ev_state={"entry-1": {"VIN": session}})
+    apply = _command_view_method(
+        "_apply_manual_preserve_home_battery",
+        {"ev_actions": actions, "get_ev_ownership": lambda *_args: ("lease", lease)},
+    )
+    refreshes = []
+
+    class View:
+        _hass = object()
+
+        @staticmethod
+        def _get_powersync_entry():
+            return SimpleNamespace(entry_id="entry-1")
+
+        @staticmethod
+        def _manual_loadpoint_id(vehicle):
+            return vehicle
+
+        def _request_ev_preservation_refresh(self):
+            refreshes.append(True)
+
+    apply(View(), "VIN", True)
+    assert session["params"]["preserve_home_battery"] is True
+    assert lease["preserve_home_battery"] is True
+    assert refreshes == [True]
+
+    apply(View(), "VIN", False)
+    assert "preserve_home_battery" not in session["params"]
+    assert "preserve_home_battery" not in lease
+    assert "preserve_home_battery" not in lease["resume_params"]
+    assert refreshes == [True, True]
+
+    # Unticked again with nothing held: no refresh needed.
+    apply(View(), "VIN", False)
+    assert refreshes == [True, True]
+
+
+def test_dynamic_session_keeps_the_manual_keep_home_battery_flag():
+    source = ACTIONS_PATH.read_text()
+    method_start = source.index("async def _action_start_ev_charging_dynamic_locked(")
+    method_source = source[method_start:source.index('"params": full_params,', method_start)]
+
+    assert 'if params.get("preserve_home_battery") is True:' in method_source
+    assert 'full_params["preserve_home_battery"] = True' in method_source
+
+
+def test_keep_home_battery_survives_a_restart_of_a_timed_manual_session():
+    source = INIT_PATH.read_text()
+    arm_start = source.index("    def _arm_manual_quick_stop(")
+    arm_source = source[arm_start:source.index("\n    def ", arm_start + 10)]
+    assert '"preserve_home_battery",' in arm_source
+
+    restore_start = source.index("    async def restore_manual_quick_sessions(")
+    restore_source = source[restore_start:source.index("    def _schedule_policy_quick_stop(", restore_start)]
+    assert 'resume_params.get("preserve_home_battery") is True' in restore_source
+    assert 'restored_params["preserve_home_battery"] = True' in restore_source
+
+
+def test_dashboard_start_offers_keep_home_battery_for_grid_sources():
+    source = FRONTEND_PATH.read_text()
+
+    assert "Keep home battery for the house" in source
+    assert 'data-control="keep-battery"' in source
+    assert "this._policy === 'solar_only' ? '' :" in source
+    assert "this._policy !== 'solar_only' && this._preserveHomeBattery" in source
+    assert "preserve_home_battery: true" in source
 
 
 def test_manual_stop_hold_is_recorded_before_serialized_action_wait():

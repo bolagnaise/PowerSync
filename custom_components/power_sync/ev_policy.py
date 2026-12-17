@@ -48,15 +48,36 @@ def validate_ev_charging_policy(value: Any) -> str:
     return policy
 
 
-def build_ev_policy_action(policy_value: Any, duration_value: Any) -> EVPolicyAction:
-    """Map a dashboard source policy to the existing EV action layer."""
+def validate_preserve_home_battery(value: Any) -> bool:
+    """Validate the optional "Keep home battery for the house" flag."""
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    raise ValueError("preserve_home_battery must be true or false")
+
+
+def build_ev_policy_action(
+    policy_value: Any,
+    duration_value: Any,
+    preserve_value: Any = None,
+) -> EVPolicyAction:
+    """Map a dashboard source policy to the existing EV action layer.
+
+    ``preserve_value`` keeps the home battery for the house while the session
+    runs. Solar Only already charges from spare solar alone, so it only
+    applies to the grid policies.
+    """
     policy = validate_ev_charging_policy(policy_value)
     duration_minutes = validate_ev_policy_duration(duration_value)
+    preserve = validate_preserve_home_battery(preserve_value)
     common_params: dict[str, Any] = {
         "duration_minutes": duration_minutes,
         "quick_control": True,
         "source_mode": policy,
     }
+    if preserve and policy != EV_POLICY_SOLAR_ONLY:
+        common_params["preserve_home_battery"] = True
 
     if policy == EV_POLICY_SOLAR_ONLY:
         return EVPolicyAction(

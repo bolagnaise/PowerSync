@@ -13204,6 +13204,40 @@ async def _action_set_ev_charging_amps(
 # Global storage for dynamic EV charging state per config entry
 # Structure: { entry_id: { vehicle_id: { state... }, ... }, ... }
 _dynamic_ev_state: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+
+def manual_ev_preserve_active(entry_id: str) -> bool:
+    """Return True while a manual Start asked to keep the home battery.
+
+    The dashboard's "Keep home battery for the house" holds the battery
+    (no discharge, charging still allowed) for as long as that session is
+    running; a paused session is not drawing power, so it does not hold.
+    """
+    from .ev_ownership import owner_family
+
+    for session in (_dynamic_ev_state.get(entry_id) or {}).values():
+        if not isinstance(session, dict):
+            continue
+        if not session.get("active") or session.get("paused"):
+            continue
+        params = session.get("params") or {}
+        if (
+            params.get("preserve_home_battery") is True
+            and owner_family(params.get("owner_mode")) == "manual"
+        ):
+            return True
+    return False
+
+
+def request_ev_preservation_refresh(hass: HomeAssistant, entry_id: str) -> None:
+    """Ask the optimiser to apply an EV battery-hold change now."""
+    from ..const import DOMAIN
+
+    entry_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
+    optimizer = entry_data.get("optimization_coordinator") if isinstance(entry_data, dict) else None
+    request_refresh = getattr(optimizer, "request_ev_preservation_refresh", None)
+    if callable(request_refresh):
+        request_refresh()
 _smart_schedule_effective_authorizations: Dict[
     str, Dict[str, Dict[str, Any]]
 ] = {}
@@ -24410,6 +24444,10 @@ async def _action_start_ev_charging_dynamic_locked(
         full_params["quick_control"] = params["quick_control"]
     if "duration_minutes" in params:
         full_params["duration_minutes"] = params["duration_minutes"]
+    if params.get("preserve_home_battery") is True:
+        # A manual Start's "Keep home battery for the house" (see
+        # manual_ev_preserve_active); read by the optimiser while it runs.
+        full_params["preserve_home_battery"] = True
     full_params = _with_sigenergy_charger_capabilities(config_entry, full_params, hass)
 
     # Initialize entry-level state dict if needed
@@ -25362,6 +25400,14 @@ async def _action_stop_ev_charging_dynamic(
             hass.data[DOMAIN][entry_id]["dynamic_ev_state"] = _dynamic_ev_state[entry_id]
         else:
             hass.data[DOMAIN][entry_id].pop("dynamic_ev_state", None)
+
+    # A stopped manual session that kept the home battery releases its hold
+    # now rather than at the optimiser's next cycle.
+    if any(
+        (vehicle_params.get(vid) or {}).get("preserve_home_battery") is True
+        for vid in vehicle_ids_to_stop
+    ):
+        request_ev_preservation_refresh(hass, entry_id)
 
     # Stop EV charging if requested
     headroom = hass.data.get(DOMAIN, {}).get(entry_id, {}).get("solar_ev_headroom")

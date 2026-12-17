@@ -18723,6 +18723,53 @@ class EVVehicleCommandView(HomeAssistantView):
         entries = self._hass.config_entries.async_entries(DOMAIN)
         return entries[0] if entries else None
 
+    def _apply_manual_preserve_home_battery(
+        self, vehicle_vin: str | None, preserve: bool
+    ) -> None:
+        """Set a manual session's "Keep home battery for the house" from this Start.
+
+        A second Start on a running manual session keeps the session (the
+        duplicate-start path does not rebuild its params), so the checkbox of
+        the latest Start is applied here, on and off, before its timer is
+        persisted for restart.
+        """
+        entry = self._get_powersync_entry()
+        if entry is None:
+            return
+        from .automations import actions as ev_actions
+        from .automations.ev_ownership import get_ev_ownership
+
+        loadpoint_id = self._manual_loadpoint_id(vehicle_vin)
+        state = ev_actions._dynamic_ev_state.get(entry.entry_id, {}).get(loadpoint_id)
+        changed = False
+        if isinstance(state, dict):
+            params = state.setdefault("params", {})
+            changed = (params.get("preserve_home_battery") is True) != bool(preserve)
+            if preserve:
+                params["preserve_home_battery"] = True
+            else:
+                params.pop("preserve_home_battery", None)
+        _lease_id, lease = get_ev_ownership(self._hass, entry, loadpoint_id)
+        if isinstance(lease, dict):
+            if preserve:
+                lease["preserve_home_battery"] = True
+            else:
+                lease.pop("preserve_home_battery", None)
+            resume = lease.get("resume_params")
+            if isinstance(resume, dict) and not preserve:
+                resume.pop("preserve_home_battery", None)
+        if preserve or changed:
+            self._request_ev_preservation_refresh()
+
+    def _request_ev_preservation_refresh(self) -> None:
+        """Apply a manual session's home-battery hold without waiting a cycle."""
+        entry = self._get_powersync_entry()
+        if entry is None:
+            return
+        from .automations.actions import request_ev_preservation_refresh
+
+        request_ev_preservation_refresh(self._hass, entry.entry_id)
+
     def _get_vehicle_charging_config(self, *vehicle_ids: str | None) -> dict | None:
         """Return an app-managed charger config matching any supplied vehicle id."""
         wanted = {str(vehicle_id) for vehicle_id in vehicle_ids if vehicle_id}
@@ -19160,6 +19207,7 @@ class EVVehicleCommandView(HomeAssistantView):
                         "source_mode",
                         "fixed_charge_amps",
                         "phase_requested_amps",
+                        "preserve_home_battery",
                     )
                     if params.get(key) is not None
                 },
@@ -19611,6 +19659,11 @@ class EVVehicleCommandView(HomeAssistantView):
                 "expires_at": stops_at.isoformat(),
                 "_manual_restore_authority": restore_authority,
             }
+            if (
+                resume_params.get("preserve_home_battery") is True
+                or lease.get("preserve_home_battery") is True
+            ):
+                restored_params["preserve_home_battery"] = True
             if obligation_params:
                 restored_params.update(
                     {
@@ -19800,13 +19853,15 @@ class EVVehicleCommandView(HomeAssistantView):
         policy: str | None,
         vehicle_vin: str | None,
         duration_minutes: int | None,
+        preserve_home_battery: Any = None,
     ) -> tuple[bool, str]:
         """Start dashboard EV charging through a source policy."""
         from .ev_policy import build_ev_policy_action
 
-        action = build_ev_policy_action(policy, duration_minutes)
+        action = build_ev_policy_action(policy, duration_minutes, preserve_home_battery)
         duration = action.params["duration_minutes"]
         stops_at = dt_util.utcnow() + timedelta(minutes=duration)
+        preserve = bool(action.params.get("preserve_home_battery"))
 
         if action.action_type == "start_ev_charging":
             return await self._start_charging(
@@ -19814,6 +19869,7 @@ class EVVehicleCommandView(HomeAssistantView):
                 duration,
                 action.params.get("source_mode"),
                 stops_at=stops_at,
+                preserve_home_battery=preserve,
             )
 
         owner_message = self._active_non_manual_owner_message(vehicle_vin)
@@ -19837,6 +19893,7 @@ class EVVehicleCommandView(HomeAssistantView):
             "Manual EV policy start from HA dashboard",
         )
         if success:
+            self._apply_manual_preserve_home_battery(vehicle_vin, preserve)
             expires_at = self._schedule_policy_quick_stop(
                 vehicle_vin,
                 duration,
@@ -19861,6 +19918,7 @@ class EVVehicleCommandView(HomeAssistantView):
         duration_minutes: int | None = None,
         source_mode: str | None = None,
         stops_at: datetime | None = None,
+        preserve_home_battery: bool = False,
     ) -> tuple[bool, str]:
         """Start charging. Returns (success, message)."""
         if stops_at is None and duration_minutes is not None:
@@ -19880,6 +19938,8 @@ class EVVehicleCommandView(HomeAssistantView):
             "source_mode": source_mode or "standard",
             "quick_control": True,
         }
+        if preserve_home_battery:
+            action_params["preserve_home_battery"] = True
         if stops_at is not None:
             action_params.update(
                 expires_at=stops_at.isoformat(),
@@ -19892,6 +19952,7 @@ class EVVehicleCommandView(HomeAssistantView):
             "Manual start from mobile",
         )
         if success:
+            self._apply_manual_preserve_home_battery(vehicle_vin, preserve_home_battery)
             expires_at = self._schedule_manual_quick_stop(
                 vehicle_vin,
                 duration_minutes,
@@ -20065,6 +20126,7 @@ class EVVehicleCommandView(HomeAssistantView):
                         data.get("policy"),
                         vehicle_vin,
                         data.get("duration_minutes"),
+                        data.get("preserve_home_battery"),
                     )
                 except ValueError as err:
                     return web.json_response({

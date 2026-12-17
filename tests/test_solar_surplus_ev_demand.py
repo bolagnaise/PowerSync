@@ -558,6 +558,14 @@ def test_manual_session_runs_at_its_rate_until_the_car_is_full(modules):
     assert timed.max_power_kw[:3] == pytest.approx((7.2, 3.6, 0.0))
     assert timed.energy_needed_kwh == pytest.approx(1.5 * 6.48)
     assert plan.forecast_only and plan.window_source[0] == "manual_session"
+    # Ticket 492: a manual Start that keeps the home battery for the house
+    # plans the car without the home battery, like Scheduled Charging.
+    assert any(plan.allow_battery) and not any(plan.preserve_home_battery)
+    kept = modes.manual_session_ev_plan(
+        _vehicle(demand), power_kw=7.2, n_slots=N, interval_minutes=60, preserve=True,
+    )
+    assert not any(kept.allow_battery) and all(kept.preserve_home_battery)
+    assert kept.max_power_kw == plan.max_power_kw
     optimizer = modules.optimizer.BatteryOptimizer(
         capacity_wh=40_000, max_charge_w=10_000, max_discharge_w=10_000,
         max_grid_import_w=20_000, backup_reserve=0.05, interval_minutes=60, horizon_hours=N)

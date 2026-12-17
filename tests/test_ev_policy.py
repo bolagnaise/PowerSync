@@ -68,3 +68,26 @@ def test_policy_duration_validation_rejects_out_of_range_values():
             assert "duration_minutes" in str(err)
         else:
             raise AssertionError(f"expected duration validation error for {value!r}")
+
+
+def test_keep_home_battery_applies_to_grid_policies_only():
+    """Ticket 492: Keep home battery for the house on a manual Start."""
+    for policy in (EV_POLICY_LIMITED_GRID_SOLAR, EV_POLICY_FULL_GRID_SOLAR):
+        action = build_ev_policy_action(policy, 60, True)
+        assert action.params["preserve_home_battery"] is True
+        assert "preserve_home_battery" not in build_ev_policy_action(policy, 60, False).params
+        assert "preserve_home_battery" not in build_ev_policy_action(policy, 60).params
+    # Solar Only already charges from spare solar alone.
+    assert "preserve_home_battery" not in build_ev_policy_action(
+        EV_POLICY_SOLAR_ONLY, 60, True
+    ).params
+
+
+def test_keep_home_battery_rejects_non_boolean_values():
+    for value in ("true", 1, "yes"):
+        try:
+            build_ev_policy_action(EV_POLICY_FULL_GRID_SOLAR, 60, value)
+        except ValueError as err:
+            assert "preserve_home_battery" in str(err)
+        else:
+            raise AssertionError(f"expected validation error for {value!r}")

@@ -203,11 +203,14 @@ def manual_session_ev_plan(
     n_slots: int,
     interval_minutes: int,
     stop_slots: float | None = None,
+    preserve: bool = False,
 ) -> EVChargePlan | None:
     """Return a running manual session's demand: its fixed rate from now.
 
     ``stop_slots`` is how many slots remain before a timed session stops
     itself (fractional for a stop inside a slot); None runs until full.
+    ``preserve`` is the Start's "Keep home battery for the house": the home
+    battery may not supply the car while the session runs.
 
     Only the slots the session needs at that rate are open, so the plan's
     deadline matches when the car will be full.
@@ -227,6 +230,6 @@ def manual_session_ev_plan(
     energy = stages[-1][1]
     return _plan(
         vehicle, powers, energy=energy, stages=stages,
-        allow_grid=True, allow_battery=True, preserve=False,
+        allow_grid=True, allow_battery=True, preserve=bool(preserve),
         source=MANUAL_SESSION_WINDOW_SOURCE,
     )
