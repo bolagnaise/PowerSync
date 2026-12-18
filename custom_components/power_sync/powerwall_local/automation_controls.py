@@ -5,9 +5,15 @@ from copy import deepcopy
 import math
 import time
 
-from .battery_output import digest
+from .battery_output import BatteryOutputError, digest
 
 ADVANCED_ACTIONS = {"battery_output", "native_site_limits"}
+# A refusal raised before admission while the previous control is still being
+# released (for example a Native Max restore that ends seconds after a forced
+# discharge expires). The run keeps its trigger and retries on the next
+# evaluation for this long after it started; afterwards it fails as before.
+HANDOVER_RETRY_CODES = {"battery_output_unavailable", "previous_control_recovery_required"}
+HANDOVER_RETRY_SECONDS = 300
 
 
 def validate_actions(actions):
@@ -72,7 +78,23 @@ async def execute(hass, entry, action_type, params, context):
                        **{key: params[key] for key in ("import_limit_w", "export_limit_w") if key in params}}
         journal[request_id] = deepcopy(payload)
         await context["save_battery_request_journal"]()
-    result = await (control.dispatch(deepcopy(payload)) if action_type == "battery_output" else control.execute(deepcopy(payload), automatic=True))
+    if action_type != "battery_output":
+        result = await control.execute(deepcopy(payload), automatic=True)
+        return result.get("success") is True
+    try:
+        result = await control.dispatch(deepcopy(payload))
+    except BatteryOutputError as err:
+        run = context.get("battery_run")
+        if (run is None or err.code not in HANDOVER_RETRY_CODES
+                or time.time() - context["battery_run_started"] >= HANDOVER_RETRY_SECONDS
+                or (await control.load() or {}).get("requests", {}).get(request_id)):
+            raise
+        # Never admitted: the retry recomputes the revision and the remaining
+        # window from the run start instead of replaying this payload.
+        journal.pop(request_id, None)
+        run["retry_pending"] = True
+        await context["save_battery_request_journal"]()
+        return None
     return result.get("success") is True
 
 

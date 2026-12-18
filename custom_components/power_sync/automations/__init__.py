@@ -434,6 +434,7 @@ class AutomationEngine:
         self._tariff_cache: Optional[Dict[str, Any]] = None
         self._tariff_cache_time: Optional[datetime] = None
         self._last_runtime_save: Optional[datetime] = None
+        self._battery_runs_in_flight: set = set()
 
     async def async_evaluate_all(self) -> int:
         """
@@ -477,6 +478,17 @@ class AutomationEngine:
                     self._store,
                     automation.get("id")
                 )
+
+                pending_run = automation.get("_advanced_battery_run")
+                if not result.triggered and pending_run and pending_run.get("retry_pending"):
+                    # Same run, retried after a transient handover refusal;
+                    # its trigger and conditions were met when it started.
+                    if await self._async_execute_automation(automation, executed_actions, current_state):
+                        triggered_count += 1
+                        automation.pop("_advanced_battery_run", None)
+                        self._store.mark_triggered(automation.get("id"))
+                        await self._store.async_save()
+                    continue
 
                 if result.triggered:
                     _LOGGER.info(
@@ -1057,11 +1069,15 @@ class AutomationEngine:
             from uuid import uuid4
             import time
             run = automation.setdefault("_advanced_battery_run", {"id": uuid4().hex, "started": time.time(), "requests": {}})
+            if run["id"] in self._battery_runs_in_flight:
+                return False  # An overlapping evaluation already owns this run.
+            run.pop("retry_pending", None)
             # A request admitted by this run retains its exact revision and
             # deadline even when a response is lost or HA restarts.
             await self._store.async_save()
-            context.update(battery_run_id=run["id"], battery_run_started=run["started"],
+            context.update(battery_run_id=run["id"], battery_run_started=run["started"], battery_run=run,
                 battery_request_journal=run["requests"], save_battery_request_journal=self._store.async_save)
+            self._battery_runs_in_flight.add(run["id"])
 
         result = False
         try:
@@ -1074,7 +1090,11 @@ class AutomationEngine:
             return result
         finally:
             run = automation.get("_advanced_battery_run")
-            if run and not result:
+            if run:
+                self._battery_runs_in_flight.discard(run["id"])
+            if run and not result and run.get("retry_pending"):
+                _LOGGER.info("Automation '%s' battery action waits for the previous control release; retrying", automation_name)
+            elif run and not result:
                 from ..powerwall_local.automation_controls import run_has_unresolved_request
                 if not await run_has_unresolved_request(self._hass, self._config_entry, run):
                     automation.pop("_advanced_battery_run", None)
