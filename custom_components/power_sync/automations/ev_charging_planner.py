@@ -4628,6 +4628,20 @@ class ChargingPlanner:
         # Sort by cost (cheapest first)
         # Secondary sort by time to prefer earlier slots at same price
         # Third: when grid is free/negative, prefer it over solar (grid is guaranteed, solar is forecast)
+        #
+        # Paid grid before a departure is the exception: at equal prices it
+        # takes the latest slots. A paid top-up exists only because the
+        # cheaper windows look short of the target, and that shortfall moves
+        # with every replan (a power-shared Wall Connector pilot halves while
+        # the other car charges). Taking the earliest 31c hour started the car
+        # at once, two days before departure, from a Powerwall at 17%, and the
+        # next replan dropped the window again: three start/stop cycles in 45
+        # minutes (TESSY, 2026-12-19). Placed just before the departure, the
+        # top-up waits until the cheaper windows have run and is only bought
+        # if they really fell short. Without a departure the horizon slides,
+        # so latest-first would postpone forever: keep earliest there.
+        paid_grid_latest_first = target_time_local is not None
+
         def sort_key(x):
             cost = x["cost_cents"]
             time = x["hour_dt"]
@@ -4647,7 +4661,18 @@ class ChargingPlanner:
                 and cost <= FREE_GRID_PRICE_EPSILON_CENTS
                 else 1
             )
-            return (effective_cost, source_pref, time)
+            paid_grid_late = (
+                paid_grid_latest_first
+                and x["source"].startswith("grid")
+                and cost > FREE_GRID_PRICE_EPSILON_CENTS
+            )
+            seconds = (time - datetime.min).total_seconds()
+            return (
+                effective_cost,
+                source_pref,
+                1 if paid_grid_late else 0,
+                -seconds if paid_grid_late else seconds,
+            )
 
         charging_options.sort(key=sort_key)
 

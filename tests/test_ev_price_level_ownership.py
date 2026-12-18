@@ -1502,8 +1502,9 @@ def test_no_grid_grid_after_floor_uses_grid_only_after_battery_energy(monkeypatc
     grid = [w for w in plan.windows if w.source.startswith("grid")]
     assert _energy(battery, "home_battery") == pytest.approx(6.75)
     assert grid
-    # The cheaper 05:00 grid hour is battery time: grid starts at the floor.
-    assert min(w.start_time for w in grid) == max(w.end_time for w in battery)
+    # The cheaper 05:00 grid hour is battery time: grid only follows the
+    # floor (paid grid before a departure takes the latest equal-price slots).
+    assert min(w.start_time for w in grid) >= max(w.end_time for w in battery)
     assert sum(w.estimated_energy_kwh for w in plan.windows) == pytest.approx(plan.energy_needed_kwh)
     assert plan.can_meet_target is True
 
@@ -11116,9 +11117,10 @@ def test_epex_cost_optimized_accumulates_distinct_final_slots(monkeypatch):
         )
     )
 
-    assert [(window.start_time, window.end_time) for window in plan.windows] == [
-        ("2026-09-17T18:00:00", "2026-09-17T18:05:00"),
-        ("2026-09-17T18:05:00", "2026-09-17T18:08:00"),
+    # Paid grid before a departure fills the latest equal-price slot first.
+    assert sorted((window.start_time, window.end_time) for window in plan.windows) == [
+        ("2026-09-17T18:00:00", "2026-09-17T18:03:00"),
+        ("2026-09-17T18:05:00", "2026-09-17T18:10:00"),
     ]
     assert plan.estimated_grid_kwh == pytest.approx(0.8)
     assert plan.can_meet_target is True
