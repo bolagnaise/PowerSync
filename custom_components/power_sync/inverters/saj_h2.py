@@ -287,10 +287,15 @@ class SajH2BatteryController:
         registry = er.async_get(self.hass)
         entries = er.async_entries_for_config_entry(registry, self._saj_entry_id)
 
+        # saj_h2_modbus 3.1.3+ registers its "Fast" variants disabled by
+        # default. A disabled entity has no state, so mapping it would hide
+        # the enabled regular sensor and leave telemetry unavailable.
         by_uid: dict[str, str] = {
             reg_entry.unique_id: reg_entry.entity_id
             for reg_entry in entries
-            if reg_entry.unique_id and reg_entry.entity_id
+            if reg_entry.unique_id
+            and reg_entry.entity_id
+            and getattr(reg_entry, "disabled_by", None) is None
         }
 
         _LOGGER.debug("SAJ H2 entity registry: %d entities found for entry %s", len(by_uid), self._saj_entry_id)

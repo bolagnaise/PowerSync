@@ -129,13 +129,17 @@ class _FakeServices:
 
 
 class _FakeRegistry:
-    def __init__(self, entries: dict[str, list[tuple[str, str]]] | None = None):
+    def __init__(self, entries: dict[str, list[tuple]] | None = None):
         self._entries = entries or {}
 
     def entries_for(self, entry_id: str):
         return [
-            types.SimpleNamespace(unique_id=unique_id, entity_id=entity_id)
-            for unique_id, entity_id in self._entries.get(entry_id, [])
+            types.SimpleNamespace(
+                unique_id=entry[0],
+                entity_id=entry[1],
+                disabled_by=entry[2] if len(entry) > 2 else None,
+            )
+            for entry in self._entries.get(entry_id, [])
         ]
 
 
@@ -543,6 +547,43 @@ def test_config_entry_discovery_prefers_grid_load_power_and_current_daily_keys()
     assert status["daily_solar_energy_kwh"] == 9.9
     assert status["daily_grid_import_kwh"] == 1.8
     assert status["daily_grid_export_kwh"] == 0.7
+
+
+def test_config_entry_discovery_skips_disabled_fast_variants():
+    # saj_h2_modbus 3.1.3+ registers Fast variants disabled by default; they
+    # have no state, so discovery must keep the enabled regular sensors.
+    hass = _FakeHass(
+        [
+            _FakeState("sensor.saj_battery_soc", "81"),
+            _FakeState("sensor.saj_battery_power", "-4960"),
+            _FakeState("sensor.saj_grid_load_power", "3790"),
+            _FakeState("sensor.saj_pv_power", "1200"),
+            _FakeState("sensor.saj_total_load_power", "1800"),
+        ],
+        registry_entries={
+            "saj-entry": [
+                ("saj_Bat1SOC", "sensor.saj_battery_soc"),
+                ("saj_fast_batteryPower", "sensor.saj_fast_battery_power", "integration"),
+                ("saj_batteryPower", "sensor.saj_battery_power"),
+                ("saj_fast_gridPower", "sensor.saj_fast_grid_load_power", "integration"),
+                ("saj_gridPower", "sensor.saj_grid_load_power"),
+                ("saj_fast_pvPower", "sensor.saj_fast_pv_power", "integration"),
+                ("saj_pvPower", "sensor.saj_pv_power"),
+                ("saj_fast_TotalLoadPower", "sensor.saj_fast_total_load_power", "integration"),
+                ("saj_TotalLoadPower", "sensor.saj_total_load_power"),
+            ]
+        },
+    )
+    controller = SajH2BatteryController(hass, saj_entry_id="saj-entry")
+
+    assert asyncio.run(controller.connect())
+
+    assert controller._entity_map["grid_power"] == "sensor.saj_grid_load_power"
+    assert controller._entity_map["battery_power"] == "sensor.saj_battery_power"
+    assert controller._entity_map["solar_power"] == "sensor.saj_pv_power"
+    assert controller._entity_map["load_power"] == "sensor.saj_total_load_power"
+    assert controller.telemetry_ready()
+    assert controller.get_status()["grid_power"] == 3.79
 
 
 def test_force_charge_uses_tou_charge_slot_7_and_clears_discharge_slots():
