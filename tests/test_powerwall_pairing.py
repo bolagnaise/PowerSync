@@ -403,3 +403,64 @@ def test_fleet_response_casing_matches_only_current_key(
 def test_fleet_malformed_response_keeps_waiting(message):
     manager = pairing.PowerwallPairingManager(None, "https://fleet.example", "token")
     assert manager._client_state(fleet_response(message), PUBLIC_KEY) is None
+
+
+class DinLookupSession(TeslemetrySession):
+    """Products omit the configured site's gateway_id; site_info may supply it."""
+
+    def __init__(self, polls, products, site_info, site_status=200):
+        super().__init__(polls)
+        self.products, self.site_info, self.site_status = products, site_info, site_status
+
+    def get(self, url, *, headers):
+        if url.endswith("/products"):
+            self.calls.append(("GET", url, headers))
+            return Reply({"response": self.products})
+        if url.endswith("/energy_sites/123/site_info"):
+            self.calls.append(("GET", url, headers))
+            return Reply({"response": self.site_info}, self.site_status)
+        return super().get(url, headers=headers)
+
+
+def _run_attempt(manager):
+    async def run():
+        await manager.start()
+        await manager._task_record.task
+
+    asyncio.run(run())
+
+
+def test_pairing_uses_configured_site_din_and_site_info_fallback(monkeypatch):
+    """Ticket #480: products listed another site first and no DIN for ours."""
+    session = DinLookupSession(
+        [{"response": {"clients": [client(3)]}}],
+        products=[
+            {"energy_site_id": 999, "gateway_id": "1111111-00-A--OTHER"},
+            {"energy_site_id": 123},
+        ],
+        site_info={"id": "1707000-11-J--TG123", "components": {"gateways": [
+            {"din": "1707000-11-J--TG123", "is_active": True}]}},
+    )
+    manager, completed = prepare_attempt(monkeypatch, session)
+    _run_attempt(manager)
+    assert manager.status().state == pairing.PairingState.VERIFIED
+    assert completed[0].din == "1707000-11-J--TG123"
+    assert manager.status().din == "1707000-11-J--TG123"
+
+
+@pytest.mark.parametrize("site_info,status", [
+    ({}, 200),
+    ({"id": "STE-not-a-din"}, 200),
+    ({"components": {"gateways": [{"din": "A--1"}, {"din": "B--2"}]}}, 200),
+    ({"id": "1707000-11-J--TG123"}, 500),
+])
+def test_pairing_without_resolvable_din_fails_before_registering(monkeypatch, site_info, status):
+    session = DinLookupSession(
+        [], products=[{"energy_site_id": 123}], site_info=site_info, site_status=status,
+    )
+    manager, completed = prepare_attempt(monkeypatch, session)
+    _run_attempt(manager)
+    assert manager.status().state == pairing.PairingState.FAILED
+    assert "DIN" in manager.status().error
+    assert completed == []
+    assert not any(call[0] == "POST" for call in session.calls)

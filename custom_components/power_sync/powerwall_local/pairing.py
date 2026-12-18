@@ -207,15 +207,29 @@ class PowerwallPairingManager:
             # MESSAGEFAULT_ERROR_WRONG_PERSONALIZATION at the gateway.
             energy_site_id = self._energy_site_id
             din: str | None = None
-            fetched_site_id, fetched_din = await self._fetch_first_energy_site()
+            fetched_site_id, fetched_din = await self._fetch_first_energy_site(
+                energy_site_id
+            )
             if energy_site_id is None:
                 energy_site_id = fetched_site_id
             if energy_site_id is None:
                 self._fail("No energy site found on this Tesla account")
                 return
             din = fetched_din
+            if not din:
+                # Products can omit gateway_id (or fail) for some sites;
+                # site_info carries the gateway DIN for the configured site.
+                din = await self._fetch_site_gateway_din(energy_site_id)
             self._status.energy_site_id = energy_site_id
             self._status.din = din
+            if not din:
+                # Without the DIN every signed local command fails, so never
+                # register a key or report a pairing that cannot be used.
+                self._fail(
+                    "Could not read the Powerwall gateway ID (DIN) from Tesla. "
+                    "No key was registered; please try pairing again later."
+                )
+                return
 
             # Step 3: POST add_authorized_client_request.
             self._status.state = PairingState.REGISTERING
@@ -293,8 +307,10 @@ class PowerwallPairingManager:
         self._status.message = "Paired — local control enabled"
         self._status.key_state = _KEY_STATE_VERIFIED
 
-    async def _fetch_first_energy_site(self) -> tuple[int | None, str | None]:
-        """List products on the Tesla account and return the first energy site."""
+    async def _fetch_first_energy_site(
+        self, wanted_site_id: int | None = None
+    ) -> tuple[int | None, str | None]:
+        """Return the configured energy site (or the first one) and its DIN."""
         url = f"{self._fleet_api_base}/api/1/products"
         headers = {"Authorization": f"Bearer {self._token}"}
         try:
@@ -305,13 +321,33 @@ class PowerwallPairingManager:
         except aiohttp.ClientError as err:
             raise PowerwallPairingError(f"Tesla products lookup failed: {err}") from err
 
-        for product in data.get("response", []) or []:
-            if "energy_site_id" in product:
-                return (
-                    int(product["energy_site_id"]),
-                    product.get("gateway_id") or product.get("gateway_din"),
-                )
+        for product in (data.get("response", []) if isinstance(data, dict) else []) or []:
+            if not isinstance(product, dict) or "energy_site_id" not in product:
+                continue
+            try:
+                site_id = int(product["energy_site_id"])
+            except (TypeError, ValueError):
+                continue
+            if wanted_site_id is not None and site_id != wanted_site_id:
+                continue
+            din = product.get("gateway_id") or product.get("gateway_din")
+            return site_id, din if isinstance(din, str) and din else None
         return None, None
+
+    async def _fetch_site_gateway_din(self, energy_site_id: int) -> str | None:
+        """Read the gateway DIN for one site from site_info, if unambiguous."""
+        url = f"{self._fleet_api_base}/api/1/energy_sites/{energy_site_id}/site_info"
+        headers = {"Authorization": f"Bearer {self._token}"}
+        try:
+            async with self._session.get(url, headers=headers) as resp:
+                if resp.status != 200:
+                    _LOGGER.warning("Powerwall site_info lookup failed (%s)", resp.status)
+                    return None
+                data = await resp.json()
+        except aiohttp.ClientError as err:
+            _LOGGER.warning("Powerwall site_info lookup failed: %s", err)
+            return None
+        return _site_info_gateway_din(data)
 
     async def _register_key(
         self, energy_site_id: int, public_key_der: bytes
@@ -412,6 +448,32 @@ class PowerwallPairingManager:
             if state == _KEY_STATE_VERIFIED:
                 return True
             await asyncio.sleep(_POLL_INTERVAL_SECONDS)
+
+
+def _site_info_gateway_din(data: Any) -> str | None:
+    """Return the gateway DIN from a site_info response when it is unambiguous."""
+    info = data.get("response", data) if isinstance(data, dict) else None
+    if not isinstance(info, dict):
+        return None
+    components = info.get("components")
+    gateways = (components if isinstance(components, dict) else {}).get("gateways")
+    if gateways is None:
+        gateways = info.get("gateways")
+    dins = {
+        gateway["din"]
+        for gateway in (gateways if isinstance(gateways, list) else [])
+        if isinstance(gateway, dict)
+        and gateway.get("is_active", True) is not False
+        and isinstance(gateway.get("din"), str)
+        and "--" in gateway["din"]
+    }
+    site_din = info.get("id")
+    site_din = site_din if isinstance(site_din, str) and "--" in site_din else None
+    if len(dins) == 1:
+        return next(iter(dins))
+    if site_din and (not dins or site_din in dins):
+        return site_din
+    return None
 
 
 def _authorization_command_payload(
