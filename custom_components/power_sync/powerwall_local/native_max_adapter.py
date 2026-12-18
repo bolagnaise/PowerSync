@@ -181,7 +181,22 @@ class NativeMaxChargeAdapter:
         if self._export_refresh != refresh:
             if rule != "battery_ok" or (local is not None and local != rule):
                 publish(cloud_checked=True, adverse=True)
-            return None
+                return None
+            if refresh <= self._export_published_refresh:
+                return None
+            # The watchdog guard can start a newer read while a writer fence
+            # still awaits this one (ticket #236). Until that newer read
+            # settles, this completed valid read is the freshest proof; a
+            # later adverse result still replaces it.
+            if local is not None:
+                self._export_conflict = local != rule
+            if self._export_conflict:
+                return None
+            self._export_cloud_checked = True
+            self._export_missing_at = None
+            self._export_observation = (rule, started)
+            self._export_published_refresh = refresh
+            return rule
         if local is not None:
             self._export_conflict = local != rule
         if self._export_conflict:
