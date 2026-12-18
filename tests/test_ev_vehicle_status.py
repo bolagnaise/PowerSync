@@ -6012,6 +6012,44 @@ def test_manual_start_cannot_borrow_other_vehicles_ble_plug_cache():
         assert asyncio.run(view._is_vehicle_plugged_in(vin)) is expected
 
 
+def test_manual_start_prefers_paired_ble_plug_over_stale_fleet_disconnected():
+    """Ticket 480: an unpolled Fleet car still said disconnected after a restart."""
+    power_sync = _power_sync_module()
+    vin, other_vin = "5YJTEST0000000001", "5YJTEST0000000002"
+    states = [
+        _State("binary_sensor.snoopy_charge_cable", "unknown"),
+        _State("sensor.snoopy_charging", "disconnected"),
+        _State("binary_sensor.snoopy_ble_charge_flap", "off"),
+        _State("binary_sensor.comet_ble_charge_flap", "on"),
+    ]
+    hass = _Hass(
+        states,
+        {
+            "binary_sensor.snoopy_charge_cable": _entity(
+                "binary_sensor.snoopy_charge_cable", "fleet"
+            ),
+            "sensor.snoopy_charging": _entity("sensor.snoopy_charging", "fleet"),
+        },
+        {
+            "fleet": SimpleNamespace(
+                id="fleet", name="Snoopy", identifiers={("tesla_fleet", vin)}
+            ),
+        },
+        config_entries=[_Entry()],
+    )
+    view = power_sync.EVVehicleCommandView(hass)
+    view._get_powersync_config = lambda: {
+        "ev_provider": "both",
+        "tesla_ble_entity_prefix": "snoopy_ble,comet_ble",
+        "tesla_ble_vehicle_mapping": f"{vin}=snoopy_ble,{other_vin}=comet_ble",
+    }
+    # The other car's plugged bridge never vouches for this car.
+    assert asyncio.run(view._is_vehicle_plugged_in(vin)) is False
+
+    hass.states.get("binary_sensor.snoopy_ble_charge_flap").state = "on"
+    assert asyncio.run(view._is_vehicle_plugged_in(vin)) is True
+
+
 def test_manual_start_accepts_current_exact_vin_wall_connector_status():
     """Ticket-57: manual readiness matches the connected loadpoint card."""
     power_sync = _power_sync_module()

@@ -18608,6 +18608,30 @@ class EVVehicleCommandView(HomeAssistantView):
                     return True
                 negative_binary_evidence = cable_entity
 
+        # Only the bridge explicitly paired with this vehicle may supply BLE
+        # plug evidence. A single cache entry can belong to the other car
+        # after an HA restart or when one bridge is out of range. The paired
+        # bridge reads the car locally, so its positive reading is checked
+        # before the Fleet charging state: Fleet keeps its last value while
+        # the car is not polled and said "disconnected" for a car the BLE
+        # bridge saw plugged in (ticket 480).
+        ble_prefix = _ble_prefix_for_vehicle(
+            self._hass, self._get_powersync_config(), vehicle_vin
+        )
+        if ble_prefix:
+            ble_state = get_tesla_ble_plug_state(self._hass, ble_prefix)
+            if ble_state and ble_state.state == "on":
+                _LOGGER.debug(
+                    "Vehicle plugged in from paired BLE bridge %s", ble_prefix
+                )
+                return True
+        ble_cache = self._hass.data.get(DOMAIN, {}).get("_ev_cache", {})
+        cached = ble_cache.get(f"ev_ble_plug_cache_{ble_prefix}") if ble_prefix else None
+        if cached and cached.get("cached_at"):
+            age = (dt_util.utcnow() - cached["cached_at"]).total_seconds()
+            if 0 <= age < 7200 and cached.get("is_plugged_in") is True:
+                return True
+
         # Some Tesla integrations expose plugged-in-but-idle via charging state
         # only. Keep this in sync with the loadpoint status card so "Stopped"
         # / "Complete" does not show as plugged in there and then get blocked
@@ -18636,19 +18660,6 @@ class EVVehicleCommandView(HomeAssistantView):
                         state.state,
                     )
                     return False
-
-        # Only the bridge explicitly paired with this vehicle may supply
-        # cached plug evidence. A single cache entry can belong to the other
-        # car after an HA restart or when one bridge is out of range.
-        ble_prefix = _ble_prefix_for_vehicle(
-            self._hass, self._get_powersync_config(), vehicle_vin
-        )
-        ble_cache = self._hass.data.get(DOMAIN, {}).get("_ev_cache", {})
-        cached = ble_cache.get(f"ev_ble_plug_cache_{ble_prefix}") if ble_prefix else None
-        if cached and cached.get("cached_at"):
-            age = (dt_util.utcnow() - cached["cached_at"]).total_seconds()
-            if 0 <= age < 7200 and cached.get("is_plugged_in") is True:
-                return True
 
         # The dashboard derives `is_connected` from the normalized vehicle
         # status, which includes identity-safe Wall Connector observations.
