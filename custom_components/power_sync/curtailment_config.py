@@ -17,6 +17,7 @@ from .const import (
     CONF_SOLAREDGE_DC_CURTAILMENT_ENABLED,
     DEFAULT_CURTAILMENT_EXPORT_THRESHOLD_CENTS,
 )
+from .amber_smartshift import BATTERY_SYSTEM as AMBER_SMARTSHIFT_BATTERY_SYSTEM
 from .tariff_utils import with_hysteresis
 
 
@@ -39,12 +40,18 @@ def get_effective_solar_curtailment_configuration(entry: Any) -> tuple[bool, boo
     def value(key: str, default: Any = False) -> Any:
         return options.get(key, data.get(key, default))
 
-    battery_export_enabled = bool(value(CONF_BATTERY_CURTAILMENT_ENABLED))
+    battery_system = value(CONF_BATTERY_SYSTEM)
+    # Amber Smart Shift owns the battery through Amber's cloud and has no
+    # export-limit control. A battery-export option kept from an earlier
+    # control method must not report a curtailment route (Discord #244).
+    battery_export_enabled = bool(value(CONF_BATTERY_CURTAILMENT_ENABLED)) and (
+        battery_system != AMBER_SMARTSHIFT_BATTERY_SYSTEM
+    )
     direct_dc_setting = {
         BATTERY_SYSTEM_SIGENERGY: CONF_SIGENERGY_DC_CURTAILMENT_ENABLED,
         BATTERY_SYSTEM_ALPHAESS: CONF_ALPHAESS_DC_CURTAILMENT_ENABLED,
         BATTERY_SYSTEM_SOLAREDGE: CONF_SOLAREDGE_DC_CURTAILMENT_ENABLED,
-    }.get(value(CONF_BATTERY_SYSTEM))
+    }.get(battery_system)
     direct_dc_enabled = bool(value(direct_dc_setting)) if direct_dc_setting else False
     return battery_export_enabled, direct_dc_enabled
 

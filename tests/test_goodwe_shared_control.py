@@ -501,6 +501,7 @@ def test_actual_setup_permission_follows_goodwe_curtailment_toggle(
         "CONF_SIGENERGY_DC_CURTAILMENT_ENABLED", "CONF_ALPHAESS_DC_CURTAILMENT_ENABLED",
         "CONF_SOLAREDGE_DC_CURTAILMENT_ENABLED", "BATTERY_SYSTEM_SIGENERGY",
         "BATTERY_SYSTEM_ALPHAESS", "BATTERY_SYSTEM_SOLAREDGE", "DOMAIN",
+        "AMBER_SMARTSHIFT_BATTERY_SYSTEM",
         "CONF_CURTAILMENT_CONTROL_IN_MONITORING_MODE",
         "DEFAULT_CURTAILMENT_CONTROL_IN_MONITORING_MODE")}
     namespace.update(entry=NS(options=options, data={}, entry_id="entry"), hass=NS(data={}),

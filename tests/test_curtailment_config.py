@@ -23,6 +23,7 @@ from power_sync.curtailment_config import (  # noqa: E402
     DEFAULT_CURTAILMENT_EXPORT_THRESHOLD_CENTS,
     export_earnings_are_uneconomic,
     get_curtailment_price_thresholds,
+    get_effective_solar_curtailment_configuration,
 )
 
 
@@ -66,3 +67,18 @@ def test_options_override_legacy_data_and_invalid_values_fall_back():
     assert get_curtailment_price_thresholds(
         _entry(options={"curtailment_export_threshold_cents": "not-a-number"})
     ) == (0.0, 0.2)
+
+
+def test_amber_smartshift_drops_battery_export_curtailment_kept_from_tesla():
+    """Discord #244: a Tesla-era option must not report a SmartShift route."""
+    stale = {"battery_curtailment_enabled": True}
+
+    assert get_effective_solar_curtailment_configuration(
+        _entry(options={**stale, "battery_system": "amber_smartshift"})
+    ) == (False, False)
+    assert get_effective_solar_curtailment_configuration(
+        _entry(options={"battery_system": "amber_smartshift"}, data=stale)
+    ) == (False, False)
+    assert get_effective_solar_curtailment_configuration(
+        _entry(options={**stale, "battery_system": "tesla"})
+    ) == (True, False)
