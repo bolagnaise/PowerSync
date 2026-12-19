@@ -10271,6 +10271,28 @@ def test_preserve_failed_zero_hold_renewal_applies_reserve_fallback(opt_module):
     assert coordinator._scheduled_ev_no_discharge_active is True
 
 
+def test_preserve_refused_zero_hold_logs_why_it_used_the_reserve_hold(opt_module, caplog):
+    """Ticket 251: the reserve fallback above 80% gave no reason in the log."""
+    coordinator, battery, _state, holds, runtime = _preserve_site(opt_module, soc=95, method='auto')
+
+    async def refused():
+        holds.append('refused')
+        return False
+
+    runtime['async_zero_power_optimizer_idle'] = refused
+    coordinator._set_idle_hold_mode = lambda *_a, **_k: _async_value(True)
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(coordinator._set_scheduled_ev_no_discharge_mode(battery, 'price level'))
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any('Powerwall above 80% but the 0 W Powerwall hold was not applied' in m for m in infos)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(coordinator._set_scheduled_ev_no_discharge_mode(battery, 'price level'))
+    # A repeated reason drops to DEBUG instead of filling the log every cycle.
+    assert not [r for r in caplog.records if r.levelno == logging.INFO and '0 W Powerwall hold' in r.getMessage()]
+    assert holds == ['refused', 'refused']
+
+
 def test_preserve_release_clears_zero_hold(opt_module):
     coordinator, battery, _state, holds, _runtime = _preserve_site(opt_module, soc=96)
     plan = SimpleNamespace(action='self_consumption', power_w=0, timestamp=datetime.now(timezone.utc))

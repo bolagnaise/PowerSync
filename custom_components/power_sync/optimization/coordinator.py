@@ -1404,6 +1404,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and state.get("power_w") == 0
         )
 
+    def _note_ev_preserve_zero_hold_skipped(self, why: str) -> None:
+        """Say why the 0 W hold fell back to the 80%-capped reserve hold (ticket 251)."""
+        repeated = getattr(self, "_ev_preserve_zero_hold_skip_reason", None) == why
+        self._ev_preserve_zero_hold_skip_reason = why
+        _LOGGER.log(
+            logging.DEBUG if repeated else logging.INFO,
+            "Scheduled EV preserve: Powerwall above 80%% but %s; using the "
+            "backup-reserve hold, which cannot stop discharge above 80%%",
+            why,
+        )
+
     async def _hold_powerwall_for_ev_preserve(self, reason: str) -> bool | None:
         """Block Powerwall discharge for Preserve home battery above 80%.
 
@@ -1414,18 +1425,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         existing reserve-based no-discharge hold.
         """
         holding = self._ev_preserve_zero_hold_active()
-        if (
-            self.battery_system != "tesla"
-            or self._powerwall_control_method() not in ("local", "auto")
-        ):
+        if self.battery_system != "tesla":
+            return None
+        method = self._powerwall_control_method()
+        if method not in ("local", "auto"):
+            _LOGGER.debug(
+                "Scheduled EV preserve: 0 W Powerwall hold not used with the %s control method",
+                method,
+            )
             return None
         zero_hold = self._powerwall_runtime().get("async_zero_power_optimizer_idle")
         if not callable(zero_hold):
+            _LOGGER.debug("Scheduled EV preserve: 0 W Powerwall hold is not set up")
             return None
         if not holding:
             soc, _ = await self._get_battery_state()
             if soc is None or soc <= 0.80:
-                return None  # The reserve hold works up to 80%.
+                # The reserve hold works up to 80%.
+                _LOGGER.debug(
+                    "Scheduled EV preserve: Powerwall at or below 80%%; using the backup-reserve hold"
+                )
+                return None
         now = time.monotonic()
         if holding and now - self._ev_preserve_zero_hold_at < 240:
             return True
@@ -1437,6 +1457,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.info("Scheduled EV preserve: 0 W Powerwall hold failed: %s", err)
             held = False
         if held is not True:
+            self._note_ev_preserve_zero_hold_skipped(
+                "the 0 W Powerwall hold was not applied (see the preceding Powerwall line)"
+            )
             self._ev_preserve_zero_hold_at = None
             self._ev_preserve_zero_hold_operation = None
             if holding:
@@ -1444,6 +1467,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # reserve fallback apply instead of the no-discharge dedup.
                 self._scheduled_ev_no_discharge_active = False
             return None
+        self._ev_preserve_zero_hold_skip_reason = None
         self._ev_preserve_zero_hold_at = now
         self._ev_preserve_zero_hold_operation = (
             self._powerwall_runtime().get("force_charge_state") or {}
