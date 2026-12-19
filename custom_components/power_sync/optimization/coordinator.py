@@ -14024,6 +14024,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and not runtime.get("_goodwe_load_following_replaced", False)
         )
 
+    def _optimizer_idle_zero_hold_continues(self, action: Any, runtime_action: Any) -> bool:
+        """True when a plain idle slot keeps the optimizer's 0 W idle lease."""
+        if (
+            getattr(action, "action", None) != "idle"
+            or runtime_action != "idle"
+            or getattr(self, "battery_system", None) != "tesla"
+            or getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
+            or getattr(self, "_last_executed_action", None) != "idle"
+            or self._should_disable_idle_schedule()
+        ):
+            return False
+        state = self._powerwall_runtime().get("force_charge_state") or {}
+        return (
+            state.get("active") is True
+            and state.get("source") == "optimizer"
+            and state.get("powerwall_local_dispatch") is True
+            and state.get("power_target_basis") == "battery_output"
+            and state.get("power_w") == 0
+        )
+
     def _full_battery_hold_active(self) -> bool:
         """True while this plan's 0 W full-battery hold still owns the gateway."""
         state = self._powerwall_runtime().get("force_charge_state") or {}
@@ -14575,6 +14595,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             # The EV-preserve 0 W hold is renewed by the preserve override
             # below; restoring it as a stale charge let the battery feed the car.
+            force_state = {"active": False}
+        if (
+            force_state and force_state.get("active")
+            and self._optimizer_idle_zero_hold_continues(action, runtime_action)
+        ):
+            # The idle branch below renews the optimizer's own 0 W idle lease.
+            # Cancelling it as a stale force charge resumed normal operation
+            # every cycle, so the battery discharged during idle (ticket 480).
             force_state = {"active": False}
         if force_state and force_state.get("active"):
                 force_type = force_state.get("type", "unknown")

@@ -16137,3 +16137,32 @@ def test_cost_neutral_daily_target_setting_persists_clears_and_validates(
         assert result["success"] is False
         assert "Cost Neutral daily target" in result["error"]
     assert len(updates) == writes_before
+
+
+@pytest.mark.parametrize('soc', [90, 100])
+def test_plain_idle_renews_zero_hold_without_resuming(opt_module, soc):
+    """Ticket 480: a repeat idle cycle must not cancel its own 0 W idle lease.
+
+    It was treated as a stale optimizer force charge: "LP changed mind
+    (charge → idle)" resumed normal operation, or the grid-charge cap
+    cancelled it at 100%, so the battery discharged during every idle slot.
+    """
+    coordinator, battery, state, holds, runtime = _full_free_import_site(opt_module, price=0.30)
+    coordinator._entry.entry_id = coordinator.entry_id
+    runtime['powerwall_local']['coordinator'].data.soc = soc
+    idle = SimpleNamespace(action='idle', power_w=0, timestamp=datetime.now(timezone.utc))
+    run = lambda action: asyncio.run(coordinator._execute_optimizer_action(action))
+
+    run(idle)
+    run(idle)
+    assert len(holds) == 2
+    assert battery.restore_normal_calls == 0
+    assert battery.self_consumption_calls == 0
+    assert state['active'] is True
+    assert coordinator._last_executed_action == 'idle'
+
+    # Leaving idle still releases the lease.
+    run(SimpleNamespace(action='self_consumption', power_w=0, timestamp=datetime.now(timezone.utc)))
+    assert battery.restore_normal_calls == 1
+    assert coordinator._last_executed_action == 'self_consumption'
+    assert len(holds) == 2
