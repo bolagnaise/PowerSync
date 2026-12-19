@@ -11399,16 +11399,22 @@ class BatteryOptimizer:
             )
         threshold_kw = ACTION_THRESHOLD_W / 1000.0
 
-        def _battery_servable_load_kw(t: int, slot_soc: float) -> float:
-            # Natural self-consumption must not model the battery feeding a
-            # car that may not take battery power here. The LP sourced that
-            # draw elsewhere; serving it from the battery would publish a
-            # schedule the EV source ledger rejects, discarding the plan.
-            return max(
-                0.0,
-                load[t]
-                - _ev_kw_battery_may_not_serve(ev_battery_policy, t, slot_soc),
+        def _self_use_feeds_blocked_ev(
+            t: int, slot_soc: float, natural_discharge_kw: float,
+        ) -> bool:
+            # Native self-consumption sees a charging car as house load, so
+            # the battery discharges into it. Where the car may not take
+            # battery power the LP sourced that draw elsewhere; publishing
+            # self-consumption would make the EV source ledger reject the
+            # whole plan. Report whether the slot needs an IDLE hold, the
+            # only command that keeps the battery out of the car.
+            blocked_kw = _ev_kw_battery_may_not_serve(
+                ev_battery_policy, t, slot_soc
             )
+            if blocked_kw <= threshold_kw:
+                return False
+            house_deficit_kw = max(0.0, load[t] - blocked_kw - solar[t])
+            return natural_discharge_kw > house_deficit_kw + threshold_kw
 
         block_battery_charge = block_battery_charge or [False] * n
         grid_charge_allowed = grid_charge_allowed or [True] * n
@@ -12014,7 +12020,7 @@ class BatteryOptimizer:
                     reported_discharge_w = capped_discharge_w
                     power_w = min(power_w, capped_discharge_w)
             elif action == "self_consumption" and discharge_kw >= threshold_kw:
-                net_home_kw = max(0.0, _battery_servable_load_kw(t, soc) - solar[t])
+                net_home_kw = max(0.0, load[t] - solar[t])
                 natural_room_kw = (
                     max(0.0, soc - natural_floor) * cap * eff / dt
                     if cap > 0 and dt > 0
@@ -12036,9 +12042,6 @@ class BatteryOptimizer:
             ):
                 net_home_kw = load[t] - solar[t]
                 if net_home_kw > threshold_kw:
-                    net_home_kw = max(
-                        0.0, _battery_servable_load_kw(t, soc) - solar[t]
-                    )
                     available_kw = (
                         max(0.0, soc - natural_floor) * cap * eff / dt
                     )
@@ -12060,6 +12063,21 @@ class BatteryOptimizer:
                     reported_charge_w = natural_charge_kw * 1000
                     reported_discharge_w = 0.0
                     power_w = natural_charge_kw * 1000
+
+            if (
+                action == "self_consumption"
+                and manual_mode is None
+                and not disable_idle
+                and _self_use_feeds_blocked_ev(t, soc, reported_discharge_w / 1000)
+            ):
+                # Hold the battery while the grid serves the car (and the
+                # house) instead of shrinking the forecast discharge, which
+                # the inverter would not honour.
+                action = "idle"
+                action_reason = EV_GRID_BATTERY_HOLD_REASON
+                power_w = 0.0
+                reported_charge_w = 0.0
+                reported_discharge_w = 0.0
 
             if action in ("export", "solar_export"):
                 # Export modes never charge the battery, but they retain the
