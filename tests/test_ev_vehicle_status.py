@@ -6643,3 +6643,64 @@ def test_tesla_charge_power_matcher_keeps_total_power_and_skips_dc_only():
         "sensor.tsl43_charge_rate",
     ):
         assert matcher(entity_id) is False
+
+
+def test_wall_connector_loadpoint_checks_the_connected_vehicle_not_first_tesla(
+    monkeypatch,
+):
+    """#480: a Wall Connector row must not read another car's location."""
+    power_sync = _power_sync_module()
+    actions = importlib.import_module("power_sync.automations.actions")
+    monkeypatch.setattr(actions, "dr", power_sync.dr)
+    monkeypatch.setattr(actions, "er", power_sync.er)
+    away_vin, connected_vin = "LRWYTEST1TC000001", "LRWYTEST5PC000002"
+    observed_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+    devices = {
+        name: SimpleNamespace(id=name, name=name, identifiers={("tesla_fleet", vin)})
+        for name, vin in [("away", away_vin), ("connected", connected_vin)]
+    }
+    observations = [
+        ("away", "device_tracker.away_location", "not_home"),
+        ("connected", "device_tracker.connected_location", "home"),
+    ]
+    entry = _Entry()
+    hass = _Hass(
+        [
+            _State(entity_id, state, last_updated=observed_at)
+            for _, entity_id, state in observations
+        ],
+        {
+            entity_id: SimpleNamespace(
+                entity_id=entity_id,
+                device_id=device,
+                domain=entity_id.split(".", 1)[0],
+                platform="tesla_fleet",
+            )
+            for device, entity_id, _ in observations
+        },
+        devices,
+        entry_data={
+            "tesla_coordinator": SimpleNamespace(data={
+                "wall_connectors_raw": [{
+                    "wall_connector_state": 11,
+                    "wall_connector_power": 0,
+                    "vin": connected_vin,
+                    "din": "WC1",
+                }],
+                "last_update": observed_at,
+            }),
+        },
+        config_entries=[entry],
+    )
+    view = power_sync.EVVehicleCommandView(hass)
+    view._get_powersync_config = lambda: {}
+    view._get_powersync_entry = lambda: entry
+
+    vehicle_vin = view._get_vin_from_vehicle_id("wall_connector_WC1")
+    assert vehicle_vin == connected_vin
+    assert asyncio.run(
+        view._loadpoint_ready_for_manual_start(vehicle_vin, {"charger_type": "tesla"})
+    ) != (False, "Vehicle is not at home")
+    assert asyncio.run(view._is_vehicle_at_home(vehicle_vin)) is True
+    # An unknown connector is not resolved to an arbitrary vehicle VIN.
+    assert view._get_vin_from_vehicle_id("wall_connector_OTHER") is None

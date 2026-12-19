@@ -1686,6 +1686,61 @@ def _kw_from_power_state(state: Any) -> float:
     )
 
 
+def _wall_connector_record_id(record: dict, index: int) -> str:
+    """Return the id that names a native Wall Connector's loadpoint row."""
+    return str(
+        record.get("wall_connector_id")
+        or record.get("id")
+        or record.get("din")
+        or record.get("serial_number")
+        or index
+    )
+
+
+def _wall_connector_loadpoint_vin(hass, entry, loadpoint_id: str | None) -> str | None:
+    """Return the VIN a Wall Connector loadpoint currently reports, if exact.
+
+    A connector row that did not merge into a vehicle row keeps the
+    ``wall_connector_<id>`` loadpoint id. Commands for it must act on the car
+    the connector names, never on the first Tesla in the registry (#480).
+    """
+    text = str(loadpoint_id or "")
+    if not text.startswith("wall_connector_"):
+        return None
+    wc_id = text[len("wall_connector_"):]
+    candidates: list[Any] = []
+    entry_data = (
+        getattr(hass, "data", {}).get(DOMAIN, {}).get(getattr(entry, "entry_id", None), {})
+        if entry is not None
+        else {}
+    )
+    coordinator = entry_data.get("tesla_coordinator") if isinstance(entry_data, dict) else None
+    coordinator_data = getattr(coordinator, "data", None) or {}
+    raw_wc = coordinator_data.get("wall_connectors_raw") or coordinator_data.get(
+        "wall_connectors"
+    )
+    for index, record in enumerate(_wall_connector_records(raw_wc)):
+        if _wall_connector_record_id(record, index) == wc_id:
+            candidates.append(record.get("vin") or record.get("vehicle_vin"))
+    if wc_id == "ha":
+        # Mirrors the HA-sensor connector observation in _get_ev_vehicles_status.
+        for state_obj in hass.states.async_all("sensor"):
+            eid = state_obj.entity_id.lower()
+            if (
+                "wall_connector" in eid
+                and "vehicle" in eid
+                and "power" not in eid
+                and not state_obj.attributes.get("unit_of_measurement")
+            ):
+                candidates.append(state_obj.state)
+    vins = {
+        str(value).strip().upper()
+        for value in candidates
+        if re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(value or "").strip().upper())
+    }
+    return next(iter(vins)) if len(vins) == 1 else None
+
+
 def _kw_from_wall_connector_power(value: Any) -> float:
     # Tesla live_status reports Wall Connector power in watts. The unit-less
     # heuristic read a 2 W standby sample as 2 kW of charging.
@@ -3692,13 +3747,7 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
                 wc_connected,
                 wc_charging,
                 wc.get("vin") or wc.get("vehicle_vin"),
-                str(
-                    wc.get("wall_connector_id")
-                    or wc.get("id")
-                    or wc.get("din")
-                    or wc.get("serial_number")
-                    or wc_index
-                ),
+                _wall_connector_record_id(wc, wc_index),
                 wc_observed_at,
                 _wall_connector_record_device_ids(device_registry, wc),
             ))
@@ -18375,6 +18424,17 @@ class EVVehicleCommandView(HomeAssistantView):
         if vehicle_id and len(vehicle_id) == 17 and vehicle_id.isalnum():
             _LOGGER.debug(f"Vehicle ID {vehicle_id} is already a VIN")
             return vehicle_id
+
+        # A Wall Connector row acts on the vehicle the connector reports.
+        if vehicle_id and vehicle_id.startswith("wall_connector_"):
+            connector_vin = _wall_connector_loadpoint_vin(
+                self._hass, self._get_powersync_entry(), vehicle_id
+            )
+            if connector_vin:
+                _LOGGER.debug(
+                    "Wall Connector loadpoint %s reports VIN %s", vehicle_id, connector_vin
+                )
+                return connector_vin
 
         config = self._get_powersync_config()
         ev_provider = config.get(CONF_EV_PROVIDER, EV_PROVIDER_FLEET_API)
