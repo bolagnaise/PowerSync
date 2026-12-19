@@ -2543,7 +2543,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @property
     def amber_forecast_confidence_enabled(self) -> bool:
-        """Return the saved opt-in, independently of optimizer goals."""
+        """Return the saved setting (on by default), independently of optimizer goals."""
         return bool(getattr(self._config, "amber_forecast_confidence_enabled", False))
 
     def set_amber_forecast_confidence_enabled(self, enabled: bool) -> bool:
@@ -6609,6 +6609,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._entry:
             from ..const import (
                 CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
                 CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
                 CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT,
                 CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS,
@@ -6707,7 +6708,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._config.amber_forecast_confidence_enabled = (
                 self._entry.options.get(
                     CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
-                    self._entry.data.get(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, False),
+                    self._entry.data.get(
+                        CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                        DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                    ),
                 ) is True
             )
             profit_max = self._entry.options.get(

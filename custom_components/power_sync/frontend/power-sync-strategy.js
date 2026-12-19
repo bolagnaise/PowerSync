@@ -9805,7 +9805,7 @@ function _boardCards(ctx) {
         { group: 'tuning', kind: 'switch', entity: reg('switch', 'controlled_calibration'), label: 'Controlled calibration', help: 'Plans a Powerwall calibration request around cheap prices' },
         { group: 'tuning', kind: 'switch', entity: reg('switch', 'optimization_spread_export'), label: 'Spread export', help: 'Exports across more intervals at lower power' },
         { group: 'tuning', kind: 'switch', entity: reg('switch', 'optimization_spread_import'), label: 'Spread import', help: 'Charges across more intervals at lower power' },
-        { group: 'tuning', kind: 'switch', entity: reg('switch', 'amber_forecast_confidence'), label: 'Amber forecast confidence', help: 'Plans around Amber price uncertainty' },
+        { group: 'tuning', kind: 'switch', entity: reg('switch', 'amber_forecast_confidence'), label: 'Amber forecast confidence', help: 'Amber often forecasts export spikes that never happen. When on, the plan relies on them less and exports at good prices now. It can occasionally miss a real later spike.' },
         { group: 'tuning', kind: 'switch', entity: reg('switch', 'away_mode'), label: 'Away mode', help: 'Plans for a lower home load while you’re away' },
         { group: 'updates', kind: 'switch', entity: reg('switch', 'auto_update'), label: 'Auto update', editor: 'auto_update', help: 'Installs PowerSync updates automatically' },
       ].filter(r => r.entity) },
