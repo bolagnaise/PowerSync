@@ -18723,12 +18723,10 @@ class EVVehicleCommandView(HomeAssistantView):
                     )
                     return True
                 if plugged is False:
-                    _LOGGER.debug(
-                        "Vehicle unplugged from %s charging state: %s",
-                        charging_state_entity,
-                        state.state,
-                    )
-                    return False
+                    # Checked after the current normalized status below: Fleet
+                    # keeps "disconnected" while the car is not polled, while
+                    # the Wall Connector names this car as plugged in (#480).
+                    negative_binary_evidence = charging_state_entity
 
         # The dashboard derives `is_connected` from the normalized vehicle
         # status, which includes identity-safe Wall Connector observations.
@@ -18740,8 +18738,17 @@ class EVVehicleCommandView(HomeAssistantView):
         entry = self._get_powersync_entry()
         if entry and vehicle_vin:
             for vehicle in _get_ev_vehicles_status(self._hass, entry):
+                # An unmatched Wall Connector row names its car only through
+                # the exact VIN the connector currently reports.
+                matches = (
+                    _wall_connector_loadpoint_vin(
+                        self._hass, entry, vehicle.get("vehicle_id")
+                    ) == vehicle_vin.strip().upper()
+                    if vehicle.get("_wall_connector_vehicle_unmatched")
+                    else _vehicle_matches_identifier(vehicle, vehicle_vin)
+                )
                 if (
-                    _vehicle_matches_identifier(vehicle, vehicle_vin)
+                    matches
                     and vehicle.get("site_presence") != "away"
                     and vehicle.get("is_connected") is True
                 ):
@@ -18753,7 +18760,7 @@ class EVVehicleCommandView(HomeAssistantView):
 
         if negative_binary_evidence:
             _LOGGER.debug(
-                "Vehicle unplugged from %s with no overriding charging-state or BLE evidence",
+                "Vehicle unplugged from %s with no overriding BLE or current connector evidence",
                 negative_binary_evidence,
             )
             return False

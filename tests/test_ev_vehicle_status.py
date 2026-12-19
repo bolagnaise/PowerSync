@@ -6704,3 +6704,89 @@ def test_wall_connector_loadpoint_checks_the_connected_vehicle_not_first_tesla(
     assert asyncio.run(view._is_vehicle_at_home(vehicle_vin)) is True
     # An unknown connector is not resolved to an arbitrary vehicle VIN.
     assert view._get_vin_from_vehicle_id("wall_connector_OTHER") is None
+
+
+def test_wall_connector_loadpoint_plug_check_prefers_connector_over_stale_fleet(
+    monkeypatch,
+):
+    """#480: stale Fleet "disconnected" must not outrank the connector's car."""
+    power_sync = _power_sync_module()
+    actions = importlib.import_module("power_sync.automations.actions")
+    monkeypatch.setattr(actions, "dr", power_sync.dr)
+    monkeypatch.setattr(actions, "er", power_sync.er)
+    away_vin, connected_vin = "LRWYTEST1TC000001", "LRWYTEST5PC000002"
+    observed_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+    devices = {
+        name: SimpleNamespace(id=name, name=name, identifiers={("tesla_fleet", vin)})
+        for name, vin in [("away", away_vin), ("connected", connected_vin)]
+    }
+    observations = [
+        ("away", "device_tracker.away_location", "not_home"),
+        ("away", "sensor.away_charging", "disconnected"),
+        ("connected", "device_tracker.connected_location", "home"),
+        # Fleet keeps its pre-restart value while the car is not polled.
+        ("connected", "sensor.connected_charging", "disconnected"),
+        ("connected", "binary_sensor.connected_charge_cable", "unknown"),
+    ]
+    entry = _Entry()
+
+    def build(wc_state):
+        hass = _Hass(
+            [
+                _State(entity_id, state, last_updated=observed_at)
+                for _, entity_id, state in observations
+            ],
+            {
+                entity_id: SimpleNamespace(
+                    entity_id=entity_id,
+                    device_id=device,
+                    domain=entity_id.split(".", 1)[0],
+                    platform="tesla_fleet",
+                )
+                for device, entity_id, _ in observations
+            },
+            devices,
+            entry_data={
+                "tesla_coordinator": SimpleNamespace(data={
+                    "wall_connectors_raw": [{
+                        "wall_connector_state": wc_state,
+                        "wall_connector_power": 0,
+                        "vin": connected_vin,
+                        "din": "WC1",
+                    }],
+                    "last_update": observed_at,
+                }),
+            },
+            config_entries=[entry],
+        )
+        view = power_sync.EVVehicleCommandView(hass)
+        view._get_powersync_config = lambda: {}
+        view._get_powersync_entry = lambda: entry
+        return view
+
+    view = build(11)
+    vehicle_vin = view._get_vin_from_vehicle_id("wall_connector_WC1")
+    assert vehicle_vin == connected_vin
+    assert asyncio.run(view._is_vehicle_plugged_in(vehicle_vin)) is True
+    # The connector names only its own car; the other VIN stays unplugged.
+    assert asyncio.run(view._is_vehicle_plugged_in(away_vin)) is False
+    # Without a connected connector, the Fleet "disconnected" still refuses.
+    view = build(1)
+    assert asyncio.run(view._is_vehicle_plugged_in(connected_vin)) is False
+    # Reported variant: the connector kept its own unmatched row and the
+    # car's row still carried the stale Fleet state.
+    view = build(11)
+    rows = [
+        {"vehicle_id": connected_vin, "is_connected": False, "site_presence": "home"},
+        {
+            "vehicle_id": "wall_connector_WC1",
+            "vehicle_name": "Wall Connector",
+            "is_connected": True,
+            "_wall_connector_vehicle_unmatched": True,
+        },
+    ]
+    monkeypatch.setattr(power_sync, "_get_ev_vehicles_status", lambda *_a, **_k: rows)
+    assert asyncio.run(view._is_vehicle_plugged_in(connected_vin)) is True
+    assert asyncio.run(view._is_vehicle_plugged_in(away_vin)) is False
+    rows[1]["is_connected"] = False
+    assert asyncio.run(view._is_vehicle_plugged_in(connected_vin)) is False
