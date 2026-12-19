@@ -38813,12 +38813,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _native_max_parked_seen = [False]
     _native_max_store = Store(hass, 1, f"{DOMAIN}.native_max_charge.{entry.entry_id}")
 
-    async def _stop_native_max_charge():
+    async def _stop_native_max_charge(*, allow_settling: bool = False):
+        """Stop any native force charge.
+
+        ``allow_settling`` treats a stop whose settings are restored but whose
+        physical settling is still pending as done; the session watcher keeps
+        that check and the capacity it holds.
+        """
         native = _local_powerwall_runtime.get("powerwall_native_max_charge")
         if native and native.pending and callable(revoke := getattr(native, "revoke", None)):
             revoke()
+        from .powerwall_local.native_max_charge import NativeMaxRestorePending
         async with _local_powerwall_route_lock:
-            return await _stop_native_max_charge_locked()
+            try:
+                return await _stop_native_max_charge_locked()
+            except NativeMaxRestorePending:
+                if not allow_settling:
+                    raise
+                _LOGGER.info(
+                    "Native Max settings restored; physical settling continues "
+                    "in the background"
+                )
+                return True
 
     async def _stop_native_max_charge_locked():
         current = _local_powerwall_runtime.get("powerwall_native_max_charge")
@@ -47982,7 +47998,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         backup_reserve_command_generation = _command_generation[0]
         if manager and _control_call_source(call) != "optimizer":
             await manager.relinquish(entry.entry_id)
-        await _stop_native_max_charge()
+        # A user's reserve change must not wait on a stopped force charge's
+        # physical settling: while the battery charges it never settles, and
+        # every write failed before it reached the Powerwall.
+        await _stop_native_max_charge(
+            allow_settling=_control_call_source(call) in ("user", "manual")
+        )
         _LOGGER.info(f"🔋 Setting backup reserve to {percent}%")
 
         # Check if this is a SigEnergy system

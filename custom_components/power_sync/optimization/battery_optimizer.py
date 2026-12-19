@@ -289,6 +289,55 @@ def _fallback_ev_source_series(
     return sources
 
 
+@dataclass(frozen=True)
+class EvBatterySourcePolicy:
+    """One car's per-slot draw and when the battery may supply it.
+
+    Mirrors the battery test in ``_reconcile_ev_sources_to_schedule``: the
+    battery may feed the car where the LP already sourced it from the battery,
+    or where the car permits battery supply and SOC is above its floor.
+    """
+
+    draw_kw: list[float]
+    solved_battery_kw: list[float]
+    battery_allowed: list[bool]
+    battery_floor_soc: list[float]
+
+
+def _ev_kw_battery_may_not_serve(
+    policies: list[EvBatterySourcePolicy] | None,
+    slot: int,
+    soc: float,
+) -> float:
+    """Return the EV draw in ``slot`` that the battery may not supply."""
+    blocked_kw = 0.0
+    for policy in policies or ():
+        if slot >= len(policy.draw_kw):
+            continue
+        draw = max(0.0, float(policy.draw_kw[slot]))
+        if draw <= 1e-9:
+            continue
+        solved_battery = (
+            policy.solved_battery_kw[slot]
+            if slot < len(policy.solved_battery_kw)
+            else 0.0
+        )
+        if solved_battery > 1e-9:
+            continue
+        allowed = (
+            slot < len(policy.battery_allowed) and policy.battery_allowed[slot]
+        )
+        floor = (
+            policy.battery_floor_soc[slot]
+            if slot < len(policy.battery_floor_soc)
+            else 1.0
+        )
+        if allowed and soc > floor + 1e-6:
+            continue
+        blocked_kw += draw
+    return blocked_kw
+
+
 def _allocate_ev_sources_for_slot(
     targets: dict[str, float],
     prior: dict[str, dict[str, float]],
@@ -8698,6 +8747,21 @@ class BatteryOptimizer:
             export_prices[t] + export_bonus_prices[t]
             for t in range(n)
         ]
+        ev_battery_policy: list[EvBatterySourcePolicy] | None = None
+        if ev_charge_active and cost_neutral_active:
+            ev_battery_policy = [
+                EvBatterySourcePolicy(
+                    draw_kw=draw,
+                    solved_battery_kw=ev_source_kw_by_vehicle.get(
+                        vehicle_id, {}
+                    ).get("battery", []),
+                    battery_allowed=ev_battery_reallocation_allowed.get(
+                        vehicle_id, []
+                    ),
+                    battery_floor_soc=ev_battery_floor_soc.get(vehicle_id, []),
+                )
+                for vehicle_id, draw in ev_charge_kw_by_vehicle.items()
+            ]
         free_import_command_slots = self._quota_backed_free_import_command_slots(
             import_prices,
             import_bonus_prices,
@@ -8722,6 +8786,7 @@ class BatteryOptimizer:
             manual_control_slots,
             ev_charge_kw=ev_charge_kw,
             ev_battery_hold_slots=ev_battery_hold_slots,
+            ev_battery_policy=ev_battery_policy,
         )
 
         provisional_grid_import, _ = self._grid_flows_from_schedule(
@@ -11283,6 +11348,7 @@ class BatteryOptimizer:
         future_export_source_floor_slots: list[float] | None = None,
         required_charge_kw: list[float] | None = None,
         ev_battery_hold_slots: list[bool] | None = None,
+        ev_battery_policy: list[EvBatterySourcePolicy] | None = None,
     ) -> OptimizationSchedule:
         """
         Map LP solution to battery actions.
@@ -11332,6 +11398,23 @@ class BatteryOptimizer:
                 second=0, microsecond=0,
             )
         threshold_kw = ACTION_THRESHOLD_W / 1000.0
+
+        def _self_use_feeds_blocked_ev(
+            t: int, slot_soc: float, natural_discharge_kw: float,
+        ) -> bool:
+            # Native self-consumption sees a charging car as house load, so
+            # the battery discharges into it. Where the car may not take
+            # battery power the LP sourced that draw elsewhere; publishing
+            # self-consumption would make the EV source ledger reject the
+            # whole plan. Report whether the slot needs an IDLE hold, the
+            # only command that keeps the battery out of the car.
+            blocked_kw = _ev_kw_battery_may_not_serve(
+                ev_battery_policy, t, slot_soc
+            )
+            if blocked_kw <= threshold_kw:
+                return False
+            house_deficit_kw = max(0.0, load[t] - blocked_kw - solar[t])
+            return natural_discharge_kw > house_deficit_kw + threshold_kw
 
         block_battery_charge = block_battery_charge or [False] * n
         grid_charge_allowed = grid_charge_allowed or [True] * n
@@ -11980,6 +12063,21 @@ class BatteryOptimizer:
                     reported_charge_w = natural_charge_kw * 1000
                     reported_discharge_w = 0.0
                     power_w = natural_charge_kw * 1000
+
+            if (
+                action == "self_consumption"
+                and manual_mode is None
+                and not disable_idle
+                and _self_use_feeds_blocked_ev(t, soc, reported_discharge_w / 1000)
+            ):
+                # Hold the battery while the grid serves the car (and the
+                # house) instead of shrinking the forecast discharge, which
+                # the inverter would not honour.
+                action = "idle"
+                action_reason = EV_GRID_BATTERY_HOLD_REASON
+                power_w = 0.0
+                reported_charge_w = 0.0
+                reported_discharge_w = 0.0
 
             if action in ("export", "solar_export"):
                 # Export modes never charge the battery, but they retain the

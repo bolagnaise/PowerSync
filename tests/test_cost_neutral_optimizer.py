@@ -3390,3 +3390,70 @@ def test_self_use_rounding_does_not_break_mode_projection(optimizer_module, load
     assert {a.action for a in result.schedule.actions} == {"self_consumption"}
     # The displayed flow may still carry the 0.1 W rounding.
     assert max(result.grid_export_w) < 0.1
+
+
+@pytest.mark.parametrize(
+    "battery_allowed,disable_idle,expected_action,expected_discharge_w",
+    [
+        (False, False, "idle", 0.0),
+        (True, False, "self_consumption", 1010.0),
+        (False, True, "self_consumption", 1010.0),
+    ],
+    ids=["battery-blocked-holds", "battery-allowed", "idle-disabled"],
+)
+def test_self_consumption_does_not_feed_a_battery_blocked_car(
+    optimizer_module, battery_allowed, disable_idle, expected_action,
+    expected_discharge_w,
+):
+    """A slot's averaged LP discharge must not spill onto a grid-only car.
+
+    The LP solved a long period on its average house load (1.01 kW) and
+    sourced the car's 7.36 kW from the grid. This slot's house load is
+    0.62 kW. Native self-consumption treats the car as house load, so the
+    battery would feed it. Where the car may not use the battery the slot
+    must be an executable IDLE hold, or the EV source check discards the
+    whole plan. Without IDLE the physical flow stays and the check rejects it.
+    """
+    module = optimizer_module
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=13_500, max_charge_w=5_000, max_discharge_w=5_000,
+        efficiency=0.92, backup_reserve=0.0, hardware_reserve=0.0,
+        interval_minutes=5, horizon_hours=1 / 12, terminal_weight=0.0,
+    )
+    policy = [module.EvBatterySourcePolicy(
+        draw_kw=[7.36], solved_battery_kw=[0.0],
+        battery_allowed=[battery_allowed], battery_floor_soc=[0.1],
+    )]
+    schedule = optimizer._build_schedule(
+        1, [7.36], [0.0], [0.0], [1.01], [0.0], [0.62], 0.6,
+        [0.31], [0.0],
+        schedule_timestamps=[datetime(2026, 12, 21, 4, 50, tzinfo=timezone.utc)],
+        disable_idle=disable_idle,
+        ev_charge_kw=[7.36],
+        ev_battery_policy=policy,
+    )
+    action = schedule.actions[0]
+    assert action.action == expected_action
+    assert action.battery_discharge_w == pytest.approx(expected_discharge_w)
+    if expected_action == "idle":
+        assert action.reason == module.EV_GRID_BATTERY_HOLD_REASON
+        assert action.soc == pytest.approx(0.6)
+
+    grid_import, _ = optimizer._grid_flows_from_schedule(
+        schedule, 1, [0.0], [0.62],
+    )
+    sources = module._reconcile_ev_sources_to_schedule(
+        {"car": [7.36]}, {"car": {"grid": [7.36]}}, schedule,
+        [0.0], [0.62], grid_import,
+        grid_reallocation_allowed={"car": [True]},
+        battery_reallocation_allowed={"car": [battery_allowed]},
+        battery_floor_soc={"car": [0.1]},
+        max_grid_import_kw=18.0,
+    )
+    if disable_idle and not battery_allowed:
+        assert sources is None
+        return
+    assert sources is not None
+    assert sources["car"]["grid"][0] + sources["car"]["battery"][0] == pytest.approx(7.36)
+    if not battery_allowed:
+        assert sources["car"]["battery"] == pytest.approx([0.0])
