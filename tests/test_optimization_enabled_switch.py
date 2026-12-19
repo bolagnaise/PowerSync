@@ -406,9 +406,21 @@ def test_amber_confidence_switch_saves_and_replans_only_when_optimizer_enabled()
     package.__path__ = [str(CONST_PATH.parent)]
     const = types.ModuleType('power_sync.const')
     const.CONF_AMBER_FORECAST_CONFIDENCE_ENABLED = 'amber_forecast_confidence_enabled'
+    real_const = CONST_PATH.read_text()
+    assert 'DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED = True' in real_const
+    const.DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED = True
     from unittest.mock import patch
     with patch.dict(sys.modules, {'power_sync': package, 'power_sync.const': const}):
         coordinator = Coordinator()
+        # Never saved: on by default. A saved off choice stays off.
+        unset = ns['AmberForecastConfidenceSwitch'](
+            SimpleNamespace(), SimpleNamespace(entry_id='new', options={}, data={}), coordinator)
+        assert unset._attr_is_on is True
+        saved_off = ns['AmberForecastConfidenceSwitch'](
+            SimpleNamespace(),
+            SimpleNamespace(entry_id='old', options={'amber_forecast_confidence_enabled': False}, data={}),
+            coordinator)
+        assert saved_off._attr_is_on is False
         entry = SimpleNamespace(entry_id='one', options={}, data={})
         switch = ns['AmberForecastConfidenceSwitch'](SimpleNamespace(), entry, coordinator)
         asyncio.run(switch.async_turn_on())

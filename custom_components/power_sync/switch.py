@@ -1481,10 +1481,13 @@ class AmberForecastConfidenceSwitch(SwitchEntity):
         self._attr_suggested_object_id = f"power_sync_{SWITCH_TYPE_AMBER_FORECAST_CONFIDENCE}"
         self._attr_name = "Amber Forecast Confidence"
         self._attr_icon = "mdi:cash-plus"
-        from .const import CONF_AMBER_FORECAST_CONFIDENCE_ENABLED
+        from .const import (
+            CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+            DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
+        )
         enabled = entry.options.get(
             CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
-            entry.data.get(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, False),
+            entry.data.get(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED),
         )
         self._attr_is_on = bool(enabled)
 

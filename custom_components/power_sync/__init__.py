@@ -1390,6 +1390,7 @@ from .const import (
     CONF_OPTIMIZATION_DISABLE_IDLE,
     CONF_OPTIMIZATION_BATTERY_EFFICIENCY_LEARNING,
     CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+    DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
     CONF_PROFIT_MAX_ENABLED,
     CONF_COST_NEUTRAL_ENABLED,
     CONF_COST_NEUTRAL_DAILY_TARGET,
@@ -55244,7 +55245,10 @@ class OptimizationSettingsView(HomeAssistantView):
                 "amber_forecast_confidence_enabled": bool(
                     config_entry and config_entry.options.get(
                         CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
-                        config_entry.data.get(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, False),
+                        config_entry.data.get(
+                            CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                            DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                        ),
                     ) is True
                 ),
                 "cost_neutral_enabled": bool(
