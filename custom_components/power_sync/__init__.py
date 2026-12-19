@@ -345,6 +345,15 @@ def _tesla_backup_reserve_pulse_percent(target_percent: int) -> int | None:
     return target_percent + 1
 
 
+def _record_tesla_reserve_pulse(
+    hass: Any, entry_id: str, pulse_percent: int, target_percent: int
+) -> None:
+    """Mark a pulse so its lingering site_info echo is not adopted as user reserve."""
+    from .optimization.battery_controller import record_reserve_pulse
+
+    record_reserve_pulse(hass, entry_id, pulse_percent, target_percent)
+
+
 def _disabled_optimizer_backup_reserve_target(entry: Any) -> tuple[int | None, str]:
     """Return the user reserve target when the PowerSync optimizer is disabled."""
     if entry is None:
@@ -38298,6 +38307,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     await asyncio.sleep(3)
                 finally:
                     final_result = await _finish_restore_despite_cancellation()
+                    if pulse_percent is not None:
+                        _record_tesla_reserve_pulse(
+                            hass, entry.entry_id, pulse_percent, target_percent
+                        )
 
                 if is_current is not None and not is_current():
                     _LOGGER.info(

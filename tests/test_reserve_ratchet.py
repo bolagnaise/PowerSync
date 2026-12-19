@@ -192,3 +192,93 @@ def test_idle_hold_reserve_is_not_adopted(opt_module, hold_attr, hold_value):
     _run(coordinator)
 
     assert coordinator._startup_backup_reserve == TARGET
+
+
+def _expire_write_window(bc, monkeypatch):
+    real_monotonic = bc.time.monotonic
+    monkeypatch.setattr(
+        bc.time,
+        "monotonic",
+        lambda: real_monotonic() + bc.RECENT_RESERVE_WRITE_WINDOW_SECONDS + 1,
+    )
+
+
+def _pulse_restore(coordinator, bc, target):
+    """Record a force-charge restore as PowerSync performs it: pulse, then exact."""
+    bc.record_reserve_write(coordinator.hass, target + 1)
+    bc.record_reserve_write(coordinator.hass, target)
+    bc.record_reserve_pulse(coordinator.hass, coordinator.entry_id, target + 1, target)
+
+
+def test_persistent_pulse_echo_never_ratchets_after_window(opt_module, monkeypatch):
+    """Ticket 480: PowerSync restored 6%, the Tesla app shows 6%, but Tesla
+    site_info kept reporting the 7% pulse for hours. That echo must neither
+    become the restore target (7 -> 8 -> ...) nor trigger repeated rewrites."""
+    bc = _bc_module()
+    battery = _LaggingBattery(TARGET + 1, bc.ReserveTrust.CLOUD_FRESH)
+    coordinator = _coordinator(opt_module, battery)
+    _pulse_restore(coordinator, bc, TARGET)
+    _expire_write_window(bc, monkeypatch)
+
+    for _ in range(5):
+        _run(coordinator)
+
+    assert coordinator._startup_backup_reserve == TARGET
+    assert coordinator._startup_backup_reserve_source == "hardware backup reserve setting"
+    assert battery.writes == []
+
+
+def test_pulse_echo_reproduces_ratchet_without_marker(opt_module, monkeypatch):
+    """Guards the test above: without the pulse marker the echo is adopted."""
+    bc = _bc_module()
+    monkeypatch.setattr(opt_module, "is_reserve_pulse_echo", lambda *_: False)
+    battery = _LaggingBattery(TARGET + 1, bc.ReserveTrust.CLOUD_FRESH)
+    coordinator = _coordinator(opt_module, battery)
+    _pulse_restore(coordinator, bc, TARGET)
+    _expire_write_window(bc, monkeypatch)
+
+    _run(coordinator)
+
+    assert coordinator._startup_backup_reserve == TARGET + 1
+
+
+def test_user_change_to_pulse_value_is_adopted_after_reading_changed(
+    opt_module, monkeypatch
+):
+    bc = _bc_module()
+    battery = _LaggingBattery(TARGET, bc.ReserveTrust.CLOUD_FRESH)
+    coordinator = _coordinator(opt_module, battery)
+    _pulse_restore(coordinator, bc, TARGET)
+    _expire_write_window(bc, monkeypatch)
+
+    _run(coordinator)  # site_info caught up to the target: the echo has ended
+    battery.percent = TARGET + 1  # later, user sets target+1 in the Tesla app
+    _run(coordinator)
+
+    assert coordinator._startup_backup_reserve == TARGET + 1
+
+
+def test_other_entry_reading_does_not_clear_this_entrys_pulse_echo(opt_module):
+    bc = _bc_module()
+    hass = type("H", (), {"data": {}})()
+    bc.record_reserve_pulse(hass, "entry-a", TARGET + 1, TARGET)
+    bc.record_reserve_pulse(hass, "entry-b", 21, 20)
+
+    assert not bc.is_reserve_pulse_echo(hass, "entry-b", 20, 20)  # B caught up
+    assert bc.is_reserve_pulse_echo(hass, "entry-a", TARGET + 1, TARGET)
+    assert not bc.is_reserve_pulse_echo(hass, "entry-c", TARGET + 1, TARGET)
+
+
+def test_reserve_stuck_at_full_pulse_is_still_reapplied(opt_module):
+    """An 80% target pulses to 100%. A failed exact restore leaves 100%, which
+    blocks discharge, so it must never be treated as a harmless echo."""
+    bc = _bc_module()
+    battery = _LaggingBattery(100, bc.ReserveTrust.CLOUD_FRESH)
+    coordinator = _coordinator(opt_module, battery)
+    coordinator._startup_backup_reserve = 80
+    bc.record_reserve_pulse(coordinator.hass, coordinator.entry_id, 100, 80)
+
+    assert not bc.is_reserve_pulse_echo(coordinator.hass, coordinator.entry_id, 100, 80)
+    _run(coordinator)
+
+    assert coordinator._startup_backup_reserve == 80

@@ -181,7 +181,8 @@ def real_pulse(p):
     p.env.update(asyncio=NS(current_task=asyncio.current_task, create_task=asyncio.create_task,
         shield=asyncio.shield, CancelledError=asyncio.CancelledError, TimeoutError=asyncio.TimeoutError,
         sleep=sleep), _tesla_reserve_write_lock=asyncio.Lock(), _tesla_reserve_write_tasks=set(),
-        _tesla_reserve_pulse_runtime=p.runtime)
+        _tesla_reserve_pulse_runtime=p.runtime,
+        _record_tesla_reserve_pulse=lambda *_args: None)
     for name in ("_entry_percent_int", "_normalize_tesla_backup_reserve_percent",
                  "_tesla_backup_reserve_pulse_percent", "_tesla_force_result_all_confirmed",
                  "_tesla_force_apply_backup_reserve", "_tesla_force_pulse_backup_reserve"):

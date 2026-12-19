@@ -34,7 +34,11 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 from homeassistant.exceptions import ConfigEntryNotReady
 
-from .battery_controller import TRUSTED_FOR_PERSIST, was_reserve_recently_written
+from .battery_controller import (
+    TRUSTED_FOR_PERSIST,
+    is_reserve_pulse_echo,
+    was_reserve_recently_written,
+)
 from .battery_efficiency import (
     BatteryEfficiencyLearner,
     ResolvedOptimizerParameters,
@@ -16312,6 +16316,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 current_reserve_trust = current_reserve_reading.trust
                             else:
                                 current_reserve = await battery.get_backup_reserve()
+                            # Evaluated on every read so a changed reading clears it.
+                            reserve_pulse_echo = is_reserve_pulse_echo(
+                                self.hass,
+                                getattr(self, "entry_id", None),
+                                current_reserve,
+                                reserve_pct,
+                            )
                             # Only protect a lower reserve that matches the target
                             # PowerSync successfully wrote earlier in this runtime.
                             # The authoritative startup/manual hardware reserve is
@@ -16332,7 +16343,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 and reserve_pct is not None
                                 and current_reserve != reserve_pct
                             ):
-                                if current_reserve == 100 and reserve_pct < current_reserve:
+                                if reserve_pulse_echo:
+                                    # Tesla site_info still echoes PowerSync's own
+                                    # temporary pulse after the exact restore. It is
+                                    # neither a user change nor a reason to rewrite.
+                                    _LOGGER.debug(
+                                        "Optimizer: Tesla backup_reserve=%d%% is the "
+                                        "echo of PowerSync's reserve pulse; keeping "
+                                        "target %d%%",
+                                        current_reserve,
+                                        reserve_pct,
+                                    )
+                                elif current_reserve == 100 and reserve_pct < current_reserve:
                                     _LOGGER.info(
                                         "Optimizer: Tesla backup_reserve=100%% while target "
                                         "self-consumption reserve is %d%% — treating it as "

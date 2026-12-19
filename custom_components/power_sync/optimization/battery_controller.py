@@ -95,6 +95,50 @@ def was_reserve_recently_written(hass: Any, percent: int | None) -> bool:
     )
 
 
+_RESERVE_PULSE_ECHO_KEY = "power_sync_reserve_pulse_echo"
+
+
+def record_reserve_pulse(
+    hass: Any, entry_id: str, pulse_percent: int, target_percent: int
+) -> None:
+    """Remember a temporary reserve pulse that PowerSync restored to a target.
+
+    Tesla's cloud site_info can keep returning the pulse value (target+1) for
+    hours after the exact restore, while the Tesla app shows the target. Unlike
+    the timed write window, this marker lasts until a different reading is seen.
+    A 100% pulse is never recorded: a reserve stuck at 100% must still be
+    reapplied, because it blocks discharge.
+    """
+    data = getattr(hass, "data", None)
+    if not isinstance(data, dict) or int(pulse_percent) >= 100:
+        return
+    data.setdefault(_RESERVE_PULSE_ECHO_KEY, {})[entry_id] = (
+        int(pulse_percent),
+        int(target_percent),
+    )
+
+
+def is_reserve_pulse_echo(
+    hass: Any, entry_id: str | None, percent: int | None, target_percent: int | None
+) -> bool:
+    """True if ``percent`` is the unchanged echo of this entry's own pulse.
+
+    A reading that differs from the pulse clears the marker, so a later change
+    made in the Tesla app to the same value is adopted normally.
+    """
+    data = getattr(hass, "data", None)
+    if percent is None or target_percent is None or not isinstance(data, dict):
+        return False
+    markers = data.get(_RESERVE_PULSE_ECHO_KEY)
+    if not isinstance(markers, dict) or entry_id not in markers:
+        return False
+    pulse, target = markers[entry_id]
+    if int(percent) != pulse or pulse >= 100:
+        markers.pop(entry_id, None)
+        return False
+    return int(target_percent) == target
+
+
 def _coerce_reserve_percent(value: Any) -> int | None:
     try:
         reserve = int(round(float(value)))

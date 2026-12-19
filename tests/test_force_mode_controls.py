@@ -2396,7 +2396,12 @@ def _extracted_tesla_reserve_pulse(apply_reserve):
         "_tesla_reserve_write_lock": asyncio.Lock(),
         "_tesla_reserve_write_tasks": set(),
         "_tesla_reserve_pulse_runtime": runtime,
+        "recorded_pulses": [],
     }
+    namespace["_record_tesla_reserve_pulse"] = (
+        lambda _hass, _entry_id, pulse_percent, target_percent:
+        namespace["recorded_pulses"].append((pulse_percent, target_percent))
+    )
     load_power_sync_function("canonical_site_id", namespace,
                              path=INIT_PATH.with_name("powerwall_control.py"))
 
@@ -2440,6 +2445,7 @@ def test_tesla_failed_exact_restore_keeps_stronger_temporary_reserve():
     assert writes == [21, 20, 20]
     assert physical_reserve["percent"] == 21
     assert result["failed_sites"] == ["site-1"]
+    assert namespace["recorded_pulses"] == [(21, 20)]
     assert namespace["_tesla_reserve_write_tasks"] == set()
 
 
