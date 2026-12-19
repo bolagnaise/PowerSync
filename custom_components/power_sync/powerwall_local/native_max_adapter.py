@@ -1543,6 +1543,25 @@ class NativeMaxChargeAdapter:
                 # restoration, proves this one submitted attempt arrived.
                 await write_intent("tariff_confirmed")
                 pending_tariff = None
+            elif pending_tariff == "baseline" and not baseline.get("_normal_tariff") and (
+                    self._matches(baseline["forcing_tariff"], tariff)
+                    or self._own_force_tariff(tariff)):
+                # The site still shows a PowerSync force tariff, so the
+                # uncertain snapshot restore did not land. Waiting for its
+                # readback would block forever (ticket 236); resubmit below.
+                # A late arrival of the first attempt is the same baseline.
+                # A journaled normal Amber revision is never replayed here.
+                await write_intent("tariff_not_submitted", "baseline")
+                pending_tariff = None
+            elif (pending_tariff == "baseline" and not baseline.get("_normal_tariff")
+                    and self._owner_tariff(tariff)):
+                # The owner's own rate plan already ended forcing; never
+                # overwrite it. Normal tariff sync owns the field again.
+                _LOGGER.warning(
+                    "Native Max tariff cleanup released: the site's rate plan was changed outside "
+                    "PowerSync (code %s); normal tariff sync takes over", tariff.get("code"))
+                await write_intent("tariff_confirmed")
+                pending_tariff = None
         if (not live_tariff and not pending_tariff and isinstance(tariff, dict) and tariff
                 and self.restorable(tariff) and not self._matches(baseline["forcing_tariff"], tariff)):
             # A different temporary controller tariff is still unresolved;

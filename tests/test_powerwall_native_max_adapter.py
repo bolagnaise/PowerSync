@@ -3970,3 +3970,79 @@ async def test_slow_gateway_refresh_cannot_expire_valid_cloud_export_proof(setup
     finally:
         type(client).get_snapshot = plain_snapshot
     assert not s.state.events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('leftover', ['own_forcing', 'earlier_powersync_force'])
+async def test_snapshot_restore_retries_uncertain_baseline_while_force_tariff_remains(setup, leftover):
+    """Ticket 236: a snapshot (non-Amber) baseline restore was accepted but
+    never read back during a Tesla outage, and the site still shows a
+    PowerSync force tariff. That proves the baseline did not land, so cleanup
+    must resubmit it instead of waiting forever with new control blocked."""
+    s = setup
+    await s.session.start(120)
+    s.state.upload_ok = False
+    with pytest.raises(s.m.NativeMaxChargeError):
+        await s.session.stop()
+    await s.session._cancel_watch()
+    assert s.store.data['tariff_intent'] == 'baseline'
+    if leftover == 'own_forcing':
+        assert s.state.tariff == s.store.data['baseline']['forcing_tariff']
+    else:
+        s.state.tariff = {'code': 'CHARGE_FORCE_earlier', 'name': 'PowerSync force charge'}
+        s.adapter.powersync_force_tariff = lambda t: isinstance(t, dict) and 'FORCE' in str(t.get('code'))
+    s.state.upload_ok = True
+    s.state.events.clear()
+    recovered = type(s.session)(s.adapter, s.store, clock=lambda: s.state.at, monotonic=lambda: s.state.at)
+    try:
+        assert await recovered.recover()
+        assert [v for k, v in s.state.events if k == 'tariff'] == [s.original[1]]
+        assert s.state.tariff == s.original[1]
+        assert s.store.data is None and not s.budget.native_max_claim('site')
+    finally:
+        await recovered._cancel_watch()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_restore_releases_uncertain_baseline_after_owner_rate_plan(setup):
+    """The owner replaced the rate plan while the snapshot restore was
+    uncertain; that plan already ended forcing and must not be overwritten."""
+    s = setup
+    await s.session.start(120)
+    s.state.upload_ok = False
+    with pytest.raises(s.m.NativeMaxChargeError):
+        await s.session.stop()
+    await s.session._cancel_watch()
+    owner = {'code': 'REAL', 'name': 'Owner plan', 'energy_charges': {'x': 1}}
+    s.state.tariff = deepcopy(owner)
+    s.state.upload_ok = True
+    s.state.events.clear()
+    recovered = type(s.session)(s.adapter, s.store, clock=lambda: s.state.at, monotonic=lambda: s.state.at)
+    try:
+        assert await recovered.recover()
+        assert [v for k, v in s.state.events if k == 'tariff'] == []
+        assert s.state.tariff == owner
+        assert s.store.data is None
+    finally:
+        await recovered._cancel_watch()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_restore_foreign_temporary_tariff_still_blocks_uncertain_baseline(setup):
+    s = setup
+    await s.session.start(120)
+    s.state.upload_ok = False
+    with pytest.raises(s.m.NativeMaxChargeError):
+        await s.session.stop()
+    await s.session._cancel_watch()
+    s.state.tariff = {'code': 'OTHER_VENDOR_TEMP'}
+    s.state.upload_ok = True
+    s.state.events.clear()
+    recovered = type(s.session)(s.adapter, s.store, clock=lambda: s.state.at, monotonic=lambda: s.state.at)
+    try:
+        with pytest.raises(s.m.NativeMaxChargeError):
+            await recovered.recover()
+        assert [v for k, v in s.state.events if k == 'tariff'] == []
+        assert s.store.data['tariff_intent'] == 'baseline'
+    finally:
+        await recovered._cancel_watch()
