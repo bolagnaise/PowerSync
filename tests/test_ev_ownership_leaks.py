@@ -626,6 +626,45 @@ def test_ble_only_multi_bridge_stale_vin_command_fails_closed():
     assert actions._resolve_ble_prefix_for_vehicle(hass, entry, VIN_A) == ""
 
 
+def test_ble_only_multi_bridge_mapped_vin_command_uses_mapped_prefix():
+    """A Wall Connector row's VIN routes to its explicitly mapped bridge (#480)."""
+    hass = _Hass()
+    entry = SimpleNamespace(
+        data={},
+        options={
+            "ev_provider": "tesla_ble",
+            "tesla_ble_entity_prefix": "comet_ble,snoopy_ble",
+            "tesla_ble_vehicle_mapping": f"{VIN_B}=comet_ble,{VIN_A}=snoopy_ble",
+        },
+    )
+
+    assert actions._resolve_ble_prefix_for_vehicle(hass, entry, VIN_A) == "snoopy_ble"
+    assert (
+        actions._resolve_ble_prefix_for_vehicle(hass, entry, VIN_A.lower())
+        == "snoopy_ble"
+    )
+    assert actions._resolve_ble_prefix_for_vehicle(hass, entry, VIN_B) == "comet_ble"
+    # An unmapped VIN still fails closed.
+    assert (
+        actions._resolve_ble_prefix_for_vehicle(hass, entry, "5YJ3E1EA7NF0000C3")
+        == ""
+    )
+
+
+def test_ble_only_mapping_to_unconfigured_prefix_still_fails_closed():
+    hass = _Hass()
+    for mapping in (f"{VIN_A}=other_ble", f"{VIN_A}=snoopy_ble,{VIN_A}=comet_ble"):
+        entry = SimpleNamespace(
+            data={},
+            options={
+                "ev_provider": "tesla_ble",
+                "tesla_ble_entity_prefix": "comet_ble,snoopy_ble",
+                "tesla_ble_vehicle_mapping": mapping,
+            },
+        )
+        assert actions._resolve_ble_prefix_for_vehicle(hass, entry, VIN_A) == ""
+
+
 def test_ble_only_vin_uses_single_discovered_prefix_over_display_config_value():
     """A persisted display label must not replace the one safe BLE entity prefix."""
     hass = _Hass(
