@@ -661,3 +661,91 @@ def test_auto_update_runner_persists_logical_scheduled_date():
         auto_update.async_install_power_sync_update = original_install
 
     assert store.saved == {"last_run_date": "2026-09-05"}
+
+
+def _stub_issue_registry(monkeypatch):
+    calls: list[tuple] = []
+    ir = types.ModuleType("homeassistant.helpers.issue_registry")
+
+    class _Severity(enum.Enum):
+        WARNING = "warning"
+
+    ir.IssueSeverity = _Severity
+    ir.async_create_issue = lambda hass, domain, issue_id, **kw: calls.append(
+        ("create", domain, issue_id, kw)
+    )
+    ir.async_delete_issue = lambda hass, domain, issue_id: calls.append(
+        ("delete", domain, issue_id)
+    )
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.issue_registry", ir)
+    monkeypatch.setattr(_ha_helpers, "issue_registry", ir, raising=False)
+    return calls
+
+
+class _NoopStore:
+    async def async_save(self, data):
+        return None
+
+
+def test_failed_overnight_install_raises_repairs_notice_and_success_clears_it(
+    monkeypatch,
+):
+    calls = _stub_issue_registry(monkeypatch)
+
+    async def _refused(_hass):
+        raise RuntimeError(
+            "Open the Marketplace and read the warning first, installing "
+            "and updating work once it is accepted"
+        )
+
+    monkeypatch.setattr(auto_update, "async_install_power_sync_update", _refused)
+    entry = types.SimpleNamespace(entry_id="nightly")
+    hass = _Hass([])
+    asyncio.run(auto_update.async_run_power_sync_auto_update(hass, entry, _NoopStore()))
+
+    assert hass.data["power_sync"]["nightly"]["auto_update_last_result"] == "error"
+    assert len(calls) == 1
+    kind, domain, issue_id, kwargs = calls[0]
+    assert (kind, domain, issue_id) == ("create", "power_sync", "auto_update_failed")
+    assert kwargs["translation_key"] == "auto_update_failed"
+    assert "read the warning first" in kwargs["translation_placeholders"]["error"]
+
+    async def _nothing_new(_hass):
+        return None
+
+    monkeypatch.setattr(auto_update, "async_install_power_sync_update", _nothing_new)
+    asyncio.run(auto_update.async_run_power_sync_auto_update(hass, entry, _NoopStore()))
+    assert calls[-1] == ("delete", "power_sync", "auto_update_failed")
+
+
+def test_repairs_notice_failure_never_breaks_the_run(monkeypatch):
+    calls = _stub_issue_registry(monkeypatch)
+
+    def _broken(*args, **kwargs):
+        raise RuntimeError("issue registry unavailable")
+
+    sys.modules["homeassistant.helpers.issue_registry"].async_create_issue = _broken
+
+    async def _refused(_hass):
+        raise RuntimeError("x" * 1000)
+
+    monkeypatch.setattr(auto_update, "async_install_power_sync_update", _refused)
+    entry = types.SimpleNamespace(entry_id="nightly")
+    hass = _Hass([])
+    asyncio.run(auto_update.async_run_power_sync_auto_update(hass, entry, _NoopStore()))
+    assert hass.data["power_sync"]["nightly"]["auto_update_last_result"] == "error"
+    assert calls == []
+
+
+def test_repairs_notice_error_text_is_bounded(monkeypatch):
+    calls = _stub_issue_registry(monkeypatch)
+
+    async def _refused(_hass):
+        raise RuntimeError("line one\n" + "x" * 1000)
+
+    monkeypatch.setattr(auto_update, "async_install_power_sync_update", _refused)
+    asyncio.run(auto_update.async_run_power_sync_auto_update(
+        _Hass([]), types.SimpleNamespace(entry_id="nightly"), _NoopStore()))
+    error = calls[0][3]["translation_placeholders"]["error"]
+    assert len(error) == auto_update.AUTO_UPDATE_ERROR_MAX_CHARS
+    assert error.startswith("line one x") and error.endswith("…")
