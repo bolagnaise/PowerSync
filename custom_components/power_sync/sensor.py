@@ -1502,9 +1502,9 @@ OPTIMIZER_ACTION_SENSORS: tuple[PowerSyncSensorEntityDescription, ...] = (
             "calibration_source": data.get("calibration_source"),
             "calibration_sources": data.get("calibration_sources", []),
             "profit_max_enabled": data.get("profit_max_enabled", False),
-            "amber_forecast_confidence_enabled": data.get(
-                "amber_forecast_confidence_enabled", DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED
-            ),
+            # Literal True mirrors DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED; the
+            # coordinator always sends the key, so this only covers old payloads.
+            "amber_forecast_confidence_enabled": data.get("amber_forecast_confidence_enabled", True),
             "amber_forecast_confidence": data.get("amber_forecast_confidence", {}),
             "profit_max_solar_export": data.get("profit_max_solar_export", {}),
             "battery_export_price_policy": data.get("battery_export_price_policy", {}),
