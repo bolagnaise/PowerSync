@@ -14572,6 +14572,36 @@ def _is_ev_charging_from_solar(live_status: dict, ev_power_kw: float) -> bool | 
     return None
 
 
+def _ev_charging_source_split(
+    live_status: dict, ev_power_kw: float
+) -> tuple[float, float] | None:
+    """Return the metered (grid, solar) shares of the EV draw.
+
+    Grid supplies at most the measured site import.  Solar is credited only
+    with what remains after any battery discharge, so battery energy is never
+    priced as solar.  Any unexplained remainder stays unpriced.
+    """
+    if not math.isfinite(ev_power_kw) or ev_power_kw <= 0:
+        return None
+    try:
+        grid_kw = float(live_status["grid_power"]) / 1000
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not math.isfinite(grid_kw):
+        return None
+    grid_share_kw = min(max(grid_kw, 0.0), ev_power_kw)
+    solar_share_kw = 0.0
+    try:
+        solar_kw = float(live_status["solar_power"]) / 1000
+        battery_kw = float(live_status["battery_power"]) / 1000
+    except (KeyError, TypeError, ValueError):
+        solar_kw = battery_kw = math.nan
+    if math.isfinite(solar_kw) and math.isfinite(battery_kw):
+        non_grid_kw = ev_power_kw - grid_share_kw - max(battery_kw, 0.0)
+        solar_share_kw = max(0.0, min(non_grid_kw, solar_kw))
+    return grid_share_kw / ev_power_kw, solar_share_kw / ev_power_kw
+
+
 def _get_current_ev_prices(hass, entry_id: str) -> tuple:
     """Get current import/export prices with multi-source fallback.
 
@@ -17954,6 +17984,7 @@ async def _update_smart_schedule_battery_target_group(
                         power_kw=power_kw,
                         amps=current_amps,
                         is_solar=_is_ev_charging_from_solar(live_status, power_kw),
+                        source_split=_ev_charging_source_split(live_status, power_kw),
                         import_price_cents=import_price,
                         export_price_cents=export_price,
                     )
@@ -19773,6 +19804,7 @@ async def _dynamic_ev_update_surplus(
                     power_kw=current_ev_kw,
                     amps=effective_current_amps,
                     is_solar=is_solar,
+                    source_split=_ev_charging_source_split(live_status, current_ev_kw),
                     import_price_cents=import_price,
                     export_price_cents=export_price,
                     battery_soc=int(battery_soc) if battery_soc else None,
@@ -22433,6 +22465,7 @@ async def _dynamic_ev_update(
                     power_kw=current_ev_power_kw,
                     amps=current_amps,
                     is_solar=is_solar,
+                    source_split=_ev_charging_source_split(live_status, current_ev_power_kw),
                     import_price_cents=import_price,
                     export_price_cents=export_price,
                 )

@@ -22371,14 +22371,57 @@ def test_dynamic_ev_history_uses_source_evidence(monkeypatch, grid_w, solar_w, b
     manager = tracking.ChargingSessionManager(None)
     session = tracking.ChargingSession("session", "car", now.isoformat(), mode="scheduled")
     manager.active_sessions["car"] = session
-    asyncio.run(manager.update_session("car", 7.30, 32, is_solar))
+    split = actions._ev_charging_source_split(meter, 7.30)
+    asyncio.run(manager.update_session("car", 7.30, 32, is_solar, source_split=split))
 
     assert session.total_energy_kwh > 0
-    assert session.solar_percentage == (100 if expected is True else 0)
+    assert session.solar_percentage == pytest.approx(100 if expected is True else 0)
     if expected is None:
         assert session.grid_energy_kwh == 0
         assert session.total_cost_cents == 0
         assert session.end_segment().source == "mixed"
+
+
+@pytest.mark.parametrize(
+    ("grid_w", "solar_w", "battery_w", "grid_kw", "solar_kw"),
+    [
+        # Ticket 250: ~7 kW charge from ~5.3 kW solar and ~2.3 kW grid.
+        (2300, 5300, 0, 2.3, 4.7),
+        # Below the 20% grid threshold with a discharging battery: grid is
+        # still priced, battery energy is never credited as solar.
+        (1000, 500, 6000, 1.0, 0.0),
+        # House load also importing: grid never exceeds the EV draw.
+        (9000, 0, 0, 7.0, 0.0),
+    ],
+)
+def test_dynamic_ev_history_prices_partial_solar_by_metered_share(
+    monkeypatch, grid_w, solar_w, battery_w, grid_kw, solar_kw
+):
+    """Only the metered grid share of an EV reading costs the import price."""
+    from power_sync.automations import ev_charging_session as tracking
+
+    now = datetime(2026, 12, 18, 3, tzinfo=timezone.utc)
+    monkeypatch.setattr(tracking.dt_util, "now", lambda: now)
+    meter = {"grid_power": grid_w, "solar_power": solar_w, "battery_power": battery_w}
+    split = actions._ev_charging_source_split(meter, 7.0)
+
+    manager = tracking.ChargingSessionManager(None)
+    session = tracking.ChargingSession("session", "car", now.isoformat(), mode="solar_surplus")
+    manager.active_sessions["car"] = session
+    asyncio.run(manager.update_session(
+        "car", 7.0, 30, actions._is_ev_charging_from_solar(meter, 7.0),
+        import_price_cents=7.2, export_price_cents=-1.0, source_split=split))
+
+    energy = 7.0 * 30 / 3600
+    assert session.total_energy_kwh == pytest.approx(energy)
+    assert session.grid_energy_kwh == pytest.approx(energy * grid_kw / 7.0)
+    assert session.solar_energy_kwh == pytest.approx(energy * solar_kw / 7.0)
+    assert session.total_cost_cents == pytest.approx(
+        energy * grid_kw / 7.0 * 7.2 + energy * solar_kw / 7.0 * -1.0)
+    assert session.grid_cost_avoided_cents == pytest.approx(energy * solar_kw / 7.0 * 7.2)
+    segment = session.end_segment()
+    assert segment.cost_cents == pytest.approx(session.total_cost_cents)
+    assert segment.grid_power_kwh == pytest.approx(session.grid_energy_kwh)
 
 
 def _native_power_states(stale_at, power_kw=0.0, *, with_packet=True):

@@ -256,6 +256,7 @@ class ChargingSession:
         is_solar: bool | None,
         import_price_cents: float,
         export_price_cents: float,
+        source_split: tuple[float, float] | None = None,
     ) -> None:
         """Add a power reading to the current segment.
 
@@ -265,6 +266,8 @@ class ChargingSession:
             is_solar: True for solar, False for grid, None for mixed or unknown
             import_price_cents: Grid import price in cents/kWh
             export_price_cents: Feed-in tariff in cents/kWh
+            source_split: Metered (grid, solar) shares of this reading; when
+                given, each share is priced separately and the rest is unpriced
         """
         # Clamp negative power values (sensor glitches)
         power_kw = max(0.0, power_kw)
@@ -293,7 +296,14 @@ class ChargingSession:
         energy_kwh = (power_kw * interval_seconds) / 3600
 
         # Determine cost and savings
-        if is_solar:
+        if source_split is not None:
+            grid_share = min(max(float(source_split[0]), 0.0), 1.0)
+            solar_share = min(max(float(source_split[1]), 0.0), 1.0 - grid_share)
+            grid_kwh = energy_kwh * grid_share
+            solar_kwh = energy_kwh * solar_share
+            cost_cents = grid_kwh * import_price_cents + solar_kwh * export_price_cents
+            savings_cents = solar_kwh * import_price_cents
+        elif is_solar:
             # Using solar surplus - cost is the FiT we're not getting
             cost_cents = energy_kwh * export_price_cents
             # Savings is what we would have paid for grid
@@ -329,9 +339,9 @@ class ChargingSession:
         self.total_cost_cents += cost_cents
 
         # Cost avoided is grid price for solar energy used
-        if is_solar:
-            self.grid_cost_avoided_cents += energy_kwh * import_price_cents
-            self.export_revenue_lost_cents += cost_cents
+        if solar_kwh:
+            self.grid_cost_avoided_cents += solar_kwh * import_price_cents
+            self.export_revenue_lost_cents += solar_kwh * export_price_cents
 
         # Update solar percentage
         if self.total_energy_kwh > 0:
@@ -507,6 +517,7 @@ class ChargingSessionManager:
         import_price_cents: float = 30.0,
         export_price_cents: float = 8.0,
         battery_soc: Optional[int] = None,
+        source_split: tuple[float, float] | None = None,
     ) -> Optional[ChargingSession]:
         """Update session with new power reading.
 
@@ -520,6 +531,7 @@ class ChargingSessionManager:
             import_price_cents: Grid import price (cents/kWh)
             export_price_cents: Feed-in tariff (cents/kWh)
             battery_soc: Current battery SoC (if available)
+            source_split: Metered (grid, solar) shares of this reading
 
         Returns:
             Updated session or None if no active session
@@ -545,6 +557,7 @@ class ChargingSessionManager:
             is_solar=is_solar,
             import_price_cents=import_price_cents,
             export_price_cents=export_price_cents,
+            source_split=source_split,
         )
 
         return session
