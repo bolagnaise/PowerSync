@@ -47969,7 +47969,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         backup_reserve_command_generation = _command_generation[0]
         if manager and _control_call_source(call) != "optimizer":
             await manager.relinquish(entry.entry_id)
-        await _stop_native_max_charge()
+        from .powerwall_local.native_max_charge import NativeMaxRestorePending
+        try:
+            await _stop_native_max_charge()
+        except NativeMaxRestorePending:
+            # The force charge's settings are already restored; only its
+            # physical settling check is pending, and the session watcher
+            # keeps that. A user's reserve change must not wait on it: while
+            # the battery charges, settling never completes and every write
+            # failed before it reached the Powerwall.
+            if _control_call_source(call) not in ("user", "manual"):
+                raise
+            _LOGGER.info(
+                "Native Max settings restored; physical settling continues "
+                "in the background. Applying the user's backup reserve"
+            )
         _LOGGER.info(f"🔋 Setting backup reserve to {percent}%")
 
         # Check if this is a SigEnergy system

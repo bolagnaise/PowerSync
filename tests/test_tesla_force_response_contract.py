@@ -400,3 +400,66 @@ async def test_tesla_hold_cleanup_confirmed_response_does_not_invent_completion(
     if outcome in ("missing_reserve", "missing_site", "unverified"):
         assert hold["active"] is True
         namespace["async_track_point_in_utc_time"].assert_called_once()
+
+
+@pytest.fixture
+def reserve_prefix(source_tree):
+    pending_module = load_power_sync_submodule(
+        "powerwall_local.native_max_charge", "tesla_reserve_settling_probe"
+    )
+
+    def load():
+        def find(name):
+            return deepcopy(next(node for node in ast.walk(source_tree)
+                                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                 and node.name == name))
+        handler = find("handle_set_backup_reserve")
+        boundary = next(index for index, node in enumerate(handler.body)
+                        if isinstance(node, ast.Assign) and any(
+                            isinstance(target, ast.Name) and target.id == "is_sigenergy"
+                            for target in node.targets))
+        # Keep the production prefix up to the first battery-specific write.
+        handler.body = handler.body[:boundary] + ast.parse(
+            "return await downstream(call, percent)").body
+        stop = AsyncMock(side_effect=pending_module.NativeMaxRestorePending(
+            "Native Max settings restored; physical settling is pending"))
+        downstream = AsyncMock(return_value={"success": True})
+        namespace = {
+            "__package__": "tesla_reserve_settling_probe",
+            "_LOGGER": logging.getLogger(__name__),
+            "hass": SimpleNamespace(data={}), "entry": SimpleNamespace(entry_id="entry"),
+            "DOMAIN": "power_sync",
+            "battery_connection_profile": SimpleNamespace(monitoring_only=False),
+            "_monitoring_mode_should_block_control": lambda call: False,
+            "hold_soc_state": {"active": False},
+            "_tesla_reserve_generation": [0], "_command_generation": [0],
+            "_supersede_tesla_charge_kick": lambda reason: 0,
+            "_stop_native_max_charge": stop, "downstream": downstream,
+        }
+        module = ast.Module(body=[find("_control_call_source"), handler], type_ignores=[])
+        exec(compile(ast.fix_missing_locations(module), "<actual reserve prefix>", "exec",
+                     flags=__import__("__future__").annotations.compiler_flag), namespace)
+        return namespace[handler.name], stop, downstream, pending_module.NativeMaxRestorePending
+
+    return load
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["user", "manual"])
+async def test_user_reserve_write_proceeds_while_force_charge_settles(reserve_prefix, source):
+    handler, stop, downstream, _ = reserve_prefix()
+    call = service_call(source)
+    call.data["percent"] = 100
+    assert await handler(call) == {"success": True}
+    stop.assert_awaited_once()
+    downstream.assert_awaited_once_with(call, 100)
+
+
+@pytest.mark.asyncio
+async def test_optimizer_reserve_write_still_waits_for_force_charge_settling(reserve_prefix):
+    handler, stop, downstream, pending = reserve_prefix()
+    call = service_call("optimizer")
+    call.data["percent"] = 40
+    with pytest.raises(pending):
+        await handler(call)
+    downstream.assert_not_awaited()
