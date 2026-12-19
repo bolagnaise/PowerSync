@@ -340,7 +340,7 @@ Only used with the Tesla BLE (ESPHome) or Both control method. Teslemetry Blueto
 | Field | Meaning / input | Fallback / limits |
 | --- | --- | --- |
 | Tesla BLE entity prefix | Only used for ESPHome bridges (Tesla BLE (ESPHome) or Both). Must match your ESPHome device name(s). For multiple vehicles: my_tesla, wifes_tesla. Default: tesla_ble. Not needed for Teslemetry Bluetooth. | Saved/detected value or the form’s shown fallback |
-| Tesla VIN to BLE bridge mapping | Only needed when Both mode controls more than one car. Enter VIN=prefix pairs separated by commas, for example 5YJTEST0000000001=tesla_bridge_a,5YJTEST0000000002=tesla_bridge_b. Cars without a mapping use Fleet API commands only. | Saved/detected value or the form’s shown fallback |
+| Tesla VIN to BLE bridge mapping | Needed when PowerSync controls more than one Tesla: in Both mode, or with Tesla BLE (ESPHome) and several entity prefixes. Enter VIN=prefix pairs separated by commas, for example 5YJTEST0000000001=tesla_bridge_a,5YJTEST0000000002=tesla_bridge_b. In Both mode, cars without a mapping use Fleet API commands only. With Tesla BLE (ESPHome), a Wall Connector start for an unmapped VIN is not sent to any car. | Saved/detected value or the form’s shown fallback |
 
 #### OCPP charger
 
