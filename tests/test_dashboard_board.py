@@ -167,6 +167,8 @@ def test_generate_hands_every_card_to_the_board():
     assert out["tariffMeta"] == "GloBird FOUR4FREE"
     assert out["planEntities"]["exportEarnings"] == "sensor.power_sync_daily_export_earnings"
     assert out["planEntities"]["mode"] == "sensor.power_sync_battery_mode"
+    # Measured history can only label solar charging when the plan card gets solar.
+    assert out["planEntities"]["solar"] == "sensor.power_sync_solar_power"
     assert out["tariffEntities"]["exportEarnings"] == "sensor.power_sync_daily_export_earnings"
 
 
