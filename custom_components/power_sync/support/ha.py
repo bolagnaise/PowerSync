@@ -514,6 +514,10 @@ class SupportRuntime:
 
     async def collect(self, q):
         self.drain_plans()
+        if q["category"] == "battery":
+            if "battery" not in self.session.scope.get("categories", []):
+                raise SupportError("category_denied")
+            return await self.battery_import(q)
         if q["category"] in {"history", "control_trace", "logs"}:
             if q.get("source") == "ha_recorder":
                 if not self.session.scope.get("ha_recorder") or "entities" not in self.session.scope.get("categories", []):
@@ -579,6 +583,58 @@ class SupportRuntime:
     def dismiss_notification(self):
         from homeassistant.components import persistent_notification
         persistent_notification.async_dismiss(self.hass, f"power_sync_support_{self.entry.entry_id}")
+
+    def resolve_battery_manifest(self):
+        """Map opt-in battery report roles to this entry's own sensors only."""
+        from homeassistant.helpers import entity_registry as er
+        registry = er.async_get(self.hass)
+        own = {}
+        for entity in registry.entities.values():
+            if entity.config_entry_id == self.entry.entry_id and not entity.disabled_by and entity.entity_id.startswith("sensor."):
+                own[entity.unique_id] = entity.entity_id
+        # The battery's own lifetime counters first, then the daily counters.
+        candidates = {"battery_charged_energy": ("lifetime_battery_charged", "daily_battery_charge", "daily_battery_charge_foxess"),
+            "battery_discharged_energy": ("lifetime_battery_discharged", "daily_battery_discharge", "daily_battery_discharge_foxess"),
+            "battery_health": ("battery_health",), "battery_pack_capacity": ("total_pack_energy",), "battery_level": ("battery_level",)}
+        result = {}
+        for role, keys in candidates.items():
+            for key in keys:
+                entity_id = own.get(f"{self.entry.entry_id}_{key}")
+                if entity_id:
+                    result[role] = entity_id
+                    break
+        level = self.resolve_manifest().get("battery_level")
+        if level:
+            result.setdefault("battery_level", level)
+        return result
+
+    async def battery_import(self, q):
+        from homeassistant.components.recorder import get_instance
+        from homeassistant.components.recorder.statistics import get_metadata, statistics_during_period
+        from .collector import battery_statistics
+        manifest = self.resolve_battery_manifest()
+        lo, hi = q["start"], q["end"]
+        if not manifest:
+            return battery_statistics({}, start=lo, end=hi, captured_at=time.time())
+        def read():
+            ids = set(manifest.values())
+            metadata = get_metadata(self.hass, statistic_ids=ids)
+            stats = statistics_during_period(self.hass, datetime.fromtimestamp(lo, timezone.utc), datetime.fromtimestamp(hi, timezone.utc),
+                ids, "hour", None, {"change", "mean", "min", "max"})
+            series = {}
+            for role, entity_id in manifest.items():
+                meta = metadata.get(entity_id)
+                unit = meta[1].get("unit_of_measurement") if meta and isinstance(meta[1], dict) else None
+                if unit is None and self.hass.states.get(entity_id) is not None:
+                    unit = state_unit(self.hass.states.get(entity_id))
+                rows = []
+                for row in (stats.get(entity_id) or [])[:1000]:
+                    hour = row.get("start")
+                    rows.append({"start": hour if number(hour) is not None else stamp(hour), "change": row.get("change"), "mean": row.get("mean"),
+                        "min": row.get("min"), "max": row.get("max")})
+                series[role] = (str(unit) if unit is not None else None, rows)
+            return battery_statistics(series, start=lo, end=hi, captured_at=time.time())
+        return await get_instance(self.hass).async_add_executor_job(read)
 
     async def recorder_import(self, q):
         from homeassistant.components.recorder import get_instance

@@ -29,6 +29,18 @@ waits for the previous connection's lease to end before reconnecting. Other
 approved connections can continue independently. An inactive authorization
 still requires a new invitation and approval in Home Assistant.
 
+## Battery report contributions
+
+A temporary support session can also include **Battery energy and health (last
+30 days, hourly)** when the Home Assistant administrator ticks it. It is off by
+default. It shares hourly battery charged and discharged energy, state of charge,
+battery health and pack capacity from Home Assistant long-term statistics for
+PowerSync's own sensors, and nothing else. The purpose is anonymised reporting
+of battery efficiency and health across brands: published figures are
+aggregates without names, sites or other identifying details. The same
+approval, read-only limits, expiry and revocation apply as for any temporary
+session.
+
 ## What diagnostic support can read
 
 Diagnostic access can cover the wider Home Assistant installation, including

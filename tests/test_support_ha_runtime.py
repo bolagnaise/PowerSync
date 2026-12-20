@@ -738,3 +738,34 @@ async def test_start_full_day_history_survives_clock_advance(runtime, monkeypatc
     rt.request = request
     with pytest.raises(OSError, match='registration reached'):
         await rt.start('owner', {'categories': ['system'], 'history_seconds': 86400})
+
+
+@pytest.mark.asyncio
+async def test_battery_report_reads_hourly_statistics_only_when_approved(runtime, monkeypatch):
+    rt,registry,*_=runtime;rt.capture()
+    for key,entity in (('lifetime_battery_charged','sensor.charged'),('daily_battery_charge','sensor.daily_charge'),('daily_battery_discharge','sensor.daily_discharge'),('battery_health','sensor.health'),('battery_level','sensor.level')):
+        registry.entities[entity]=SimpleNamespace(config_entry_id='entry-one',disabled_by=None,unique_id=f'entry-one_{key}',entity_id=entity)
+    registry.entities['sensor.foreign']=SimpleNamespace(config_entry_id='entry-two',disabled_by=None,unique_id='entry-one_lifetime_battery_discharged',entity_id='sensor.foreign')
+    manifest=rt.resolve_battery_manifest()
+    assert manifest=={'battery_charged_energy':'sensor.charged','battery_discharged_energy':'sensor.daily_discharge','battery_health':'sensor.health','battery_level':'sensor.level'}
+    recorder=ModuleType('homeassistant.components.recorder');statistics=ModuleType('homeassistant.components.recorder.statistics')
+    calls=[];start=time.time()-3*86400;end=time.time()
+    def during(hass,lo,hi,ids,period,units,types):
+        calls.append((lo,hi,set(ids),period,set(types)))
+        return {i:[{'start':start+3600,'change':0.5,'mean':97.0,'min':96.5,'max':97.5,'last_reset':'CANARY'}] for i in ids}
+    statistics.statistics_during_period=during
+    statistics.get_metadata=lambda hass,statistic_ids:{i:(1,{'unit_of_measurement':'%' if i in {'sensor.health','sensor.level'} else 'kWh','name':'CANARY'}) for i in statistic_ids}
+    recorder.get_instance=lambda hass:hass
+    monkeypatch.setitem(sys.modules,'homeassistant.components.recorder',recorder)
+    monkeypatch.setitem(sys.modules,'homeassistant.components.recorder.statistics',statistics)
+    rt.session.begin('owner','entry_reference_00001',['entities','history'],time.time()-600,3600,include_recorder=True)
+    with pytest.raises(p.SupportError,match='category_denied'):
+        await rt.collect({'category':'battery','start':start,'end':end})
+    assert calls==[]
+    rt.session.begin('owner','entry_reference_00001',['battery'],None,3600,history_seconds=0)
+    result=await rt.collect({'category':'battery','start':start,'end':end})
+    p.validate_evidence(result)
+    assert calls[0][2]==set(manifest.values()) and calls[0][3]=='hour'
+    assert {r['role'] for r in result['records']}==set(manifest)
+    assert all(r['unit']=='kWh' and r['statistic']=='change' for r in result['records'] if r['role'].endswith('_energy'))
+    assert 'CANARY' not in json.dumps(result)

@@ -6,7 +6,8 @@
     "optimizer",
     "control_trace",
     "logs",
-    "history"
+    "history",
+    "battery"
   ],
   "actions": [
     "idle",
@@ -25,7 +26,11 @@
     "grid_power",
     "home_load",
     "current_import_price",
-    "current_export_price"
+    "current_export_price",
+    "battery_charged_energy",
+    "battery_discharged_energy",
+    "battery_health",
+    "battery_pack_capacity"
   ],
   "units": [
     "W",
@@ -84,7 +89,9 @@
     "grid_charge_soc_cap",
     "before_source_time",
     "after_source_time",
-    "refresh_started_at"
+    "refresh_started_at",
+    "min_value",
+    "max_value"
   ],
   "boolean_fields": [
     "monitoring_mode",
@@ -119,12 +126,14 @@
       "optimizer",
       "control_trace",
       "logs",
-      "history"
+      "history",
+      "battery"
     ],
     "source": [
       "ha_cache",
       "support_recorder",
-      "ha_recorder"
+      "ha_recorder",
+      "ha_statistics"
     ],
     "availability": [
       "available",
@@ -267,6 +276,10 @@
       "backup_recovery_unavailable",
       "battery_dispatch_pending",
       "native_max_charge_pending"
+    ],
+    "statistic": [
+      "change",
+      "mean"
     ]
   }
 }
