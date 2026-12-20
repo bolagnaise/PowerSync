@@ -66,6 +66,17 @@ def resolve_configured_ev_soc(hass: Any, opts: Mapping[str, Any]) -> float | Non
     return None
 
 
+def _sigenergy_sensor_soc(hass: Any, opts: Mapping[str, Any]) -> float | None:
+    """Owner's EV SoC sensor for the Sigenergy car, unless it is another car's.
+
+    A separately enabled Generic charger owns the global sensor pair (it
+    describes that charger's car), so the Sigenergy car never borrows it.
+    """
+    if opts.get("generic_charger_enabled"):
+        return None
+    return resolve_configured_ev_soc(hass, opts)
+
+
 def with_configured_ev_soc(hass: Any, opts: Mapping[str, Any], state: Any) -> Any:
     """Fill a Sigenergy charger state's missing vehicle SoC from EV SoC sensors.
 
@@ -74,12 +85,12 @@ def with_configured_ev_soc(hass: Any, opts: Mapping[str, Any], state: Any) -> An
     """
     if state is None or getattr(state, "vehicle_soc", None) is not None:
         return state
-    soc = resolve_configured_ev_soc(hass, opts)
+    soc = _sigenergy_sensor_soc(hass, opts)
     if soc is None:
         return state
     from dataclasses import replace
 
-    return replace(state, vehicle_soc=soc)
+    return replace(state, vehicle_soc=soc, vehicle_soc_from_sensor=True)
 
 
 SIGENERGY_OBSERVED_SOC_MAX_AGE_SECONDS = 15 * 60
@@ -88,8 +99,8 @@ SIGENERGY_OBSERVED_SOC_MAX_AGE_SECONDS = 15 * 60
 def resolve_sigenergy_charger_soc(hass: Any, entry: Any) -> float | None:
     """Return the Sigenergy charger car's SoC: fresh charger reading, else sensor.
 
-    The last Modbus read (already filled from the EV SoC sensor when the
-    charger had none) is used while fresh; otherwise read the sensor directly.
+    The last Modbus read is used only for a SoC the charger itself reported,
+    while fresh; a sensor-filled copy is never preferred over the live sensor.
     """
     if entry is None:
         return None
@@ -101,7 +112,11 @@ def resolve_sigenergy_charger_soc(hass: Any, entry: Any) -> float | None:
     )
     observed = runtime.get("observed_sigenergy_charger_state")
     observed_at = runtime.get("observed_sigenergy_charger_state_at")
-    observed_soc = getattr(observed, "vehicle_soc", None)
+    observed_soc = (
+        None
+        if getattr(observed, "vehicle_soc_from_sensor", False)
+        else getattr(observed, "vehicle_soc", None)
+    )
     if observed_soc is not None and observed_at is not None:
         from datetime import datetime, timezone
 
@@ -113,7 +128,7 @@ def resolve_sigenergy_charger_soc(hass: Any, entry: Any) -> float | None:
             soc = _valid_soc(observed_soc)
             if soc is not None:
                 return soc
-    return resolve_configured_ev_soc(hass, opts)
+    return _sigenergy_sensor_soc(hass, opts)
 
 
 def resolve_generic_charger_soc(hass: Any, opts: Mapping[str, Any]) -> float | None:

@@ -6912,3 +6912,34 @@ def test_sigenergy_planner_soc_prefers_fresh_charger_reading_then_sensor(monkeyp
     hass.data["power_sync"]["entry-1"].clear()
     assert soc.resolve_sigenergy_charger_soc(hass, entry) == 55.0
     assert soc.resolve_sigenergy_charger_soc(_Hass([]), entry) is None
+
+
+def test_sigenergy_soc_never_prefers_a_stale_sensor_copy_or_another_cars_sensor(monkeypatch):
+    """Codex review on PR 349: provenance and separate Generic charger guard."""
+    _stub_pymodbus(monkeypatch)
+    _power_sync_module()
+    sigenergy_charger = importlib.import_module("power_sync.sigenergy_charger")
+    soc = importlib.import_module("power_sync.automations.generic_charger_soc")
+    entry = _sigenergy_soc_entry("evac", generic_charger_soc_entity="sensor.j5_soc")
+    opts = {**entry.data, **entry.options}
+    hass = _Hass([_State("sensor.j5_soc", "60")])
+    filled = soc.with_configured_ev_soc(
+        hass, opts, sigenergy_charger.SigenergyChargerState(charger_type="evac"),
+    )
+    assert filled.vehicle_soc == 60.0 and filled.vehicle_soc_from_sensor is True
+    # The car charges on; the cached sensor copy must not mask the live sensor.
+    hass.states._states["sensor.j5_soc"].state = "80"
+    hass.data["power_sync"]["entry-1"].update({
+        "observed_sigenergy_charger_state": filled,
+        "observed_sigenergy_charger_state_at": datetime.now(timezone.utc),
+    })
+    assert soc.resolve_sigenergy_charger_soc(hass, entry) == 80.0
+
+    # A separately enabled Generic charger owns the sensor pair for its own car.
+    entry.options = {**entry.options, "generic_charger_enabled": True}
+    opts = {**entry.data, **entry.options}
+    hass.data["power_sync"]["entry-1"].clear()
+    assert soc.resolve_sigenergy_charger_soc(hass, entry) is None
+    assert soc.with_configured_ev_soc(
+        hass, opts, sigenergy_charger.SigenergyChargerState(charger_type="evac"),
+    ).vehicle_soc is None
