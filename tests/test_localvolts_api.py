@@ -244,3 +244,32 @@ def test_v2_failure_or_incomplete_answer_falls_back_to_v1(api):
         session = FakeSession(200, v1_rows, v2=v2)
         assert asyncio.run(api.LocalvoltsClient(session, "k", "p").get_intervals("4102000000")) == v1_rows
         assert len(session.v2_calls) == 1 and session.calls == session.v2_calls
+
+
+def test_v2_meters_are_folded_separately(api):
+    rows = [
+        circuit("Import", "2026-12-11T21:10:00Z", 30.0, "Buy"),
+        circuit("Export", "2026-12-11T21:10:00Z", 5.0, "Sell"),
+        {**circuit("Import", "2026-12-11T21:10:00Z", 40.0, "Buy"), "NMI": "6305000000"},
+    ]
+    # The second meter has no export price, so it is incomplete, not merged.
+    assert api.site_rows_from_circuits(rows) == []
+    rows.append({**circuit("Export", "2026-12-11T21:10:00Z", 9.0, "Sell"), "NMI": "6305000000"})
+    sites = api.site_rows_from_circuits(rows)
+    assert [(s["NMI"], s["costsFlexUp"], s["earningsFlexUp"]) for s in sites] == [
+        ("4102000000", 30.0, 5.0), ("6305000000", 40.0, 9.0)]
+
+
+def test_p2p_cache_is_dropped_when_prices_fall_back_to_v1(api):
+    end = datetime(2026, 12, 11, 21, 10, tzinfo=timezone.utc)
+    v2_rows = [
+        circuit("Import", "2026-12-11T21:10:00Z", 30.0, "Buy", "Exp", proportionP2P=0.1),
+        circuit("Export", "2026-12-11T21:10:00Z", 6.0, "Sell", "Exp", proportionP2P=0.4),
+    ]
+    session = FakeSession(200, [row("2026-12-11T21:10:00Z", quality="Exp")], v2=(200, v2_rows))
+    client = api.LocalvoltsClient(session, "k", "p")
+    asyncio.run(client.get_intervals("4102000000"))
+    session.v2 = (500, "down")
+    asyncio.run(client.get_intervals("4102000000"))
+    assert asyncio.run(client.p2p_for_interval("4102000000", end)) == {}
+    assert len(session.v2_calls) == 3  # two price calls, then a fresh P2P call

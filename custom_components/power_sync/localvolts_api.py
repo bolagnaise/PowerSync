@@ -130,7 +130,9 @@ def site_rows_from_circuits(rows: Any) -> list[dict[str, Any]]:
     """
     if not isinstance(rows, list):
         return []
-    by_end: dict[str, dict[str, Any]] = {}
+    # Keyed by meter and interval, so a key that sees several meters never
+    # pairs one meter's import with another's export.
+    by_site: dict[tuple[str, str], dict[str, Any]] = {}
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -138,9 +140,10 @@ def site_rows_from_circuits(rows: Any) -> list[dict[str, Any]]:
         end = row.get("intervalEnd")
         if circuit not in ("import", "export") or not isinstance(end, str):
             continue
-        site = by_end.setdefault(end, {"intervalEnd": end})
-        if row.get("NMI") is not None:
-            site.setdefault("NMI", row.get("NMI"))
+        nmi = row.get("NMI", row.get("nmi"))
+        site = by_site.setdefault((_normal_nmi(nmi), end), {"intervalEnd": end})
+        if nmi is not None:
+            site["NMI"] = nmi
         if circuit == "import":
             site["costsFlexUp"] = _circuit_flex(row, earning=False)
         else:
@@ -149,13 +152,13 @@ def site_rows_from_circuits(rows: Any) -> list[dict[str, Any]]:
         held = site.get("quality")
         if held is None or _QUALITY_RANK.get(quality, 0) < _QUALITY_RANK.get(held, 0):
             site["quality"] = quality
-    sites = list(by_end.values())
+    sites = list(by_site.values())
     if not sites or any(
         site.get("costsFlexUp") is None or site.get("earningsFlexUp") is None
         for site in sites
     ):
         return []
-    return sorted(sites, key=lambda site: site["intervalEnd"])
+    return sorted(sites, key=lambda site: (site["intervalEnd"], str(site.get("NMI") or "")))
 
 
 def _is_auth_failure(status: int, body: str) -> bool:
@@ -289,6 +292,9 @@ class LocalvoltsClient:
         self, params: dict[str, str], nmi: str,
     ) -> list[dict[str, Any]]:
         """Return v2 prices folded into site rows; [] sends the caller to v1."""
+        # Rows from an earlier call must not stand in for this interval's P2P
+        # figures if this call ends up on v1.
+        self._circuit_rows = []
         status, data = await self._get_interval_body(
             params, timeout=30, version="v2", quiet=True,
         )
