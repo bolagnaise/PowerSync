@@ -512,3 +512,98 @@ async def test_worker_retires_a_limit_the_bridge_reads_back_without_reading(harn
     assert restarts == []
     assert recovery.get_vehicle_route(hass, entry, VIN_A) is None
     assert not recovery.ble_quarantined(hass, "bridge_a")
+
+
+def _add_native_start(runtime, *, incident_refs=None):
+    """Live 2026-12-20: a Fleet Start retained beside the BLE Stops."""
+    for journal in (runtime["_tesla_ev_recovery_sidecar"]["recovery"],
+                    runtime[recovery.RECOVERY_KEY]):
+        vehicle = journal["vehicles"][VIN_A]
+        vehicle["attempts"]["fleet-1"] = {
+            "attempt_id": "fleet-1", "operation": "start", "outcome": "sent_unknown",
+            "submitted_epoch": time.time() - 86400,
+            "route": {"kind": "ha", "vehicle_id": VIN_A,
+                      "entity_id": "switch.snoopy_charger"},
+        }
+        vehicle["route"] = {"kind": "ble", "prefix": "bridge_a", "cleanup_only": True}
+    if incident_refs is not None:
+        sidecar = runtime["_tesla_ev_recovery_sidecar"]
+        sidecar["incidents"]["incident-n"] = _held_incident(
+            incident_id="incident-n", liability_refs=incident_refs)
+        sidecar["obligations"]["incident-n"] = {"phase": "held"}
+        sidecar["liabilities"]["incident-n"] = {"state": "unknown"}
+
+
+@pytest.mark.asyncio
+async def test_settled_ble_stop_is_retired_beside_a_retained_native_start(harness):
+    hass, entry = harness
+    runtime, _ = _seed(hass, entry, incident=_held_incident())
+    _add_native_start(runtime, incident_refs=[{"vehicle_id": VIN_A, "attempt_id": "fleet-1"}])
+    assert recovery.get_vehicle_route(hass, entry, VIN_A)["reason"] == "transport_recovery"
+
+    retired, reason = await recovery.async_expire_settled_ble_attempts(
+        hass, entry, VIN_A, _stopped(time.time()))
+
+    assert retired, reason
+    assert _attempt(runtime)["recovery_retired"]
+    native = runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]["attempts"]["fleet-1"]
+    assert not native.get("recovery_retired")
+    # The native Start keeps the car held, now on the native recovery path.
+    assert recovery.get_vehicle_route(hass, entry, VIN_A)["reason"] == "native_recovery"
+    # The BLE pin is cleared so the native recovery can select the cloud route.
+    assert runtime[recovery.RECOVERY_KEY]["vehicles"][VIN_A]["route"] is None
+    sidecar = runtime["_tesla_ev_recovery_sidecar"]
+    assert sidecar["incidents"]["incident-1"]["phase"] == "released"
+    assert sidecar["incidents"]["incident-n"]["phase"] == "held"
+
+
+@pytest.mark.asyncio
+async def test_incident_fencing_native_and_ble_attempts_keeps_everything_held(harness):
+    hass, entry = harness
+    runtime, _ = _seed(hass, entry)
+    _add_native_start(runtime, incident_refs=[
+        {"vehicle_id": VIN_A, "attempt_id": "fleet-1"},
+        {"vehicle_id": VIN_A, "attempt_id": "attempt-1"}])
+    before = deepcopy(runtime["_tesla_ev_recovery_sidecar"])
+
+    retired, reason = await recovery.async_expire_settled_ble_attempts(
+        hass, entry, VIN_A, _stopped(time.time()))
+
+    assert not retired and "still needs the bridge recovery" in reason
+    assert runtime["_tesla_ev_recovery_sidecar"] == before
+
+
+@pytest.mark.asyncio
+async def test_worker_settles_ble_attempts_beside_a_native_start_without_restart(
+        harness, monkeypatch):
+    hass, entry = harness
+    runtime, _ = _seed(hass, entry)
+    _add_native_start(runtime)
+    reads = []
+    worker, restarts = _worker(hass, entry, runtime, monkeypatch, reads)
+
+    await worker.async_tick()
+
+    assert restarts == [] and len(reads) == 1
+    assert _attempt(runtime)["recovery_retired"]
+    assert recovery.get_vehicle_route(hass, entry, VIN_A)["reason"] == "native_recovery"
+
+
+@pytest.mark.asyncio
+async def test_other_bluetooth_route_kinds_beside_ble_still_refuse(harness):
+    hass, entry = harness
+    runtime, _ = _seed(hass, entry)
+    for journal in (runtime["_tesla_ev_recovery_sidecar"]["recovery"],
+                    runtime[recovery.RECOVERY_KEY]):
+        journal["vehicles"][VIN_A]["attempts"]["bt-1"] = {
+            "attempt_id": "bt-1", "operation": "stop", "outcome": "sent_unknown",
+            "submitted_epoch": time.time() - 86400,
+            "route": {"kind": "teslemetry_bt", "vehicle_id": VIN_A},
+        }
+    before = deepcopy(runtime["_tesla_ev_recovery_sidecar"])
+
+    retired, reason = await recovery.async_expire_settled_ble_attempts(
+        hass, entry, VIN_A, _stopped(time.time()))
+
+    assert not retired and "non-BLE command uncertainty" in reason
+    assert runtime["_tesla_ev_recovery_sidecar"] == before

@@ -4449,7 +4449,19 @@ def _settled_ble_expiry_plan(
     pending = _unresolved_ble_attempts(ledger)
     if not pending:
         return [], [], None, "no unresolved BLE attempts"
-    if len(_unresolved_routes(ledger)) != len(pending):
+    # Retained native (cloud) attempts keep their own reconciliation. Only a
+    # route this function cannot classify blocks the BLE attempts. Live
+    # 2026-12-20: a Fleet Start plus BLE Stops on one car skipped both the
+    # BLE expiry and the native recovery, holding the car on a bridge the
+    # stock restart cannot qualify.
+    native_keys = {
+        str(key) for key, record in (ledger.get("attempts", {}) or {}).items()
+        if isinstance(record, Mapping) and isinstance(record.get("route"), Mapping)
+        and record["route"].get("kind") == "ha"
+        and not record.get("recovery_retired")
+        and record.get("outcome", "pending") in ("pending", "sent_unknown")
+    } if isinstance(ledger.get("attempts"), Mapping) else set()
+    if len(_unresolved_routes(ledger)) != len(pending) + len(native_keys):
         return [], [], None, "non-BLE command uncertainty is also retained"
     cutoff = 0.0
     for key, record in pending:
@@ -4474,6 +4486,17 @@ def _settled_ble_expiry_plan(
             continue
         refs = incident.get("liability_refs")
         vehicles = _candidate_list(incident.get("current_candidate_vehicles"))
+        if (native_keys and incident.get("phase") == "held"
+                and not incident.get("activation_pending")
+                and incident.get("scope_closed") is True
+                and [str(item) for item in vehicles] == [vid]
+                and isinstance(refs, list) and refs
+                and all(isinstance(ref, Mapping) and str(ref.get("vehicle_id")) == vid
+                        and ref.get("hazard_id") is None
+                        and str(ref.get("attempt_id")) in native_keys
+                        for ref in refs)):
+            # Fenced only native attempts: their own recovery releases it.
+            continue
         if (incident.get("phase") != "held" or incident.get("activation_pending")
                 or incident.get("scope_closed") is not True
                 or [str(item) for item in vehicles] != [vid]

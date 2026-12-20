@@ -318,6 +318,12 @@ class NativeRecoveryWorker:
                     if not await self._expire_settled_ble(vin):
                         await self._recover_stock(vin)
                     return
+                if route and route.get("reason") == "transport_recovery":
+                    # Native and BLE uncertainty together: settle the BLE
+                    # attempts first so the native recovery can follow.
+                    self.stock_checked_at[vin] = time.time()
+                    await self._expire_settled_ble(vin)
+                    return
                 if not route or route.get("reason") != "native_recovery":
                     continue
                 if self._writers_free(vin):
