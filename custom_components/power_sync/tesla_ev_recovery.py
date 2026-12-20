@@ -4899,6 +4899,41 @@ async def async_expire_native_rate_attempts(
         return True, f"retired {len(pending)} unconfirmed cloud charge-current write(s)"
 
 
+def cleanup_stop_held_for_deadline(hass: Any, entry: Any, vehicle_id: Any, deadline: Any) -> bool:
+    """Return whether a cleanup Stop for this finite deadline awaits recovery.
+
+    Only a Stop submitted at or after the session deadline whose effect is
+    still unknown counts, including one a producer recovery retired with an
+    unknown historical outcome. Terminal outcomes are removed from the
+    journal, so a Stop that was never sent does not count.
+    """
+    runtime = _runtime(hass, entry)
+    deadline_epoch = _epoch(deadline)
+    if runtime is None or deadline_epoch is None:
+        return False
+    ledger = _ledger(runtime, str(vehicle_id or ""), migrate=False)
+    attempts = ledger.get("attempts", {}) if isinstance(ledger, Mapping) else {}
+    held_stop = None
+    newest_other = None
+    for record in attempts.values() if isinstance(attempts, Mapping) else ():
+        if not isinstance(record, Mapping) or record.get("outcome", "pending") not in (
+                "pending", "sent_unknown"):
+            continue
+        submitted = _epoch(record.get("submitted_epoch"))
+        if submitted is None:
+            return False
+        if (str(record.get("operation") or "").strip().lower() == "stop"
+                and _epoch(record.get("original_deadline")) == deadline_epoch
+                and submitted >= deadline_epoch):
+            held_stop = submitted if held_stop is None else max(held_stop, submitted)
+        elif (str(record.get("operation") or "").strip().lower() != "stop"
+                and not record.get("recovery_retired")):
+            newest_other = submitted if newest_other is None else max(newest_other, submitted)
+    # A Start/Rate/Limit with unknown effect sent after that Stop could still
+    # charge the car, so it needs a new Stop.
+    return held_stop is not None and (newest_other is None or newest_other <= held_stop)
+
+
 def get_vehicle_route(
     hass: Any, entry: Any, vehicle_id: Any, *, include_in_flight: bool = True,
 ) -> dict[str, Any] | None:

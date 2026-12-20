@@ -635,6 +635,85 @@ async def test_pending_positive_hazard_is_not_retired_by_stopped_quick_read(nati
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('variant',['unknown','producer_retired','charging','not_sent',
+                                     'newer_start','identity_changed'])
+async def test_held_quick_cleanup_does_not_renew_its_own_stop_hold(native_quick,variant,monkeypatch):
+    """Ticket 480: an elapsed Quick EV session on a held route re-sent its
+    cleanup Stop on every retry and reload. A stock bridge cannot confirm an
+    unchanged Stopped state, so each Stop became another sent_unknown row and
+    the transport hold renewed itself. One unknown Stop per deadline is
+    enough; fresh charging still gets another Stop."""
+    q=native_quick
+    record=await q.begin()
+    recovery=importlib.import_module('power_sync.tesla_ev_recovery')
+    # The old unresolved Start that holds the route (1 Dec Fleet start).
+    hazard=await recovery.async_begin_attempt(q.h.hass,q.h.entry,q.VIN,
+        {'kind':'ha','entity_id':q.registration.entity_id},'start',q.registration.entity_id)
+    await recovery.async_finish_attempt(hazard,'sent_unknown')
+
+    async def stop(_hass,_entry,params):
+        ticket=await recovery.async_begin_attempt(q.h.hass,q.h.entry,q.VIN,
+            {'kind':'ha','entity_id':q.registration.entity_id},'stop',q.registration.entity_id,
+            deadline=params.get('_boost_start_deadline'),
+            allow_persist_refused_cleanup=True,
+            cleanup_obligation_token=params.get('_quick_control_obligation_id'))
+        assert ticket is not None
+        # The journal stamps wall time; align it with the harness clock,
+        # where this cleanup runs after the session deadline.
+        recovery._ledger(q.h.runtime,q.VIN,migrate=False)['attempts'][
+            ticket.attempt_id]['submitted_epoch']=q.h.now.timestamp()
+        await recovery.async_finish_attempt(
+            ticket,'not_sent' if variant=='not_sent' else 'sent_unknown')
+        return False
+    q.actions._action_stop_ev_charging_dynamic.side_effect=stop
+
+    def stops():
+        ledger=recovery._ledger(q.h.runtime,q.VIN,migrate=False)
+        return [item for item in ledger['attempts'].values() if item['operation']=='stop']
+
+    await q.scheduled[0].callback(q.h.now)
+    assert q.actions._action_stop_ev_charging_dynamic.await_count==1
+    if variant=='producer_retired':
+        for item in stops():
+            item['recovery_retired']={'state':'producer_retired_reconciled',
+                                      'historical_outcome':'unknown'}
+    if variant=='newer_start':
+        # A held route refuses new Starts; model one journalled by an older
+        # runtime after the cleanup Stop (unknown effect, newer than it).
+        attempts=recovery._ledger(q.h.runtime,q.VIN,migrate=False)['attempts']
+        attempts['newer-start']={**attempts[hazard.attempt_id],'attempt_id':'newer-start',
+            'submitted_epoch':q.h.now.timestamp()+1}
+    if variant=='identity_changed':
+        held_route=recovery.get_vehicle_route
+        monkeypatch.setattr(recovery,'get_vehicle_route',lambda *a,**k:{
+            **(held_route(*a,**k) or {}),'kind':'blocked','reason':'route_identity_changed'})
+    if variant=='charging':
+        q.h.physical[q.VIN]=True
+        q.h.observation_overrides[q.VIN]['_charging_observed_at']=q.h.now
+    # Drain the bounded in-memory retries, then replay a restart's restore.
+    for timer in q.scheduled[1:6]:
+        if not timer.cancelled: await timer.callback(q.h.now)
+    restore,view=q.restore_method()
+    lease={'resume_params':{'quick_control':True,'vehicle_vin':q.VIN},
+        'quick_control':True,'expires_at':q.deadline.isoformat(),'duration_minutes':8}
+    await restore(view,q.h.entry,{},{q.VIN:lease})
+    assert q.VIN in q.h.runtime['ev_quick_control_obligations']
+    assert record['expires_at']==q.deadline.isoformat()
+    assert recovery.get_vehicle_route(q.h.hass,q.h.entry,q.VIN)['kind']=='blocked'
+    if variant in ('unknown','producer_retired'):
+        assert q.actions._action_stop_ev_charging_dynamic.await_count==1
+        view._execute_manual_ev_action_for_entry.assert_not_awaited()
+        assert len(stops())==1
+        # Parked, not abandoned: the obligation keeps re-checking the route.
+        assert ev_ownership.get_ev_quick_control_timer(q.h.hass,q.h.entry,q.VIN) is not None
+    else:
+        # Live charging, a Stop that never left PowerSync, a newer uncertain
+        # Start or a non-recovery block keeps the normal cleanup Stop.
+        assert (q.actions._action_stop_ev_charging_dynamic.await_count
+                + view._execute_manual_ev_action_for_entry.await_count) > 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('failure',['exception','false'])
 async def test_quick_retirement_checkpoint_failure_retains_obligation_and_retries(native_quick,monkeypatch,failure):
     q=native_quick

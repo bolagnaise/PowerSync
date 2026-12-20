@@ -1157,7 +1157,20 @@ async def async_reconcile_quick_control_stopped(hass, config_entry, vehicle_id, 
 
         if not evidence_current():
             return False
-    elif (get_vehicle_route(hass, config_entry, vehicle_id) or {}).get("kind") == "blocked":
+    elif (route := get_vehicle_route(hass, config_entry, vehicle_id) or {}).get("kind") == "blocked":
+        # This session's cleanup Stop was already sent and its unknown effect
+        # is held for recovery. Another Stop adds only another unconfirmable
+        # liability (a stock bridge cannot prove an unchanged Stopped state),
+        # which renewed the hold on every reload. Keep the obligation until
+        # recovery releases the route; fresh charging still gets a Stop.
+        from ..tesla_ev_recovery import cleanup_stop_held_for_deadline
+
+        # Only a transport-recovery hold settles that Stop; other blocks (for
+        # example a changed route identity) keep the normal cleanup path.
+        if (route.get("reason") in ("native_recovery", "ble_recovery", "transport_recovery")
+                and _passive_ev_cleanup_observation(hass, config_entry, vehicle_id) != "charging"
+                and cleanup_stop_held_for_deadline(hass, config_entry, vehicle_id, deadline)):
+            return None
         return False
     elif _passive_ev_cleanup_observation(hass, config_entry, vehicle_id) == "charging":
         return False
