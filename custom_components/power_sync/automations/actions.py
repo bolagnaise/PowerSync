@@ -158,10 +158,6 @@ MAX_PRE_CHARGE_WAKE_DURATION_SECONDS = 120
 # API credit exhaustion tracking - prevents retry loops when Teslemetry credits are depleted
 _api_credit_exhausted: Dict[str, datetime] = {}  # "teslemetry" -> exhaustion_timestamp
 API_CREDIT_COOLDOWN_MINUTES = 15  # Wait before retrying after credit exhaustion
-# A credit failure keeps a Both-mode car off the cloud route for this long, even
-# after the short retry cooldown ends, so its commands go over BLE instead.
-_api_credit_last_exhausted: Dict[str, datetime] = {}
-API_CREDIT_BLE_HANDOFF_HOURS = 6
 
 # Error messages that indicate API credit/payment issues
 API_CREDIT_ERROR_PATTERNS = [
@@ -775,7 +771,6 @@ def _tesla_ble_rate_effect_bound(
 def _mark_api_credits_exhausted(api_name: str = "teslemetry") -> None:
     """Mark that API credits are exhausted, triggering cooldown."""
     _api_credit_exhausted[api_name] = datetime.now()
-    _api_credit_last_exhausted[api_name] = _api_credit_exhausted[api_name]
     _LOGGER.warning(
         f"🚫 {api_name.title()} API credits exhausted. "
         f"Commands will be blocked for {API_CREDIT_COOLDOWN_MINUTES} minutes. "
@@ -813,22 +808,18 @@ def _tesla_credit_scope(hass: HomeAssistant, entity_id: Optional[str]) -> str:
     return platform or "teslemetry"
 
 
-def _api_credits_recently_exhausted(api_name: str) -> bool:
-    """True while a provider's last credit failure is inside the BLE handoff window."""
-    exhausted_at = _api_credit_last_exhausted.get(api_name)
-    if exhausted_at is None:
-        return False
-    if datetime.now() - exhausted_at >= timedelta(hours=API_CREDIT_BLE_HANDOFF_HOURS):
-        _api_credit_last_exhausted.pop(api_name, None)
-        return False
-    return True
+async def _tesla_release_native_route_for_ble(hass, entry, params, operation, vehicle, route):
+    """Put a Both-mode car's paired BLE bridge back in front of a settled cloud pin.
 
-
-async def _tesla_release_native_route_without_credits(hass, entry, params, operation, vehicle, route):
-    """Hand a Both-mode car from a credit-exhausted cloud pin to its BLE bridge.
-
-    Stop keeps its own path. The bridge must be mapped to this exact VIN and
-    available; the shared release still refuses anything unresolved.
+    BLE is always the first path in Both mode. A cloud fallback (for example a
+    passive charge-limit sync while the car slept) pins the route to
+    Fleet/Teslemetry, which then took every later Start, Rate and wake (live
+    2026-12-21: TESSY's departure top-up failed on Teslemetry "credits
+    exhausted" eleven times with its bridge connected). Stop keeps its own
+    path. The bridge must be mapped to this exact VIN and available; the
+    shared release still refuses anything unresolved, so an uncertain cloud
+    write keeps its pin. A failed BLE command still falls back to the cloud.
+    A pin scoped to a live session is kept while its provider has credits.
     """
     if (operation == "stop" or not isinstance(route, Mapping)
             or route.get("kind") != "ha" or not route.get("entity_id")):
@@ -836,24 +827,23 @@ async def _tesla_release_native_route_without_credits(hass, entry, params, opera
     config = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
     if config.get(CONF_EV_PROVIDER) != EV_PROVIDER_BOTH:
         return False
+    # A pin scoped to a live charging session keeps that session on the
+    # producer that started it, unless that provider is out of credits.
+    if route.get("session_scope") is not None and _is_api_credit_available(
+            _tesla_credit_scope(hass, route.get("entity_id"))):
+        return False
     ble_prefix = _resolve_ble_prefix_for_vehicle(hass, entry, vehicle)
     if not ble_prefix or not _is_ble_available(hass, ble_prefix):
         return False
-    from ..tesla_ev_recovery import async_release_native_route_provider_unusable
+    from ..tesla_ev_recovery import async_release_native_route_for_ble
 
-    def unusable(pinned):
-        scope = _tesla_credit_scope(hass, pinned.get("entity_id"))
-        return _api_credits_recently_exhausted(scope) or not _is_api_credit_available(scope)
-
-    if not unusable(route):
-        return False
     authority = _tesla_transport_authority(
         hass, entry, params, operation=operation, ignore_recovery_gate=True)
-    released = await async_release_native_route_provider_unusable(
-        hass, entry, vehicle, authorize=authority, unusable=unusable)
+    released = await async_release_native_route_for_ble(
+        hass, entry, vehicle, authorize=authority)
     if released:
         # A native Start's carried anchor would rebuild the cloud route for
-        # this Rate/Limit and send it straight back to the exhausted provider.
+        # this Rate/Limit and skip the bridge.
         params.pop("_tesla_command_entity_id", None)
     return released
 
@@ -3193,6 +3183,39 @@ async def _wake_tesla_ev(
         _LOGGER.debug(f"Released wake lock for Tesla EV (key={lock_key})")
 
 
+async def _wake_tesla_ev_over_paired_ble(
+    hass: HomeAssistant, vehicle_vin: Optional[str], entry_id: str | None,
+) -> bool:
+    """Wake the car through its own paired BLE bridge before any cloud wake.
+
+    BLE is the first path whenever a bridge is mapped to this exact VIN: a
+    cloud wake spends Teslemetry credits, and overnight 2026-12-21 every one
+    failed on "credits exhausted" while the bridge was connected. ``False``
+    means the caller continues with its provider's own wake.
+    """
+    if not vehicle_vin or not entry_id:
+        return False
+    try:
+        entry = hass.config_entries.async_get_entry(entry_id)
+    except Exception:
+        entry = None
+    if entry is None:
+        return False
+    if _get_ev_config(entry)["ev_provider"] not in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
+        return False
+    prefix = _resolve_ble_prefix_for_vehicle(hass, entry, vehicle_vin)
+    if not prefix or not _is_ble_available(hass, prefix):
+        return False
+    try:
+        woke = await _wake_tesla_ble(hass, prefix)
+    except Exception as err:
+        _LOGGER.debug("Tesla BLE %s: wake before cloud command failed: %s", prefix, err)
+        return False
+    if woke:
+        _LOGGER.info("Woke Tesla ...%s over BLE bridge %s", str(vehicle_vin)[-4:], prefix)
+    return bool(woke)
+
+
 async def _wake_tesla_ev_for_command(
     hass: HomeAssistant,
     vehicle_vin: Optional[str],
@@ -3209,6 +3232,8 @@ async def _wake_tesla_ev_for_command(
     command directly to a sleeping vehicle, while a charging-only setup still
     lets the Fleet Charge switch own wake-up.
     """
+    if await _wake_tesla_ev_over_paired_ble(hass, vehicle_vin, support_entry_id):
+        return True
     entity = er.async_get(hass).entities.get(command_entity)
     if getattr(entity, "platform", None) == "tesla_fleet":
         from ..tesla_ev_observation import async_prepare_tesla_fleet_command
@@ -7288,8 +7313,10 @@ async def _tesla_transport_route(hass, entry, params, operation):
                     hass, entry, vehicle, authorize=release_authority))
         if released:
             route = get_vehicle_route(hass, entry, vehicle)
-    if route and route.get("kind") == "ha" and await _tesla_release_native_route_without_credits(
-            hass, entry, params, operation, vehicle, route):
+    # Looked up at call time: source-extracted resolver probes run without it.
+    release_for_ble = globals().get("_tesla_release_native_route_for_ble")
+    if (route and route.get("kind") == "ha" and release_for_ble is not None
+            and await release_for_ble(hass, entry, params, operation, vehicle, route)):
         route = get_vehicle_route(hass, entry, vehicle)
     if (operation != "stop" and route and route.get("reason") == "native_recovery"):
         await _tesla_reconcile_native_history(hass, entry, params)
