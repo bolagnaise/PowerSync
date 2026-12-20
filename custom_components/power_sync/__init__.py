@@ -17356,6 +17356,18 @@ def _get_available_ev_vehicles(hass: HomeAssistant) -> list[dict]:
     return vehicles
 
 
+# How long a BLE vehicle reading stays primary over a newer Fleet/Teslemetry
+# one (Ben, 2026-12-21: BLE first for every vehicle sensor). Charging state and
+# power move quickly, so a short window keeps a stop seen first by the cloud.
+_BLE_PRIMARY_FRESH_SECONDS = {
+    "battery_level": 1800,
+    "charge_limit_soc": 1800,
+    "is_plugged_in": 1800,
+    "charging_state": 120,
+    "charger_power": 120,
+}
+
+
 class EVVehiclesView(HomeAssistantView):
     """HTTP view to get Tesla vehicles for mobile app."""
 
@@ -17438,8 +17450,18 @@ class EVVehiclesView(HomeAssistantView):
                     return None
             return _ev_observed_at(value)
 
+        now = dt_util.utcnow()
+
         def newer(field: str, *, fleet_field: str | None = None) -> bool:
+            """BLE is the primary source: a fresh BLE reading wins outright.
+
+            Fleet/Teslemetry only fills a field whose BLE reading is missing
+            or older than its freshness window and older than Fleet's.
+            """
             ble_at = observed(ble_v, field)
+            if ble_at is not None and (now - ble_at).total_seconds() <= (
+                    _BLE_PRIMARY_FRESH_SECONDS.get(field, 0)):
+                return True
             fleet_at = observed(fleet_v, fleet_field or field)
             return fleet_at is None or (ble_at is not None and ble_at > fleet_at)
 

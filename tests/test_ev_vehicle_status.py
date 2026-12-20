@@ -6948,3 +6948,20 @@ def test_sigenergy_soc_never_prefers_a_stale_sensor_copy_or_another_cars_sensor(
     # charger borrows it.
     entry.options = {**entry.options, "generic_charger_enabled": False, "ocpp_enabled": True}
     assert soc.resolve_sigenergy_charger_soc(hass, entry) is None
+
+
+@pytest.mark.parametrize("ble_age_minutes,expected", [(5, 54), (45, 53)])
+def test_fresh_ble_readings_are_primary_over_newer_fleet(ble_age_minutes, expected):
+    """Ben, 2026-12-21: BLE first for every vehicle sensor; Fleet fills gaps."""
+    power_sync = _power_sync_module()
+    now = datetime.now(timezone.utc)
+    ble_at = (now - timedelta(minutes=ble_age_minutes)).isoformat()
+    fleet = {"battery_level": 53, "charge_limit_soc": 70, "data_updated_at": now.isoformat()}
+    ble = {"battery_level": 54, "charge_limit_soc": 80, "is_online": True,
+           "data_updated_at": ble_at, "battery_level_updated_at": ble_at,
+           "charge_limit_soc_updated_at": ble_at}
+
+    power_sync.EVVehiclesView._supplement_fleet_with_ble(fleet, ble)
+
+    assert fleet["battery_level"] == expected
+    assert fleet["charge_limit_soc"] == (80 if expected == 54 else 70)
