@@ -13632,3 +13632,20 @@ def test_sigenergy_evac_uses_owner_ev_soc_sensor_without_generic_control(vehicle
     assert asyncio.run(ev_planner.get_ev_battery_level(hass, entry, vehicle_id)) == 60
     # A different car's lookup never borrows the charger car's sensor.
     assert ev_planner._sigenergy_charger_soc(hass, entry, "ble_tesla") is None
+
+
+def test_ocpp_and_sigenergy_chargers_never_share_the_global_ev_soc_sensor():
+    """Codex review on PR 349: with both chargers the sensor pair is ambiguous."""
+    from power_sync.automations.generic_charger_soc import resolve_ocpp_charger_soc
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={
+        "ocpp_enabled": True,
+        "sigenergy_charger_enabled": True,
+        "sigenergy_charger_type": "evac",
+        "generic_charger_soc_entity": "sensor.car_soc",
+    })
+    hass = _FakeHass(states={"sensor.car_soc": "41"}, entries=[entry])
+    hass.entity_registry.entities = {"status": SimpleNamespace(
+        platform="ocpp", entity_id="sensor.beny_status_connector",
+    )}
+    assert resolve_ocpp_charger_soc(hass, entry, "ocpp_beny") is None
+    assert ev_planner._sigenergy_charger_soc(hass, entry, "sigenergy_charger") is None

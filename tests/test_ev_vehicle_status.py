@@ -6943,3 +6943,8 @@ def test_sigenergy_soc_never_prefers_a_stale_sensor_copy_or_another_cars_sensor(
     assert soc.with_configured_ev_soc(
         hass, opts, sigenergy_charger.SigenergyChargerState(charger_type="evac"),
     ).vehicle_soc is None
+
+    # Likewise with an OCPP charger, whose car may own the same pair; neither
+    # charger borrows it.
+    entry.options = {**entry.options, "generic_charger_enabled": False, "ocpp_enabled": True}
+    assert soc.resolve_sigenergy_charger_soc(hass, entry) is None

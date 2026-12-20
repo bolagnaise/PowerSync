@@ -69,10 +69,10 @@ def resolve_configured_ev_soc(hass: Any, opts: Mapping[str, Any]) -> float | Non
 def _sigenergy_sensor_soc(hass: Any, opts: Mapping[str, Any]) -> float | None:
     """Owner's EV SoC sensor for the Sigenergy car, unless it is another car's.
 
-    A separately enabled Generic charger owns the global sensor pair (it
-    describes that charger's car), so the Sigenergy car never borrows it.
+    The global sensor pair describes one car. With a Generic or OCPP charger
+    also enabled it may belong to that charger's car, so it isn't shared.
     """
-    if opts.get("generic_charger_enabled"):
+    if opts.get("generic_charger_enabled") or opts.get("ocpp_enabled"):
         return None
     return resolve_configured_ev_soc(hass, opts)
 
@@ -196,7 +196,11 @@ def resolve_ocpp_charger_soc(
         if native_soc is not None:
             return native_soc
 
-    if len(prefixes) != 1 or opts.get("generic_charger_enabled"):
+    if (
+        len(prefixes) != 1
+        or opts.get("generic_charger_enabled")
+        or opts.get("sigenergy_charger_enabled")
+    ):
         return None
     if context_for_options(hass, opts) is not None:
         return None

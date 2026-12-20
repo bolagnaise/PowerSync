@@ -90,7 +90,7 @@ In the integration's **EV Charging** options, set **EV battery SoC sensor** and,
 
 PowerSync prefers a valid SoC reported by that OCPP connector, then tries your primary sensor and finally the fallback. The resolved value feeds the EV display, Smart Schedule and target-SoC checks. Invalid or unavailable readings remain unknown; Smart Schedule waits for a usable SoC and requests a stop if its charging session loses that reading.
 
-The same two fields work with a Sigenergy charger, with **Enable generic charger** off. The EVAC is an AC charger and never reports the car's battery level, so PowerSync uses your sensors for **EV Battery Level**, the EV display and Smart Schedule. An EVDC's own reading takes priority; your sensors are used only when it reports none.
+The same two fields work with a Sigenergy charger, with **Enable generic charger** off. The EVAC is an AC charger and never reports the car's battery level, so PowerSync uses your sensors for **EV Battery Level**, the EV display and Smart Schedule. An EVDC's own reading takes priority; your sensors are used only when it reports none. If a Generic or OCPP charger is also enabled, the sensors may belong to that charger's car, so neither charger shares them.
 
 The global sensor pair is not assigned automatically when multiple OCPP chargers or a separate generic charger are configured. Native per-connector SoC still works. For multiple cars sharing a generic charger, use the selected vehicle profiles below. See [EV SoC sources](ev-soc-sources.md) for source precedence and limitations.
 

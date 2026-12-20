@@ -168,7 +168,7 @@ In PowerSync Mobile, use **EV > EVs and chargers > Shared charger vehicles** to 
 
 Set **Sigenergy charger type** and the Modbus host, port and slave ID. EVAC supports repeated starts. EVDC uses conservative one-shot start protection and can vary the rate when a supported charge-power limit entity is available. For EVAC Price-Level, a fresh confirmed unplug can release that session’s home-battery request.
 
-The EVAC is an AC charger and cannot read the car’s battery level. Set **EV battery SoC sensor** (and optionally **Fallback EV battery SoC sensor**) in EV Charging options to a percentage sensor for the car, with **Enable generic charger** off. PowerSync then uses it for **EV Battery Level**, the EV display and Smart Schedule. An EVDC’s own reading always wins; the sensor is used only when the EVDC reports none.
+The EVAC is an AC charger and cannot read the car’s battery level. Set **EV battery SoC sensor** (and optionally **Fallback EV battery SoC sensor**) in EV Charging options to a percentage sensor for the car, with **Enable generic charger** off. PowerSync then uses it for **EV Battery Level**, the EV display and Smart Schedule. An EVDC’s own reading always wins; the sensor is used only when the EVDC reports none. The sensor isn’t shared when a Generic or OCPP charger is also enabled, because it may describe that charger’s car.
 
 <a id="ev-sensors-v265"></a>
 
