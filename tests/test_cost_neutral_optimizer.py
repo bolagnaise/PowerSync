@@ -3412,7 +3412,8 @@ def test_self_consumption_does_not_feed_a_battery_blocked_car(
     0.62 kW. Native self-consumption treats the car as house load, so the
     battery would feed it. Where the car may not use the battery the slot
     must be an executable IDLE hold, or the EV source check discards the
-    whole plan. Without IDLE the physical flow stays and the check rejects it.
+    whole plan. With Disable Idle there is no hold, so the ledger records the
+    battery's real share instead of discarding the plan (Ben, 20 Dec).
     """
     module = optimizer_module
     optimizer = module.BatteryOptimizer(
@@ -3449,11 +3450,34 @@ def test_self_consumption_does_not_feed_a_battery_blocked_car(
         battery_reallocation_allowed={"car": [battery_allowed]},
         battery_floor_soc={"car": [0.1]},
         max_grid_import_kw=18.0,
+        battery_follows_self_consumption=disable_idle,
     )
-    if disable_idle and not battery_allowed:
-        assert sources is None
-        return
     assert sources is not None
     assert sources["car"]["grid"][0] + sources["car"]["battery"][0] == pytest.approx(7.36)
-    if not battery_allowed:
+    if disable_idle and not battery_allowed:
+        # No IDLE command exists, so native self-consumption feeds the car;
+        # the ledger records that instead of discarding the whole plan.
+        assert sources["car"]["battery"] == pytest.approx([0.39])
+    elif not battery_allowed:
         assert sources["car"]["battery"] == pytest.approx([0.0])
+
+
+def test_disable_idle_still_respects_the_car_battery_floor(optimizer_module):
+    """Attributing native self-consumption to the car stops at its floor."""
+    module = optimizer_module
+    schedule = module.OptimizationSchedule(
+        actions=[module.ScheduleAction(
+            timestamp=_timestamps(1)[0], action="self_consumption", power_w=1010.0,
+            soc=0.08, battery_discharge_w=1010.0, ev_charge_w=7360.0,
+        )], predicted_cost=0.0, predicted_savings=0.0,
+    )
+    sources = module._reconcile_ev_sources_to_schedule(
+        {"car": [7.36]}, {"car": {"grid": [7.36]}}, schedule,
+        [0.0], [0.62], [6.97],
+        grid_reallocation_allowed={"car": [True]},
+        battery_reallocation_allowed={"car": [False]},
+        battery_floor_soc={"car": [0.1]},
+        max_grid_import_kw=18.0,
+        battery_follows_self_consumption=True,
+    )
+    assert sources is None

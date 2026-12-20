@@ -50,6 +50,8 @@ POWER_SYNC_UPDATE_HINTS = (
 )
 AUTO_UPDATE_ACTION_INSTALLED = "installed"
 AUTO_UPDATE_ACTION_PENDING_RESTART = "pending_restart"
+AUTO_UPDATE_FAILED_ISSUE_ID = "auto_update_failed"
+AUTO_UPDATE_ERROR_MAX_CHARS = 300
 GITHUB_LATEST_RELEASE_URL = (
     "https://api.github.com/repos/bolagnaise/PowerSync/releases/latest"
 )
@@ -397,6 +399,42 @@ async def async_install_power_sync_update(
     return None
 
 
+def _raise_auto_update_failed_notice(hass: HomeAssistant, err: BaseException) -> None:
+    """Show a Repairs notice: an overnight failure otherwise only reaches the log."""
+    try:
+        from homeassistant.helpers import issue_registry as ir
+
+        error = " ".join(str(err).split()) or type(err).__name__
+        if len(error) > AUTO_UPDATE_ERROR_MAX_CHARS:
+            error = error[: AUTO_UPDATE_ERROR_MAX_CHARS - 1] + "…"
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            AUTO_UPDATE_FAILED_ISSUE_ID,
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=AUTO_UPDATE_FAILED_ISSUE_ID,
+            translation_placeholders={"error": error},
+        )
+    except Exception as notice_err:  # The notice must never break the run.
+        _LOGGER.warning(
+            "PowerSync auto-update: could not raise Repairs notice: %s", notice_err
+        )
+
+
+def _clear_auto_update_failed_notice(hass: HomeAssistant) -> None:
+    """Clear the failure notice once a run gets through HACS again."""
+    try:
+        from homeassistant.helpers import issue_registry as ir
+
+        ir.async_delete_issue(hass, DOMAIN, AUTO_UPDATE_FAILED_ISSUE_ID)
+    except Exception as notice_err:
+        _LOGGER.debug(
+            "PowerSync auto-update: could not clear Repairs notice: %s", notice_err
+        )
+
+
 async def async_run_power_sync_auto_update(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -426,8 +464,10 @@ async def async_run_power_sync_auto_update(
     except Exception as err:
         _LOGGER.exception("PowerSync auto-update: install raised: %s", err)
         entry_data["auto_update_last_result"] = "error"
+        _raise_auto_update_failed_notice(hass, err)
         return
 
+    _clear_auto_update_failed_notice(hass)
     if not result:
         entry_data["auto_update_last_result"] = "no_update"
         return

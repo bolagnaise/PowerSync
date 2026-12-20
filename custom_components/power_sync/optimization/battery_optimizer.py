@@ -429,8 +429,14 @@ def _reconcile_ev_sources_to_schedule(
     battery_floor_soc: dict[str, list[float]] | None = None,
     battery_max_discharge_kw: float | None = None,
     aggregation_tolerance_kw: list[float] | None = None,
+    battery_follows_self_consumption: bool = False,
 ) -> dict[str, dict[str, list[float]]] | None:
     """Reattribute EV draw to sources available in the emitted schedule.
+
+    ``battery_follows_self_consumption`` is set when IDLE holds are disabled:
+    a self-consumption slot then has no command that keeps the battery out of
+    a charging car, so the battery output it really gives the car is
+    attributed to it (above the car's floor) instead of discarding the plan.
 
     The LP source columns describe its incumbent before command projection and
     Cost Neutral settlement can clip battery discharge.  They are therefore not
@@ -562,9 +568,14 @@ def _reconcile_ev_sources_to_schedule(
             battery_allowed = (battery_reallocation_allowed or {}).get(car, [])
             floors = (battery_floor_soc or {}).get(car, [])
             slot_soc = getattr(action, "soc", None)
+            battery_permitted = (
+                slot < len(battery_allowed) and battery_allowed[slot]
+            ) or (
+                battery_follows_self_consumption
+                and getattr(action, "action", None) == "self_consumption"
+            )
             can_add_battery = prior[car]["battery"] > 1e-9 or (
-                slot < len(battery_allowed)
-                and battery_allowed[slot]
+                battery_permitted
                 and isinstance(slot_soc, (int, float))
                 and math.isfinite(slot_soc)
                 and slot_soc > (floors[slot] if slot < len(floors) else 1.0) + 1e-6
@@ -1256,6 +1267,7 @@ class OptimizerResult:
     ev_solar_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
     ev_battery_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
     ev_battery_floor_soc: dict[str, list[float]] = field(default_factory=dict)
+    ev_battery_follows_self_consumption: bool = False
     ev_source_tolerance_kw: list[float] = field(default_factory=list)
     battery_grid_charge_allowed: list[bool] = field(default_factory=list)
 
@@ -8865,6 +8877,7 @@ class BatteryOptimizer:
                 battery_floor_soc=ev_battery_floor_soc,
                 battery_max_discharge_kw=self.max_discharge_kw,
                 aggregation_tolerance_kw=ev_source_tolerance_kw,
+                battery_follows_self_consumption=disable_idle,
             )
             if reconciled_sources is None:
                 raise ValueError(
@@ -9006,6 +9019,7 @@ class BatteryOptimizer:
             ev_solar_reallocation_allowed=ev_solar_reallocation_allowed,
             ev_battery_reallocation_allowed=ev_battery_reallocation_allowed,
             ev_battery_floor_soc=ev_battery_floor_soc,
+            ev_battery_follows_self_consumption=bool(disable_idle),
             ev_source_tolerance_kw=ev_source_tolerance_kw,
             battery_grid_charge_allowed=battery_grid_charge_allowed,
         )
@@ -13250,6 +13264,9 @@ class BatteryOptimizer:
                 battery_floor_soc=getattr(result, "ev_battery_floor_soc", None),
                 battery_max_discharge_kw=self.max_discharge_kw,
                 aggregation_tolerance_kw=getattr(result, "ev_source_tolerance_kw", None),
+                battery_follows_self_consumption=getattr(
+                    result, "ev_battery_follows_self_consumption", False
+                ),
             )
             if reconciled_sources is None:
                 _LOGGER.warning(

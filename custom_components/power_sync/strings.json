@@ -3377,6 +3377,10 @@
     }
   },
   "issues": {
+    "auto_update_failed": {
+      "title": "PowerSync couldn't update itself overnight",
+      "description": "The scheduled PowerSync update failed, so you may be running an older version without recent fixes.\n\nHACS said: {error}\n\nOpen **HACS** in the sidebar and check for a warning or message that needs accepting, then update PowerSync from HACS and restart Home Assistant.\n\nThis notice clears after the next overnight check gets through HACS."
+    },
     "home_assistant_orjson_update": {
       "title": "Update Home Assistant to 2026.12.2 or newer",
       "description": "This Home Assistant is version {version}. Versions before 2026.12.2 use orjson, a JSON library with unpatched security flaws that can let crafted data run code or change what Home Assistant reads. PowerSync and every other integration share it.\n\nGo to **Settings**, open the three-dot menu at the top right, select **Check for updates**, then install Home Assistant Core 2026.12.2 or newer. Create a backup first.\n\nThis notice clears after Home Assistant restarts on a fixed version."
