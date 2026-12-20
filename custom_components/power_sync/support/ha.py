@@ -603,9 +603,7 @@ class SupportRuntime:
                 if entity_id:
                     result[role] = entity_id
                     break
-        level = self.resolve_manifest().get("battery_level")
-        if level:
-            result.setdefault("battery_level", level)
+        # No configured external sensors: the owner approved PowerSync's own only.
         return result
 
     async def battery_import(self, q):

@@ -746,6 +746,11 @@ async def test_battery_report_reads_hourly_statistics_only_when_approved(runtime
     for key,entity in (('lifetime_battery_charged','sensor.charged'),('daily_battery_charge','sensor.daily_charge'),('daily_battery_discharge','sensor.daily_discharge'),('battery_health','sensor.health'),('battery_level','sensor.level')):
         registry.entities[entity]=SimpleNamespace(config_entry_id='entry-one',disabled_by=None,unique_id=f'entry-one_{key}',entity_id=entity)
     registry.entities['sensor.foreign']=SimpleNamespace(config_entry_id='entry-two',disabled_by=None,unique_id='entry-one_lifetime_battery_discharged',entity_id='sensor.foreign')
+    rt.entry.options={'cloud_flow_battery_soc_entity':'sensor.foreign_soc'}
+    registry.entities['sensor.foreign_soc']=SimpleNamespace(config_entry_id='entry-two',disabled_by=None,unique_id='foreign_soc',entity_id='sensor.foreign_soc')
+    del registry.entities['sensor.level']
+    assert 'battery_level' not in rt.resolve_battery_manifest(),'configured external sensors are never part of the battery report'
+    registry.entities['sensor.level']=SimpleNamespace(config_entry_id='entry-one',disabled_by=None,unique_id='entry-one_battery_level',entity_id='sensor.level')
     manifest=rt.resolve_battery_manifest()
     assert manifest=={'battery_charged_energy':'sensor.charged','battery_discharged_energy':'sensor.daily_discharge','battery_health':'sensor.health','battery_level':'sensor.level'}
     recorder=ModuleType('homeassistant.components.recorder');statistics=ModuleType('homeassistant.components.recorder.statistics')
