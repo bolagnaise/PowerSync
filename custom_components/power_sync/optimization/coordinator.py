@@ -12630,6 +12630,50 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             }
         )
 
+    def _extend_tesla_optimizer_discharge_timer(
+        self,
+        shared_state: dict[str, Any],
+        new_expiry: datetime,
+    ) -> None:
+        """Move the restore timer of a Tesla discharge whose tariff still covers it."""
+        current_expiry = self._as_utc_datetime(shared_state.get("expires_at"))
+        if current_expiry is not None and new_expiry <= current_expiry:
+            return
+        shared_state["expires_at"] = new_expiry
+
+        async def _restore_extended(_now):
+            if (
+                not shared_state.get("active")
+                or self._as_utc_datetime(shared_state.get("expires_at")) != new_expiry
+            ):
+                return
+            _LOGGER.info("⏰ Force discharge expired (extended timer), auto-restoring")
+            from ..const import DOMAIN as _SVC_DOMAIN
+
+            restore_data: dict[str, Any] = {"_allow_monitoring_restore": True}
+            if self.hass.data.get("power_sync_license_manager") is not None:
+                # Match the service timer this replaces.
+                restore_data.setdefault("entry_id", self.entry_id)
+            await self.hass.services.async_call(
+                _SVC_DOMAIN,
+                "restore_normal",
+                restore_data,
+                blocking=True,
+            )
+
+        from homeassistant.helpers.event import async_track_point_in_utc_time
+
+        if shared_state.get("cancel_expiry_timer"):
+            shared_state["cancel_expiry_timer"]()
+        shared_state["cancel_expiry_timer"] = async_track_point_in_utc_time(
+            self.hass, _restore_extended, new_expiry,
+        )
+        _LOGGER.debug(
+            "Optimizer: Tesla discharge tariff still covers %s; moved the restore "
+            "timer without re-sending Tesla settings",
+            new_expiry.isoformat(),
+        )
+
     def _set_optimizer_force_state(
         self,
         force_type: str,
@@ -15060,6 +15104,42 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             self.battery_system != "tesla"
                             or hardware_power_changed
                         )
+                    tesla_timer_state: dict[str, Any] | None = None
+                    tesla_timer_expiry: datetime | None = None
+                    if (
+                        self.battery_system == "tesla"
+                        and force_scope == "optimizer"
+                        and force_type == "discharge"
+                    ):
+                        # The optimizer lease records the service countdown,
+                        # not the uploaded tariff window. Compare against the
+                        # confirmed tariff end so a later restore time inside
+                        # that window only moves the timer instead of
+                        # re-uploading every Tesla setting (ticket 21).
+                        shared_discharge = _ext_data.get("force_discharge_state")
+                        tariff_end = (
+                            self._as_utc_datetime(
+                                shared_discharge.get("hardware_expires_at")
+                            )
+                            if isinstance(shared_discharge, dict)
+                            else None
+                        )
+                        timer_expiry = (
+                            self._as_utc_datetime(shared_discharge.get("expires_at"))
+                            if tariff_end is not None
+                            else None
+                        )
+                        if (
+                            timer_expiry is not None
+                            and shared_discharge.get("active")
+                            and shared_discharge.get("source") == "optimizer"
+                            and shared_discharge.get("commitment_eligible") is True
+                            and shared_discharge.get("command_status") == "accepted"
+                            and tariff_end >= timer_expiry
+                        ):
+                            tesla_timer_state = shared_discharge
+                            tesla_timer_expiry = timer_expiry
+                            hardware_expiry = tariff_end
                     if self.battery_system == "tesla":
                         # Tesla force modes are implemented as uploaded TOU
                         # tariffs. The software timer can be extended cheaply,
@@ -15097,11 +15177,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 refresh_target_w
                             )
                         )
+                    if tesla_timer_state is not None and new_expiry > hardware_expiry:
+                        # The tariff window cannot hold the restore time.
+                        should_refresh_hardware = True
+                    # Tesla enforces a shortened targetless window with the
+                    # restore timer, so compare against that timer.
+                    shortened_reference = (
+                        tesla_timer_expiry
+                        if tesla_timer_state is not None
+                        else hardware_expiry
+                    )
                     if (
                         targetless_window_shortened
                         and (
-                            hardware_expiry is None
-                            or hardware_expiry > new_expiry
+                            shortened_reference is None
+                            or shortened_reference > new_expiry
                         )
                     ):
                         should_refresh_hardware = True
@@ -15289,6 +15379,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             _ext_state["cancel_expiry_timer"]()
                         _ext_state["cancel_expiry_timer"] = async_track_point_in_utc_time(
                             self.hass, _auto_restore_extended, effective_expiry,
+                        )
+                    elif (
+                        not should_refresh_hardware
+                        and tesla_timer_state is not None
+                    ):
+                        self._extend_tesla_optimizer_discharge_timer(
+                            tesla_timer_state,
+                            max(tesla_timer_expiry, new_expiry),
+                        )
+                        _ext_state["expires_at"] = self._as_utc_datetime(
+                            tesla_timer_state.get("expires_at")
                         )
                     elif not should_refresh_hardware and hardware_expiry is not None:
                         _ext_state["expires_at"] = hardware_expiry

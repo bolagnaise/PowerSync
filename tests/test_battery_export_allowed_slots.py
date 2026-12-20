@@ -16166,3 +16166,108 @@ def test_plain_idle_renews_zero_hold_without_resuming(opt_module, soc):
     assert battery.restore_normal_calls == 1
     assert coordinator._last_executed_action == 'self_consumption'
     assert len(holds) == 2
+
+
+def _tesla_optimizer_discharge_lease(opt_module, tariff_minutes: int):
+    """Start an optimizer-owned Tesla discharge whose tariff runs past its timer."""
+    start = datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc)
+    shared_state = {"active": False, "type": "discharge", "source": "optimizer"}
+
+    class TeslaSharedStateBattery(_FakeBattery):
+        async def force_discharge(self, *args, **kwargs):
+            result = await super().force_discharge(*args, **kwargs)
+            minutes = kwargs.get("duration_minutes", args[0] if args else 0)
+            now = opt_module.dt_util.utcnow()
+            shared_state.update(
+                {
+                    "active": True,
+                    "type": "discharge",
+                    "source": "optimizer",
+                    "scope": "optimizer",
+                    "commitment_eligible": True,
+                    "command_status": "accepted",
+                    "started_at": start,
+                    "expires_at": now + timedelta(minutes=minutes),
+                    "hardware_expires_at": start + timedelta(minutes=tariff_minutes),
+                }
+            )
+            return True if result is None else result
+
+    battery = TeslaSharedStateBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.80)
+    coordinator.hass.data = {
+        "power_sync": {"entry-1": {"force_discharge_state": shared_state}}
+    }
+    coordinator._force_state_getter = lambda: shared_state
+    coordinator._force_state_clearer = lambda: shared_state.update(active=False)
+    return start, shared_state, battery, coordinator
+
+
+def _export_slots(coordinator, first: datetime, count: int):
+    actions = [
+        SimpleNamespace(
+            action="export", power_w=5_000, timestamp=first + idx * timedelta(minutes=5)
+        )
+        for idx in range(count)
+    ]
+    coordinator._current_schedule = SimpleNamespace(actions=actions)
+    coordinator._last_price_timestamps = [a.timestamp for a in actions]
+    coordinator._last_export_prices = [0.20] * count
+    coordinator._last_battery_export_allowed_slots = [True] * count
+    coordinator._last_priority_export_slots = [True] * count
+    return actions
+
+
+def _run_at(opt_module, when, coro_factory):
+    original_now = opt_module.dt_util.now
+    original_utcnow = opt_module.dt_util.utcnow
+    try:
+        opt_module.dt_util.now = lambda *args, **kwargs: when
+        opt_module.dt_util.utcnow = lambda *args, **kwargs: when
+        asyncio.run(coro_factory())
+    finally:
+        opt_module.dt_util.now = original_now
+        opt_module.dt_util.utcnow = original_utcnow
+
+
+def test_tesla_optimizer_discharge_moves_timer_inside_uploaded_tariff(opt_module):
+    """Ticket 21: a later restore time inside the tariff must not re-send settings.
+
+    Each 5-minute boundary moved the desired end a few minutes later. The
+    optimizer lease held the service countdown rather than the uploaded
+    tariff end, so every boundary re-sent the grid rule, operation mode,
+    tariff and reserve pulse although the tariff already covered it.
+    """
+    start, shared_state, battery, coordinator = _tesla_optimizer_discharge_lease(
+        opt_module, tariff_minutes=90
+    )
+    actions = _export_slots(coordinator, start, 6)
+    _run_at(opt_module, start, lambda: coordinator._execute_optimizer_action(actions[0]))
+    assert len(battery.force_discharge_calls) == 1
+    first_expiry = shared_state["expires_at"]
+
+    later = start + timedelta(minutes=5)
+    actions = _export_slots(coordinator, later, 8)
+    _run_at(opt_module, later, lambda: coordinator._execute_optimizer_action(actions[0]))
+
+    assert len(battery.force_discharge_calls) == 1
+    assert shared_state["expires_at"] > first_expiry + timedelta(minutes=1)
+    assert shared_state["expires_at"] <= shared_state["hardware_expires_at"]
+    assert callable(shared_state.get("cancel_expiry_timer"))
+    assert coordinator._optimizer_force_state["expires_at"] == shared_state["expires_at"]
+
+
+def test_tesla_optimizer_discharge_reuploads_when_tariff_ends_first(opt_module):
+    """The timer-only path never stretches the restore time past the tariff."""
+    start, shared_state, battery, coordinator = _tesla_optimizer_discharge_lease(
+        opt_module, tariff_minutes=30
+    )
+    actions = _export_slots(coordinator, start, 6)
+    _run_at(opt_module, start, lambda: coordinator._execute_optimizer_action(actions[0]))
+
+    later = start + timedelta(minutes=5)
+    actions = _export_slots(coordinator, later, 12)
+    _run_at(opt_module, later, lambda: coordinator._execute_optimizer_action(actions[0]))
+
+    assert len(battery.force_discharge_calls) == 2
+    assert battery.force_discharge_calls[1][2] is True
