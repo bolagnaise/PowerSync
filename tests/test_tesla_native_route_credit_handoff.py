@@ -114,10 +114,10 @@ def handoff(monkeypatch):
     return entry, state
 
 
-async def _select(entry, operation="rate", route=None):
+async def _select(entry, operation="rate", route=None, params=None):
     return await actions._tesla_release_native_route_without_credits(
-        object(), entry, {"vehicle_vin": VIN_A}, operation, VIN_A,
-        dict(ROUTE) if route is None else route)
+        object(), entry, {"vehicle_vin": VIN_A} if params is None else params,
+        operation, VIN_A, dict(ROUTE) if route is None else route)
 
 
 @pytest.mark.asyncio
@@ -156,3 +156,18 @@ async def test_cloud_pin_is_kept_otherwise(handoff, case):
 
     assert await _select(entry, operation, route) is False
     assert state["released"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("released", [True, False])
+async def test_handoff_retires_a_carried_native_start_anchor(handoff, monkeypatch, released):
+    """A carried Start anchor would rebuild the cloud route right after release."""
+    entry, state = handoff
+    actions._mark_api_credits_exhausted("teslemetry")
+    if not released:
+        state["ble_available"] = False
+    params = {"vehicle_vin": VIN_A, "_tesla_command_entity_id": "switch.car_a_charge"}
+
+    assert await _select(entry, "rate", params=params) is released
+
+    assert ("_tesla_command_entity_id" in params) is not released

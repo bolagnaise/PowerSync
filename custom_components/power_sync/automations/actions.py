@@ -849,8 +849,13 @@ async def _tesla_release_native_route_without_credits(hass, entry, params, opera
         return False
     authority = _tesla_transport_authority(
         hass, entry, params, operation=operation, ignore_recovery_gate=True)
-    return await async_release_native_route_provider_unusable(
+    released = await async_release_native_route_provider_unusable(
         hass, entry, vehicle, authorize=authority, unusable=unusable)
+    if released:
+        # A native Start's carried anchor would rebuild the cloud route for
+        # this Rate/Limit and send it straight back to the exhausted provider.
+        params.pop("_tesla_command_entity_id", None)
+    return released
 
 
 def _is_api_credit_available(api_name: str = "teslemetry") -> bool:
