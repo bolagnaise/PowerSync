@@ -42,15 +42,26 @@ class FakeResponse:
 
 
 class FakeSession:
-    """Answers each GET with the next (status, body); the last one repeats."""
+    """Answers each v1 GET with the next (status, body); the last one repeats.
 
-    def __init__(self, status, body, *more):
+    v2 GETs always get ``v2`` (by default an empty list, so prices fall back
+    to v1) and are recorded separately in ``v2_calls``.
+    """
+
+    def __init__(self, status, body, *more, v2=(200, [])):
         self.responses = [(status, body), *more]
+        self.v2 = v2
         self.params = None
         self.calls = []
+        self.v2_calls = []
 
     def get(self, url, headers=None, params=None, timeout=None):
         self.params = params
+        if "/v2/" in url:
+            assert url == "https://api.localvolts.com/v2/customer/interval"
+            self.v2_calls.append(dict(params or {}))
+            return FakeResponse(*self.v2)
+        assert url == "https://api.localvolts.com/v1/customer/interval"
         self.calls.append(dict(params or {}))
         status, body = self.responses[min(len(self.calls), len(self.responses)) - 1]
         return FakeResponse(status, body)
@@ -115,6 +126,7 @@ def test_window_refused_or_empty_falls_back_to_unwindowed_request(api):
         rows = asyncio.run(api.LocalvoltsClient(session, "k", "p").get_intervals("4102000000"))
         assert rows == current
         assert set(session.calls[0]) == {"NMI", "from", "to"} and session.calls[1] == {"NMI": "4102000000"}
+        assert session.v2_calls == [session.calls[0]]
         validation = FakeSession(*first, (200, current))
         assert asyncio.run(
             api.LocalvoltsClient(validation, "k", "p").validate_credentials("4102000000")
@@ -157,17 +169,107 @@ def test_p2p_figures_per_circuit_for_the_interval(api):
     figures = api.p2p_by_circuit(rows, end)
     assert set(figures) == {"export", "import"}
     assert figures["export"]["share"] == 0.25
-    assert figures["export"]["matched_rate_c_per_kwh"] == 10.0
+    # matchedCost is in cents: 0.02 c over 0.8 kWh x 25% matched = 0.1 c/kWh.
+    assert figures["export"]["matched_rate_c_per_kwh"] == 0.1
     assert "matched_rate_c_per_kwh" not in figures["import"]
     assert api.p2p_by_circuit([{"error": "x"}], end) == {}
 
 
 def test_p2p_request_is_optional_and_never_raises(api):
     end = datetime(2026, 12, 11, 21, 10, tzinfo=timezone.utc)
-    failing = FakeSession(500, "boom")
+    failing = FakeSession(500, "boom", v2=(500, "boom"))
     assert asyncio.run(api.LocalvoltsClient(failing, "k", "p").p2p_for_interval("4102000000", end)) == {}
-    ok = FakeSession(200, [{"NMI": "4102000000", "circuit": "Export",
-                            "intervalEnd": "2026-12-11T21:10:00Z", "proportionP2P": 1}])
+    ok = FakeSession(200, [], v2=(200, [{"NMI": "4102000000", "circuit": "Export",
+                                         "intervalEnd": "2026-12-11T21:10:00Z", "proportionP2P": 1}]))
     figures = asyncio.run(api.LocalvoltsClient(ok, "k", "p").p2p_for_interval("4102000000", end))
     assert figures["export"]["share"] == 1
     assert ok.params["from"] == "2026-12-11T21:00:00Z" and ok.params["to"] == "2026-12-11T21:10:00Z"
+
+
+def circuit(name, end, flex_up, direction, quality="Fcst", **extra):
+    return {"NMI": "4102000000", "circuit": name, "intervalEnd": end,
+            "flexUp": flex_up, "direction": direction, "quality": quality, **extra}
+
+
+def test_v2_circuit_rows_become_site_prices(api):
+    rows = [
+        circuit("Import", "2026-12-11T21:10:00Z", 31.5, "Buy", "Exp", proportionP2P=0),
+        circuit("Export", "2026-12-11T21:10:00Z", 7.25, "Sell", "Exp", proportionP2P=0.5),
+        circuit("CLoad", "2026-12-11T21:10:00Z", 12.0, "Buy", "Exp"),
+        circuit("Import", "2026-12-11T21:15:00Z", -2.0, "Buy"),
+        circuit("Export", "2026-12-11T21:15:00Z", 4.0, "Buy", "Exp"),
+    ]
+    sites = api.site_rows_from_circuits(rows)
+    assert sites == [
+        {"intervalEnd": "2026-12-11T21:10:00Z", "NMI": "4102000000",
+         "costsFlexUp": 31.5, "earningsFlexUp": 7.25, "quality": "Exp"},
+        # A Buy-direction export figure is a cost, so the earning is negative;
+        # the site row is as uncertain as its least certain circuit.
+        {"intervalEnd": "2026-12-11T21:15:00Z", "NMI": "4102000000",
+         "costsFlexUp": -2.0, "earningsFlexUp": -4.0, "quality": "Fcst"},
+    ]
+
+
+def test_v2_without_both_prices_for_every_interval_is_refused(api):
+    import_only = [circuit("Import", "2026-12-11T21:10:00Z", 30.0, "Buy")]
+    assert api.site_rows_from_circuits(import_only) == []
+    gap = [circuit("Import", "2026-12-11T21:10:00Z", 30.0, "Buy"),
+           circuit("Export", "2026-12-11T21:10:00Z", None, "Sell")]
+    assert api.site_rows_from_circuits(gap) == []
+    assert api.site_rows_from_circuits([{"error": "x"}]) == []
+
+
+def test_prices_come_from_v2_and_reuse_its_rows_for_p2p(api):
+    v2_rows = [
+        circuit("Import", "2026-12-11T21:10:00Z", 30.0, "Buy", "Exp", proportionP2P=0.1),
+        circuit("Export", "2026-12-11T21:10:00Z", 6.0, "Sell", "Exp", proportionP2P=0.4),
+    ]
+    session = FakeSession(500, "v1 must not be called", v2=(200, v2_rows))
+    client = api.LocalvoltsClient(session, "k", "p")
+
+    rows = asyncio.run(client.get_intervals("4102000000"))
+    figures = asyncio.run(client.p2p_for_interval(
+        "4102000000", datetime(2026, 12, 11, 21, 10, tzinfo=timezone.utc)))
+
+    assert [(r["costsFlexUp"], r["earningsFlexUp"]) for r in rows] == [(30.0, 6.0)]
+    assert session.calls == [] and len(session.v2_calls) == 1
+    assert set(session.v2_calls[0]) == {"NMI", "from", "to"}
+    assert figures["export"]["share"] == 0.4
+
+
+def test_v2_failure_or_incomplete_answer_falls_back_to_v1(api):
+    v1_rows = [row("2026-12-11T21:10:00Z", quality="Exp")]
+    for v2 in ((500, "Internal Server Error"), (200, [{"error": "bad"}]),
+               (200, [circuit("Import", "2026-12-11T21:10:00Z", 30.0, "Buy")])):
+        session = FakeSession(200, v1_rows, v2=v2)
+        assert asyncio.run(api.LocalvoltsClient(session, "k", "p").get_intervals("4102000000")) == v1_rows
+        assert len(session.v2_calls) == 1 and session.calls == session.v2_calls
+
+
+def test_v2_meters_are_folded_separately(api):
+    rows = [
+        circuit("Import", "2026-12-11T21:10:00Z", 30.0, "Buy"),
+        circuit("Export", "2026-12-11T21:10:00Z", 5.0, "Sell"),
+        {**circuit("Import", "2026-12-11T21:10:00Z", 40.0, "Buy"), "NMI": "6305000000"},
+    ]
+    # The second meter has no export price, so it is incomplete, not merged.
+    assert api.site_rows_from_circuits(rows) == []
+    rows.append({**circuit("Export", "2026-12-11T21:10:00Z", 9.0, "Sell"), "NMI": "6305000000"})
+    sites = api.site_rows_from_circuits(rows)
+    assert [(s["NMI"], s["costsFlexUp"], s["earningsFlexUp"]) for s in sites] == [
+        ("4102000000", 30.0, 5.0), ("6305000000", 40.0, 9.0)]
+
+
+def test_p2p_cache_is_dropped_when_prices_fall_back_to_v1(api):
+    end = datetime(2026, 12, 11, 21, 10, tzinfo=timezone.utc)
+    v2_rows = [
+        circuit("Import", "2026-12-11T21:10:00Z", 30.0, "Buy", "Exp", proportionP2P=0.1),
+        circuit("Export", "2026-12-11T21:10:00Z", 6.0, "Sell", "Exp", proportionP2P=0.4),
+    ]
+    session = FakeSession(200, [row("2026-12-11T21:10:00Z", quality="Exp")], v2=(200, v2_rows))
+    client = api.LocalvoltsClient(session, "k", "p")
+    asyncio.run(client.get_intervals("4102000000"))
+    session.v2 = (500, "down")
+    asyncio.run(client.get_intervals("4102000000"))
+    assert asyncio.run(client.p2p_for_interval("4102000000", end)) == {}
+    assert len(session.v2_calls) == 3  # two price calls, then a fresh P2P call
