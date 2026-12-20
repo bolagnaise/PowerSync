@@ -23,7 +23,8 @@ For a temporary remote session arranged through your private support ticket:
 2. Use **Choose what to share** to review categories, history and duration.
    All six diagnostic feeds are selected by default for one hour, without past
    history. You can deselect feeds before pairing. HA Recorder history remains
-   a separate choice.
+   a separate choice. **Battery energy and health (last 30 days, hourly)** is
+   off unless you tick it; **Share battery report only** selects just that.
 3. Select **Copy pairing code** and send it through the same private ticket.
    A pairing code alone does not approve diagnostic reads.
 4. When **Review and approve** appears, check the investigator, reporter,
@@ -40,6 +41,27 @@ If support initialization times out during a busy HA startup, PowerSync retries
 once after HA has finished starting. This does not restore a temporary session
 or approve new access. If the card still returns `404: Not Found`, include the
 PowerSync support startup warning from the HA log in your existing ticket.
+
+## Contribute to the battery report
+
+The battery report compares how efficient and how healthy home batteries are,
+brand by brand. Contributions are optional and anonymous.
+
+To contribute, open a private support ticket that says "battery report", paste
+the invitation you receive into **Support invitation**, select **Share battery
+report only** under **Choose what to share**, then continue with the steps
+above. This shares, for up to the previous 30 days, hourly values from Home
+Assistant's long-term statistics for PowerSync's own battery sensors:
+
+- energy charged into and discharged from the battery (the battery's lifetime
+  counters where available, otherwise the daily counters);
+- state of charge;
+- battery health and pack capacity where your battery reports them.
+
+No entity names, device names, locations or other Home Assistant data are
+included. Values only reach support while the session is approved, and the
+report publishes aggregate figures without names or sites. Stop support access
+at any time; the session also ends by itself when its duration expires.
 
 ## Approve a temporary administrator for a repair
 

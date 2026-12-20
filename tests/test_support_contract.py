@@ -267,3 +267,45 @@ def test_session_relative_history_preserves_strict_bounds(lookback):
     with pytest.raises(p.SupportError, match='invalid_history_range'):
         session.begin('owner', 'entry_reference_00001', ['system'], None, 3600, history_seconds=lookback)
     assert session.key is None
+
+
+def test_battery_report_query_is_opt_in_and_bounded_to_thirty_days():
+    clock = {"wall": 1_800_000_000.0, "mono": 100.0}
+    session = s.Session(wall=lambda: clock["wall"], mono=lambda: clock["mono"])
+    session.begin("owner", "entry_reference_00000001", ["entities"], None, 3600, history_seconds=0)
+    descriptor = {"actor": "investigator", "ticket": "discord:12345678901234567", "reporter": "12345678901234568", "phrase": "A123B456", "scope_digest": session.scope_digest, "policy_digest": "a" * 64}
+    session.confirm("owner", descriptor, policy_digest="a" * 64)
+    session.activated()
+    request = {"request_id": "request_identifier_0000001", "scope_digest": session.scope_digest, "expires_at": clock["wall"] + 30, "query": {"category": "battery"}}
+    with pytest.raises(p.SupportError, match="category_denied"):
+        session.admit(request)
+    now = clock["wall"]
+    assert p.query({"category": "battery"}, now=now, start=now, end=now + 60) == {"category": "battery", "start": now - p.BATTERY_QUERY_SECONDS, "end": now}
+    oldest = now - p.BATTERY_HISTORY_SECONDS
+    assert p.query({"category": "battery", "start": oldest, "end": oldest + 86400}, now=now, start=now, end=now + 60)["start"] == oldest
+    for bad in ({"start": oldest - 1, "end": oldest + 3600}, {"start": now - 8 * 86400, "end": now}, {"start": now, "end": now - 1}, {"source": "ha_recorder"}):
+        with pytest.raises(p.SupportError):
+            p.query({"category": "battery", **bad}, now=now, start=now, end=now + 60)
+
+
+def test_battery_statistics_projection_copies_only_numeric_battery_series():
+    rows = [{"start": 1_799_996_400.0 + i * 3600, "change": 1.25, "mean": None, "min": None, "max": None, "name": "CANARY"} for i in range(2)]
+    health = [{"start": 1_799_996_400.0, "change": None, "mean": 98.5, "min": 98.0, "max": 99.0}]
+    result = c.battery_statistics({"battery_charged_energy": ("kWh", rows), "battery_health": ("%", health),
+        "battery_power": ("W", rows), "battery_discharged_energy": ("CANARY", rows)}, start=1_799_996_400.0, end=1_800_003_600.0, captured_at=1_800_003_600.0)
+    p.validate_evidence(result)
+    assert result["category"] == "battery" and result["source"] == "ha_statistics" and result["availability"] == "available"
+    assert {(r["role"], r["statistic"]) for r in result["records"]} == {("battery_charged_energy", "change"), ("battery_health", "mean")}
+    assert [r["value"] for r in result["records"] if r["role"] == "battery_charged_energy"] == [1.25, 1.25]
+    assert next(r for r in result["records"] if r["role"] == "battery_health")["min_value"] == 98.0
+    assert "CANARY" not in json.dumps(result)
+    empty = c.battery_statistics({}, start=1.0, end=2.0, captured_at=3.0)
+    assert empty["availability"] == "not_recorded" and empty["records"] == []
+
+
+def test_battery_statistics_projection_is_size_bounded():
+    rows = [{"start": 1_800_000_000.0, "change": 1.0}] * 1000
+    series = {role: ("kWh", rows) for role in ("battery_charged_energy", "battery_discharged_energy")}
+    series.update({role: ("%", [{"start": 1_800_000_000.0, "mean": 50.0, "min": 1.0, "max": 99.0}] * 1000) for role in ("battery_level", "battery_health", "battery_pack_capacity")})
+    result = c.battery_statistics(series, start=1_800_000_000.0, end=1_800_000_000.0 + p.BATTERY_QUERY_SECONDS, captured_at=1.0)
+    assert result["truncated"] is True and len(p.encode(result)) <= p.MAX_RESULT

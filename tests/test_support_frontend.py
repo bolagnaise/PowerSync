@@ -86,6 +86,17 @@ def test_support_card_requires_admin_and_reviewed_scope_before_confirmation():
     assert.equal(calls.at(-1)[0],'start');
     assert.equal(calls.at(-1)[1].categories.length,6,'all defaults reach the actual request');
     assert.equal(calls.at(-1)[1].ha_recorder,false);
+    const battery=nodes.find(x=>x.tag==='label'&&x.children.some(c=>c.textContent==='Battery energy and health (last 30 days, hourly)')).children[0];
+    assert.equal(battery.checked,false,'battery report data is opt-in');
+    assert.ok(!calls.at(-1)[1].categories.includes('battery'),'default scope never includes battery report data');
+    recorder.checked=true;recorder.onchange();
+    nodes.find(x=>x.textContent==='Share battery report only').onclick();
+    assert.equal(battery.checked,true);assert.ok(categories.every(c=>!c.checked),'battery-only clears the diagnostic feeds');
+    assert.equal(recorder.checked,false,'battery-only does not share HA Recorder history');
+    assert.ok(nodes.some(x=>x.textContent?.startsWith('Sharing: battery energy and health')),'battery-only scope is visible before pairing');
+    start.onclick();
+    assert.deepEqual([...calls.at(-1)[1].categories],['battery']);assert.equal(calls.at(-1)[1].history_seconds,0);assert.equal(calls.at(-1)[1].ha_recorder,false);
+    battery.checked=false;battery.onchange();
     categories.forEach(c=>{c.checked=false;c.onchange();});assert.equal(start.disabled,true,'empty sharing scope cannot start');
     categories[0].checked=true;categories[0].onchange();assert.equal(start.disabled,false);
     card._status={state:'pending',code:'PAIRING'};card.render();nodes=card.shadowRoot.querySelectorAll();
@@ -99,6 +110,8 @@ def test_support_card_requires_admin_and_reviewed_scope_before_confirmation():
     assert.ok(card.shadowRoot.querySelectorAll().some(x=>x.attributes.role==='alert'),'refresh failure is visible');
     card.api=async()=>({entries:[{entry_id:'entry-one',status:card._status}]});await card.load(true);
     assert.ok(!card.shadowRoot.querySelectorAll().some(x=>x.attributes.role==='alert'),'recovery clears the refresh warning');
+    card._status={state:'pending',invitation:{actor:'investigator',ticket:'discord:1234',phrase:'VISIBLE'},scope:{categories:['battery'],history_start:1700000000,expires_at:1800000000}};card.render();
+    assert.ok(card.shadowRoot.querySelectorAll().some(x=>x.textContent==='Hourly battery energy, charge level and health for the last 30 days'),'review shows the battery report range before approval');
     card._status={state:'active',scope:{categories:['system'],history_start:1700000000,expires_at:1800000000}};card.render();nodes=card.shadowRoot.querySelectorAll();
     assert.ok(nodes.some(x=>x.textContent==='Stop support access'));assert.ok(!nodes.some(x=>x.attributes['aria-label']==='Pairing code'),'active session has no old code');
     assert.ok(!nodes.some(x=>x.textContent==='Temporary administrator access'),'ordinary admin has no temporary admin grant controls');

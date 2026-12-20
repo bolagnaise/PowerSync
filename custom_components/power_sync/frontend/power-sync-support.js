@@ -290,7 +290,7 @@ class PowerSyncSupportCard extends HTMLElement {
     const status = this._status || {}, state = status.state || 'closed';
     const live = ['pending', 'activating', 'active'].includes(state);
     const claimed = !!status.invitation;
-    const labels = {system:'Versions and safe settings',entities:'Energy readings and timestamps',optimizer:'Optimizer plan and constraints',control_trace:'Recorded control observations',logs:'Structured diagnostic events',history:'Selected diagnostic history'};
+    const labels = {system:'Versions and safe settings',entities:'Energy readings and timestamps',optimizer:'Optimizer plan and constraints',control_trace:'Recorded control observations',logs:'Structured diagnostic events',history:'Selected diagnostic history',battery:'Battery energy and health (last 30 days, hourly)'};
     const date = value => new Date(value * 1000).toLocaleString();
     const button = (text, action, parent = box, kind = '', installationWide = false) => {
       const b = this.node('button', text, parent); b.className = kind;
@@ -336,7 +336,14 @@ class PowerSyncSupportCard extends HTMLElement {
       else {
         const summary = this.node('p', 'All six diagnostic feeds selected · 1 hour · no past history.', step); summary.className = 'muted';
         const options = details('Choose what to share', step), cats = {}; options.open = true;
-        for (const [category, label] of Object.entries(labels)) cats[category] = checkbox(label, true, options);
+        for (const [category, label] of Object.entries(labels)) if (category !== 'battery') cats[category] = checkbox(label, true, options);
+        // Battery report data is opt-in: off unless the owner ticks it.
+        cats.battery = checkbox(labels.battery, false, options);
+        this.node('small', 'For the anonymous battery report: hourly battery charged and discharged energy, charge level and battery health from HA statistics. Nothing else.', options);
+        const batteryOnly = button('Share battery report only', () => {
+          Object.entries(cats).forEach(([k, c]) => { c.checked = k === 'battery'; });
+          haRecorder.checked = false; history.value = '0'; update();
+        }, options);
         const duration = field('Support access duration', 'select', options);
         for (const [value,label] of [[3600,'1 hour'],[7200,'2 hours'],[28800,'8 hours']]) { const o = this.node('option', label, duration); o.value = String(value); }
         const history = field('Historical sharing window', 'select', options);
@@ -345,7 +352,7 @@ class PowerSyncSupportCard extends HTMLElement {
         const prepare = button('Get pairing code', () => this.run('start', { invitation_token: invitation.value.trim(), categories: Object.keys(cats).filter(k => cats[k].checked), duration: Number(duration.value), history_seconds: Number(history.value), ha_recorder: haRecorder.checked }), step, 'primary');
         const update = () => {
           const selected = Object.keys(cats).filter(k => cats[k].checked);
-          summary.textContent = `${selected.length === 6 ? 'All six diagnostic feeds: ' : 'Sharing: '}${selected.map(k => labels[k].toLowerCase()).join(', ') || 'nothing selected'} · ${Number(duration.value) / 3600} hour(s) · ${Number(history.value) ? 'selected past history' : 'no past history'}${haRecorder.checked ? ' · HA Recorder included' : ''}.`;
+          summary.textContent = `${selected.length === 6 && !selected.includes('battery') ? 'All six diagnostic feeds: ' : 'Sharing: '}${selected.map(k => labels[k].toLowerCase()).join(', ') || 'nothing selected'} · ${Number(duration.value) / 3600} hour(s) · ${Number(history.value) ? 'selected past history' : 'no past history'}${haRecorder.checked ? ' · HA Recorder included' : ''}.`;
           prepare.disabled = this._busy || !this._entry || !invitation.value.trim() || !selected.length;
         };
         prepare.disabled = true; invitation.oninput = update;
@@ -384,6 +391,7 @@ class PowerSyncSupportCard extends HTMLElement {
       const scope = this.node('dl', undefined, box);
       row(scope, state === 'active' ? 'Approved sharing' : 'Requested sharing', status.scope.categories.map(k => labels[k] || k).join(', '));
       row(scope, 'History starts', date(status.scope.history_start));
+      if (status.scope.categories.includes('battery')) row(scope, 'Battery report', 'Hourly battery energy, charge level and health for the last 30 days');
       row(scope, 'HA Recorder', status.scope.ha_recorder ? 'Included' : 'Not included');
       row(scope, 'Access ends', date(status.scope.expires_at));
     }

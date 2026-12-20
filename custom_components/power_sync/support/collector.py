@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import copy
 
-from .protocol import ACTIONS, ROLES, UNITS, CONTRACT, encode, number, digest, validate_evidence, SupportError
+from .protocol import ACTIONS, BATTERY_ROLES, ROLES, UNITS, CONTRACT, encode, number, digest, validate_evidence, SupportError
 
 NUMERIC = frozenset(CONTRACT["numeric_fields"]) - {"schema_version", "captured_at", "value", "source_time", "reported_at", "observed_at", "age_s"}
 BOOLS = frozenset({"monitoring_mode", "enabled", "allow_grid_charge", "disable_idle", "active", "commitment_eligible"})
@@ -124,3 +124,47 @@ def select(frame: dict, category: str) -> dict:
         "installation_assurance": "self_asserted", "records": copy.deepcopy(records),
         "availability": "available" if records else "not_recorded",
         "truncated": frame.get("truncated", False)}
+
+
+BATTERY_ENERGY_ROLES = frozenset({"battery_charged_energy", "battery_discharged_energy"})
+
+
+def battery_statistics(series: dict, *, start: float, end: float, captured_at: float) -> dict:
+    """Project hourly HA long-term statistics for the opt-in battery report.
+
+    ``series`` maps a battery role to ``(unit, rows)`` where each row carries the
+    hour ``start`` and the statistic values. Energy counters share their hourly
+    change (works for lifetime and daily-reset counters); level, health and
+    capacity share the hourly mean, min and max. Nothing else is copied.
+    """
+    records, size, truncated = [], 0, False
+    for role in sorted(series):
+        unit, rows = series[role]
+        if role not in BATTERY_ROLES or type(unit) is not str or unit not in UNITS:
+            continue
+        energy = role in BATTERY_ENERGY_ROLES
+        for row in list(rows)[:1000]:
+            if type(row) is not dict:
+                continue
+            hour = number(row.get("start"))
+            if hour is None or not start - 3600 <= hour <= end:
+                continue
+            if energy:
+                record = {"role": role, "unit": unit, "statistic": "change", "timestamp": hour, "value": number(row.get("change"))}
+            else:
+                record = {"role": role, "unit": unit, "statistic": "mean", "timestamp": hour, "value": number(row.get("mean")),
+                    "min_value": number(row.get("min")), "max_value": number(row.get("max"))}
+            if record["value"] is None:
+                continue
+            size += len(encode(record))
+            if size > 200 * 1024 or len(records) >= 6000:
+                truncated = True
+                break
+            records.append(record)
+        if truncated:
+            break
+    result = {"schema_version": 1, "category": "battery", "captured_at": captured_at, "source": "ha_statistics",
+        "coherence": "mixed", "installation_assurance": "self_asserted", "coverage_start": start, "coverage_end": end,
+        "records": records, "availability": "available" if records else "not_recorded", "truncated": truncated}
+    validate_evidence(result)
+    return result
