@@ -974,3 +974,39 @@ async def test_foreground_request_preempts_background_live_read(case, monkeypatc
     monkeypatch.setattr(native, "SAMPLE_SECONDS", 0.001)
     assert await native.async_reconcile_native_history(c.hass, c.entry, VIN_A, authorize=lambda: True)
     assert task.done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_age", [10, 3600])
+@pytest.mark.parametrize("case", [
+    {"platform": "tesla_fleet", "operation": "start", "only_start": True}], indirect=True)
+async def test_fresh_fleet_report_reads_car_after_backoff_slot_spent_asleep(case, monkeypatch, report_age):
+    """Ticket #480: the hourly attempt spent the live-read slot on a sleeping
+    car, so the attempt triggered by the car's next awake report was
+    cache-only and could never see two advancing Fleet reports."""
+    from power_sync import tesla_ev_observation as observation
+    c = case
+    _slow_poll_reports(c, monkeypatch)
+    _allow_live_reads(c, monkeypatch)
+    reported = time.time() - report_age
+    monkeypatch.setattr(observation, "get_tesla_vehicle_observation",
+        lambda *_a, **_k: SimpleNamespace(source_charge_timestamp=reported))
+    instance = worker(c)
+    # The previous (asleep) attempt took the live slot five minutes ago.
+    instance.live_reads[VIN_A] = (2, time.time() + 300)
+    await instance.async_tick()
+    independent = [kw for name, kw in c.calls if name == "independent"]
+    if report_age > 90:
+        # No fresh report: the car may be asleep, so the backoff still holds.
+        assert not independent
+        assert recovery.get_vehicle_route(c.hass, c.entry, VIN_A)["reason"] == "native_recovery"
+        return
+    assert len(independent) == 2 and not any(kw["allow_paid_refresh"] for kw in independent)
+    assert recovery.get_vehicle_route(c.hass, c.entry, VIN_A)["kind"] == "ha"
+    assert not c.hass.services.calls
+    # The awake exception is itself bounded to one read per interval.
+    producer = ("tesla_fleet", "native-entry", "native-device")
+    instance.live_reads[VIN_A] = (3, time.time() + 600)
+    instance.awake_reads.clear()
+    assert instance._take_live_read(VIN_A, producer, time.time())
+    assert not instance._take_live_read(VIN_A, producer, time.time())

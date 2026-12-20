@@ -28,6 +28,8 @@ EXPIRY_READ_INTERVAL_SECONDS = 5 * 60
 LIVE_READ_PLATFORMS = frozenset({"tesla_fleet"})
 # A car's charging reservation must be this old before its first live check.
 HEADROOM_SETTLE_SECONDS = 120
+# A native charge report this recent shows the car is awake now.
+AWAKE_REPORT_SECONDS = 90
 _LOGGER = logging.getLogger(__name__)
 install_vin_log_filter(_LOGGER)
 
@@ -52,9 +54,10 @@ class NativeRecoveryWorker:
         self.held_logged = {}
         self.expiry_read_at = {}
         self.live_reads = {}
+        self.awake_reads = {}
         self.headroom_reads = {}
 
-    def _take_live_read(self, vin, producer):
+    def _take_live_read(self, vin, producer, awake_report_at=None):
         """Whether this attempt may read the car instead of its cached reports.
 
         Never wakes the car or uses a paid refresh. Backs off on its own clock
@@ -66,7 +69,16 @@ class NativeRecoveryWorker:
         count, due = self.live_reads.get(vin, (0, 0))
         now = time.time()
         if now < due:
-            return False
+            awake = (type(awake_report_at) in (int, float) and math.isfinite(awake_report_at)
+                and -30 <= now - awake_report_at <= AWAKE_REPORT_SECONDS)
+            if not awake or now < self.awake_reads.get(vin, 0):
+                return False
+            # Tesla just reported this car through ordinary polling, so it is
+            # awake: one read now does not wake it. A backoff slot spent while
+            # it slept must not leave this awake window cache-only, which a
+            # ten-minute Fleet poll cannot satisfy (ticket #480).
+            self.awake_reads[vin] = now + EXPIRY_READ_INTERVAL_SECONDS
+            return True
         self.live_reads[vin] = (count + 1, now + min(
             MAX_RETRY_SECONDS, EXPIRY_READ_INTERVAL_SECONDS * 2 ** min(count, 6)))
         return True
@@ -355,7 +367,8 @@ class NativeRecoveryWorker:
                 record = await self._reserve(vin, getattr(observed, "source_charge_timestamp", None))
                 if record is None:
                     continue
-                live = self._take_live_read(vin, candidates[2])
+                live = self._take_live_read(vin, candidates[2],
+                    getattr(observed, "source_charge_timestamp", None))
                 if live:
                     record["acquisition"] = "live_vehicle_read"
                 def authorized():
