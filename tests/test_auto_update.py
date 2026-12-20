@@ -714,6 +714,14 @@ def test_failed_overnight_install_raises_repairs_notice_and_success_clears_it(
         return None
 
     monkeypatch.setattr(auto_update, "async_install_power_sync_update", _nothing_new)
+    # No update entity found: updating hasn't been shown to work, keep it.
+    asyncio.run(auto_update.async_run_power_sync_auto_update(hass, entry, _NoopStore()))
+    assert len(calls) == 1
+
+    hass.states = _States([_State(
+        "update.tesla_amber_sync_update", "off",
+        {"friendly_name": "Tesla Amber Sync", "supported_features": 1},
+    )])
     asyncio.run(auto_update.async_run_power_sync_auto_update(hass, entry, _NoopStore()))
     assert calls[-1] == ("delete", "power_sync", "auto_update_failed")
 
