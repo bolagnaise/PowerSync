@@ -435,3 +435,34 @@ async def test_missing_legacy_submission_time_gets_one_durable_settling_interval
     c.hook["read"] = advancing
     assert await reconcile(c)
     assert all(row["submitted_epoch"] is None for row in c.store.value["recovery"]["vehicles"][VIN_A]["attempts"].values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [{"platform": "tesla_fleet", "operation": "start", "only_start": True}], indirect=True)
+@pytest.mark.parametrize("change", ["ble_mapping", "provider", "producer_changed"])
+async def test_pairing_change_after_retained_start_still_reconciles_from_same_producer(case, change):
+    # Ticket #480: a Fleet Start stayed unknown on 1 Dec; the BLE VIN mapping
+    # was added later. The changed pairing digest made the retained route
+    # incompatible, so the automatic recovery skipped the car on every tick.
+    c = case
+    c.entry.options = {**c.entry.options,
+        "tesla_ble_entity_prefix": "comet_ble,snoopy_ble",
+        "tesla_ble_vehicle_mapping": f"{VIN_A}=snoopy_ble,{VIN_B}=comet_ble"}
+    if change == "provider":
+        c.entry.options["ev_provider"] = "both"
+    elif change == "producer_changed":
+        c.registry["switch.fallback"].unique_id = "replaced"
+    assert recovery.get_vehicle_route(c.hass, c.entry, VIN_A)["reason"] == "native_recovery"
+    before = deepcopy(c.runtime[recovery.RECOVERY_KEY])
+    if change == "producer_changed":
+        # A different command entity is still never adopted.
+        assert not await reconcile(c) and not c.calls
+        assert c.runtime[recovery.RECOVERY_KEY] == before
+        return
+    assert native._candidates(recovery, c.hass, c.entry, c.runtime, VIN_A) is not None
+    assert await reconcile(c)
+    assert recovery.current_vehicle_generation(c.hass, c.entry, VIN_A) == 1
+    rows = c.store.value["recovery"]["vehicles"][VIN_A]["attempts"].values()
+    assert all(row["outcome"] == "sent_unknown" and row["recovery_retired"]["historical_outcome"] == "unknown"
+               for row in rows)
+    assert not c.hass.services.calls

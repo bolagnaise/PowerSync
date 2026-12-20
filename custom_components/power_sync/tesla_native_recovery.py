@@ -33,6 +33,27 @@ def _number(value, low, high):
     return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
 
 
+def _producer_bound(manager, hass, entry, runtime, vin, route):
+    """The retained native route still names this exact producer entity.
+
+    A Tesla pairing setting change (EV provider, BLE bridge prefix or VIN
+    mapping) changes the route's pairing digest. That matters for routing a
+    new command, but not for reading the car's state from the same exact
+    Fleet/Teslemetry entity: the registry identity, vehicle and Start anchor
+    checks in ``_compatible`` still apply. Without this a retained Start sent
+    before the mapping was added could never be reconciled (ticket #480).
+    """
+    if manager._compatible(hass, entry, runtime, vin, route):
+        return True
+    if not isinstance(route, Mapping) or route.get("kind") != "ha":
+        return False
+    identity = manager._identity(hass, str(route.get("entity_id") or ""))
+    if identity is None or identity != route.get("entity_identity"):
+        return False
+    rebound = {**route, "pairing_digest": manager._pairing_digest(entry, route, identity=identity)}
+    return manager._compatible(hass, entry, runtime, vin, rebound)
+
+
 def _candidates(manager, hass, entry, runtime, vin, *, check_settling=True):
     ledger = manager._ledger(runtime, vin)
     if not isinstance(ledger, Mapping) or manager._journal_malformed(runtime, vin):
@@ -48,7 +69,7 @@ def _candidates(manager, hass, entry, runtime, vin, *, check_settling=True):
         route = deepcopy(row.get("route", {}))
         route.pop("session_scope", None)
         if (route.get("kind") != "ha" or row.get("operation") not in {"start", "stop", "rate", "limit"}
-                or not manager._compatible(hass, entry, runtime, vin, route)):
+                or not _producer_bound(manager, hass, entry, runtime, vin, route)):
             return None
         identity = route["entity_identity"]
         key = tuple(identity.get(field) for field in ("platform", "config_entry_id", "device_id"))
@@ -71,7 +92,7 @@ def _candidates(manager, hass, entry, runtime, vin, *, check_settling=True):
         selected_route = {k: v for k, v in selected_route.items() if k != "session_scope"}
         identity = selected_route.get("entity_identity", {})
         if (selected_route.get("kind") != "ha"
-                or not manager._compatible(hass, entry, runtime, vin, selected_route)
+                or not _producer_bound(manager, hass, entry, runtime, vin, selected_route)
                 or tuple(identity.get(field) for field in ("platform", "config_entry_id", "device_id")) != producer):
             return None
     return ledger, rows, producer
@@ -333,7 +354,7 @@ async def async_reconcile_native_history(hass, entry, vin, *, authorize, allow_p
                             or manager._owner_snapshot(hass, entry, vin) != owner
                             or independent_tesla_source_binding(hass, vin, preferred_entity_id=preferred) != source
                             or not _no_writers(manager, hass, vin)
-                            or not all(manager._compatible(hass, entry, runtime, vin,
+                            or not all(_producer_bound(manager, hass, entry, runtime, vin,
                                 {k: v for k, v in row["route"].items() if k != "session_scope"})
                                 for row in rows.values())):
                         raise ValueError("reconciliation_scope_changed")
@@ -361,7 +382,7 @@ async def async_reconcile_native_history(hass, entry, vin, *, authorize, allow_p
                         and budget.managed.get(vin) is managed
                         and _no_writers(manager, hass, vin)
                         and independent_tesla_source_binding(hass, vin, preferred_entity_id=preferred) == source
-                        and all(manager._compatible(hass, entry, runtime, vin,
+                        and all(_producer_bound(manager, hass, entry, runtime, vin,
                             {k: v for k, v in row["route"].items() if k != "session_scope"}) for row in rows.values()))
                 async with budget.admission_lock(managed["site"]):
                     for sample, meter_at in receipts:
