@@ -168,6 +168,8 @@ In PowerSync Mobile, use **EV > EVs and chargers > Shared charger vehicles** to 
 
 Set **Sigenergy charger type** and the Modbus host, port and slave ID. EVAC supports repeated starts. EVDC uses conservative one-shot start protection and can vary the rate when a supported charge-power limit entity is available. For EVAC Price-Level, a fresh confirmed unplug can release that session’s home-battery request.
 
+The EVAC is an AC charger and cannot read the car’s battery level. Set **EV battery SoC sensor** (and optionally **Fallback EV battery SoC sensor**) in EV Charging options to a percentage sensor for the car, with **Enable generic charger** off. PowerSync then uses it for **EV Battery Level**, the EV display and Smart Schedule. An EVDC’s own reading always wins; the sensor is used only when the EVDC reports none.
+
 <a id="ev-sensors-v265"></a>
 
 ### EV Sensors
@@ -373,7 +375,7 @@ Any charger Home Assistant can switch on and off, with optional current control 
 | Prioritise switch-only charging in Price Level | When grid charging is allowed and phase-aware EV load management is off, let the inverter manage battery charging while the switch-only EV charger runs. Dynamic EV still checks grid import headroom and the EV charging plan. | Saved/detected value or the form’s shown fallback |
 | Connector status sensor | Entity reporting connector status. Leave blank to skip plug detection. | Saved/detected value or the form’s shown fallback |
 | EV charging power sensor | Entity reporting measured EV charging power in W or kW. Used for dashboard power and charging-state detection; leave blank if unavailable. | Saved/detected value or the form’s shown fallback |
-| EV battery SoC sensor | EV battery percentage sensor for generic charging or a single OCPP charger. Generic charger control can stay disabled for OCPP. Leave blank if unavailable. | Saved/detected value or the form’s shown fallback |
+| EV battery SoC sensor | EV battery percentage sensor for a charger that cannot read the car: generic charging, a single OCPP charger, or a Sigenergy EVAC (and EVDC when it reports none). Generic charger control can stay disabled for OCPP and Sigenergy. Leave blank if unavailable. | Saved/detected value or the form’s shown fallback |
 | Fallback EV battery SoC sensor | Optional alternative percentage sensor for the same car. Used when the primary SoC sensor is unavailable or invalid; not a second vehicle. | Saved/detected value or the form’s shown fallback |
 | Generic charger start confirmation timeout | Seconds to wait for fresh charging status or measured power after starting. Default 150 seconds; choose 30–300 seconds for your charger. An accepted command alone does not confirm charging. | 30–300 s; step 1 |
 | Usable EV battery capacity | Optional usable capacity for the anonymous EV connected to this shared charger. Leave blank to use the estimated 60 kWh fallback. | 1.0–250.0 kWh; step 0.1 |

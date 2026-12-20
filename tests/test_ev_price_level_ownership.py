@@ -13610,3 +13610,25 @@ def test_optimizer_grid_charge_does_not_silence_price_level(
         ev_planner.set_price_level_executor(previous_price)
 
     assert calls == ([-13.0] if evaluated else [])
+
+
+@pytest.mark.parametrize("vehicle_id", ["sigenergy_charger", "_default", None])
+def test_sigenergy_evac_uses_owner_ev_soc_sensor_without_generic_control(vehicle_id):
+    """Ticket 496: a Sigenergy EVAC can't read the car; the owner's sensor feeds SoC."""
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={
+        "sigenergy_charger_enabled": True,
+        "sigenergy_charger_type": "evac",
+        "generic_charger_enabled": False,
+        "generic_charger_soc_entity": "sensor.j5_soc",
+        "generic_charger_soc_entity_2": "sensor.wican_soc",
+    })
+    hass = _FakeHass(states={"sensor.j5_soc": "67", "sensor.wican_soc": "60"}, entries=[entry])
+    price = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    auto = ev_planner.AutoScheduleExecutor(hass, entry, planner=SimpleNamespace())
+    assert asyncio.run(price._get_ev_soc(vehicle_id)) == 67
+    assert asyncio.run(auto._get_vehicle_soc(vehicle_id)) == 67
+    assert asyncio.run(ev_planner.get_ev_battery_level(hass, entry, vehicle_id)) == 67
+    hass.states._states["sensor.j5_soc"].state = "unavailable"
+    assert asyncio.run(ev_planner.get_ev_battery_level(hass, entry, vehicle_id)) == 60
+    # A different car's lookup never borrows the charger car's sensor.
+    assert ev_planner._sigenergy_charger_soc(hass, entry, "ble_tesla") is None
