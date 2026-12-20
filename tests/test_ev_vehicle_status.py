@@ -260,7 +260,7 @@ def test_byd_registry_soc_reaches_zaptec_canonical_display_and_sensors(monkeypat
     import json
     power_sync = _power_sync_module()
     from power_sync.ev_display import display_snapshot_to_sensor_data, display_snapshot_to_widgets
-    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda entry: None)
+    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda *_args: None)
 
     device_id = "byd-device-display"
     states = [
@@ -1403,7 +1403,7 @@ def test_newer_ble_disconnect_keeps_possible_ev_load_unknown_in_canonical_api(mo
     actions = importlib.import_module("power_sync.automations.actions")
     monkeypatch.setattr(actions, "_dynamic_ev_state", {})
     monkeypatch.setattr(actions, "_calculate_solar_surplus", lambda *_args: 0.0)
-    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda _entry: None)
+    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda *_args: None)
     async def no_sigenergy(*_args):
         return None
     monkeypatch.setattr(power_sync, "_read_sigenergy_charger_state_for_entry", no_sigenergy)
@@ -1980,7 +1980,7 @@ def test_ble_only_wall_connector_vin_uses_mapped_bridge_soc(monkeypatch, ble_lin
     assert vehicles[0]["ev_power_kw"] == 0.0
 
     monkeypatch.setattr(
-        power_sync, "_configured_sigenergy_charger_state", lambda entry: None,
+        power_sync, "_configured_sigenergy_charger_state", lambda *_args: None,
         raising=False,
     )
     response = asyncio.run(
@@ -2127,7 +2127,7 @@ def test_ble_only_statusless_bridge_connector_vin_shows_mapped_soc(monkeypatch):
         assert "bridge_vehicle_id" not in connector
 
     monkeypatch.setattr(
-        power_sync, "_configured_sigenergy_charger_state", lambda entry: None,
+        power_sync, "_configured_sigenergy_charger_state", lambda *_args: None,
         raising=False,
     )
     response = asyncio.run(
@@ -3601,7 +3601,7 @@ def test_loadpoint_display_uses_measured_current_for_exact_wall_connector(
 
     power_sync = _power_sync_module()
     actions = importlib.import_module("power_sync.automations.actions")
-    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda entry: None)
+    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda *_args: None)
 
     vin = "5YJTEST0000000001"
     now = datetime.now(timezone.utc)
@@ -6217,7 +6217,7 @@ def test_two_mapped_vehicles_keep_one_loadpoint_and_power_source_per_car_for_eac
 def test_loadpoint_status_uses_live_recovery_for_the_exact_vehicle(monkeypatch, transport):
     power_sync = _power_sync_module()
     recovery = importlib.import_module("power_sync.tesla_ev_recovery")
-    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda _entry: None)
+    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda *_args: None)
     blocked, other = "5YJTEST0000000001", "5YJTEST0000000002"
     observations = [
         {"vehicle_id": vin, "vehicle_name": f"Car {index}", "charger_type": "tesla",
@@ -6419,7 +6419,7 @@ def test_loadpoint_status_hides_recovery_card_for_in_flight_command(monkeypatch)
     """A command still being sent is not a recovery hold for the app card."""
     power_sync = _power_sync_module()
     recovery = importlib.import_module("power_sync.tesla_ev_recovery")
-    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda _entry: None)
+    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda *_args: None)
     vin = "5YJTEST0000000001"
     observations = [{"vehicle_id": vin, "vehicle_name": "Car", "charger_type": "tesla",
                      "is_connected": True, "is_charging": False, "ev_power_kw": 0, "ev_soc": 60}]
@@ -6552,7 +6552,7 @@ def test_provider_vehicle_ids_never_become_tesla_profiles():
 def test_geely_registry_soc_reaches_zaptec_canonical_display(monkeypatch):
     """A sole Geely on a Zaptec site supplies the loadpoint display SOC."""
     power_sync = _power_sync_module()
-    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda entry: None)
+    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda *_args: None)
     hass = _geely_hass({
         "battery": _State("sensor.my_ex5_battery", "58"),
         "bs_charger_plugged_in": _State("binary_sensor.my_ex5_charger_plug", "off"),
@@ -6790,3 +6790,161 @@ def test_wall_connector_loadpoint_plug_check_prefers_connector_over_stale_fleet(
     assert asyncio.run(view._is_vehicle_plugged_in(away_vin)) is False
     rows[1]["is_connected"] = False
     assert asyncio.run(view._is_vehicle_plugged_in(connected_vin)) is False
+
+
+# --- Owner EV SoC sensor for Sigenergy chargers (Discord ticket 496) ---------
+
+
+def _stub_pymodbus(monkeypatch) -> None:
+    pymodbus = types.ModuleType("pymodbus")
+    pymodbus.__version__ = "3.6.0"
+    client = types.ModuleType("pymodbus.client")
+    client.AsyncModbusTcpClient = type("AsyncModbusTcpClient", (), {})
+    exceptions = types.ModuleType("pymodbus.exceptions")
+    exceptions.ModbusException = type("ModbusException", (Exception,), {})
+    monkeypatch.setitem(sys.modules, "pymodbus", pymodbus)
+    monkeypatch.setitem(sys.modules, "pymodbus.client", client)
+    monkeypatch.setitem(sys.modules, "pymodbus.exceptions", exceptions)
+    monkeypatch.delitem(sys.modules, "power_sync.sigenergy_charger", raising=False)
+
+
+def _sigenergy_soc_entry(charger_type: str, **soc_options):
+    entry = _Entry()
+    entry.options = {
+        "sigenergy_charger_enabled": True,
+        "sigenergy_charger_type": charger_type,
+        "sigenergy_charger_host": "192.0.2.10",
+        **soc_options,
+    }
+    return entry
+
+
+def _patch_sigenergy_read(monkeypatch, power_sync, state):
+    sigenergy_charger = importlib.import_module("power_sync.sigenergy_charger")
+
+    class _Controller:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def read_state(self):
+            return state
+
+        async def disconnect(self):
+            return None
+
+    monkeypatch.setattr(sigenergy_charger, "SigenergyEVChargerController", _Controller)
+    return sigenergy_charger
+
+
+@pytest.mark.parametrize(
+    "native_soc,states,options,expected,offline_expected",
+    [
+        # EVAC never reports SoC: the owner's template sensor fills it.
+        (None, [_State("sensor.j5_soc", "67", {"unit_of_measurement": "%"})],
+         {"generic_charger_soc_entity": "sensor.j5_soc"}, 67.0, 67.0),
+        # Primary unavailable falls back to the second sensor for the same car.
+        (None, [_State("sensor.j5_soc", "unavailable"), _State("sensor.wican_soc", "66.5")],
+         {"generic_charger_soc_entity": "sensor.j5_soc",
+          "generic_charger_soc_entity_2": "sensor.wican_soc"}, 66.5, 66.5),
+        # A non-percentage reading is rejected, not guessed.
+        (None, [_State("sensor.j5_soc", "40", {"unit_of_measurement": "kWh"})],
+         {"generic_charger_soc_entity": "sensor.j5_soc"}, None, None),
+        # No sensor configured keeps the reading unknown.
+        (None, [], {}, None, None),
+        # A SoC the charger reports (EVDC) always wins over the sensor.
+        (62.0, [_State("sensor.j5_soc", "10")],
+         {"generic_charger_soc_entity": "sensor.j5_soc"}, 62.0, 10.0),
+    ],
+)
+def test_sigenergy_charger_state_uses_owner_soc_sensor_when_charger_has_none(
+    monkeypatch, native_soc, states, options, expected, offline_expected,
+):
+    _stub_pymodbus(monkeypatch)
+    power_sync = _power_sync_module()
+    sigenergy_charger = importlib.import_module("power_sync.sigenergy_charger")
+    charger_type = "evdc" if native_soc is not None else "evac"
+    native = sigenergy_charger.SigenergyChargerState(
+        charger_type=charger_type,
+        status="charging",
+        is_connected=True,
+        is_charging=True,
+        power_kw=7.0,
+        vehicle_soc=native_soc,
+    )
+    _patch_sigenergy_read(monkeypatch, power_sync, native)
+    entry = _sigenergy_soc_entry(charger_type, **options)
+    hass = _Hass(states)
+
+    state = asyncio.run(power_sync._read_sigenergy_charger_state_for_entry(entry, hass))
+
+    assert state.vehicle_soc == expected
+    assert state.power_kw == 7.0 and state.is_charging is True
+    observation = sigenergy_charger.sigenergy_charger_state_to_loadpoint_observation(state)
+    assert observation["ev_soc"] == (int(expected) if expected is not None else None)
+    placeholder = power_sync._configured_sigenergy_charger_state(entry, hass)
+    assert placeholder.status == "unavailable"
+    # Offline, the charger has no reading, so only the owner's sensor applies.
+    assert placeholder.vehicle_soc == offline_expected
+
+
+def test_sigenergy_planner_soc_prefers_fresh_charger_reading_then_sensor(monkeypatch):
+    _stub_pymodbus(monkeypatch)
+    _power_sync_module()
+    sigenergy_charger = importlib.import_module("power_sync.sigenergy_charger")
+    soc = importlib.import_module("power_sync.automations.generic_charger_soc")
+    entry = _sigenergy_soc_entry("evdc", generic_charger_soc_entity="sensor.car_soc")
+    now = datetime.now(timezone.utc)
+    observed = sigenergy_charger.SigenergyChargerState(charger_type="evdc", vehicle_soc=81.0)
+    hass = _Hass(
+        [_State("sensor.car_soc", "55")],
+        entry_data={
+            "observed_sigenergy_charger_state": observed,
+            "observed_sigenergy_charger_state_at": now - timedelta(minutes=2),
+        },
+    )
+    assert soc.resolve_sigenergy_charger_soc(hass, entry) == 81.0
+
+    hass.data["power_sync"]["entry-1"]["observed_sigenergy_charger_state_at"] = (
+        now - timedelta(hours=1)
+    )
+    assert soc.resolve_sigenergy_charger_soc(hass, entry) == 55.0
+
+    hass.data["power_sync"]["entry-1"].clear()
+    assert soc.resolve_sigenergy_charger_soc(hass, entry) == 55.0
+    assert soc.resolve_sigenergy_charger_soc(_Hass([]), entry) is None
+
+
+def test_sigenergy_soc_never_prefers_a_stale_sensor_copy_or_another_cars_sensor(monkeypatch):
+    """Codex review on PR 349: provenance and separate Generic charger guard."""
+    _stub_pymodbus(monkeypatch)
+    _power_sync_module()
+    sigenergy_charger = importlib.import_module("power_sync.sigenergy_charger")
+    soc = importlib.import_module("power_sync.automations.generic_charger_soc")
+    entry = _sigenergy_soc_entry("evac", generic_charger_soc_entity="sensor.j5_soc")
+    opts = {**entry.data, **entry.options}
+    hass = _Hass([_State("sensor.j5_soc", "60")])
+    filled = soc.with_configured_ev_soc(
+        hass, opts, sigenergy_charger.SigenergyChargerState(charger_type="evac"),
+    )
+    assert filled.vehicle_soc == 60.0 and filled.vehicle_soc_from_sensor is True
+    # The car charges on; the cached sensor copy must not mask the live sensor.
+    hass.states._states["sensor.j5_soc"].state = "80"
+    hass.data["power_sync"]["entry-1"].update({
+        "observed_sigenergy_charger_state": filled,
+        "observed_sigenergy_charger_state_at": datetime.now(timezone.utc),
+    })
+    assert soc.resolve_sigenergy_charger_soc(hass, entry) == 80.0
+
+    # A separately enabled Generic charger owns the sensor pair for its own car.
+    entry.options = {**entry.options, "generic_charger_enabled": True}
+    opts = {**entry.data, **entry.options}
+    hass.data["power_sync"]["entry-1"].clear()
+    assert soc.resolve_sigenergy_charger_soc(hass, entry) is None
+    assert soc.with_configured_ev_soc(
+        hass, opts, sigenergy_charger.SigenergyChargerState(charger_type="evac"),
+    ).vehicle_soc is None
+
+    # Likewise with an OCPP charger, whose car may own the same pair; neither
+    # charger borrows it.
+    entry.options = {**entry.options, "generic_charger_enabled": False, "ocpp_enabled": True}
+    assert soc.resolve_sigenergy_charger_soc(hass, entry) is None

@@ -20,7 +20,8 @@ calculate a battery percentage from charger energy.
 | Generic shared charger | Manually selected vehicle profile's sensor |
 | OCPP | Exact connector's native SoC, then configured primary/fallback for one unambiguous OCPP charger |
 | Tesla Fleet/BLE | Existing vehicle identity and provider-specific sensors |
-| Sigenergy DC | Existing native vehicle SoC |
+| Sigenergy EVDC | Native vehicle SoC, then configured primary/fallback when the charger reports none |
+| Sigenergy EVAC | Configured primary/fallback (an AC charger cannot read the car) |
 | Zaptec | No new association with a global EV sensor; explicit vehicle association remains necessary |
 
 Implementation steps:

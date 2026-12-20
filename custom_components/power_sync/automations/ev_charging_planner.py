@@ -1967,6 +1967,9 @@ async def get_ev_battery_level(
         ):
             from .generic_charger_soc import resolve_ocpp_charger_soc
             return resolve_ocpp_charger_soc(hass, config_entry, vehicle_vin)
+        level = _sigenergy_charger_soc(hass, config_entry, vehicle_vin)
+        if level is not None:
+            return level
 
     # Generic charger — check configured SoC sensor
     if config_entry and vehicle_vin in (None, "_default", "generic_ev", "ev"):
@@ -6833,6 +6836,9 @@ class AutoScheduleExecutor:
         ):
             from .generic_charger_soc import resolve_ocpp_charger_soc
             return resolve_ocpp_charger_soc(self.hass, entry, vehicle_id) if entry else None
+        sigenergy_soc = _sigenergy_charger_soc(self.hass, entry, vehicle_id)
+        if sigenergy_soc is not None:
+            return sigenergy_soc
 
         live_soc = None
         entries = self.hass.config_entries.async_entries(DOMAIN)
@@ -10465,6 +10471,25 @@ def _can_stop_loadpoint_for_mode(
         return False
 
 
+def _sigenergy_charger_soc(hass: Any, entry: Any, vehicle_id: Optional[str]) -> Optional[float]:
+    """Return the Sigenergy charger car's SoC, or None to keep other lookups.
+
+    An EVAC can't read the car, so the owner's EV SoC sensor stands in; an
+    EVDC's own fresh reading wins. With neither, callers keep their existing
+    vehicle-integration lookups.
+    """
+    if entry is None:
+        return None
+    opts = {**entry.data, **entry.options}
+    if _configured_charger_type(opts) != "sigenergy":
+        return None
+    if vehicle_id not in (None, "_default", "ev", "sigenergy_charger"):
+        return None
+    from .generic_charger_soc import resolve_sigenergy_charger_soc
+
+    return resolve_sigenergy_charger_soc(hass, entry)
+
+
 def _configured_charger_type(opts: Mapping[str, Any]) -> str:
     """Return the configured charger backend used by dynamic EV actions."""
     from ..const import (
@@ -12275,6 +12300,9 @@ class PriceLevelChargingExecutor:
         ):
             from .generic_charger_soc import resolve_ocpp_charger_soc
             return resolve_ocpp_charger_soc(self.hass, entry, vehicle_vin) if entry else None
+        sigenergy_soc = _sigenergy_charger_soc(self.hass, entry, vehicle_vin)
+        if sigenergy_soc is not None:
+            return sigenergy_soc
 
         config_entries = getattr(self.hass, "config_entries", None)
         if vehicle_vin in (None, "_default", "generic_ev", "ev") and config_entries:

@@ -6599,12 +6599,15 @@ class SigenergyEnergyCoordinator(DataUpdateCoordinator):
             charger_type=SIGENERGY_CHARGER_EVDC,
         )
         try:
-            return await controller.read_state()
+            state = await controller.read_state()
         except Exception as err:
             _LOGGER.debug("Sigenergy EVDC state read failed during energy update: %s", err)
             return None
         finally:
             await controller.disconnect()
+        from .automations.generic_charger_soc import with_configured_ev_soc
+
+        return with_configured_ev_soc(self.hass, opts, state)
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from Sigenergy system via Modbus."""

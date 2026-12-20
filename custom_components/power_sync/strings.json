@@ -3144,7 +3144,7 @@
               "generic_charger_prioritise_price_level_ev": "When grid charging is allowed and phase-aware EV load management is off, let the inverter manage battery charging while the switch-only EV charger runs. Dynamic EV still checks grid import headroom and the EV charging plan.",
               "generic_charger_status_entity": "Entity reporting connector status. Leave blank to skip plug detection.",
               "generic_charger_power_entity": "Entity reporting measured EV charging power in W or kW. Used for dashboard power and charging-state detection; leave blank if unavailable.",
-              "generic_charger_soc_entity": "EV battery percentage sensor for generic charging or a single OCPP charger. Generic charger control can stay disabled for OCPP. Leave blank if unavailable.",
+              "generic_charger_soc_entity": "EV battery percentage sensor for a charger that cannot read the car: generic charging, a single OCPP charger, or a Sigenergy EVAC (and EVDC when it reports none). Generic charger control can stay disabled for OCPP and Sigenergy. Leave blank if unavailable.",
               "generic_charger_soc_entity_2": "Optional alternative percentage sensor for the same car. Used when the primary SoC sensor is unavailable or invalid; not a second vehicle.",
               "generic_charger_start_confirmation_timeout_seconds": "Seconds to wait for fresh charging status or measured power after starting. Default 150 seconds; choose 30–300 seconds for your charger. An accepted command alone does not confirm charging.",
               "generic_charger_battery_capacity_kwh": "Optional usable capacity for the anonymous EV connected to this shared charger. Leave blank to use the estimated 60 kWh fallback."

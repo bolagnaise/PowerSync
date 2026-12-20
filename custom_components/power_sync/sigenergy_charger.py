@@ -41,6 +41,8 @@ class SigenergyChargerState:
     current_a: float | None = None
     rated_current_a: float | None = None
     vehicle_soc: float | None = None
+    # True when vehicle_soc came from the owner's EV SoC sensor, not the charger.
+    vehicle_soc_from_sensor: bool = False
 
 
 @dataclass(frozen=True)

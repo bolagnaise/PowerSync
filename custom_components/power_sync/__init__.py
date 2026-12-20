@@ -4382,15 +4382,18 @@ async def _read_sigenergy_charger_state_for_entry(entry, hass=None):
         charger_type=config["charger_type"] or SIGENERGY_CHARGER_EVAC,
     )
     try:
-        return await controller.read_state()
+        state = await controller.read_state()
     except Exception as err:
         _LOGGER.debug("Sigenergy charger state read failed: %s", err)
         return None
     finally:
         await controller.disconnect()
+    from .automations.generic_charger_soc import with_configured_ev_soc
+
+    return with_configured_ev_soc(hass, opts, state)
 
 
-def _configured_sigenergy_charger_state(entry):
+def _configured_sigenergy_charger_state(entry, hass=None):
     """Return an offline placeholder for a configured Sigenergy charger."""
     from .const import (
         CONF_SIGENERGY_CHARGER_ENABLED,
@@ -4402,9 +4405,15 @@ def _configured_sigenergy_charger_state(entry):
     opts = {**entry.data, **entry.options}
     if not opts.get(CONF_SIGENERGY_CHARGER_ENABLED):
         return None
-    return SigenergyChargerState(
-        charger_type=opts.get(CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC),
-        status="unavailable",
+    from .automations.generic_charger_soc import with_configured_ev_soc
+
+    return with_configured_ev_soc(
+        hass,
+        opts,
+        SigenergyChargerState(
+            charger_type=opts.get(CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC),
+            status="unavailable",
+        ),
     )
 
 
@@ -18147,7 +18156,7 @@ class EVVehiclesView(HomeAssistantView):
                 break  # Only one generic charger entry
 
             for entry in entries:
-                configured_state = _configured_sigenergy_charger_state(entry)
+                configured_state = _configured_sigenergy_charger_state(entry, self._hass)
                 if not configured_state:
                     continue
 
@@ -23843,7 +23852,10 @@ class EVLoadpointStatusView(HomeAssistantView):
                 if generic_observation:
                     observed_vehicles.append(generic_observation)
 
-            configured_sigenergy_state = _configured_sigenergy_charger_state(self._config_entry)
+            configured_sigenergy_state = _configured_sigenergy_charger_state(
+                self._config_entry,
+                self._hass,
+            )
             if configured_sigenergy_state:
                 from .sigenergy_charger import sigenergy_charger_state_to_loadpoint_observation
 

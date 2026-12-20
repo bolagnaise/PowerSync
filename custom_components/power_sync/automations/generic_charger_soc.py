@@ -1,4 +1,7 @@
-"""Shared EV state of charge sources for generic and OCPP chargers."""
+"""Shared EV state of charge sources for chargers that cannot read the car.
+
+Generic, OCPP and Sigenergy chargers share the owner-chosen EV SoC sensors.
+"""
 
 from __future__ import annotations
 
@@ -45,6 +48,87 @@ def ev_soc_from_state(state: Any) -> float | None:
     if unit is not None and str(unit).strip().lower() not in ("", "%", "percent"):
         return None
     return _valid_soc(getattr(state, "state", None))
+
+
+def resolve_configured_ev_soc(hass: Any, opts: Mapping[str, Any]) -> float | None:
+    """Return the owner's EV SoC sensor reading, primary then fallback.
+
+    Unlike ``resolve_generic_charger_soc`` this ignores the Generic charger's
+    shared-vehicle profiles, which belong to that physical charger.
+    """
+    states = getattr(hass, "states", None)
+    if states is None:
+        return None
+    for entity_id in generic_charger_soc_entities(opts):
+        soc = ev_soc_from_state(states.get(entity_id))
+        if soc is not None:
+            return soc
+    return None
+
+
+def _sigenergy_sensor_soc(hass: Any, opts: Mapping[str, Any]) -> float | None:
+    """Owner's EV SoC sensor for the Sigenergy car, unless it is another car's.
+
+    The global sensor pair describes one car. With a Generic or OCPP charger
+    also enabled it may belong to that charger's car, so it isn't shared.
+    """
+    if opts.get("generic_charger_enabled") or opts.get("ocpp_enabled"):
+        return None
+    return resolve_configured_ev_soc(hass, opts)
+
+
+def with_configured_ev_soc(hass: Any, opts: Mapping[str, Any], state: Any) -> Any:
+    """Fill a Sigenergy charger state's missing vehicle SoC from EV SoC sensors.
+
+    The EVAC (AC) never reports the car's SoC and the EVDC can omit it, so the
+    owner's sensor stands in. A SoC the charger reports always wins.
+    """
+    if state is None or getattr(state, "vehicle_soc", None) is not None:
+        return state
+    soc = _sigenergy_sensor_soc(hass, opts)
+    if soc is None:
+        return state
+    from dataclasses import replace
+
+    return replace(state, vehicle_soc=soc, vehicle_soc_from_sensor=True)
+
+
+SIGENERGY_OBSERVED_SOC_MAX_AGE_SECONDS = 15 * 60
+
+
+def resolve_sigenergy_charger_soc(hass: Any, entry: Any) -> float | None:
+    """Return the Sigenergy charger car's SoC: fresh charger reading, else sensor.
+
+    The last Modbus read is used only for a SoC the charger itself reported,
+    while fresh; a sensor-filled copy is never preferred over the live sensor.
+    """
+    if entry is None:
+        return None
+    opts = {**entry.data, **entry.options}
+    runtime = (
+        (getattr(hass, "data", None) or {})
+        .get("power_sync", {})
+        .get(getattr(entry, "entry_id", None), {})
+    )
+    observed = runtime.get("observed_sigenergy_charger_state")
+    observed_at = runtime.get("observed_sigenergy_charger_state_at")
+    observed_soc = (
+        None
+        if getattr(observed, "vehicle_soc_from_sensor", False)
+        else getattr(observed, "vehicle_soc", None)
+    )
+    if observed_soc is not None and observed_at is not None:
+        from datetime import datetime, timezone
+
+        try:
+            age = (datetime.now(timezone.utc) - observed_at).total_seconds()
+        except TypeError:
+            age = None
+        if age is not None and 0 <= age <= SIGENERGY_OBSERVED_SOC_MAX_AGE_SECONDS:
+            soc = _valid_soc(observed_soc)
+            if soc is not None:
+                return soc
+    return _sigenergy_sensor_soc(hass, opts)
 
 
 def resolve_generic_charger_soc(hass: Any, opts: Mapping[str, Any]) -> float | None:
@@ -112,7 +196,11 @@ def resolve_ocpp_charger_soc(
         if native_soc is not None:
             return native_soc
 
-    if len(prefixes) != 1 or opts.get("generic_charger_enabled"):
+    if (
+        len(prefixes) != 1
+        or opts.get("generic_charger_enabled")
+        or opts.get("sigenergy_charger_enabled")
+    ):
         return None
     if context_for_options(hass, opts) is not None:
         return None
