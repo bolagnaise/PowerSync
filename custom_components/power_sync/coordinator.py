@@ -8100,7 +8100,69 @@ class SungrowEnergyCoordinator(DataUpdateCoordinator):
             return False
         async with self._modbus_lock, self._controller:
             target_power_w = power_w if power_w > 0 else 5000
+            await self._release_stale_charge_hold_for_force_charge(target_power_w)
             return await self._controller.force_charge(power_w=target_power_w)
+
+    async def _release_stale_charge_hold_for_force_charge(
+        self, target_power_w: float
+    ) -> None:
+        """Lift a leftover 10 W/0 W charge hold before a forced charge.
+
+        A solar-export or IDLE hold whose restore value was lost (restart or
+        update) leaves Sungrow's max charge power (33046) at the hold value,
+        which silently caps every later forced charge at ~0 W (ticket #364).
+        A forced charge is an explicit request to charge, so it lifts the cap
+        to the configured optimiser max charge, or to the commanded power.
+        """
+        reader = getattr(self._controller, "get_configured_charge_limit_kw", None)
+        if not callable(reader):
+            return
+        try:
+            current_kw = await reader()
+        except Exception as err:
+            _LOGGER.debug("Could not read Sungrow charge cap before force charge: %s", err)
+            return
+        if current_kw is None or current_kw > SUNGROW_CHARGE_HOLD_MAX_KW + 1e-9:
+            return
+        restore_kw = getattr(self, "_pre_control_charge_limit_kw", None)
+        if restore_kw is None or restore_kw <= SUNGROW_CHARGE_HOLD_MAX_KW:
+            restore_kw = self._configured_optimization_charge_limit_kw()
+        if restore_kw is None or restore_kw <= SUNGROW_CHARGE_HOLD_MAX_KW:
+            restore_kw = round(float(target_power_w) / 1000.0, 2)
+        _LOGGER.warning(
+            "Sungrow max charge power is %.2f kW (a leftover charge hold), which "
+            "blocks forced charging; restoring it to %.2f kW",
+            current_kw,
+            restore_kw,
+        )
+        if await self._controller.set_charge_rate_limit(restore_kw):
+            self._pre_control_charge_limit_kw = None
+        else:
+            _LOGGER.warning(
+                "Could not lift the Sungrow %.2f kW charge cap before force charge",
+                current_kw,
+            )
+
+    def _configured_optimization_charge_limit_kw(self) -> float | None:
+        """Return configured optimiser max charge limit, if available."""
+        hass = getattr(self, "hass", None)
+        entry_id = getattr(self, "_entry_id", None)
+        if not hass or not entry_id:
+            return None
+        try:
+            entry = hass.config_entries.async_get_entry(entry_id)
+        except Exception:
+            return None
+        if not entry:
+            return None
+        value = entry.options.get(
+            "optimization_max_charge_w", entry.data.get("optimization_max_charge_w")
+        )
+        try:
+            watts = float(value)
+        except (TypeError, ValueError):
+            return None
+        return watts / 1000.0 if math.isfinite(watts) and watts > 0 else None
 
     async def force_discharge(self, duration_minutes: int = 30, power_w: float = 0) -> bool:
         """Set Sungrow to forced discharge mode.

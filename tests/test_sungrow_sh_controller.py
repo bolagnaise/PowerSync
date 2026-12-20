@@ -4466,3 +4466,71 @@ def test_sungrow_reordered_children_keep_the_original_restore_plan(sungrow_charg
     pair._coord1, pair._coord2 = first, second
     assert asyncio.run(hold.clear("retry"))
     assert first_device.writes == [0, 1000] and second_device.writes == [0, 725]
+
+
+class _ChargeCapReadingSungrowController(_FakeSungrowController):
+    def __init__(self, configured_charge_kw):
+        super().__init__()
+        self.configured_charge_kw = configured_charge_kw
+
+    async def get_configured_charge_limit_kw(self):
+        return self.configured_charge_kw
+
+    async def set_charge_rate_limit(self, kw: float) -> bool:
+        ok = await super().set_charge_rate_limit(kw)
+        if ok:
+            self.configured_charge_kw = kw
+        return ok
+
+
+class _ChargeLimitEntry:
+    def __init__(self, options):
+        self.options = options
+        self.data = {}
+
+
+class _ChargeLimitHass:
+    def __init__(self, options):
+        self._entry = _ChargeLimitEntry(options)
+        self.config_entries = types.SimpleNamespace(
+            async_get_entry=lambda entry_id: self._entry
+        )
+
+
+@pytest.mark.parametrize(
+    ("leftover_kw", "options", "expected_kw"),
+    [
+        (0.01, {"optimization_max_charge_w": 10000}, 10.0),
+        (0.0, {"optimization_max_charge_w": 10000}, 10.0),
+        (0.01, {}, 10.0),
+    ],
+)
+def test_sungrow_force_charge_lifts_leftover_charge_hold(leftover_kw, options, expected_kw):
+    """Ticket #364: a leftover 0.01 kW max-charge hold blocked every forced charge."""
+    SungrowEnergyCoordinator, restore = _load_sungrow_energy_coordinator()
+    fake_controller = _ChargeCapReadingSungrowController(leftover_kw)
+    coordinator = _new_sungrow_coordinator(SungrowEnergyCoordinator, fake_controller)
+    coordinator.hass = _ChargeLimitHass(options)
+    coordinator._entry_id = "entry"
+    try:
+        assert asyncio.run(coordinator.force_charge(power_w=10000))
+    finally:
+        restore()
+
+    assert fake_controller.charge_rate_limits == [expected_kw]
+    assert fake_controller.force_charge_power_w == [10000]
+
+
+def test_sungrow_force_charge_keeps_a_normal_charge_limit():
+    SungrowEnergyCoordinator, restore = _load_sungrow_energy_coordinator()
+    fake_controller = _ChargeCapReadingSungrowController(5.0)
+    coordinator = _new_sungrow_coordinator(SungrowEnergyCoordinator, fake_controller)
+    coordinator.hass = _ChargeLimitHass({"optimization_max_charge_w": 10000})
+    coordinator._entry_id = "entry"
+    try:
+        assert asyncio.run(coordinator.force_charge(power_w=10000))
+    finally:
+        restore()
+
+    assert fake_controller.charge_rate_limits == []
+    assert fake_controller.force_charge_power_w == [10000]
