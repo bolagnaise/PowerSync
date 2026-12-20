@@ -3922,6 +3922,27 @@ async def async_release_native_route_bridge_stopped(hass, entry, vehicle_id, *, 
         why="because its BLE bridge reports it stopped and the cloud has no fresh reading")
 
 
+async def async_release_native_route_provider_unusable(hass, entry, vehicle_id, *, authorize,
+                                                     unusable):
+    """Release a settled Fleet/Teslemetry pin whose provider can't take commands.
+
+    In Both mode a settled native pin keeps every Start, Rate and wake on the
+    cloud provider. When that account has run out of command credits, each
+    one fails while the paired BLE bridge sits connected (live 2026-12-21:
+    TESSY's 03:12 departure top-up failed eleven times on "credits
+    exhausted" and missed its 05:00 deadline). ``unusable(route)`` says the
+    pinned provider can't take commands now; the caller has already checked
+    that a mapped bridge is available. Nothing unresolved may remain, as for
+    the other settled-route releases. No command is sent or replayed.
+    """
+    def stale(runtime, vid, route):
+        return route.get("kind") == "ha" and unusable(route) is True
+
+    return await _async_release_settled_route(
+        hass, entry, vehicle_id, authorize=authorize, stale=stale, label="native",
+        why="because its cloud provider has no command credits and its BLE bridge is available")
+
+
 async def async_release_stale_ble_route(hass, entry, vehicle_id, *, authorize):
     """Release a settled BLE pin after the vehicle's pairing changed.
 
