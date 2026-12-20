@@ -583,7 +583,7 @@
           "optimization_spread_import_enabled": "When enabled on supported batteries, Smart Optimization spreads planned grid charging across each same-price import window instead of using maximum charge power.",
           "optimization_disable_idle": "Replace every Smart Optimization idle hold action with self-consumption for any electricity provider. This takes precedence over Charge By Time.",
           "optimization_battery_efficiency_learning": "Learn effective AC round-trip efficiency from completed battery cycles and apply it to physical SOC planning. Economic export decisions remain capped at the conservative legacy efficiency.",
-          "amber_forecast_confidence_enabled": "Reduce reliance on uncertain future Amber export spikes. Opt-in; may export earlier and miss a later higher price. This changes optimizer valuation only, not tariff prices or safety limits.",
+          "amber_forecast_confidence_enabled": "Amber often forecasts export price spikes that never happen. When on (the default), the optimiser relies on them less and exports at good prices now instead of holding charge for a spike that may not come. It can occasionally miss a real later spike. This changes planning only, not your tariff prices or safety limits.",
           "battery_goal": "Standard plans for the lowest overall cost and values charge kept for later. Profit Max exports whenever it earns more than it costs. Cost Neutral exports only until today's supply and import costs are covered, then keeps the battery for the home.",
           "profit_max_enabled": "Let Smart Optimization prioritise profitable export opportunities instead of holding battery charge for later by default. Mutually exclusive with Cost Neutral.",
           "cost_neutral_enabled": "Allow discretionary battery export only until today's projected supply and import costs are offset, then preserve the battery for self-consumption. Natural solar export is not capped. Mutually exclusive with Profit Max.",
@@ -659,7 +659,7 @@
               "optimization_max_charge_w": "Maximum total battery charge power in kW. The plan counts solar and grid charging together against this limit.",
               "optimization_max_discharge_w": "Maximum battery/inverter discharge power in kW that the LP optimizer may request for loads and export.",
               "optimization_battery_efficiency_learning": "Learn effective AC round-trip efficiency from completed battery cycles and apply it to physical SOC planning. Economic export decisions remain capped at the conservative legacy efficiency.",
-              "amber_forecast_confidence_enabled": "Reduce reliance on uncertain future Amber export spikes. Opt-in; may export earlier and miss a later higher price. This changes optimizer valuation only, not tariff prices or safety limits."
+              "amber_forecast_confidence_enabled": "Amber often forecasts export price spikes that never happen. When on (the default), the optimiser relies on them less and exports at good prices now instead of holding charge for a spike that may not come. It can occasionally miss a real later spike. This changes planning only, not your tariff prices or safety limits."
             }
           },
           "backup_v2x": {
@@ -2167,7 +2167,7 @@
               "optimization_max_charge_w": "Maximum total battery charge power in kW. The plan counts solar and grid charging together against this limit.",
               "optimization_max_discharge_w": "Maximum battery/inverter discharge power in kW that the LP optimizer may request for loads and export.",
               "optimization_battery_efficiency_learning": "Learn effective AC round-trip efficiency from completed battery cycles and apply it to physical SOC planning. Economic export decisions remain capped at the conservative legacy efficiency.",
-              "amber_forecast_confidence_enabled": "Reduce reliance on uncertain future Amber export spikes. Opt-in; may export earlier and miss a later higher price. This changes optimizer valuation only, not tariff prices or safety limits.",
+              "amber_forecast_confidence_enabled": "Amber often forecasts export price spikes that never happen. When on (the default), the optimiser relies on them less and exports at good prices now instead of holding charge for a spike that may not come. It can occasionally miss a real later spike. This changes planning only, not your tariff prices or safety limits.",
               "optimization_load_entity": "Optional recorder-backed live household load sensor for Smart Optimization history. Use a no-EV load sensor here if your home load history includes EV charging and you also add planned EV load separately.",
               "optimization_ev_integration": "Adds EV demand from PowerSync-managed charger schedules to Smart Optimization. Leave this off when the planned EV load forecast sensor already represents the same charging demand.",
               "optimization_use_historical_ev_data": "Learn weekday return times and remaining driving consumption while the car is away. Actual battery data takes over on return. Needs recorded vehicle SOC and home presence; your EV charging rules still apply.",
@@ -2339,7 +2339,7 @@
           "optimization_spread_import_enabled": "When enabled on supported batteries, Smart Optimization spreads planned grid charging across each same-price import window instead of using maximum charge power.",
           "optimization_disable_idle": "Replace every Smart Optimization idle hold action with self-consumption for any electricity provider. This takes precedence over Charge By Time.",
           "optimization_battery_efficiency_learning": "Learn effective AC round-trip efficiency from completed battery cycles and apply it to physical SOC planning. Economic export decisions remain capped at the conservative legacy efficiency.",
-          "amber_forecast_confidence_enabled": "Reduce reliance on uncertain future Amber export spikes. Opt-in; may export earlier and miss a later higher price. This changes optimizer valuation only, not tariff prices or safety limits.",
+          "amber_forecast_confidence_enabled": "Amber often forecasts export price spikes that never happen. When on (the default), the optimiser relies on them less and exports at good prices now instead of holding charge for a spike that may not come. It can occasionally miss a real later spike. This changes planning only, not your tariff prices or safety limits.",
           "battery_goal": "Standard plans for the lowest overall cost and values charge kept for later. Profit Max exports whenever it earns more than it costs. Cost Neutral exports only until today's supply and import costs are covered, then keeps the battery for the home.",
           "profit_max_enabled": "Let Smart Optimization prioritise profitable export opportunities instead of holding battery charge for later by default. Mutually exclusive with Cost Neutral.",
           "cost_neutral_enabled": "Allow discretionary battery export only until today's projected supply and import costs are offset, then preserve the battery for self-consumption. Natural solar export is not capped. Mutually exclusive with Profit Max.",
@@ -3093,7 +3093,7 @@
             },
             "data_description": {
               "tesla_ble_entity_prefix": "Only used for ESPHome bridges (Tesla BLE (ESPHome) or Both). Must match your ESPHome device name(s). For multiple vehicles: my_tesla, wifes_tesla. Default: tesla_ble. Not needed for Teslemetry Bluetooth.",
-              "tesla_ble_vehicle_mapping": "Only needed when Both mode controls more than one car. Enter VIN=prefix pairs separated by commas, for example 5YJTEST0000000001=tesla_bridge_a,5YJTEST0000000002=tesla_bridge_b. Cars without a mapping use Fleet API commands only."
+              "tesla_ble_vehicle_mapping": "Needed when PowerSync controls more than one Tesla: in Both mode, or with Tesla BLE (ESPHome) and several entity prefixes. Enter VIN=prefix pairs separated by commas, for example 5YJTEST0000000001=tesla_bridge_a,5YJTEST0000000002=tesla_bridge_b. In Both mode, cars without a mapping use Fleet API commands only. With Tesla BLE (ESPHome), a Wall Connector start for an unmapped VIN is not sent to any car."
             }
           },
           "ocpp_charger": {

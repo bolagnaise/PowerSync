@@ -2223,6 +2223,9 @@ DEFAULT_OPTIMIZATION_AI_SUMMARY_PROVIDER = "gemini"
 CONF_AWAY_ENABLED_AT = "away_enabled_at"    # ISO timestamp when away mode was turned on
 CONF_AWAY_DISABLED_AT = "away_disabled_at"  # ISO timestamp when away mode was turned off
 CONF_AMBER_FORECAST_CONFIDENCE_ENABLED = "amber_forecast_confidence_enabled"
+# On unless the owner turned it off. Amber forecasts often show export spikes
+# that never settle, so relying on them less is the safer default.
+DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED = True
 CONF_PROFIT_MAX_ENABLED = "profit_max_enabled"  # Whether profit maximisation mode is on
 CONF_COST_NEUTRAL_ENABLED = "cost_neutral_enabled"  # Cap daily battery-export earnings at projected costs
 # Optional $/day Cost Neutral target; unset means chase the daily supply charge.

@@ -1390,6 +1390,7 @@ from .const import (
     CONF_OPTIMIZATION_DISABLE_IDLE,
     CONF_OPTIMIZATION_BATTERY_EFFICIENCY_LEARNING,
     CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+    DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
     CONF_PROFIT_MAX_ENABLED,
     CONF_COST_NEUTRAL_ENABLED,
     CONF_COST_NEUTRAL_DAILY_TARGET,
@@ -1684,6 +1685,61 @@ def _kw_from_power_state(state: Any) -> float:
         state.state,
         (getattr(state, "attributes", None) or {}).get("unit_of_measurement"),
     )
+
+
+def _wall_connector_record_id(record: dict, index: int) -> str:
+    """Return the id that names a native Wall Connector's loadpoint row."""
+    return str(
+        record.get("wall_connector_id")
+        or record.get("id")
+        or record.get("din")
+        or record.get("serial_number")
+        or index
+    )
+
+
+def _wall_connector_loadpoint_vin(hass, entry, loadpoint_id: str | None) -> str | None:
+    """Return the VIN a Wall Connector loadpoint currently reports, if exact.
+
+    A connector row that did not merge into a vehicle row keeps the
+    ``wall_connector_<id>`` loadpoint id. Commands for it must act on the car
+    the connector names, never on the first Tesla in the registry (#480).
+    """
+    text = str(loadpoint_id or "")
+    if not text.startswith("wall_connector_"):
+        return None
+    wc_id = text[len("wall_connector_"):]
+    candidates: list[Any] = []
+    entry_data = (
+        getattr(hass, "data", {}).get(DOMAIN, {}).get(getattr(entry, "entry_id", None), {})
+        if entry is not None
+        else {}
+    )
+    coordinator = entry_data.get("tesla_coordinator") if isinstance(entry_data, dict) else None
+    coordinator_data = getattr(coordinator, "data", None) or {}
+    raw_wc = coordinator_data.get("wall_connectors_raw") or coordinator_data.get(
+        "wall_connectors"
+    )
+    for index, record in enumerate(_wall_connector_records(raw_wc)):
+        if _wall_connector_record_id(record, index) == wc_id:
+            candidates.append(record.get("vin") or record.get("vehicle_vin"))
+    if wc_id == "ha":
+        # Mirrors the HA-sensor connector observation in _get_ev_vehicles_status.
+        for state_obj in hass.states.async_all("sensor"):
+            eid = state_obj.entity_id.lower()
+            if (
+                "wall_connector" in eid
+                and "vehicle" in eid
+                and "power" not in eid
+                and not state_obj.attributes.get("unit_of_measurement")
+            ):
+                candidates.append(state_obj.state)
+    vins = {
+        str(value).strip().upper()
+        for value in candidates
+        if re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(value or "").strip().upper())
+    }
+    return next(iter(vins)) if len(vins) == 1 else None
 
 
 def _kw_from_wall_connector_power(value: Any) -> float:
@@ -3692,13 +3748,7 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
                 wc_connected,
                 wc_charging,
                 wc.get("vin") or wc.get("vehicle_vin"),
-                str(
-                    wc.get("wall_connector_id")
-                    or wc.get("id")
-                    or wc.get("din")
-                    or wc.get("serial_number")
-                    or wc_index
-                ),
+                _wall_connector_record_id(wc, wc_index),
                 wc_observed_at,
                 _wall_connector_record_device_ids(device_registry, wc),
             ))
@@ -18376,6 +18426,17 @@ class EVVehicleCommandView(HomeAssistantView):
             _LOGGER.debug(f"Vehicle ID {vehicle_id} is already a VIN")
             return vehicle_id
 
+        # A Wall Connector row acts on the vehicle the connector reports.
+        if vehicle_id and vehicle_id.startswith("wall_connector_"):
+            connector_vin = _wall_connector_loadpoint_vin(
+                self._hass, self._get_powersync_entry(), vehicle_id
+            )
+            if connector_vin:
+                _LOGGER.debug(
+                    "Wall Connector loadpoint %s reports VIN %s", vehicle_id, connector_vin
+                )
+                return connector_vin
+
         config = self._get_powersync_config()
         ev_provider = config.get(CONF_EV_PROVIDER, EV_PROVIDER_FLEET_API)
         device_registry = dr.async_get(self._hass)
@@ -18663,12 +18724,10 @@ class EVVehicleCommandView(HomeAssistantView):
                     )
                     return True
                 if plugged is False:
-                    _LOGGER.debug(
-                        "Vehicle unplugged from %s charging state: %s",
-                        charging_state_entity,
-                        state.state,
-                    )
-                    return False
+                    # Checked after the current normalized status below: Fleet
+                    # keeps "disconnected" while the car is not polled, while
+                    # the Wall Connector names this car as plugged in (#480).
+                    negative_binary_evidence = charging_state_entity
 
         # The dashboard derives `is_connected` from the normalized vehicle
         # status, which includes identity-safe Wall Connector observations.
@@ -18680,8 +18739,17 @@ class EVVehicleCommandView(HomeAssistantView):
         entry = self._get_powersync_entry()
         if entry and vehicle_vin:
             for vehicle in _get_ev_vehicles_status(self._hass, entry):
+                # An unmatched Wall Connector row names its car only through
+                # the exact VIN the connector currently reports.
+                matches = (
+                    _wall_connector_loadpoint_vin(
+                        self._hass, entry, vehicle.get("vehicle_id")
+                    ) == vehicle_vin.strip().upper()
+                    if vehicle.get("_wall_connector_vehicle_unmatched")
+                    else _vehicle_matches_identifier(vehicle, vehicle_vin)
+                )
                 if (
-                    _vehicle_matches_identifier(vehicle, vehicle_vin)
+                    matches
                     and vehicle.get("site_presence") != "away"
                     and vehicle.get("is_connected") is True
                 ):
@@ -18693,7 +18761,7 @@ class EVVehicleCommandView(HomeAssistantView):
 
         if negative_binary_evidence:
             _LOGGER.debug(
-                "Vehicle unplugged from %s with no overriding charging-state or BLE evidence",
+                "Vehicle unplugged from %s with no overriding BLE or current connector evidence",
                 negative_binary_evidence,
             )
             return False
@@ -39562,7 +39630,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if any(state.get("active") for state in (force_charge_state, force_discharge_state, hold_soc_state, self_consumption_state)):
                 raise HomeAssistantError("Previous battery control cleanup remains pending")
         pending = any(state.get("powerwall_local_dispatch") for state in (force_charge_state, force_discharge_state))
-        if (_local_powerwall_runtime.get("powerwall_dispatch_fallback_pending")
+        # A fixed battery output (the 0 W idle lease) has no tariff form, so the
+        # targetless fallback below must not swallow it (ticket 251).
+        if (fixed_output is None and _local_powerwall_runtime.get("powerwall_dispatch_fallback_pending")
                 and _control_call_source(call) == "optimizer" and not pending):
             # A new targetless solve must bound the very first tariff fallback.
             # Keep that path for this setup generation rather than repeatedly
@@ -39687,7 +39757,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _cancel_all_force_timers("local Powerwall dispatch")
             _command_generation[0] += 1
             local_generation = _command_generation[0]
-            _local_powerwall_runtime["powerwall_dispatch_fallback_pending"] = False
+            if fixed_output is None:
+                # A 0 W idle lease does not decide the targetless route.
+                _local_powerwall_runtime["powerwall_dispatch_fallback_pending"] = False
             other.update(active=False, expires_at=None, hardware_expires_at=None)
             other.pop("powerwall_local_dispatch", None)
             other.pop("battery_output_operation_id", None)
@@ -39976,13 +40048,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         stop=_end_battery_output, allowed=_battery_output_allowed)
     _local_powerwall_runtime["battery_output_control"] = _output_control
 
+    def _zero_power_idle_refused(result, reason):
+        """Log why the 0 W idle lease was not sent (ticket 251); once per reason at INFO."""
+        level = logging.DEBUG if _local_powerwall_runtime.get("zero_power_idle_refusal") == reason else logging.INFO
+        _local_powerwall_runtime["zero_power_idle_refusal"] = reason
+        _LOGGER.log(level, "Powerwall 0 W idle hold not sent: %s", reason)
+        return result
+
     async def _zero_power_optimizer_idle(duration_seconds=600):
         """Acquire a bounded idle lease through the same physical owner."""
         from .powerwall_host import local_battery_dispatch_configured
         if not local_battery_dispatch_configured(entry.data):
-            return None  # Unpaired sites retain their existing hold mechanism.
+            # Unpaired sites retain their existing hold mechanism.
+            return _zero_power_idle_refused(None, "Powerwall gateway is not paired")
         if not _battery_output_allowed(automatic=True):
-            return False
+            return _zero_power_idle_refused(
+                False, "local battery control is unavailable (monitoring mode, setup, "
+                "settings recovery or Max Backup in progress)")
         from .powerwall_local.control_method import control_method, gateway_fault_active, local_retry_held
         method = control_method({**entry.data, **entry.options})
         if ((method == "local" and local_retry_held(_local_powerwall_runtime))
@@ -39990,21 +40072,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # A gateway that just failed gets its recovery time: 15 minutes on
             # Local V1R, the hour-long Tariff hold on Automatic. The caller's
             # existing fallback for a refused idle lease applies.
-            return False
+            return _zero_power_idle_refused(
+                False, "waiting after a recent gateway fault or local-control refusal")
         states = (force_charge_state, force_discharge_state, hold_soc_state, self_consumption_state)
         if any(s.get("active") and s.get("source") != "optimizer" for s in states):
-            return False
+            return _zero_power_idle_refused(False, "a manual battery control is active")
         operation = {"power_w": 0, "operation_id": _output_uuid4().hex,
                      "expires_at": time.time() + max(60, min(int(duration_seconds), 86400)),
                      "expected_control_revision": _battery_output_revision()}
         async with _local_powerwall_route_lock:
             if not _battery_output_allowed(automatic=True):
-                return False
+                return _zero_power_idle_refused(False, "local battery control became unavailable")
             call = ServiceCall(hass, DOMAIN, "dispatch_battery_power",
                                {"source": "optimizer", "entry_id": entry.entry_id, "power_w": 0})
             result = await _try_local_powerwall_force_locked("charge", call, duration_seconds / 60, 0,
                                                             fixed_output=operation)
-            return bool(result and result.get("success"))
+            if not (result and result.get("success")):
+                return _zero_power_idle_refused(False, "the battery dispatch did not report success")
+            _local_powerwall_runtime.pop("zero_power_idle_refusal", None)
+            return True
 
     _local_powerwall_runtime["async_zero_power_optimizer_idle"] = _zero_power_optimizer_idle
 
@@ -55159,7 +55245,10 @@ class OptimizationSettingsView(HomeAssistantView):
                 "amber_forecast_confidence_enabled": bool(
                     config_entry and config_entry.options.get(
                         CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
-                        config_entry.data.get(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, False),
+                        config_entry.data.get(
+                            CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                            DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                        ),
                     ) is True
                 ),
                 "cost_neutral_enabled": bool(

@@ -10271,6 +10271,28 @@ def test_preserve_failed_zero_hold_renewal_applies_reserve_fallback(opt_module):
     assert coordinator._scheduled_ev_no_discharge_active is True
 
 
+def test_preserve_refused_zero_hold_logs_why_it_used_the_reserve_hold(opt_module, caplog):
+    """Ticket 251: the reserve fallback above 80% gave no reason in the log."""
+    coordinator, battery, _state, holds, runtime = _preserve_site(opt_module, soc=95, method='auto')
+
+    async def refused():
+        holds.append('refused')
+        return False
+
+    runtime['async_zero_power_optimizer_idle'] = refused
+    coordinator._set_idle_hold_mode = lambda *_a, **_k: _async_value(True)
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(coordinator._set_scheduled_ev_no_discharge_mode(battery, 'price level'))
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any('Powerwall above 80% but the 0 W Powerwall hold was not applied' in m for m in infos)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(coordinator._set_scheduled_ev_no_discharge_mode(battery, 'price level'))
+    # A repeated reason drops to DEBUG instead of filling the log every cycle.
+    assert not [r for r in caplog.records if r.levelno == logging.INFO and '0 W Powerwall hold' in r.getMessage()]
+    assert holds == ['refused', 'refused']
+
+
 def test_preserve_release_clears_zero_hold(opt_module):
     coordinator, battery, _state, holds, _runtime = _preserve_site(opt_module, soc=96)
     plan = SimpleNamespace(action='self_consumption', power_w=0, timestamp=datetime.now(timezone.utc))
@@ -16115,3 +16137,32 @@ def test_cost_neutral_daily_target_setting_persists_clears_and_validates(
         assert result["success"] is False
         assert "Cost Neutral daily target" in result["error"]
     assert len(updates) == writes_before
+
+
+@pytest.mark.parametrize('soc', [90, 100])
+def test_plain_idle_renews_zero_hold_without_resuming(opt_module, soc):
+    """Ticket 480: a repeat idle cycle must not cancel its own 0 W idle lease.
+
+    It was treated as a stale optimizer force charge: "LP changed mind
+    (charge → idle)" resumed normal operation, or the grid-charge cap
+    cancelled it at 100%, so the battery discharged during every idle slot.
+    """
+    coordinator, battery, state, holds, runtime = _full_free_import_site(opt_module, price=0.30)
+    coordinator._entry.entry_id = coordinator.entry_id
+    runtime['powerwall_local']['coordinator'].data.soc = soc
+    idle = SimpleNamespace(action='idle', power_w=0, timestamp=datetime.now(timezone.utc))
+    run = lambda action: asyncio.run(coordinator._execute_optimizer_action(action))
+
+    run(idle)
+    run(idle)
+    assert len(holds) == 2
+    assert battery.restore_normal_calls == 0
+    assert battery.self_consumption_calls == 0
+    assert state['active'] is True
+    assert coordinator._last_executed_action == 'idle'
+
+    # Leaving idle still releases the lease.
+    run(SimpleNamespace(action='self_consumption', power_w=0, timestamp=datetime.now(timezone.utc)))
+    assert battery.restore_normal_calls == 1
+    assert coordinator._last_executed_action == 'self_consumption'
+    assert len(holds) == 2

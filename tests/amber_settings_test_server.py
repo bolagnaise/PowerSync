@@ -29,6 +29,10 @@ dispatcher = types.ModuleType('homeassistant.helpers.dispatcher')
 dispatcher.async_dispatcher_send = lambda *args: None
 sys.modules[dispatcher.__name__] = dispatcher
 
+DEFAULT_ENABLED = next(
+    n.value.value for n in ast.parse((ROOT / 'custom_components/power_sync/const.py').read_text()).body
+    if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED'
+)
 restore = next(n for n in ast.walk(ast.parse((ROOT / 'custom_components/power_sync/optimization/coordinator.py').read_text()))
                if isinstance(n, ast.Assign) and any(ast.unparse(t) == 'self._config.amber_forecast_confidence_enabled' for t in n.targets)
                and isinstance(n.value, ast.Compare))
@@ -37,6 +41,7 @@ def recreate():
     coordinator = module.OptimizationCoordinator(hass=hass, entry_id=entry.entry_id, battery_system='tesla', battery_controller=SimpleNamespace(), entry=entry)
     exec(compile(ast.Module(body=[restore], type_ignores=[]), '<real-config-restore>', 'exec'), {
         'self': coordinator, 'CONF_AMBER_FORECAST_CONFIDENCE_ENABLED': 'amber_forecast_confidence_enabled',
+        'DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED': DEFAULT_ENABLED,
     })
     coordinator._config.profit_max_enabled = True
     coordinator.async_set_updated_data = lambda data: None

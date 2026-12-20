@@ -2973,6 +2973,32 @@ def test_automatic_gateway_hold_applies_to_optimizer_zero_power_idle_lease():
     asyncio.run(run())
 
 
+def test_targetless_tariff_fallback_does_not_swallow_optimizer_zero_power_idle_lease():
+    """Ticket 251: after one targetless local failure, Automatic's EV-preserve
+    0 W lease silently returned None without a command, so a Powerwall above
+    80% kept supplying the car through the 80%-capped reserve hold."""
+    async def run():
+        ns, c, client, saved = load_routing(tesla_control_method='auto')
+        runtime = ns['_local_powerwall_runtime']
+        runtime['powerwall_dispatch_fallback_pending'] = True
+        from datetime import timezone
+        ns['timezone'] = timezone  # The harness strips module imports.
+        ns['check_battery_soc_target'] = module.check_battery_soc_target
+        idle = {'power_w': 0, 'operation_id': 'idle', 'expires_at': __import__('time').time() + 600,
+                'expected_control_revision': 0}
+        try:
+            async with ns['_local_powerwall_route_lock']:
+                result = await ns['_try_local_powerwall_force_locked'](
+                    'charge', call(source='optimizer', power_w=0), 10, 0, fixed_output=idle)
+            assert result is not None
+            client.dispatch_battery_power.assert_awaited()
+            # The lease does not decide the targetless route.
+            assert runtime['powerwall_dispatch_fallback_pending'] is True
+        finally:
+            await c.stop()
+    asyncio.run(run())
+
+
 def test_manual_local_command_is_not_held_by_a_recent_gateway_fault():
     async def run():
         from test_powerwall_control_method import policy

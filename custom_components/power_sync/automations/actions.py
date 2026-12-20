@@ -95,8 +95,10 @@ from ..solar_surplus_config import (
     solar_surplus_price_allows_charging,
 )
 from ..tesla_ble_mapping import (
+    TeslaBleMappingError,
     canonical_tesla_vehicle_id,
     coalesce_paired_vehicle_configs,
+    parse_tesla_ble_vehicle_mapping,
     resolve_ble_prefixes,
     vehicle_ble_prefix,
 )
@@ -3368,6 +3370,19 @@ def _resolve_ble_prefix_for_vehicle(
         and vehicle_vin.isalnum()
         and not vehicle_vin.isdigit()
     )
+    if is_vehicle_vin and config.get(CONF_EV_PROVIDER) == EV_PROVIDER_TESLA_BLE:
+        # An explicit VIN=prefix entry is the configured physical identity of
+        # that bridge (the same one the Wall Connector row uses). It must win
+        # over the multi-bridge ambiguity refusal below (#480).
+        try:
+            ble_mapping = parse_tesla_ble_vehicle_mapping(
+                config.get(CONF_TESLA_BLE_VEHICLE_MAPPING)
+            )
+        except TeslaBleMappingError:
+            ble_mapping = {}
+        mapped_prefix = ble_mapping.get(vehicle_vin.upper())
+        if mapped_prefix and mapped_prefix in resolved_prefixes:
+            return mapped_prefix
     if (
         is_vehicle_vin
         and config.get(CONF_EV_PROVIDER) == EV_PROVIDER_TESLA_BLE

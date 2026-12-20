@@ -1404,6 +1404,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and state.get("power_w") == 0
         )
 
+    def _note_ev_preserve_zero_hold_skipped(self, why: str) -> None:
+        """Say why the 0 W hold fell back to the 80%-capped reserve hold (ticket 251)."""
+        repeated = getattr(self, "_ev_preserve_zero_hold_skip_reason", None) == why
+        self._ev_preserve_zero_hold_skip_reason = why
+        _LOGGER.log(
+            logging.DEBUG if repeated else logging.INFO,
+            "Scheduled EV preserve: Powerwall above 80%% but %s; using the "
+            "backup-reserve hold, which cannot stop discharge above 80%%",
+            why,
+        )
+
     async def _hold_powerwall_for_ev_preserve(self, reason: str) -> bool | None:
         """Block Powerwall discharge for Preserve home battery above 80%.
 
@@ -1414,18 +1425,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         existing reserve-based no-discharge hold.
         """
         holding = self._ev_preserve_zero_hold_active()
-        if (
-            self.battery_system != "tesla"
-            or self._powerwall_control_method() not in ("local", "auto")
-        ):
+        if self.battery_system != "tesla":
+            return None
+        method = self._powerwall_control_method()
+        if method not in ("local", "auto"):
+            _LOGGER.debug(
+                "Scheduled EV preserve: 0 W Powerwall hold not used with the %s control method",
+                method,
+            )
             return None
         zero_hold = self._powerwall_runtime().get("async_zero_power_optimizer_idle")
         if not callable(zero_hold):
+            _LOGGER.debug("Scheduled EV preserve: 0 W Powerwall hold is not set up")
             return None
         if not holding:
             soc, _ = await self._get_battery_state()
             if soc is None or soc <= 0.80:
-                return None  # The reserve hold works up to 80%.
+                # The reserve hold works up to 80%.
+                _LOGGER.debug(
+                    "Scheduled EV preserve: Powerwall at or below 80%%; using the backup-reserve hold"
+                )
+                return None
         now = time.monotonic()
         if holding and now - self._ev_preserve_zero_hold_at < 240:
             return True
@@ -1437,6 +1457,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.info("Scheduled EV preserve: 0 W Powerwall hold failed: %s", err)
             held = False
         if held is not True:
+            self._note_ev_preserve_zero_hold_skipped(
+                "the 0 W Powerwall hold was not applied (see the preceding Powerwall line)"
+            )
             self._ev_preserve_zero_hold_at = None
             self._ev_preserve_zero_hold_operation = None
             if holding:
@@ -1444,6 +1467,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # reserve fallback apply instead of the no-discharge dedup.
                 self._scheduled_ev_no_discharge_active = False
             return None
+        self._ev_preserve_zero_hold_skip_reason = None
         self._ev_preserve_zero_hold_at = now
         self._ev_preserve_zero_hold_operation = (
             self._powerwall_runtime().get("force_charge_state") or {}
@@ -2519,7 +2543,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @property
     def amber_forecast_confidence_enabled(self) -> bool:
-        """Return the saved opt-in, independently of optimizer goals."""
+        """Return the saved setting (on by default), independently of optimizer goals."""
         return bool(getattr(self._config, "amber_forecast_confidence_enabled", False))
 
     def set_amber_forecast_confidence_enabled(self, enabled: bool) -> bool:
@@ -6585,6 +6609,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._entry:
             from ..const import (
                 CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
                 CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
                 CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT,
                 CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS,
@@ -6683,7 +6708,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._config.amber_forecast_confidence_enabled = (
                 self._entry.options.get(
                     CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
-                    self._entry.data.get(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, False),
+                    self._entry.data.get(
+                        CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                        DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                    ),
                 ) is True
             )
             profit_max = self._entry.options.get(
@@ -13996,6 +14024,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and not runtime.get("_goodwe_load_following_replaced", False)
         )
 
+    def _optimizer_idle_zero_hold_continues(self, action: Any, runtime_action: Any) -> bool:
+        """True when a plain idle slot keeps the optimizer's 0 W idle lease."""
+        if (
+            getattr(action, "action", None) != "idle"
+            or runtime_action != "idle"
+            or getattr(self, "battery_system", None) != "tesla"
+            or getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
+            or getattr(self, "_last_executed_action", None) != "idle"
+            or self._should_disable_idle_schedule()
+        ):
+            return False
+        state = self._powerwall_runtime().get("force_charge_state") or {}
+        return (
+            state.get("active") is True
+            and state.get("source") == "optimizer"
+            and state.get("powerwall_local_dispatch") is True
+            and state.get("power_target_basis") == "battery_output"
+            and state.get("power_w") == 0
+        )
+
     def _full_battery_hold_active(self) -> bool:
         """True while this plan's 0 W full-battery hold still owns the gateway."""
         state = self._powerwall_runtime().get("force_charge_state") or {}
@@ -14547,6 +14595,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             # The EV-preserve 0 W hold is renewed by the preserve override
             # below; restoring it as a stale charge let the battery feed the car.
+            force_state = {"active": False}
+        if (
+            force_state and force_state.get("active")
+            and self._optimizer_idle_zero_hold_continues(action, runtime_action)
+        ):
+            # The idle branch below renews the optimizer's own 0 W idle lease.
+            # Cancelling it as a stale force charge resumed normal operation
+            # every cycle, so the battery discharged during idle (ticket 480).
             force_state = {"active": False}
         if force_state and force_state.get("active"):
                 force_type = force_state.get("type", "unknown")
