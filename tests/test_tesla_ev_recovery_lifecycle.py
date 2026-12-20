@@ -439,8 +439,10 @@ async def test_recover_service_routes_exact_entry_and_reports_boolean_failure(mo
     hass.data["power_sync"][second.entry_id] = {"_tesla_ev_recovery_sidecar": recovery._new_sidecar()}
     calls = []
 
-    async def recover(_hass, selected, vin, *, incident_id=None):
+    async def recover(_hass, selected, vin, *, incident_id=None, reasons=None):
         calls.append((selected.entry_id, vin, incident_id))
+        if selected is not first:
+            reasons.append("ble_connection_switch_not_on:switch.bridge_ble_connection")
         return selected is first
 
     monkeypatch.setattr(stock, "async_recover_vehicle_transport", recover)
@@ -452,9 +454,12 @@ async def test_recover_service_routes_exact_entry_and_reports_boolean_failure(mo
     result = await service(SimpleNamespace(data={"entry_id": first.entry_id, "vin": VIN.lower(), "incident_id": "incident-a"}))
     assert result["success"] is True
     assert result["vin"] == VIN
+    assert "error" not in result
     assert calls == [(first.entry_id, VIN, "incident-a")]
     result = await service(SimpleNamespace(data={"entry_id": second.entry_id, "vin": VIN}))
     assert result["success"] is False
+    # #480: a held recovery names its refusing check instead of a bare False.
+    assert result["error"] == "ble_connection_switch_not_on:switch.bridge_ble_connection"
     assert calls[-1] == (second.entry_id, VIN, None)
     _close(tasks)
 

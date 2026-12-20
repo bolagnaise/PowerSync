@@ -1353,3 +1353,75 @@ async def test_adapter_recovery_retires_current_hazard_preserves_other_vin_after
     assert recovery.get_vehicle_route(restored, entry, VIN_A) is None
     assert not recovery.ble_quarantined(restored, bridge_a.prefix)
     assert recovery.ble_quarantined(restored, bridge_b.prefix)
+
+
+@pytest.mark.asyncio
+async def test_operator_recovery_reports_the_refusing_check(harness, monkeypatch):
+    """#480: a held recovery must name the check that stopped it."""
+    hass, entry = harness
+    bridge = _bridge(hass, entry, VIN_A)
+    observation_module = importlib.import_module("power_sync.tesla_ev_observation")
+    binding = {"vin": VIN_A, "domain": "teslemetry", "config_entry_id": "native-config",
+               "device_id": "native-device", "producer_identity": "native:producer"}
+    monkeypatch.setattr(observation_module, "independent_tesla_source_binding",
+                        lambda *_: binding)
+
+    # Nothing unresolved on this bridge (for example rows bound to another device).
+    reasons: list[str] = []
+    assert not await stock.async_recover_vehicle_transport(hass, entry, VIN_A, reasons=reasons)
+    assert reasons == ["no_unresolved_commands_on_this_bridge"]
+
+    # The radio switch is off.
+    hass.states_by_id["switch.bridge_a_ble_connection"].state = "off"
+    reasons = []
+    assert not await stock.async_recover_vehicle_transport(hass, entry, VIN_A, reasons=reasons)
+    assert reasons == ["ble_connection_switch_not_on:switch.bridge_a_ble_connection"]
+    hass.states_by_id["switch.bridge_a_ble_connection"].state = "on"
+
+    # No independent Fleet/Teslemetry source for the VIN.
+    monkeypatch.setattr(observation_module, "independent_tesla_source_binding",
+                        lambda *_: None)
+    reasons = []
+    assert not await stock.async_recover_vehicle_transport(hass, entry, VIN_A, reasons=reasons)
+    assert reasons == ["independent_tesla_source_unavailable"]
+    monkeypatch.setattr(observation_module, "independent_tesla_source_binding",
+                        lambda *_: binding)
+
+    # A bridge without the restart button is named, not silently refused.
+    restart = hass.entities.pop("button.bridge_a_restart")
+    reasons = []
+    assert not await stock.async_recover_vehicle_transport(hass, entry, VIN_A, reasons=reasons)
+    assert reasons == ["stock_bridge_entity_missing:button.bridge_a_restart"]
+    hass.entities["button.bridge_a_restart"] = restart
+
+    # Unsupported bridge firmware names the reported version.
+    bridge_reasons: list[str] = []
+    monkeypatch.setattr(stock, "STOCK_PROFILES", {})
+    assert stock.resolve_stock_bridge(hass, entry, VIN_A, reasons=bridge_reasons) is None
+    assert bridge_reasons == [
+        f"stock_bridge_firmware_unsupported:{PROJECT}/2026.8.0/2026.6.5"]
+    assert bridge.prefix == "bridge_a"
+
+
+@pytest.mark.asyncio
+async def test_operator_recovery_reports_recorded_cycle_error(harness, monkeypatch):
+    hass, entry = harness
+    bridge = _bridge(hass, entry, VIN_A)
+    runtime = hass.data["power_sync"][entry.entry_id]
+    incident = {"incident_id": "held", "phase": "held",
+                "current_candidate_vehicles": [VIN_A],
+                "current_candidate_producers": [bridge.identity]}
+    runtime["_tesla_ev_recovery_sidecar"]["incidents"]["held"] = incident
+    observation_module = importlib.import_module("power_sync.tesla_ev_observation")
+    monkeypatch.setattr(observation_module, "independent_tesla_source_binding", lambda *_: {
+        "vin": VIN_A, "domain": "teslemetry", "config_entry_id": "native-config",
+        "device_id": "native-device", "producer_identity": "native:producer"})
+
+    async def failed(*_args, **_kwargs):
+        incident["last_error"] = "uptime_not_reset"
+        return False
+
+    monkeypatch.setattr(recovery, "async_recover_stock", failed)
+    reasons: list[str] = []
+    assert not await stock.async_recover_vehicle_transport(hass, entry, VIN_A, reasons=reasons)
+    assert reasons == ["recovery_cycle_failed:uptime_not_reset"]

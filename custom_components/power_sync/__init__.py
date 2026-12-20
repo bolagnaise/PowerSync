@@ -49994,9 +49994,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             return {"success": False, "vin": vin, "error": "invalid_incident_id", "recovery": None}
         if not isinstance(hass.data.get(DOMAIN, {}).get(entry.entry_id), dict):
             return {"success": False, "vin": vin, "error": "entry_unavailable", "recovery": None}
+        reasons: list[str] = []
         try:
             success = await async_recover_vehicle_transport(
-                hass, entry, vin, incident_id=incident_id
+                hass, entry, vin, incident_id=incident_id, reasons=reasons,
             )
         except asyncio.CancelledError:
             raise
@@ -50006,11 +50007,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "success": False, "vin": vin, "error": "recovery_failed",
                 "recovery": recovery_sidecar_snapshot(hass, entry),
             }
-        return {
-            "success": success is True,
-            "vin": vin,
-            "recovery": recovery_sidecar_snapshot(hass, entry),
-        }
+        result: dict[str, Any] = {"success": success is True, "vin": vin}
+        if success is not True:
+            # Name the check that stopped recovery so the operator does not
+            # have to search the journal for an unlogged early refusal.
+            reason = reasons[-1] if reasons else "recovery_not_completed"
+            result["error"] = reason
+            _LOGGER.warning("EV transport recovery for %s remains held: %s", vin, reason)
+        result["recovery"] = recovery_sidecar_snapshot(hass, entry)
+        return result
 
     async def handle_recover_ev_headroom(call: ServiceCall) -> dict[str, Any]:
         """Read fresh stop proof for an exact retained EV reservation."""

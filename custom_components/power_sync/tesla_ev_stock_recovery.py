@@ -188,42 +188,55 @@ class StockBridge:
 
 def resolve_stock_bridge(
     hass: Any, entry: Any, vin: str, *, require_uptime: bool = True,
+    reasons: list[str] | None = None,
 ) -> StockBridge | None:
-    """Resolve only the configured VIN's enabled exact ESPHome producer."""
+    """Resolve only the configured VIN's enabled exact ESPHome producer.
+
+    ``reasons`` optionally receives the failed check so an operator-run
+    recovery can report why the bridge was not accepted.
+    """
+    def refuse(reason: str) -> None:
+        if reasons is not None:
+            reasons.append(reason)
+        return None
+
     # This synchronous function is called repeatedly from await-boundary
     # fences.  It must never perform package metadata I/O on the event loop.
     host_source = _stock_host_source(hass)
     if host_source is None:
-        return None
+        return refuse("stock_host_contract_unavailable")
     from .tesla_ble_mapping import resolve_ble_prefixes, vehicle_ble_prefix
     config = {**entry.data, **entry.options}
     prefix = vehicle_ble_prefix(config, vin, resolved_prefixes=resolve_ble_prefixes(hass, config))
     if not prefix:
-        return None
+        return refuse("ble_prefix_not_mapped")
     entities = {"charger": f"switch.{prefix}_charger",
                 "restart": f"button.{prefix}_restart",
                 "uptime": f"sensor.{prefix}_uptime",
                 "radio": f"switch.{prefix}_ble_connection"}
     identities = {key: _identity(hass, entity_id) for key, entity_id in entities.items()}
-    if any(identity is None for identity in identities.values()):
-        return None
+    missing = [entities[key] for key, identity in identities.items() if identity is None]
+    if missing:
+        return refuse("stock_bridge_entity_missing:" + ",".join(missing))
     charger = identities["charger"]
     if any(identity["platform"] != "esphome" or any(
         identity[key] != charger[key] for key in ("config_entry_id", "device_id")
     ) for identity in identities.values()):
-        return None
+        return refuse("stock_bridge_entities_not_one_esphome_device")
     config_entry = hass.config_entries.async_get_entry(charger["config_entry_id"])
     runtime_data = getattr(config_entry, "runtime_data", None)
     info = getattr(runtime_data, "device_info", None)
     metadata = tuple(str(getattr(info, key, "")) for key in (
         "project_name", "project_version", "esphome_version"))
-    if metadata not in STOCK_PROFILES or getattr(runtime_data, "client", None) is None:
-        return None
+    if metadata not in STOCK_PROFILES:
+        return refuse("stock_bridge_firmware_unsupported:" + "/".join(metadata))
+    if getattr(runtime_data, "client", None) is None:
+        return refuse("stock_bridge_not_connected")
     runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-    if not isinstance(runtime, dict) or (
-        require_uptime and _uptime(hass, entities["uptime"]) is None
-    ):
-        return None
+    if not isinstance(runtime, dict):
+        return refuse("entry_unavailable")
+    if require_uptime and _uptime(hass, entities["uptime"]) is None:
+        return refuse("stock_bridge_uptime_unavailable")
     return StockBridge(
         str(vin), prefix, identities, runtime_data, runtime, metadata, host_source
     )
@@ -464,8 +477,13 @@ async def async_recover_vehicle_transport(
     hass: Any, entry: Any, vin: str, *, incident_id: str | None = None,
     automatic: bool = False,
     background_authorize: Callable[[], bool] | None = None,
+    reasons: list[str] | None = None,
 ) -> bool:
-    """Recover one exact stock producer without changing charging settings."""
+    """Recover one exact stock producer without changing charging settings.
+
+    ``reasons`` optionally receives the check that stopped this recovery
+    before the incident machinery recorded its own ``last_error``.
+    """
     from .const import CONF_EV_PROVIDER, EV_PROVIDER_BOTH, EV_PROVIDER_FLEET_API
     from .tesla_ev_observation import (
         async_read_independent_tesla_vehicle,
@@ -479,19 +497,31 @@ async def async_recover_vehicle_transport(
     )
     background = background_authorize is not None
 
+    def fail(reason: str) -> bool:
+        if reasons is not None:
+            reasons.append(reason)
+        return False
+
     def permitted():
         return background_authorize is None or background_authorize()
 
-    if not permitted() or not await async_prepare_stock_host_contract(hass) or not permitted():
-        return False
-    bridge = resolve_stock_bridge(hass, entry, str(vin))
+    if not permitted():
+        return fail("not_permitted")
+    if not await async_prepare_stock_host_contract(hass):
+        return fail("stock_host_contract_unavailable")
+    if not permitted():
+        return fail("not_permitted")
+    bridge_reasons: list[str] = []
+    bridge = resolve_stock_bridge(hass, entry, str(vin), reasons=bridge_reasons)
     if bridge is None:
-        return False
+        return fail(bridge_reasons[-1] if bridge_reasons else "stock_bridge_unresolved")
     source_binding = independent_tesla_source_binding(hass, str(vin))
     radio_entity = bridge.identities["radio"]["entity_id"]
     radio = hass.states.get(radio_entity)
-    if source_binding is None or getattr(radio, "state", None) != "on":
-        return False
+    if source_binding is None:
+        return fail("independent_tesla_source_unavailable")
+    if getattr(radio, "state", None) != "on":
+        return fail(f"ble_connection_switch_not_on:{radio_entity}")
 
     def observation_matches(observation):
         return observation is not None and all(
@@ -515,13 +545,13 @@ async def async_recover_vehicle_transport(
     locks = runtime.setdefault("_tesla_stock_recovery_locks", {})
     lock = locks.setdefault(bridge.producer, asyncio.Lock())
     if lock.locked():
-        return False
+        return fail("recovery_already_running")
     async with lock:
         if not permitted():
-            return False
+            return fail("not_permitted")
         snapshot = recovery_sidecar_snapshot(hass, entry)
         if snapshot is None:
-            return False
+            return fail("recovery_journal_unavailable")
         idle_after = _background_proof_cutoff(snapshot, bridge) if background else None
         if background and (idle_after is None or not idle_observed(idle_after)):
             return False
@@ -535,12 +565,12 @@ async def async_recover_vehicle_transport(
         if incident is None:
             covered = _covered_records(snapshot, bridge)
             if not covered:
-                return False
+                return fail("no_unresolved_commands_on_this_bridge")
             affected = list(dict.fromkeys(item["vehicle_id"] for item in covered))
             # A physical bridge can retire all its old VIN authority, but the
             # currently supported explicit mapping is one VIN per bridge.
             if affected != [str(vin)]:
-                return False
+                return fail("bridge_commands_cover_other_vehicles")
             incident = await async_record_evidence_loss(
                 hass, entry, kind="command_uncertainty", covered_attempts=covered,
                 candidate_producers=[bridge.identity], candidate_vehicles=affected,
@@ -548,14 +578,14 @@ async def async_recover_vehicle_transport(
                 scope_basis={"kind": "recorded_binding_and_current_registry"},
             )
             if incident is None:
-                return False
+                return fail("incident_not_recorded")
             snapshot = recovery_sidecar_snapshot(hass, entry)
             confirmed = await async_confirm_recovery_scope(
                 hass, entry, incident["incident_id"], expected_revision=snapshot["revision"],
                 automatic=True,
             )
             if not confirmed:
-                return False
+                return fail("recovery_scope_not_confirmed")
             incident = confirmed
         elif (isinstance(incident, Mapping)
               and incident.get("kind") == "command_uncertainty"
@@ -575,18 +605,18 @@ async def async_recover_vehicle_transport(
                 automatic=True,
             )
             if not confirmed:
-                return False
+                return fail("recovery_scope_not_confirmed")
             incident = confirmed
         if (not isinstance(incident, Mapping)
                 or incident.get("current_candidate_vehicles") != [str(vin)]
                 or incident.get("current_candidate_producers") != [bridge.identity]):
-            return False
+            return fail("incident_scope_mismatch")
         if incident.get("phase") == "released":
             return True
         last_error_at = incident.get("last_error_at")
         if ((automatic or background) and type(last_error_at) in (int, float)
                 and time.time() - last_error_at < AUTOMATIC_RECOVERY_RETRY_SECONDS):
-            return False
+            return fail("automatic_retry_backoff")
         prior_reset_at = incident.get("reset_started_at")
         if background and prior_reset_at is not None:
             if (type(prior_reset_at) not in (int, float) or not math.isfinite(prior_reset_at)
@@ -743,7 +773,7 @@ async def async_recover_vehicle_transport(
                 _observations[vehicle]["converged_observation"] = reconciliation_evidence(second)
             return bool(first_observations)
 
-        return await async_recover_stock(
+        recovered = await async_recover_stock(
             hass, entry, incident_id=incident["incident_id"],
             profile=bridge.profile, identity=bridge.identity,
             restart=restart, wait_disconnected=transaction.disconnected,
@@ -751,3 +781,10 @@ async def async_recover_vehicle_transport(
             read_uptime=transaction.uptime, quiesce=quiesce,
             observe=observe, reconcile=reconcile,
         )
+        if recovered is not True:
+            after = recovery_sidecar_snapshot(hass, entry) or {}
+            last_error = (after.get("incidents", {}).get(incident["incident_id"]) or {}).get(
+                "last_error")
+            return fail(f"recovery_cycle_failed:{last_error}" if last_error
+                        else "recovery_cycle_failed")
+        return True
