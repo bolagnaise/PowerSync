@@ -6965,3 +6965,25 @@ def test_fresh_ble_readings_are_primary_over_newer_fleet(ble_age_minutes, expect
 
     assert fleet["battery_level"] == expected
     assert fleet["charge_limit_soc"] == (80 if expected == 54 else 70)
+
+
+def test_cached_ble_plug_value_keeps_its_original_age():
+    """Codex P2: a flap going unavailable must not refresh a cached plug value."""
+    power_sync = _power_sync_module()
+    now = datetime.now(timezone.utc)
+    hass, _entry, _native, _now = _stale_active_fleet_with_disconnected_ble(power_sync)
+    cached_at = now - timedelta(minutes=50)
+    # The bridge stays connected; only its flap sensor goes unknown.
+    hass.states._states["binary_sensor.home_ble_ble_status"] = _State(
+        "binary_sensor.home_ble_ble_status", "on", last_updated=now)
+    hass.data.setdefault("power_sync", {}).setdefault("_ev_cache", {})[
+        "ev_ble_plug_cache_home_ble"] = {"is_plugged_in": False, "cached_at": cached_at}
+    ble = power_sync.EVVehiclesView(hass)._get_tesla_ble_vehicle("home_ble")
+    assert ble["plugged_in_definitive"] is True
+    assert ble["is_plugged_in_updated_at"] == cached_at.isoformat()
+    fleet = {"is_plugged_in": True, "charging_state": "Charging",
+             "data_updated_at": (now - timedelta(minutes=1)).isoformat()}
+
+    power_sync.EVVehiclesView._supplement_fleet_with_ble(fleet, ble)
+
+    assert fleet["is_plugged_in"] is True
