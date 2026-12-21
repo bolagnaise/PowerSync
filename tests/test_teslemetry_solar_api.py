@@ -82,7 +82,8 @@ def view(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('provider,energy_provider,available,native_provider', [
     ('teslemetry', 'powersync', True, 'teslemetry'),
-    ('none', 'powersync', True, 'powersync'),
+    # PowerSync Fleet is battery only: it is never offered for a car.
+    ('none', 'powersync', False, 'none'),
     ('none', 'teslemetry', False, 'none'),
 ])
 async def test_startup_registration_and_status_use_real_vehicle_credentials(view, provider, energy_provider, available, native_provider):
@@ -133,13 +134,13 @@ async def test_get_cached_settings_exclude_internal_hold_aliases(view):
 
 
 @pytest.mark.asyncio
-async def test_powersync_fleet_metadata_never_contacts_cloud_or_tesla(view):
+async def test_powersync_fleet_is_not_offered_and_never_contacts_cloud_or_tesla(view):
     api, _, entry, calls = view
     entry.data.update(tesla_ev_api_provider='none', tesla_api_provider='powersync', teslemetry_api_token='psync-secret')
     status, result = await api.get(request())
     assert status == 200 and not calls
-    assert result['entries'][0]['available']
-    assert result['entries'][0]['provider'] == 'powersync'
+    assert not result['entries'][0]['available']
+    assert result['entries'][0]['provider'] == 'none'
     assert 'psync-secret' not in str(result)
 
 

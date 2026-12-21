@@ -72,6 +72,7 @@ def _capability(*, stale: bool, serial: str = SERIAL, connected_at: float = 1.0)
 def _install_runtime(monkeypatch, *, resolver, external_takeover: bool = False):
     actions = types.ModuleType(f"{refresh.__package__}.actions")
     actions._wake_tesla_ev = AsyncMock(return_value=True)
+    actions._wake_tesla_ev_over_paired_ble = AsyncMock(return_value=False)
     actions._set_vehicle_amps = AsyncMock(return_value=True)
     actions._action_start_ev_charging = AsyncMock(return_value=True)
     actions._action_stop_ev_charging = AsyncMock(return_value=True)
@@ -180,7 +181,8 @@ def test_probe_refreshes_once_and_stops_only_its_exact_vin(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_wake_refresh_avoids_energizing_probe(monkeypatch):
+@pytest.mark.parametrize("bridge_wakes", [False, True])
+def test_wake_refresh_avoids_energizing_probe(monkeypatch, bridge_wakes):
     async def scenario():
         hass = _Hass()
         resolver = AsyncMock(
@@ -189,6 +191,7 @@ def test_wake_refresh_avoids_energizing_probe(monkeypatch):
         actions, _owners, _ownership = _install_runtime(
             monkeypatch, resolver=resolver
         )
+        actions._wake_tesla_ev_over_paired_ble.return_value = bridge_wakes
         invalidated: list[str] = []
         coordinator = refresh.TeslaCapabilityRefreshCoordinator(
             hass,
@@ -208,7 +211,10 @@ def test_wake_refresh_avoids_energizing_probe(monkeypatch):
         )
         await asyncio.gather(*hass.tasks)
 
-        actions._wake_tesla_ev.assert_awaited_once()
+        # The car's own bridge wakes it first; the paid cloud wake is only
+        # the fallback.
+        actions._wake_tesla_ev_over_paired_ble.assert_awaited_once()
+        assert actions._wake_tesla_ev.await_count == (0 if bridge_wakes else 1)
         actions._action_start_ev_charging.assert_not_awaited()
         actions._action_stop_ev_charging.assert_not_awaited()
         assert invalidated == ["1"]
