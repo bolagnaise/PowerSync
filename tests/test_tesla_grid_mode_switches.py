@@ -484,6 +484,8 @@ def _cloud_permission_probe(*, cached, error, site_info=None):
     methods = [node for node in cls.body
                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                and node.name in SITE_INFO_READER_METHODS]
+    methods += [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                and node.name == "summarize_tesla_tariff_fields"]
     clock = [1000.0]
     calls = []
 
