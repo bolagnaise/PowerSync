@@ -74,6 +74,7 @@ def coordinator():
     )
     nodes = [load_source_node(ROOT / "coordinator.py", name, parent="TeslaEnergyCoordinator")
              for name in METHODS]
+    nodes.append(load_source_node(ROOT / "coordinator.py", "summarize_tesla_tariff_fields"))
     exec(compile(ast.fix_missing_locations(ast.Module(nodes, type_ignores=[])),
                  "site-info-single-flight", "exec",
                  flags=__future__.annotations.compiler_flag), namespace)

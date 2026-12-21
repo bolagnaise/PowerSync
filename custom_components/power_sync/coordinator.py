@@ -1878,6 +1878,32 @@ class SensitiveDataFilter(logging.Filter):
 
 _LOGGER = logging.getLogger(__name__)
 
+
+def summarize_tesla_tariff_fields(site_info: Any) -> str:
+    """Describe which rate plan each Tesla site_info tariff field holds.
+
+    Tesla returns both ``tariff_content_v2`` (what PowerSync uploads and reads
+    back) and the legacy ``tariff_content``. Name, code and Summer period count
+    only, so a support log shows whether the two disagree after a restore.
+    """
+    if not isinstance(site_info, dict):
+        return "site_info unavailable"
+    parts = []
+    for key in ("tariff_content_v2", "tariff_content"):
+        tariff = site_info.get(key)
+        if not isinstance(tariff, dict) or not tariff:
+            parts.append(f"{key}=absent")
+            continue
+        energy = tariff.get("energy_charges")
+        summer = energy.get("Summer") if isinstance(energy, dict) else None
+        rates = summer.get("rates", summer) if isinstance(summer, dict) else None
+        periods = len(rates) if isinstance(rates, dict) else 0
+        parts.append(
+            f"{key}=(name={tariff.get('name')!r}, code={tariff.get('code')!r}, "
+            f"summer_periods={periods})"
+        )
+    return ", ".join(parts)
+
 # live_status through the PowerSync Cloud proxy (billed per request) is fetched
 # at most this often; 15 s ticks in between reuse the last reading, so it is
 # polled every 30 s (Ben, 2026-12-11).
@@ -4660,6 +4686,7 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
 
             # Log battery capacity info for debugging
             _LOGGER.debug(f"Site info keys: {list(site_info.keys())}")
+            _LOGGER.debug("Site info tariff fields: %s", summarize_tesla_tariff_fields(site_info))
             components = site_info.get("components", {})
             if components:
                 _LOGGER.debug(f"Site info components keys: {list(components.keys())}")
