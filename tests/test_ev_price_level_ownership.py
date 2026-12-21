@@ -5160,6 +5160,65 @@ def test_scheduled_charge_complete_car_does_not_pulse_preserve(fake_actions, mon
     assert state.get("active") is False
 
 
+@pytest.mark.parametrize("drawing", [False, True])
+def test_scheduled_failed_start_does_not_pulse_preserve(fake_actions, monkeypatch, drawing):
+    """Ticket 480: each failed Start retry requested then cleared preserve."""
+    fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=False)
+    fake_actions._scheduled_tesla_charge_complete = AsyncMock(return_value=False)
+
+    hass = _FakeHass()
+    runtime = hass.data["power_sync"]["entry-1"]
+    runtime["automation_store"]._data["scheduled_charging"] = {"preserve_home_battery": True}
+    published = []
+    state = runtime.setdefault("scheduled_ev_preserve_state", {})
+    runtime["optimization_coordinator"] = SimpleNamespace(
+        request_ev_preservation_refresh=lambda: published.append(bool(state.get("active"))),
+    )
+    monkeypatch.setattr(
+        ev_planner,
+        "discover_all_tesla_vehicles",
+        AsyncMock(return_value=[{"vin": VIN, "source": "fleet_api"}]),
+    )
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    charging = AsyncMock(return_value=drawing)
+    monkeypatch.setattr(ev_planner, "is_ev_actively_charging", charging)
+
+    executor = ev_planner.ScheduledChargingExecutor(hass, _FakeConfigEntry())
+    for _ in range(4):
+        assert asyncio.run(executor._start_charging("Scheduled window")) is False
+
+    assert fake_actions._action_start_ev_charging_dynamic.await_count == 4
+    # A car drawing power in its window keeps the hold; an idle one releases it once.
+    assert published == ([True] if drawing else [True, False])
+
+    # Once the car stops drawing, the hold is released and stays released.
+    charging.return_value = False
+    for _ in range(2):
+        assert asyncio.run(executor._start_charging("Scheduled window")) is False
+    assert published == [True, False]
+
+    # An accepted Start still holds the battery.
+    fake_actions._action_start_ev_charging_dynamic.return_value = True
+    assert asyncio.run(executor._start_charging("Scheduled window")) is True
+    assert published == [True, False, True]
+
+
+def test_scheduled_failed_start_leaves_hold_to_the_mode_that_owns_the_car(scheduled_reconciliation):
+    """Ticket 480: a drawing car under another mode does not keep Scheduled's hold."""
+    f = scheduled_reconciliation
+    f.failed.update(f.vins)
+    published = []
+    runtime = f.hass.data["power_sync"]["entry-1"]
+    state = runtime.setdefault("scheduled_ev_preserve_state", {})
+    runtime["optimization_coordinator"] = SimpleNamespace(
+        request_ev_preservation_refresh=lambda: published.append(bool(state.get("active"))),
+    )
+    for _ in range(3):
+        asyncio.run(f.coordinator.evaluate({}, 0))
+    assert published == [True, False]
+
+
 def test_scheduled_no_grid_import_passes_dynamic_start_param(fake_actions, monkeypatch):
     fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
 

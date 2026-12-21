@@ -14365,6 +14365,8 @@ class ScheduledChargingExecutor:
         self._vehicle_results: dict[str, dict] = {}
         self._pending_stops: dict[str, dict] = {}
         self._fleet_vins: list[str] = []
+        # Loadpoints whose last Start failed; None is the unresolved default.
+        self._failed_starts: set[Optional[str]] = set()
 
     def _get_settings(self) -> dict:
         """Get scheduled charging settings from store."""
@@ -14556,16 +14558,22 @@ class ScheduledChargingExecutor:
         """Acquire Scheduled control, then publish only the accepted outcome."""
         # Preserve is requested just before a start command, not before
         # reconciliation: a car already at its limit must not pulse the
-        # optimizer's no-discharge hold on and off every cycle.
-        success = await self._start_scheduled_tesla_vehicles(reason)
+        # optimizer's no-discharge hold on and off every cycle. For the same
+        # reason a retry after a failed Start requests it only once accepted.
+        previously_failed = self._failed_starts
+        self._failed_starts = set()
+        success = await self._start_scheduled_tesla_vehicles(reason, previously_failed)
         if success is None:
-            await self.apply_preserve_home_battery(True, reason)
+            if None not in previously_failed:
+                await self.apply_preserve_home_battery(True, reason)
             success = await _start_coordinated_charging(
                 self.hass, self._domain, self.config_entry,
                 owner_mode="scheduled", reason=reason,
                 no_grid_import=self._get_settings().get("no_grid_import", False),
                 allow_ownership_takeover=True, log_prefix="Scheduled charging",
             )
+            if not success:
+                self._failed_starts.add(None)
             self._state.is_charging = bool(success)
             self._state.last_decision = "started" if success else "start_failed"
             self._state.last_decision_reason = reason if success else f"{reason}; start unsuccessful"
@@ -14576,12 +14584,28 @@ class ScheduledChargingExecutor:
                 self._state.last_decision_reason = f"{reason}; waiting for Tesla command recovery"
                 success = False
         await self.apply_preserve_home_battery(
-            bool(success) or self._state.last_decision == "starting" or bool(self._pending_stops),
+            bool(success) or self._state.last_decision == "starting" or bool(self._pending_stops)
+            or await self._failed_start_still_charging(),
             self._state.last_decision_reason,
         )
         return bool(success)
 
-    async def _start_scheduled_tesla_vehicles(self, reason: str) -> Optional[bool]:
+    async def _failed_start_still_charging(self) -> bool:
+        """Whether an unowned car we failed to start charges anyway (e.g. its own schedule)."""
+        for vin in self._failed_starts:
+            owners = self._tesla_owner_groups()
+            if owners if vin is None else owners.get(vin):
+                continue  # The mode that has this charge decides about the battery.
+            try:
+                if await is_ev_actively_charging(self.hass, self.config_entry, vehicle_vin=vin):
+                    return True
+            except Exception as err:
+                _LOGGER.debug("Scheduled charging: charging check failed: %s", err)
+        return False
+
+    async def _start_scheduled_tesla_vehicles(
+        self, reason: str, previously_failed: set[Optional[str]],
+    ) -> Optional[bool]:
         """Reconcile each physical Tesla's ownership, not just charging telemetry."""
         opts = {**self.config_entry.data, **self.config_entry.options}
         if _configured_charger_type(opts) != "tesla":
@@ -14660,13 +14684,16 @@ class ScheduledChargingExecutor:
                     # not yet charging waits for the retail price.
                     results[vin]["reason"] = "Retail price unavailable; not starting another vehicle"
                     continue
-                await self.apply_preserve_home_battery(True, reason)
+                if vin not in previously_failed:
+                    await self.apply_preserve_home_battery(True, reason)
                 success = await _start_coordinated_charging(
                     self.hass, self._domain, self.config_entry,
                     owner_mode="scheduled", reason=reason, vehicle_vin=vin,
                     no_grid_import=self._get_settings().get("no_grid_import", False),
                     allow_ownership_takeover=True, log_prefix="Scheduled charging",
                 )
+                if not success:
+                    self._failed_starts.add(vin)
                 results[vin] = {
                     "active": bool(success),
                     "reason": "Scheduled start accepted" if success else "Scheduled start unsuccessful; will retry",
