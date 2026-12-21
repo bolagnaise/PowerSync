@@ -286,8 +286,14 @@ def _should_control_battery_target(source: str, force_max_rate: bool) -> bool:
 
 
 def _solar_controller_pause_reason(hass, config_entry, vehicle_id, owner_mode) -> str | None:
-    """Return why an owned Smart Schedule solar session holds the car at 0 A."""
-    if owner_mode != "smart_schedule_solar_surplus":
+    """Return why an owned Smart Schedule session holds the car at 0 A.
+
+    Covers the solar controller and the grid (battery_target) controller:
+    both keep the lease while they hold the car at 0 A, so the executor would
+    otherwise report "charging" (live 2026-12-21 W3RT1E sat Stopped from
+    10:04 while the home battery's force charge used all import headroom).
+    """
+    if owner_mode not in {"smart_schedule_solar_surplus", "smart_schedule"}:
         return None
     try:
         from . import actions as actions_module
@@ -299,7 +305,15 @@ def _solar_controller_pause_reason(hass, config_entry, vehicle_id, owner_mode) -
             return None
         if int(state.get("current_amps", 0) or 0) > 0 or state.get("transport_recovery_pending"):
             return None
-        return str(state.get("paused_reason") or state.get("reason") or "waiting for surplus")
+        if int(state.get("target_amps", 0) or 0) > 0:
+            # A start toward a positive target is in flight, not a hold.
+            return None
+        fallback = (
+            "waiting for surplus"
+            if owner_mode == "smart_schedule_solar_surplus"
+            else "no grid import headroom left for the car"
+        )
+        return str(state.get("paused_reason") or state.get("reason") or fallback)
     except Exception:
         return None
 
@@ -8519,7 +8533,11 @@ class AutoScheduleExecutor:
                 # at 0 A: report that, not "charging" (live 2026-12-02 the car
                 # sat Stopped for 18 min while this read charging=True).
                 state.last_decision = "waiting"
-                state.last_decision_reason = f"Solar controller paused: {paused}"
+                state.last_decision_reason = (
+                    f"Solar controller paused: {paused}"
+                    if active_owner_mode == "smart_schedule_solar_surplus"
+                    else f"Held at 0 A: {paused}"
+                )
         if state.is_charging:
             self._apply_session_grid_rules(
                 vehicle_vin or vehicle_id,

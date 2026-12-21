@@ -13524,10 +13524,37 @@ def test_paused_owned_solar_session_is_not_reported_as_charging(monkeypatch):
     assert ev_planner._solar_controller_pause_reason(
         None, entry, "VIN1", "smart_schedule_solar_surplus") == "Optimizer planned 0 kW"
     assert ev_planner._solar_controller_pause_reason(
-        None, entry, "VIN1", "smart_schedule") is None
+        None, entry, "VIN1", "boost") is None
     actions_module._dynamic_ev_state["entry-pause"]["VIN1"]["current_amps"] = 16
     assert ev_planner._solar_controller_pause_reason(
         None, entry, "VIN1", "smart_schedule_solar_surplus") is None
+
+
+def test_grid_controller_held_at_zero_is_not_reported_as_charging(monkeypatch):
+    """Live 2026-12-21 W3RT1E sat Stopped from 10:04 while Smart Schedule read
+    charging=True: the battery_target controller held it at 0 A because the
+    home battery's force charge used all grid import headroom."""
+    actions_module = importlib.import_module("power_sync.automations.actions")
+    entry = SimpleNamespace(entry_id="entry-hold")
+    monkeypatch.setitem(actions_module._dynamic_ev_state, "entry-hold", {
+        "VIN1": {"active": True, "mode": "battery_target", "current_amps": 0,
+                 "target_amps": 0, "reason": ""},
+    })
+    assert ev_planner._solar_controller_pause_reason(
+        None, entry, "VIN1", "smart_schedule"
+    ) == "no grid import headroom left for the car"
+    # A start toward a positive target is in flight: not a hold.
+    actions_module._dynamic_ev_state["entry-hold"]["VIN1"]["target_amps"] = 16
+    assert ev_planner._solar_controller_pause_reason(
+        None, entry, "VIN1", "smart_schedule") is None
+    actions_module._dynamic_ev_state["entry-hold"]["VIN1"].update(
+        target_amps=0, current_amps=16)
+    assert ev_planner._solar_controller_pause_reason(
+        None, entry, "VIN1", "smart_schedule") is None
+    actions_module._dynamic_ev_state["entry-hold"]["VIN1"].update(
+        current_amps=0, active=False)
+    assert ev_planner._solar_controller_pause_reason(
+        None, entry, "VIN1", "smart_schedule") is None
 
 
 def test_generic_charger_without_soc_warns_once_until_soc_returns(caplog):
