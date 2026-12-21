@@ -741,9 +741,14 @@ async def _settle_from_local_ble(hass, budget, entry, runtime, registry, vin, re
     """
     if entry is None:
         return False
-    from .native_rate_telemetry import ble_stop_report
+    from .native_rate_telemetry import ble_asleep_report, ble_stop_report
     from .tesla_ev_recovery import get_headroom_recovery_route
-    report = (ble_stop_report(hass, entry, vin)
+
+    def local_report():
+        # A receipted stop first; otherwise a car the bridge reports asleep.
+        return ble_stop_report(hass, entry, vin) or ble_asleep_report(hass, entry, vin)
+
+    report = (local_report()
               if _managed_reconcile_allowed(hass, budget, vin, record) else None)
     if report is None:
         # An owner, a draw or a missing receipt breaks the pair of receipts.
@@ -751,7 +756,7 @@ async def _settle_from_local_ble(hass, budget, entry, runtime, registry, vin, re
         return False
 
     def current_scope():
-        latest = ble_stop_report(hass, entry, vin)
+        latest = local_report()
         return (
             (is_current is None or is_current())
             and hass.data.get("power_sync", {}).get(record.get("entry_id")) is runtime

@@ -669,7 +669,8 @@ class SharedRateBudget:
             _LOGGER.info(
                 "EV headroom reservation released for %s: fresh Tesla BLE readings confirm "
                 "the car %s", vin_label(vin),
-                "is unplugged" if sample.get("state") == "disconnected" else "stopped")
+                {"disconnected": "is unplugged", "asleep": "is asleep"}.get(
+                    sample.get("state"), "stopped"))
             return True
 
 
