@@ -815,25 +815,34 @@ async def _tesla_release_native_route_for_ble(hass, entry, params, operation, ve
     passive charge-limit sync while the car slept) pins the route to
     Fleet/Teslemetry, which then took every later Start, Rate and wake (live
     2026-12-21: TESSY's departure top-up failed on Teslemetry "credits
-    exhausted" eleven times with its bridge connected). Stop keeps its own
-    path. The bridge must be mapped to this exact VIN and available; the
-    shared release still refuses anything unresolved, so an uncertain cloud
-    write keeps its pin. A failed BLE command still falls back to the cloud.
-    A pin scoped to a live session is kept while its provider has credits.
+    exhausted" eleven times with its bridge connected). The bridge must be
+    mapped to this exact VIN and available; the shared release still refuses
+    anything unresolved, so an uncertain cloud write keeps its pin. A failed
+    BLE command still falls back to the cloud.
+
+    A pin scoped to a live session returns to the bridge once the bridge
+    holds a fresh reading from the car (it is provably talking to it again),
+    or when the pinned provider is out of credits. Otherwise every later
+    rate change of that session stayed a paid cloud command. A Stop keeps its
+    cloud path while that provider can still act; when it is out of credits
+    the Stop could not be sent at all, so it goes to the bridge.
     """
-    if (operation == "stop" or not isinstance(route, Mapping)
+    if (not isinstance(route, Mapping)
             or route.get("kind") != "ha" or not route.get("entity_id")):
         return False
     config = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
     if config.get(CONF_EV_PROVIDER) != EV_PROVIDER_BOTH:
         return False
-    # A pin scoped to a live charging session keeps that session on the
-    # producer that started it, unless that provider is out of credits.
-    if route.get("session_scope") is not None and _is_api_credit_available(
-            _tesla_credit_scope(hass, route.get("entity_id"))):
+    cloud_can_act = _is_api_credit_available(
+        _tesla_credit_scope(hass, route.get("entity_id")))
+    if operation == "stop" and cloud_can_act:
         return False
     ble_prefix = _resolve_ble_prefix_for_vehicle(hass, entry, vehicle)
     if not ble_prefix or not _is_ble_available(hass, ble_prefix):
+        return False
+    if (operation != "stop" and route.get("session_scope") is not None
+            and cloud_can_act
+            and not _tesla_ble_has_fresh_charge_snapshot(hass, ble_prefix)):
         return False
     from ..tesla_ev_recovery import async_release_native_route_for_ble
 
@@ -843,7 +852,7 @@ async def _tesla_release_native_route_for_ble(hass, entry, params, operation, ve
         hass, entry, vehicle, authorize=authority)
     if released:
         # A native Start's carried anchor would rebuild the cloud route for
-        # this Rate/Limit and skip the bridge.
+        # this Rate/Limit/Stop and skip the bridge.
         params.pop("_tesla_command_entity_id", None)
     return released
 
@@ -12594,7 +12603,16 @@ async def _action_stop_ev_charging(
             raise
         # A cached noncharging state cannot acknowledge an explicit user stop.
         # Dispatch it and let the actuator result determine success instead.
-        if charging_entity and route is None and not force_tesla_stop_request and not user_initiated:
+        # With the car's own bridge connected, the bridge's fresh idle proof
+        # above is the only reading that may skip a Stop: a cloud provider
+        # that stopped updating (for example out of credits) keeps showing
+        # its last state.
+        bridge_first = (
+            ev_provider in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH)
+            and bool(ble_prefix) and _is_ble_available(hass, ble_prefix)
+        )
+        if (charging_entity and route is None and not force_tesla_stop_request
+                and not user_initiated and not bridge_first):
             charging_state = hass.states.get(charging_entity)
             if charging_state and charging_state.state not in ("unavailable", "unknown"):
                 state_lower = charging_state.state.lower()
@@ -12829,6 +12847,13 @@ async def _action_set_ev_charge_limit(
                 return None
             if result or ev_provider == EV_PROVIDER_TESLA_BLE:
                 return result
+            if "_target_sync_current" in params:
+                # A passive target sync never wakes the car. Its bridge is
+                # connected, so the limit waits for the bridge's next reading
+                # instead of becoming a paid cloud write that also pins every
+                # later command to the cloud (live 2026-12-21: this pin made
+                # TESSY's departure top-up go to Teslemetry, out of credits).
+                return None
 
     if ev_provider in (EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):
         found, result = await _run_modern_teslemetry_bluetooth(

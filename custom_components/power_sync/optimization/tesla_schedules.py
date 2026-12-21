@@ -274,8 +274,11 @@ class TeslaScheduleReader:
 
     async def refresh(self, hass: Any, now: datetime, *, excluded_vins: frozenset[str] = frozenset()) -> None:
         seen: set[str] = set()
-        # Prefer Teslemetry when the same VIN is exposed by both integrations.
-        for domain in ("teslemetry", "tesla_fleet"):
+        # A Teslemetry live read spends a paid credit every refresh (live
+        # 2026-12: about one credit per 15 minutes per awake car emptied a
+        # monthly allowance). When the same VIN is also exposed by Home
+        # Assistant's Tesla Fleet integration, read it there instead.
+        for domain in ("tesla_fleet", "teslemetry"):
             for entry in hass.config_entries.async_entries(domain):
                 for vehicle in getattr(getattr(entry, "runtime_data", None), "vehicles", ()):
                     vin = str(getattr(vehicle, "vin", "")).upper()

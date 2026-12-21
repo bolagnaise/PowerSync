@@ -3246,6 +3246,60 @@ def test_explicit_tesla_stop_dispatches_despite_cached_noncharging_state(
 
 
 
+# --- A stale cloud reading cannot skip a Stop ----------------------------
+
+
+@pytest.mark.parametrize("bridge_available,ble_stops", [(True, 1), (False, 0)])
+def test_cached_cloud_stopped_reading_does_not_skip_a_stop_when_the_bridge_is_first(
+        monkeypatch, bridge_available, ble_stops):
+    """A provider that stopped updating keeps showing its last state.
+
+    With the car's own bridge connected, only the bridge's fresh idle proof
+    may treat a Stop as already done; otherwise the Stop is sent over BLE.
+    """
+    states = [
+        _State("sensor.car_a_charging", "stopped",
+               last_updated=datetime.now(timezone.utc) - timedelta(hours=3)),
+        _State("switch.car_a_charge", "on"),
+    ]
+    hass = _Hass(
+        states,
+        registry_entities={
+            state.entity_id: SimpleNamespace(
+                entity_id=state.entity_id, device_id="car-a", platform="teslemetry",
+                config_entry_id="cloud-entry", unique_id=state.entity_id, disabled_by=None)
+            for state in states
+        },
+        registry_devices={"car-a": SimpleNamespace(
+            id="car-a", name="Car A", identifiers={("teslemetry", "5YJTEST00000000A1")})},
+    )
+    ble_calls = []
+
+    async def no_route(*args, **kwargs):
+        return None
+
+    async def ble_command(hass, entry, params, prefix, operation, send, **kwargs):
+        ble_calls.append((prefix, operation))
+        return True, False
+
+    monkeypatch.setattr(actions, "_get_ev_config",
+                        lambda _entry: {"ev_provider": actions.EV_PROVIDER_BOTH})
+    monkeypatch.setattr(actions, "_resolve_ble_prefix_for_vehicle",
+                        lambda hass, entry, vin: "bridge_a")
+    monkeypatch.setattr(actions, "_is_ble_available",
+                        lambda hass, prefix: bridge_available)
+    monkeypatch.setattr(actions, "_ble_reads_not_charging", lambda *args, **kwargs: None)
+    monkeypatch.setattr(actions, "_tesla_transport_route", no_route)
+    monkeypatch.setattr(actions, "_run_ble_transport_command", ble_command)
+
+    result = asyncio.run(actions._action_stop_ev_charging(
+        hass, _tesla_entry(), {"charger_type": "tesla", "vehicle_vin": "5YJTEST00000000A1"}))
+
+    assert result is True
+    assert ble_calls == [("bridge_a", "stop")] * ble_stops
+    assert hass.services.calls == []
+
+
 def test_tesla_reconciliation_stop_bypasses_stale_stopped_and_away_guards(
     monkeypatch,
 ):

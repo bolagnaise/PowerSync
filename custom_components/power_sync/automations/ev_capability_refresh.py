@@ -239,12 +239,16 @@ class TeslaCapabilityRefreshCoordinator:
             record["phase"] = "wake"
             record["updated_at"] = datetime.now(timezone.utc).isoformat()
             await self._persist()
-            await actions._wake_tesla_ev(
-                self.hass,
-                vehicle_vin,
-                wait_timeout=15,
-                max_retries=1,
-            )
+            # The car's own BLE bridge wakes it first; a cloud wake is paid.
+            if not await actions._wake_tesla_ev_over_paired_ble(
+                self.hass, vehicle_vin, self.config_entry.entry_id
+            ):
+                await actions._wake_tesla_ev(
+                    self.hass,
+                    vehicle_vin,
+                    wait_timeout=15,
+                    max_retries=1,
+                )
             await asyncio.sleep(POST_WAKE_REFRESH_SECONDS)
             if not await self._is_eligible(vehicle_vin, serial):
                 record["phase"] = "cancelled"

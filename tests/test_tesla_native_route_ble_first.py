@@ -111,12 +111,19 @@ async def test_ble_goes_first_for_start_rate_and_limit(handoff):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("credits,released", [(True, False), (False, True)])
-async def test_live_session_pin_moves_to_ble_only_when_its_provider_has_no_credits(
-        handoff, monkeypatch, credits, released):
+@pytest.mark.parametrize("credits,bridge_fresh,released", [
+    (True, False, False),   # cloud works and the bridge has no reading: keep
+    (True, True, True),     # the bridge is talking to the car again
+    (False, False, True),   # the cloud provider cannot act
+])
+async def test_live_session_pin_returns_to_ble(
+        handoff, monkeypatch, credits, bridge_fresh, released):
+    """A session that once fell back must not stay on paid cloud commands."""
     entry, state = handoff
     monkeypatch.setattr(actions, "_tesla_credit_scope", lambda hass, entity: "teslemetry")
     monkeypatch.setattr(actions, "_is_api_credit_available", lambda scope: credits)
+    monkeypatch.setattr(actions, "_tesla_ble_has_fresh_charge_snapshot",
+                        lambda hass, prefix: bridge_fresh)
     route = {**ROUTE, "session_scope": {"owner_mode": "scheduled", "session_id": "s1"}}
 
     assert await _select(entry, "rate", route) is released
@@ -125,18 +132,18 @@ async def test_live_session_pin_moves_to_ble_only_when_its_provider_has_no_credi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["fleet_only", "ble_unavailable", "stop", "ble_route"])
-async def test_cloud_pin_is_kept_otherwise(handoff, case):
+@pytest.mark.parametrize("credits,released", [(True, False), (False, True)])
+async def test_stop_moves_to_ble_only_when_the_cloud_cannot_send_it(
+        handoff, monkeypatch, credits, released):
+    """Out of credits the cloud Stop was skipped, leaving the car charging."""
     entry, state = handoff
-    if case == "fleet_only":
-        entry.options = {"ev_provider": "fleet_api"}
-    if case == "ble_unavailable":
-        state["ble_available"] = False
-    operation = "stop" if case == "stop" else "rate"
-    route = {"kind": "ble", "entity_id": "switch.bridge_a_charger"} if case == "ble_route" else None
+    monkeypatch.setattr(actions, "_tesla_credit_scope", lambda hass, entity: "teslemetry")
+    monkeypatch.setattr(actions, "_is_api_credit_available", lambda scope: credits)
+    route = {**ROUTE, "session_scope": {"owner_mode": "scheduled", "session_id": "s1"}}
 
-    assert await _select(entry, operation, route) is False
-    assert state["released"] == []
+    assert await _select(entry, "stop", route) is released
+
+    assert len(state["released"]) == int(released)
 
 
 @pytest.mark.asyncio
@@ -194,3 +201,68 @@ async def test_command_wake_uses_the_paired_bridge_first(monkeypatch, case, ble_
 
     assert calls["ble"] == ["bridge_a"] * ble_wakes
     assert calls["cloud"] == cloud_wakes
+
+
+# --- A passive limit sync stays on the bridge ----------------------------
+
+
+# The undecorated action: the ownership guard around it is not under test.
+_set_limit = actions._action_set_ev_charge_limit.__wrapped__
+
+
+def _limit_harness(monkeypatch, *, ble_available=True, ble_result=False):
+    entry = _Entry()
+    entry.data = {}
+    entry.options = {"ev_provider": "both"}
+    calls = {"ble": 0, "cloud": 0}
+
+    async def no_route(*args, **kwargs):
+        return None
+
+    async def ble_command(*args, **kwargs):
+        calls["ble"] += 1
+        return ble_result, False
+
+    async def modern_bluetooth(*args, **kwargs):
+        return False, False
+
+    async def cloud_entity(*args, **kwargs):
+        calls["cloud"] += 1
+        return None
+
+    monkeypatch.setattr(actions, "_resolve_ble_prefix_for_vehicle",
+                        lambda hass, entry, vin: "bridge_a")
+    monkeypatch.setattr(actions, "_is_ble_available", lambda hass, prefix: ble_available)
+    monkeypatch.setattr(actions, "_tesla_reconcile_native_history", no_route)
+    monkeypatch.setattr(actions, "_tesla_transport_route", no_route)
+    monkeypatch.setattr(actions, "_tesla_transport_authority",
+                        lambda *args, **kwargs: (lambda: True))
+    monkeypatch.setattr(actions, "_run_ble_transport_command", ble_command)
+    monkeypatch.setattr(actions, "_run_modern_teslemetry_bluetooth", modern_bluetooth)
+    monkeypatch.setattr(actions, "_tesla_ha_command_entity", cloud_entity)
+    return entry, calls
+
+
+@pytest.mark.asyncio
+async def test_passive_limit_sync_waits_for_its_bridge_instead_of_the_cloud(monkeypatch):
+    """Live 2026-12-21: this cloud write pinned TESSY to Teslemetry."""
+    entry, calls = _limit_harness(monkeypatch)
+
+    result = await _set_limit(object(), entry, {
+        "vehicle_vin": VIN_A, "percent": 70, "_target_sync_current": lambda: True})
+
+    assert result is None
+    assert calls == {"ble": 1, "cloud": 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["user_limit", "bridge_unavailable"])
+async def test_limit_still_falls_back_to_the_cloud(monkeypatch, case):
+    entry, calls = _limit_harness(monkeypatch, ble_available=case != "bridge_unavailable")
+    params = {"vehicle_vin": VIN_A, "percent": 70}
+    if case == "bridge_unavailable":
+        params["_target_sync_current"] = lambda: True
+
+    assert await _set_limit(object(), entry, params) is False
+
+    assert calls["cloud"] == 1

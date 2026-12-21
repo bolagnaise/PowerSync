@@ -332,6 +332,24 @@ def test_reader_fetches_schedule_data_without_wake_and_throttles(provider):
     asyncio.run(run())
 
 
+def test_vin_on_both_providers_is_read_from_tesla_fleet_not_paid_teslemetry():
+    """Live 2026-12: these 15 minute reads emptied a Teslemetry allowance."""
+    async def run():
+        apis = {name: API(vehicle()) for name in ("teslemetry", "tesla_fleet")}
+        entries = {name: [SimpleNamespace(runtime_data=SimpleNamespace(vehicles=[
+            SimpleNamespace(vin=VIN, coordinator=SimpleNamespace(
+                api=api, data=vehicle(), last_update_success=True))]))]
+            for name, api in apis.items()}
+        hass = SimpleNamespace(config_entries=SimpleNamespace(
+            async_entries=lambda domain: entries.get(domain, [])))
+        reader = m.TeslaScheduleReader()
+        await reader.refresh(hass, NOW)
+        assert len(apis["tesla_fleet"].calls) == 1
+        assert apis["teslemetry"].calls == []
+        assert VIN in reader.cache
+    asyncio.run(run())
+
+
 def test_sleeping_vehicle_is_never_polled_or_woken():
     async def run():
         hass, api, _ = hass_for({**vehicle(), "state": "asleep"})

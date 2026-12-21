@@ -1287,7 +1287,11 @@ async def test_scheduled_rate_before_restart_reclaims_only_completed_native_rout
 
         monkeypatch.setattr(store, "async_save", takeover)
     monkeypatch.setattr(actions, "_tesla_vehicle_away_location", AsyncMock(return_value=None))
-    monkeypatch.setattr(actions, "_is_ble_available", lambda *_args: pytest.fail("Unexpected BLE fallback"))
+    monkeypatch.setattr(actions, "_is_ble_available", lambda *_args: False)
+    # The bridge is not reachable here, so the session stays on its native
+    # route and no BLE command may be attempted.
+    monkeypatch.setattr(actions, "_run_ble_transport_command",
+                        lambda *_args, **_kwargs: pytest.fail("Unexpected BLE fallback"))
     monkeypatch.setattr(actions, "_is_api_credit_available", lambda *_args: True)
     monkeypatch.setattr(actions, "_wake_tesla_ev_for_command", _async_true)
     result = await actions._set_vehicle_amps(hass, entry, VIN, 9, params)
