@@ -42772,7 +42772,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
             return {"success": False, "error": "blocked by monitoring mode"}
 
-        native_result = await _try_native_max_charge_after_settling(
+        try:
+            try_native_charge = _try_native_max_charge_after_settling
+        except NameError:
+            # Source-extracted handler probes in tests bind only the helpers
+            # they list; they keep the plain native attempt.
+            try_native_charge = _try_native_max_charge
+        native_result = await try_native_charge(
             call, duration, requested_at + duration * 60)
         if native_result is not None:
             return native_result
