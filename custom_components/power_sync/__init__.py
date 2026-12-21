@@ -39461,6 +39461,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         """
         from .powerwall_local.native_max_charge import NativeMaxRestorePending
 
+        def queued_battery_requests():
+            # In-flight battery service calls, counted before they wait for
+            # the route lock this handler holds (native_rate_admission).
+            runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+            return runtime.get("native_rate_battery_transitions", 0) if isinstance(runtime, dict) else 0
+
+        own = queued_battery_requests()
         waited = 0
         while True:
             try:
@@ -39468,7 +39475,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             except NativeMaxRestorePending:
                 if (_control_call_source(call) == "optimizer"
                         or waited >= NATIVE_SETTLING_MAX_WAIT_SECONDS
-                        or time.time() + NATIVE_SETTLING_RETRY_SECONDS >= deadline):
+                        or time.time() + NATIVE_SETTLING_RETRY_SECONDS >= deadline
+                        # A newer battery request (for example Restore
+                        # Normal) is queued behind this one: let it run.
+                        or queued_battery_requests() > own):
                     raise
                 _LOGGER.info(
                     "Force charge waiting for the previous native session to settle "

@@ -479,7 +479,8 @@ class _SettlingPending(Exception):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source,pending_tries,expect", [
-    ("user", 2, "ok"), ("manual", 1, "ok"), ("optimizer", 1, "raise"), ("user", 99, "raise")])
+    ("user", 2, "ok"), ("manual", 1, "ok"), ("optimizer", 1, "raise"), ("user", 99, "raise"),
+    ("user", 99, "newer_request")])
 async def test_user_force_charge_waits_out_native_settling(source_tree, source, pending_tries, expect):
     """Live 2026-12-21 10:04: a force charge failed with "physical settling is
     pending" (HTTP 500) and charging paused; the retry at 10:07 worked."""
@@ -495,8 +496,13 @@ async def test_user_force_charge_waits_out_native_settling(source_tree, source, 
             raise _SettlingPending("physical settling is pending")
         return {"success": True}
 
+    runtime = {"native_rate_battery_transitions": 1}
+
     async def fake_sleep(seconds):
         calls["sleeps"] += 1
+        if expect == "newer_request" and calls["sleeps"] == 2:
+            # Restore Normal arrives and waits for the route lock.
+            runtime["native_rate_battery_transitions"] = 2
 
     native = types.ModuleType("power_sync_probe.powerwall_local.native_max_charge")
     native.NativeMaxRestorePending = _SettlingPending
@@ -519,6 +525,8 @@ async def test_user_force_charge_waits_out_native_settling(source_tree, source, 
             "time": SimpleNamespace(time=lambda: 0.0),
             "asyncio": SimpleNamespace(sleep=fake_sleep),
             "_LOGGER": SimpleNamespace(info=lambda *a, **k: None),
+            "DOMAIN": "power_sync", "entry": SimpleNamespace(entry_id="e1"),
+            "hass": SimpleNamespace(data={"power_sync": {"e1": runtime}}),
         }
         exec(compile(ast.fix_missing_locations(ast.Module(body=[helper], type_ignores=[])),
                      "<settling>", "exec"), scope)
@@ -530,7 +538,8 @@ async def test_user_force_charge_waits_out_native_settling(source_tree, source, 
         else:
             with pytest.raises(_SettlingPending):
                 await run
-            assert calls["sleeps"] == (0 if source == "optimizer" else 12)
+            expected_sleeps = {"optimizer": 0}.get(source, 2 if expect == "newer_request" else 12)
+            assert calls["sleeps"] == expected_sleeps
     finally:
         for name, module in saved.items():
             if module is None:
