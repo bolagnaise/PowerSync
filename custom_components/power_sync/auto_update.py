@@ -467,10 +467,15 @@ async def async_run_power_sync_auto_update(
         _raise_auto_update_failed_notice(hass, err)
         return
 
-    _clear_auto_update_failed_notice(hass)
     if not result:
         entry_data["auto_update_last_result"] = "no_update"
+        # None also covers "no install-capable update entity found"; only a
+        # check that reached an update entity proves updating works again.
+        if find_power_sync_update_entities(hass, require_install=True):
+            _clear_auto_update_failed_notice(hass)
         return
+
+    _clear_auto_update_failed_notice(hass)
 
     entry_data["auto_update_last_entity"] = result.entity_id
     entry_data["auto_update_last_result"] = result.action
