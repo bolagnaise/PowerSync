@@ -2240,3 +2240,61 @@ async def test_fleet_preparation_waits_for_queued_refresh_completion(result, exp
     finally:
         if queued is not None:
             await queued
+
+
+def _bridge_stubs(monkeypatch, *, available=True, route=None, provider="both"):
+    actions = types.ModuleType("power_sync.automations.actions")
+    actions._resolve_ble_prefix_for_vehicle = lambda hass, entry, vin: "bridge"
+    actions._is_ble_available = lambda hass, prefix: available
+    recovery = types.ModuleType("power_sync.tesla_ev_recovery")
+    recovery.get_vehicle_route = lambda hass, entry, vin, include_in_flight=True: route
+    automations = sys.modules.get("power_sync.automations") or types.ModuleType("power_sync.automations")
+    monkeypatch.setitem(sys.modules, "power_sync.automations", automations)
+    monkeypatch.setitem(sys.modules, "power_sync.automations.actions", actions)
+    monkeypatch.setitem(sys.modules, "power_sync.tesla_ev_recovery", recovery)
+    entry = types.SimpleNamespace(data={"ev_provider": provider}, options={})
+    return types.SimpleNamespace(data={"power_sync": {"entry-1": {"entry": entry}}})
+
+
+@pytest.mark.parametrize(
+    ("domain", "available", "route", "provider", "expected"),
+    [
+        ("teslemetry", True, None, "both", True),
+        ("teslemetry", True, {"kind": "ble"}, "tesla_ble", True),
+        # A command held on a cloud entity still needs its cloud reading.
+        ("teslemetry", True, {"kind": "ha"}, "both", False),
+        ("teslemetry", False, None, "both", False),
+        ("teslemetry", True, None, "fleet_api", False),
+        # Tesla Fleet reads cost nothing and are never skipped.
+        ("tesla_fleet", True, None, "both", False),
+    ],
+)
+def test_live_teslemetry_read_is_skipped_only_while_the_bridge_covers_the_car(
+    monkeypatch, domain, available, route, provider, expected,
+):
+    hass = _bridge_stubs(monkeypatch, available=available, route=route, provider=provider)
+    source = types.SimpleNamespace(domain=domain, vin=VIN_A)
+
+    assert observation._bridge_covers_vehicle(hass, source) is expected
+
+
+def test_unknown_bridge_state_keeps_the_cloud_read():
+    source = types.SimpleNamespace(domain="teslemetry", vin=VIN_A)
+
+    assert observation._bridge_covers_vehicle(types.SimpleNamespace(data={}), source) is False
+    assert observation._bridge_covers_vehicle(object(), source) is False
+
+
+@pytest.mark.asyncio
+async def test_bridge_covered_car_makes_no_live_provider_read(monkeypatch):
+    now = datetime.now(timezone.utc).timestamp()
+    coordinator = _Coordinator(_charge(now - 1, current=2, power=1))
+    hass = _hass_for_cloud([(VIN_A, coordinator, "device-a")])
+    monkeypatch.setattr(observation, "_bridge_covers_vehicle", lambda hass, source: True)
+    failure = {}
+
+    assert await observation.async_read_tesla_vehicle(hass, VIN_A) is None
+    assert await observation.async_read_independent_tesla_vehicle(
+        hass, VIN_A, failure=failure) is None
+    assert failure["reason"] == "bridge_covers_vehicle"
+    assert coordinator.refreshes == 0

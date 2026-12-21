@@ -234,7 +234,14 @@ async def refresh_vehicle_sources(hass, vin, *, timeout=5):
     """
     import asyncio
     calls = []
+    from .tesla_ev_observation import _bridge_covers_vehicle, _sources
+    # A Teslemetry refresh costs a credit; skip it while the car's own BLE
+    # bridge is reporting. Tesla Fleet sources are still refreshed.
+    skipped = {id(source.coordinator) for source in _sources(hass, str(vin or "").upper())
+               if _bridge_covers_vehicle(hass, source)}
     for _domain, _entry, _vehicle, coordinator in vehicle_sources(hass, vin):
+        if id(coordinator) in skipped:
+            continue
         refresh = getattr(coordinator, "async_request_refresh", None)
         if callable(refresh):
             calls.append(asyncio.wait_for(refresh(), timeout=timeout))
