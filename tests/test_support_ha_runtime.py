@@ -565,6 +565,33 @@ async def test_failed_registration_restores_preparation_without_granting_access(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(('status', 'error', 'expected'), [
+    (403, 'operator_invitation_required', 'support_invitation_expired'),
+    (409, 'contract_mismatch', 'support_version_mismatch'),
+    (429, 'pilot_capacity', 'support_capacity'),
+    (403, 'private broker detail', 'support_service_unavailable'),
+    (503, None, 'support_service_unavailable'),
+])
+async def test_registration_refusal_reports_an_actionable_reason(runtime, monkeypatch, status, error, expected):
+    rt, *_ = runtime
+    class Response:
+        def __init__(self):
+            self.status = status
+            self.content = SimpleNamespace(read=AsyncMock(side_effect=[json.dumps({'error': error}).encode(), b'']))
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *_):
+            return None
+    session = SimpleNamespace(request=lambda *_args, **_kwargs: Response())
+    monkeypatch.setitem(type(rt).request.__globals__, 'async_get_clientsession', lambda _hass: session)
+    monkeypatch.setitem(type(rt).request.__globals__, 'ClientTimeout', lambda **_kwargs: None)
+    with pytest.raises(p.SupportError, match=f'^{expected}$'):
+        await rt.request('/support/v1/register', {})
+    with pytest.raises(p.SupportError, match='^support_service_unavailable$'):
+        await rt.request('/support/v1/activate', {})
+
+
+@pytest.mark.asyncio
 async def test_registration_can_retry_after_failure_and_still_requires_claim_and_consent(runtime):
     rt, *_ = runtime
     body = {'categories': ['entities', 'system'], 'duration': 3600, 'history_seconds': 0,

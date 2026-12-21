@@ -48,6 +48,26 @@ def test_support_card_requires_admin_and_reviewed_scope_before_confirmation():
     assert.equal(requests.length, requestCount, 'upgrade does not load support for non-admins');
     nonAdmin.disconnectedCallback();
 
+    // A refused invitation explains itself beside the button and keeps the sharing choices.
+    const refused=new Card(),starts=[];let refusal='support_invitation_expired';
+    refused._hass={user:{is_admin:true},callApi:async(method,path,body)=>{
+      if(body?.action==='start'){starts.push(body);throw {status_code:409,body:{error:refusal}};}
+      return {entries:[{entry_id:'entry-one',status:{state:'closed'}}],grants:[]};}};
+    await refused.load();
+    const find=text=>refused.shadowRoot.querySelectorAll().find(x=>x.tag!=='label'&&(x.textContent===text||x.attributes['aria-label']===text));
+    const attempt=async()=>{const i=find('Support invitation');i.value=' `TOKEN` ';i.oninput();find('Get pairing code').onclick();await new Promise(setImmediate);};
+    find('Share battery report only').onclick();await attempt();
+    assert.equal(starts[0].invitation_token,'TOKEN','copied formatting is removed');
+    let step=refused.shadowRoot.querySelectorAll().find(x=>x.className==='step');
+    assert.ok(step.children.some(x=>x.attributes.role==='alert'&&x.textContent.includes('expired')),'reason is beside the button');
+    assert.equal(find('Support invitation').value,'','a refused invitation is cleared');
+    refusal='private detail';await attempt();
+    assert.deepEqual([...starts[1].categories],['battery'],'retry keeps the battery-only choice');
+    assert.equal(find('Support invitation').value,' `TOKEN` ','a connection failure keeps the invitation');
+    assert.equal(find('Get pairing code').disabled,false,'a connection failure can be retried');
+    assert.ok(!refused.shadowRoot.querySelectorAll().some(x=>x.textContent?.includes('private detail')));
+    refused.disconnectedCallback();
+
     const card=new Card();card._hass={user:{is_admin:false}};card.render();
     assert.equal(card.shadowRoot.querySelectorAll().filter(x=>x.tag==='button').length,0,'non-admin has no consent controls');
     const canary='<img src=x onerror=alert(1)>',calls=[];
