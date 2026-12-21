@@ -115,10 +115,24 @@ class PowerSyncSupportCard extends HTMLElement {
       update();
     }
   }
+  startFailure(code) {
+    // Kept beside the button: the form is long, so a message at the top goes unseen.
+    const reasons = {
+      support_invitation_expired: 'This invitation has expired, was already used, or was not copied in full. Invitations last 30 minutes. Ask for a fresh one in your ticket, then paste it here.',
+      support_version_mismatch: 'This PowerSync version cannot start a support session. Update PowerSync in HACS, restart Home Assistant, then try again.',
+      support_capacity: 'Support has no free sessions right now. Try again in 30 minutes.',
+      support_rate_limited: 'Too many attempts. Wait a minute, then try again.',
+      previous_revocation_pending: 'Your previous support session is still closing. Wait a minute, then try again.',
+      another_session_active: 'Another PowerSync installation here already has a support session. Stop that session first.',
+      revoke_previous_archives_first: 'Revoke your shared archives below, then try again.',
+    };
+    return Object.hasOwn(reasons, code) ? reasons[code] : 'Home Assistant could not get a pairing code from the support service. Check your internet connection, then try again.';
+  }
   async run(action, data = {}, ongoing = false) {
     if (this._busy || !this._hass?.user?.is_admin) return;
     this._busy = true;
     if (ongoing && action === 'review') this._review = undefined;
+    this._startError = '';
     this.shadowRoot.querySelectorAll('button,select,input').forEach(e => { e.disabled = true; });
     try {
       const result = await (ongoing ? this.diagnosticsApi(action, data) : this.api(action, data));
@@ -130,6 +144,7 @@ class PowerSyncSupportCard extends HTMLElement {
         const url = URL.createObjectURL(blob), a = document.createElement('a');
         a.href = url; a.download = 'powersync-diagnostics.json'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
       } else this._status = result;
+      if (!ongoing && action === 'start') this._draft = undefined;
       this._message = '';
       if (ongoing) this._diagnosticsError = false;
     } catch (e) {
@@ -146,7 +161,13 @@ class PowerSyncSupportCard extends HTMLElement {
       const unverified = new Set(['remote_request_denied', 'signature_denied', 'binding_denied', 'payload_changed', 'invalid_envelope']);
       const reason = e?.body?.reason;
       const safeReason = Object.prototype.hasOwnProperty.call(reasons, reason) ? reasons[reason] : unverified.has(reason) ? 'Home Assistant could not verify this invitation with the support service. Keep the current setup and report this message in your private ticket.' : undefined;
-      this._message = ongoing ? safeReason || 'Ongoing support request could not be confirmed. Refresh status before retrying.' : e?.body?.error || 'Support request failed. Refresh the status before retrying.';
+      if (!ongoing && action === 'start') {
+        const code = e?.body?.error;
+        this._message = '';
+        this._startError = this.startFailure(code);
+        // A refused invitation cannot be retried; other failures keep it.
+        if (code === 'support_invitation_expired' && this._draft) this._draft.invitation = '';
+      } else this._message = ongoing ? safeReason || 'Ongoing support request could not be confirmed. Refresh status before retrying.' : e?.body?.error || 'Support request failed. Refresh the status before retrying.';
     } finally {
       // A confirmation consumes its challenge, including uncertain responses.
       if (ongoing && action === 'confirm') this._review = undefined;
@@ -316,7 +337,7 @@ class PowerSyncSupportCard extends HTMLElement {
     if (this._entries.length > 1) {
       const entries = field('PowerSync installation', 'select', box);
       this._entries.forEach((entry, i) => { const o = this.node('option', `PowerSync installation ${i + 1}`, entries); o.value = entry.entry_id; o.selected = entry.entry_id === this._entry; });
-      entries.onchange = () => { this._entry = entries.value; this._status = this._entries.find(x => x.entry_id === this._entry)?.status; this._message = ''; this.render(); this.scheduleRefresh(); };
+      entries.onchange = () => { this._entry = entries.value; this._status = this._entries.find(x => x.entry_id === this._entry)?.status; this._message = ''; this._startError = ''; this._draft = undefined; this.render(); this.scheduleRefresh(); };
     }
     if (live || !this._ongoing) {
       const badge = this.node('span', state === 'active' ? 'Temporary read-only access active' : live ? (claimed ? 'Ready for your approval' : 'Waiting for support') : 'No live access', box);
@@ -334,11 +355,14 @@ class PowerSyncSupportCard extends HTMLElement {
       const invitation = field('Support invitation', 'input', step); invitation.type = 'text'; invitation.value = ''; invitation.placeholder = 'Paste invitation from your private ticket'; invitation.maxLength = this._ongoing ? 6000 : 128; invitation.autocomplete = 'off'; invitation.spellcheck = false;
       if (this._ongoing) this.renderOngoingSetup(step, invitation, { button, field, details, checkbox });
       else {
+        // A failed attempt must not widen the owner's sharing choices back to the defaults.
+        const draft = this._draft;
+        invitation.value = draft?.invitation || '';
         const summary = this.node('p', 'All six diagnostic feeds selected · 1 hour · no past history.', step); summary.className = 'muted';
         const options = details('Choose what to share', step), cats = {}; options.open = true;
-        for (const [category, label] of Object.entries(labels)) if (category !== 'battery') cats[category] = checkbox(label, true, options);
+        for (const [category, label] of Object.entries(labels)) if (category !== 'battery') cats[category] = checkbox(label, draft ? draft.categories.includes(category) : true, options);
         // Battery report data is opt-in: off unless the owner ticks it.
-        cats.battery = checkbox(labels.battery, false, options);
+        cats.battery = checkbox(labels.battery, !!draft?.categories.includes('battery'), options);
         this.node('small', 'For the anonymous battery report: hourly battery charged and discharged energy, charge level and battery health from HA statistics. Nothing else.', options);
         const batteryOnly = button('Share battery report only', () => {
           Object.entries(cats).forEach(([k, c]) => { c.checked = k === 'battery'; });
@@ -348,14 +372,21 @@ class PowerSyncSupportCard extends HTMLElement {
         for (const [value,label] of [[3600,'1 hour'],[7200,'2 hours'],[28800,'8 hours']]) { const o = this.node('option', label, duration); o.value = String(value); }
         const history = field('Historical sharing window', 'select', options);
         for (const [value,label] of [[0,'No past history'],[600,'Previous 10 minutes'],[3600,'Previous hour'],[86400,'Previous 24 hours']]) { const o = this.node('option', label, history); o.value = String(value); }
-        const haRecorder = checkbox('Also share approved historical readings from HA Recorder', false, options);
-        const prepare = button('Get pairing code', () => this.run('start', { invitation_token: invitation.value.trim(), categories: Object.keys(cats).filter(k => cats[k].checked), duration: Number(duration.value), history_seconds: Number(history.value), ha_recorder: haRecorder.checked }), step, 'primary');
+        const haRecorder = checkbox('Also share approved historical readings from HA Recorder', !!draft?.ha_recorder, options);
+        duration.value = draft?.duration || '3600'; history.value = draft?.history || '0';
+        const prepare = button('Get pairing code', () => this.run('start', { invitation_token: invitation.value.replace(/[`\s]/g, ''), categories: Object.keys(cats).filter(k => cats[k].checked), duration: Number(duration.value), history_seconds: Number(history.value), ha_recorder: haRecorder.checked }), step, 'primary');
+        if (this._startError) {
+          const failure = this.node('p', this._startError, step);
+          failure.className = 'notice'; failure.setAttribute('role', 'alert');
+        }
         const update = () => {
           const selected = Object.keys(cats).filter(k => cats[k].checked);
           summary.textContent = `${selected.length === 6 && !selected.includes('battery') ? 'All six diagnostic feeds: ' : 'Sharing: '}${selected.map(k => labels[k].toLowerCase()).join(', ') || 'nothing selected'} · ${Number(duration.value) / 3600} hour(s) · ${Number(history.value) ? 'selected past history' : 'no past history'}${haRecorder.checked ? ' · HA Recorder included' : ''}.`;
+          this._draft = { invitation: invitation.value, categories: selected, duration: duration.value, history: history.value, ha_recorder: haRecorder.checked };
           prepare.disabled = this._busy || !this._entry || !invitation.value.trim() || !selected.length;
         };
         prepare.disabled = true; invitation.oninput = update;
+        if (draft) update();
         Object.values(cats).forEach(c => { c.onchange = update; }); duration.onchange = history.onchange = haRecorder.onchange = update;
         this.node('small', 'Getting a code does not grant access. You will review and approve the investigator in the final step.', step);
         if (status.reason === 'pairing_expired' || status.reason === 'expired') this.node('p', 'This session expired. Ask support for a fresh invitation to start again.', step);

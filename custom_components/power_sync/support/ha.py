@@ -50,6 +50,14 @@ def customer_support_identity(value):
 
 
 class SupportRuntime:
+    # Broker registration refusals the owner can act on. Anything else stays generic.
+    REGISTRATION_REFUSALS = {
+        "operator_invitation_required": "support_invitation_expired",
+        "contract_mismatch": "support_version_mismatch",
+        "pilot_capacity": "support_capacity",
+        "rate_limited": "support_rate_limited",
+    }
+
     def __init__(self, hass, entry):
         self.hass, self.entry = hass, entry
         self.session = Session()
@@ -275,6 +283,8 @@ class SupportRuntime:
             if response.status in {403, 404} and type(data) is dict and data.get("error") in {"session_closed", "session_not_found", "pairing_expired"} and path.endswith("/poll"):
                 return {"closed": True}
             if response.status != 200:
+                if path == "/support/v1/register" and type(data) is dict and isinstance(data.get("error"), str):
+                    raise SupportError(self.REGISTRATION_REFUSALS.get(data["error"], "support_service_unavailable"))
                 raise SupportError("support_service_unavailable")
             if type(data) is not dict:
                 raise SupportError("invalid_broker_response")
