@@ -458,6 +458,32 @@ def test_ev_preserve_refresh_handles_repeated_price_stop_restart(opt_module):
     asyncio.run(run())
 
 
+def test_ev_preserve_refresh_leaves_zero_watt_idle_hold_alone(opt_module):
+    """Ticket 480: the 0 W idle hold already does what the request asks for."""
+    async def run():
+        coordinator, intent, calls = _ev_preserve_refresh_coordinator(opt_module)
+        executed = []
+
+        async def execute(action, execution_trigger=None):
+            executed.append(execution_trigger)
+
+        coordinator._execute_optimizer_action = execute
+        holding = {"active": True}
+        coordinator._optimizer_idle_zero_hold_continues = (
+            lambda action, runtime_action: holding["active"]
+        )
+        intent["active"] = True
+        coordinator.request_ev_preservation_refresh()
+        await coordinator._ev_preserve_refresh_task
+        assert executed == []
+        holding["active"] = False
+        coordinator.request_ev_preservation_refresh()
+        await coordinator._ev_preserve_refresh_task
+        assert executed == ["ev_preservation"]
+
+    asyncio.run(run())
+
+
 def test_ev_preserve_refresh_coalesces_and_rechecks_after_solve(opt_module):
     """Waiting work uses the latest intent and shares the hardware lock."""
     async def run():

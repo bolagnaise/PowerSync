@@ -16168,6 +16168,52 @@ def test_plain_idle_renews_zero_hold_without_resuming(opt_module, soc):
     assert len(holds) == 2
 
 
+@pytest.mark.parametrize('soc', [79.8, 90])
+def test_ev_preserve_toggle_keeps_zero_watt_idle_hold(opt_module, soc):
+    """Ticket 480: an EV preserve request must not release the 0 W idle hold.
+
+    At 79.8% it was swapped for the backup-reserve hold. The Powerwall fed the
+    car while the reserve was written, then the request cleared and it repeated.
+    """
+    coordinator, battery, state, holds, runtime = _full_free_import_site(opt_module, price=0.30)
+    coordinator._entry.entry_id = coordinator.entry_id
+    runtime['powerwall_local']['coordinator'].data.soc = soc
+    coordinator._get_battery_state = lambda: _async_value((soc / 100, 13.5))
+    reserve_holds = []
+    zero_hold_mode = coordinator._set_idle_hold_mode
+
+    async def hold_mode(target, preserve_charge=False):
+        if preserve_charge:
+            reserve_holds.append(soc)
+            return True
+        return await zero_hold_mode(target)
+
+    coordinator._set_idle_hold_mode = hold_mode
+    preserve = {'active': False}
+    coordinator._scheduled_ev_preserve_active = lambda: preserve['active']
+    idle = SimpleNamespace(action='idle', power_w=0, timestamp=datetime.now(timezone.utc))
+    run = lambda action: asyncio.run(coordinator._execute_optimizer_action(action))
+
+    run(idle)
+    for active in (True, False, True, False, True):
+        preserve['active'] = active
+        run(idle)
+        assert state['active'] is True
+        assert coordinator._last_executed_action == 'idle'
+    assert len(holds) == 6
+    assert reserve_holds == []
+    assert battery.restore_normal_calls == 0 and battery.self_consumption_calls == 0
+
+    # A refused renewal still blocks discharge through the preserve hold.
+    async def refused():
+        return False
+
+    runtime['async_zero_power_optimizer_idle'] = refused
+    run(idle)
+    assert reserve_holds == [soc]
+    assert coordinator._last_executed_action == 'no_discharge'
+
+
 def _tesla_optimizer_discharge_lease(opt_module, tariff_minutes: int):
     """Start an optimizer-owned Tesla discharge whose tariff runs past its timer."""
     start = datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc)

@@ -1307,6 +1307,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         runtime_action = self._effective_runtime_action(
                             action.action, getattr(action, "timestamp", None)
                         )
+                        if active and self._optimizer_idle_zero_hold_continues(
+                            action, runtime_action
+                        ):
+                            # The 0 W idle hold already blocks discharge.
+                            continue
                         if active and runtime_action not in (
                             "discharge", "export", "consume", "self_consumption", "idle",
                         ) and not (
@@ -15678,7 +15683,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         effective_action = "self_consumption"
 
             preserve_active = self._scheduled_ev_preserve_active()
-            if preserve_active and not (negative_import_hold or demand_protected) and effective_action in (
+            # The optimizer's 0 W idle hold already blocks discharge at any SOC.
+            # Swapping it for the backup-reserve hold released it for up to a
+            # minute while the reserve was written, so the battery fed the car
+            # each time an EV mode toggled its preserve request (ticket 480).
+            idle_hold_covers_preserve = (
+                preserve_active
+                and not negative_import_hold
+                and self._optimizer_idle_zero_hold_continues(action, effective_action)
+            )
+            if idle_hold_covers_preserve:
+                _LOGGER.debug(
+                    "Scheduled EV preserve: keeping the 0 W idle hold, which "
+                    "already blocks battery discharge"
+                )
+            elif preserve_active and not (negative_import_hold or demand_protected) and effective_action in (
                 "discharge",
                 "export",
                 "consume",
@@ -16354,6 +16373,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             ev_grid_hold or self._should_disable_idle_schedule()
                         ),
                     ) is False
+                if failed and idle_hold_covers_preserve:
+                    # The 0 W renewal was refused; preservation still applies.
+                    if await self._set_scheduled_ev_no_discharge_mode(
+                        battery, "idle hold renewal refused"
+                    ):
+                        failed = False
+                        effective_action = "no_discharge"
                 if failed:
                     _LOGGER.warning(
                         "Optimizer: IDLE command failed — keeping previous action "
