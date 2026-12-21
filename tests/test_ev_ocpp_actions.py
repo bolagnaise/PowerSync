@@ -4253,6 +4253,28 @@ def test_tesla_control_lookup_prefers_free_fleet_over_teslemetry_credits(
     assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == expected
 
 
+def test_tesla_control_lookup_keeps_a_loaded_fleet_unknown_control_ahead_of_teslemetry(monkeypatch):
+    """Live 2026-12-22: TESSY's Fleet number read "unknown" while the car slept,
+    so Teslemetry (out of credits) was picked. A free provider whose
+    integration is loaded still ranks first; Ben, 2026-12-21: HA Tesla Fleet is
+    the car fallback."""
+    loaded, setup_error = object(), object()
+    monkeypatch.setattr(
+        sys.modules["homeassistant.config_entries"], "ConfigEntryState",
+        SimpleNamespace(LOADED=loaded, SETUP_ERROR=setup_error), raising=False)
+    ConfigEntryState = sys.modules["homeassistant.config_entries"].ConfigEntryState
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {})
+    hass, vin = _free_and_metered_tesla_hass(fleet_switch="unknown")
+    pattern = r"switch\..*(?<!dis)charge(?:_\d+)?$"
+    hass.device_registry.devices["fleet-device"].config_entries = {"fleet-entry"}
+    entry = SimpleNamespace(state=ConfigEntryState.LOADED)
+    hass.config_entries = SimpleNamespace(
+        async_get_entry=lambda entry_id: entry if entry_id == "fleet-entry" else None)
+    assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == "switch.tessy_charge"
+    entry.state = ConfigEntryState.SETUP_ERROR
+    assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == "switch.tessy_charge_2"
+
+
 def test_tesla_control_lookup_skips_credit_exhausted_teslemetry(monkeypatch):
     """A Teslemetry control in credit cooldown cannot execute a command."""
     hass, vin = _free_and_metered_tesla_hass(fleet_switch="unknown")
@@ -12592,6 +12614,7 @@ def test_tesla_set_amps_refuses_current_entity_unavailable_after_wake(monkeypatc
         return entity_id
 
     monkeypatch.setattr(actions, "_get_tesla_ev_entity", fake_get_tesla_ev_entity)
+    monkeypatch.setattr(actions, "_TESLA_ENTITY_AFTER_WAKE_TIMEOUT_SECONDS", 0)
 
     for post_wake_state in ("", "unavailable", "unknown", None):
         hass = _Hass([
@@ -12616,7 +12639,44 @@ def test_tesla_set_amps_refuses_current_entity_unavailable_after_wake(monkeypatc
         )
 
         assert result is False
-        assert hass.services.calls == []
+        # Only a read-only refresh of a still-"unknown" entity; never a command.
+        assert all(
+            call[:2] == ("homeassistant", "update_entity") for call in hass.services.calls
+        )
+
+
+def test_tesla_set_amps_waits_for_a_fleet_entity_value_after_wake(monkeypatch):
+    """Live 2026-12-21: HA Tesla Fleet keeps a sleeping car's number "unknown"
+    until its next poll, so the rate was refused right after a wake. PowerSync
+    now asks HA to refresh it and sends the rate once the value arrives."""
+    entity_id = "number.car_charging_amps"
+
+    async def fake_get_tesla_ev_entity(*args, **kwargs):
+        return entity_id
+
+    monkeypatch.setattr(actions, "_get_tesla_ev_entity", fake_get_tesla_ev_entity)
+    hass = _Hass([_State(entity_id, "16", {"min": 5, "max": 32})])
+
+    async def fake_wake(*args, **kwargs):
+        hass.states.get(entity_id).state = "unknown"
+        return True
+
+    monkeypatch.setattr(actions, "_wake_tesla_ev", fake_wake)
+    monkeypatch.setattr(actions, "_wake_tesla_ev_for_command", fake_wake)
+    original_call = hass.services.async_call
+
+    async def services_call(domain, service, data, **kwargs):
+        if (domain, service) == ("homeassistant", "update_entity"):
+            hass.states.get(entity_id).state = "6"
+            hass.services.calls.append((domain, service, data))
+            return None
+        return await original_call(domain, service, data, **kwargs)
+
+    hass.services.async_call = services_call
+    asyncio.run(fake_wake())
+    state = asyncio.run(actions._await_tesla_entity_value_after_wake(hass, entity_id, timeout=3))
+    assert state.state == "6"
+    assert hass.services.calls == [("homeassistant", "update_entity", {"entity_id": entity_id})]
 
 
 def test_solar_surplus_tesla_set_amps_uses_configured_max_over_idle_entity_cap(monkeypatch):

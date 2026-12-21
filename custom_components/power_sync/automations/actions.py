@@ -784,6 +784,23 @@ def _mark_api_credits_exhausted(api_name: str = "teslemetry") -> None:
 TESLA_METERED_COMMAND_PLATFORMS = frozenset({"teslemetry"})
 
 
+def _tesla_device_integrations_loaded(hass: HomeAssistant, device: Any) -> bool:
+    """Whether every config entry behind a device is currently loaded."""
+    entry_ids = tuple(getattr(device, "config_entries", ()) or ())
+    if not entry_ids:
+        return False
+    try:
+        from homeassistant.config_entries import ConfigEntryState
+
+        for entry_id in entry_ids:
+            config_entry = hass.config_entries.async_get_entry(entry_id)
+            if config_entry is None or config_entry.state is not ConfigEntryState.LOADED:
+                return False
+    except Exception:  # noqa: BLE001 - unknown state keeps the conservative rank
+        return False
+    return True
+
+
 def _tesla_device_platforms(device: Any) -> set[str]:
     """Return the Tesla integration domains that registered a device."""
     platforms: set[str] = set()
@@ -1373,6 +1390,20 @@ async def _get_tesla_ev_entity(
             platforms = _tesla_device_platforms(device)
             if platforms & TESLA_METERED_COMMAND_PLATFORMS:
                 cost_rank = 0
+            elif (
+                not matching_usable
+                and str(getattr(hass.states.get(matching_entity), "state", "") or "")
+                .strip().lower() == "unknown"
+                and _tesla_device_integrations_loaded(hass, device)
+            ):
+                # A free provider's control reads "unknown" while the car
+                # sleeps; its loaded integration can still wake the car and
+                # take the command, so it keeps its place ahead of a metered
+                # provider (Ben, 2026-12-21: HA Tesla Fleet, not Teslemetry,
+                # is the car fallback; live 2026-12-22 a Teslemetry number out
+                # of credits won instead). A provider whose integration is not
+                # loaded (stale, needs re-authentication) still loses.
+                matching_usable = 1
             if any(not _is_api_credit_available(name) for name in platforms):
                 matching_usable = 0
         matching_active = int(
@@ -9286,6 +9317,46 @@ async def _tesla_reconcile_native_history(hass, entry, params):
     return result
 
 
+_TESLA_ENTITY_AFTER_WAKE_TIMEOUT_SECONDS = 20
+
+
+async def _await_tesla_entity_value_after_wake(
+    hass: HomeAssistant, entity_id: str, timeout: float | None = None
+) -> Any:
+    """Return the entity's state once it has a value after a wake.
+
+    HA's Tesla Fleet integration keeps a sleeping car's entities "unknown"
+    until its next poll, so right after a wake the command entity has no
+    value yet (live 2026-12-21: number.w3rt1e_charge_current stayed unknown
+    after a BLE wake and the rate was refused). Ask HA to refresh it and wait
+    briefly. Never waits on an "unavailable" (unreachable) entity.
+    """
+    def value_state():
+        state = hass.states.get(entity_id)
+        value = str(getattr(state, "state", "") or "").strip().lower()
+        return state, value
+
+    state, value = value_state()
+    if state is None or value not in {"", "unknown"}:
+        return state
+    try:
+        await hass.services.async_call(
+            "homeassistant", "update_entity", {"entity_id": entity_id}, blocking=False
+        )
+    except Exception:  # noqa: BLE001 - an optional read-only refresh
+        pass
+    loop = asyncio.get_running_loop()
+    if timeout is None:
+        timeout = _TESLA_ENTITY_AFTER_WAKE_TIMEOUT_SECONDS
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        await asyncio.sleep(1)
+        state, value = value_state()
+        if state is None or value not in {"", "unknown"}:
+            return state
+    return state
+
+
 async def _tesla_ha_command_entity(hass, entry, params, operation):
     """Keep a selected native producer bound across all command operations."""
     from ..tesla_ev_recovery import get_vehicle_route
@@ -13228,7 +13299,9 @@ async def _action_set_ev_charging_amps(
             # Waking the vehicle can invalidate the Fleet number entity while
             # HA refreshes its state. Never send a command using the stale
             # pre-wake entity snapshot.
-            entity_state = hass.states.get(charging_amps_entity)
+            entity_state = await _await_tesla_entity_value_after_wake(
+                hass, charging_amps_entity
+            )
             entity_state_value = str(
                 getattr(entity_state, "state", "") or ""
             ).strip().lower()
