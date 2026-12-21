@@ -2710,11 +2710,36 @@ async def _mark_recovery_failure(
         pass
 
 
+# "No Power" does not prove a Stop landed: the car could charge once power
+# returns, so it never counts as stopped proof for a retirement marker.
+_PROVEN_STOPPED_STATES = frozenset({"stopped", "complete", "disconnected"})
+
+
+def _observation_proves_stopped(record: Any) -> bool:
+    """Whether one reconciliation observation shows the car not charging."""
+    if not isinstance(record, Mapping):
+        return False
+    charging = _observation_value(record, ("charging", "is_charging", "charging_state"))
+    power = _observation_value(record, ("power", "power_kw", "charging_power"))
+    if isinstance(charging, str):
+        stopped = charging.strip().lower() in _PROVEN_STOPPED_STATES
+    else:
+        stopped = charging is False
+    try:
+        return stopped and type(power) is not bool and float(power) == 0
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _retire_recovery_liabilities(
     runtime: dict[str, Any], refs: list[Mapping[str, Any]],
-    incident_id: str, retirement: Mapping[str, Any],
+    incident_id: str, retirement: Mapping[str, Any], *, stopped_proven: bool = False,
 ) -> None:
-    """Mark covered producer liabilities retired while keeping outcomes immutable."""
+    """Mark covered producer liabilities retired while keeping outcomes immutable.
+
+    ``stopped_proven`` records that the retirement evidence itself showed the
+    car not charging, so a retired cleanup Stop can satisfy its session.
+    """
     recovery = _recovery(runtime, create=False)
     if not isinstance(recovery, Mapping):
         return
@@ -2724,6 +2749,7 @@ def _retire_recovery_liabilities(
         "historical_outcome": "unknown",
         "retired_at": time.time(),
         "retirement_digest": _digest(retirement),
+        "stopped_proven": stopped_proven is True,
     }
     for ref in refs:
         if not isinstance(ref, Mapping):
@@ -2981,6 +3007,8 @@ async def async_recover_stock(
         incident["reconciliation_evidence"] = observations
         _retire_recovery_liabilities(
             runtime, liability_refs, selected_id, retirement,
+            stopped_proven=bool(observations) and all(
+                _observation_proves_stopped(item) for item in observations.values()),
         )
         for vid in vehicles:
             ledger = _ledger(runtime, vid)
@@ -4684,11 +4712,22 @@ async def async_expire_settled_ble_attempts(
         }
         if bridge_readings:
             evidence["bridge_readings"] = bridge_readings
+        # A settled report may show the car charging; only a stopped, zero-draw
+        # report (or a stopped bridge reading for every Start/Stop) proves stop.
+        bridged = {item.get("attempt_id") for item in bridge_readings
+                   if item.get("charging_state") in _PROVEN_STOPPED_STATES}
+        cloud_stopped = (
+            str(getattr(observation, "charge_state", "") or "").strip().lower() in _PROVEN_STOPPED_STATES
+            and type(getattr(observation, "charger_power", None)) in (int, float)
+            and getattr(observation, "charger_power") == 0)
         _retire_recovery_liabilities(
             runtime,
             [{"vehicle_id": vid, "attempt_id": key} for key, _ in pending],
             f"settled:{vid}:{uuid4().hex}",
             evidence,
+            stopped_proven=cloud_stopped or all(
+                key in bridged for key, record in pending
+                if str(record.get("operation") or "").strip().lower() != "limit"),
         )
         history = [*ledger.get("attempts", {}).values(), *_hazards(ledger)]
         if isinstance(ledger.get("route"), Mapping) and (
@@ -4847,6 +4886,8 @@ async def async_expire_native_stops_from_bridge(
             [{"vehicle_id": vid, "attempt_id": key} for key, _ in pending],
             f"settled:{vid}:{uuid4().hex}",
             evidence,
+            stopped_proven=isinstance(reading, Mapping)
+            and reading.get("charging_state") in _PROVEN_STOPPED_STATES,
         )
         # Nothing is left unresolved: return to the configured route choice.
         ledger["route"] = None
@@ -4974,6 +5015,50 @@ def cleanup_stop_held_for_deadline(hass: Any, entry: Any, vehicle_id: Any, deadl
     # A Start/Rate/Limit with unknown effect sent after that Stop could still
     # charge the car, so it needs a new Stop.
     return held_stop is not None and (newest_other is None or newest_other <= held_stop)
+
+
+def cleanup_stop_settled_for_deadline(hass: Any, entry: Any, vehicle_id: Any, deadline: Any) -> bool:
+    """Return whether recovery already settled this deadline's cleanup Stop.
+
+    True only when a Stop submitted at or after the session deadline was
+    retired by recovery whose evidence showed the car stopped, no other
+    command was sent after it, and nothing for the vehicle is unresolved. Recovery keeps the
+    historical outcome unknown, but the car was proven stopped after that
+    Stop, which is all the elapsed session's cleanup needs.
+    """
+    runtime = _runtime(hass, entry)
+    deadline_epoch = _epoch(deadline)
+    if runtime is None or deadline_epoch is None or _journal_malformed(runtime, str(vehicle_id or "")):
+        return False
+    ledger = _ledger(runtime, str(vehicle_id or ""), migrate=False)
+    attempts = ledger.get("attempts", {}) if isinstance(ledger, Mapping) else {}
+    if not isinstance(attempts, Mapping):
+        return False
+    if any(not item.get("recovery_retired") for item in _hazards(ledger)):
+        return False
+    settled_stop = None
+    newest_other = None
+    for record in attempts.values():
+        if not isinstance(record, Mapping) or record.get("outcome", "pending") not in (
+                "pending", "sent_unknown"):
+            continue
+        marker = record.get("recovery_retired")
+        if not isinstance(marker, Mapping):
+            return False
+        submitted = _epoch(record.get("submitted_epoch"))
+        if submitted is None:
+            return False
+        if str(record.get("operation") or "").strip().lower() != "stop":
+            newest_other = submitted if newest_other is None else max(newest_other, submitted)
+        elif (_epoch(record.get("original_deadline")) == deadline_epoch
+                and submitted >= deadline_epoch
+                # Native reconciliation always samples a stopped car; other
+                # retirements must say their evidence showed it stopped.
+                and (marker.get("state") == "native_state_reconciled"
+                     or marker.get("stopped_proven") is True)):
+            settled_stop = submitted if settled_stop is None else max(settled_stop, submitted)
+    # A Start/Rate/Limit sent after that Stop could have charged the car again.
+    return settled_stop is not None and (newest_other is None or newest_other <= settled_stop)
 
 
 def get_vehicle_route(

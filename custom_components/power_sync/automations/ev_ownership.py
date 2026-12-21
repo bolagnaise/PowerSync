@@ -1091,6 +1091,14 @@ def generic_quick_control_stopped_at(hass: Any, params: Mapping[str, Any], after
     return min(stamps)
 
 
+def _cleanup_stop_settled(hass, config_entry, vehicle_id, deadline) -> bool:
+    try:
+        from ..tesla_ev_recovery import cleanup_stop_settled_for_deadline
+        return cleanup_stop_settled_for_deadline(hass, config_entry, vehicle_id, deadline) is True
+    except Exception:
+        return False
+
+
 async def async_reconcile_quick_control_stopped(hass, config_entry, vehicle_id, saved_record) -> bool | None:
     """True retires, False permits normal Stop, None retains changed scope."""
     try:
@@ -1174,6 +1182,14 @@ async def async_reconcile_quick_control_stopped(hass, config_entry, vehicle_id, 
         return False
     elif _passive_ev_cleanup_observation(hass, config_entry, vehicle_id) == "charging":
         return False
+    elif _cleanup_stop_settled(hass, config_entry, vehicle_id, deadline):
+        # This session's cleanup Stop was sent after the deadline and recovery
+        # later proved the car stopped. Another Stop would only add a liability
+        # a stock bridge cannot confirm, renewing the hold after every release
+        # or restart (ticket 480). Retire the obligation without a Stop.
+        evidence_current = lambda: (
+            _cleanup_stop_settled(hass, config_entry, vehicle_id, deadline)
+            and _passive_ev_cleanup_observation(hass, config_entry, vehicle_id) != "charging")
     elif (passive := _passive_ev_cleanup_observation(hass, config_entry, vehicle_id, after)) == "stopped":
         evidence_current = lambda: _passive_ev_cleanup_observation(
             hass, config_entry, vehicle_id, after) == "stopped"

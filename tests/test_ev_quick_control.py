@@ -714,6 +714,99 @@ async def test_held_quick_cleanup_does_not_renew_its_own_stop_hold(native_quick,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('variant',['settled','incident_stopped','charging','stop_not_sent',
+    'unretired_stop','retired_while_charging','newer_start','legacy_marker'])
+async def test_recovered_quick_cleanup_stop_retires_obligation_without_new_stop(native_quick,variant):
+    """Ticket 480 (v2.12.2171): recovery proved the car stopped and retired the
+    elapsed Quick EV session's cleanup Stop, but the obligation survived. The
+    next restart, with the unplugged car asleep (no fresh report), sent another
+    Stop a stock bridge cannot confirm, creating a new hold every time."""
+    q=native_quick
+    await q.begin()
+    q.p.fresh(stamp=q.deadline.timestamp()-1)  # asleep: no fresh native report
+    recovery=importlib.import_module('power_sync.tesla_ev_recovery')
+    hazard=await recovery.async_begin_attempt(q.h.hass,q.h.entry,q.VIN,
+        {'kind':'ha','entity_id':q.registration.entity_id},'start',q.registration.entity_id)
+    await recovery.async_finish_attempt(hazard,'sent_unknown')
+
+    async def stop(_hass,_entry,params):
+        ticket=await recovery.async_begin_attempt(q.h.hass,q.h.entry,q.VIN,
+            {'kind':'ha','entity_id':q.registration.entity_id},'stop',q.registration.entity_id,
+            deadline=params.get('_boost_start_deadline'),
+            allow_persist_refused_cleanup=True,
+            cleanup_obligation_token=params.get('_quick_control_obligation_id'))
+        assert ticket is not None
+        recovery._ledger(q.h.runtime,q.VIN,migrate=False)['attempts'][
+            ticket.attempt_id]['submitted_epoch']=q.h.now.timestamp()
+        await recovery.async_finish_attempt(
+            ticket,'not_sent' if variant=='stop_not_sent' else 'sent_unknown')
+        return False
+    q.actions._action_stop_ev_charging_dynamic.side_effect=stop
+    await q.scheduled[0].callback(q.h.now)
+    assert q.actions._action_stop_ev_charging_dynamic.await_count==1
+    for timer in q.scheduled[1:6]:
+        if not timer.cancelled: await timer.callback(q.h.now)
+    before=q.actions._action_stop_ev_charging_dynamic.await_count
+    if variant!='stop_not_sent':
+        assert before==1
+    # Recovery retires every unknown row with its own evidence.
+    ledger=recovery._ledger(q.h.runtime,q.VIN,migrate=False)
+    if variant=='newer_start':
+        attempts=ledger['attempts']
+        attempts['newer-start']={**attempts[hazard.attempt_id],'attempt_id':'newer-start',
+            'submitted_epoch':q.h.now.timestamp()+1}
+    refs=[{'vehicle_id':q.VIN,'attempt_id':key} for key,item in ledger['attempts'].items()
+          if not (variant=='unretired_stop' and item['operation']=='stop')]
+    if variant=='incident_stopped':
+        recovery._retire_recovery_liabilities(q.h.runtime,refs,'incident',{'qualified_at':1},
+            stopped_proven=recovery._observation_proves_stopped(
+                {'charging':False,'power':0.0}))
+    elif variant=='retired_while_charging':
+        # A settled report may show the car charging: it settles the command
+        # but is no proof that this session's charging ended.
+        recovery._retire_recovery_liabilities(q.h.runtime,refs,'settled',{'kind':'x'},
+            stopped_proven=recovery._observation_proves_stopped(
+                {'charging_state':'Charging','power':7.0}))
+    elif variant=='legacy_marker':
+        # Older releases recorded no stopped proof on producer retirements.
+        for ref in refs:
+            ledger['attempts'][ref['attempt_id']]['recovery_retired']={
+                'state':'producer_retired_reconciled','historical_outcome':'unknown'}
+    else:
+        for ref in refs:
+            ledger['attempts'][ref['attempt_id']]['recovery_retired']={
+                'state':'native_state_reconciled','historical_outcome':'unknown'}
+    if variant!='unretired_stop':
+        assert (recovery.get_vehicle_route(q.h.hass,q.h.entry,q.VIN) or {}).get('kind')!='blocked'
+    if variant=='charging':
+        q.h.physical[q.VIN]=True
+        q.h.observation_overrides[q.VIN]['_charging_observed_at']=q.h.now
+    restore,view=q.restore_method()
+    lease={'resume_params':{'quick_control':True,'vehicle_vin':q.VIN},
+        'quick_control':True,'expires_at':q.deadline.isoformat(),'duration_minutes':8}
+    await restore(view,q.h.entry,{},{q.VIN:lease})
+    for _ in range(3):  # restore's immediate expiry plus two 30 s re-checks
+        for timer in list(q.scheduled):
+            if not timer.cancelled and timer.when<=q.h.now+timedelta(seconds=60):
+                timer.cancelled=True
+                await timer.callback(q.h.now)
+    sent=(q.actions._action_stop_ev_charging_dynamic.await_count
+          + view._execute_manual_ev_action_for_entry.await_count)
+    if variant in ('settled','incident_stopped'):
+        assert sent==before
+        assert q.h.runtime['ev_quick_control_obligations']=={}
+        assert q.h.store.saved['ev_runtime_state']['ev_quick_control_obligations']=={}
+    elif variant=='unretired_stop':
+        # Still held for recovery: parked without another Stop.
+        assert sent==before
+        assert q.VIN in q.h.runtime['ev_quick_control_obligations']
+    else:
+        # Live charging, no Stop ever sent, no stopped proof, or a newer
+        # command after the Stop: the normal cleanup Stop runs.
+        assert sent>before
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('failure',['exception','false'])
 async def test_quick_retirement_checkpoint_failure_retains_obligation_and_retries(native_quick,monkeypatch,failure):
     q=native_quick
