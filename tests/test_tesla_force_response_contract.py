@@ -471,3 +471,69 @@ async def test_native_stop_settling_is_done_only_when_allowed(source_tree, allow
         with pytest.raises(pending_module.NativeMaxRestorePending):
             await stop()
     locked.assert_awaited_once()
+
+
+class _SettlingPending(Exception):
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,pending_tries,expect", [
+    ("user", 2, "ok"), ("manual", 1, "ok"), ("optimizer", 1, "raise"), ("user", 99, "raise")])
+async def test_user_force_charge_waits_out_native_settling(source_tree, source, pending_tries, expect):
+    """Live 2026-12-21 10:04: a force charge failed with "physical settling is
+    pending" (HTTP 500) and charging paused; the retry at 10:07 worked."""
+    import sys
+    import types
+
+    helper = _find_function(source_tree, "_try_native_max_charge_after_settling")
+    calls = {"tries": 0, "sleeps": 0}
+
+    async def try_native(call, duration, deadline):
+        calls["tries"] += 1
+        if calls["tries"] <= pending_tries:
+            raise _SettlingPending("physical settling is pending")
+        return {"success": True}
+
+    async def fake_sleep(seconds):
+        calls["sleeps"] += 1
+
+    native = types.ModuleType("power_sync_probe.powerwall_local.native_max_charge")
+    native.NativeMaxRestorePending = _SettlingPending
+    package = types.ModuleType("power_sync_probe")
+    package.__path__ = []
+    local = types.ModuleType("power_sync_probe.powerwall_local")
+    local.__path__ = []
+    saved = {name: sys.modules.get(name) for name in (
+        "power_sync_probe", "power_sync_probe.powerwall_local",
+        "power_sync_probe.powerwall_local.native_max_charge")}
+    sys.modules.update({"power_sync_probe": package,
+                        "power_sync_probe.powerwall_local": local,
+                        "power_sync_probe.powerwall_local.native_max_charge": native})
+    try:
+        scope = {
+            "__name__": "power_sync_probe.handler", "__package__": "power_sync_probe",
+            "_try_native_max_charge": try_native,
+            "_control_call_source": lambda call: call.source,
+            "NATIVE_SETTLING_RETRY_SECONDS": 10, "NATIVE_SETTLING_MAX_WAIT_SECONDS": 120,
+            "time": SimpleNamespace(time=lambda: 0.0),
+            "asyncio": SimpleNamespace(sleep=fake_sleep),
+            "_LOGGER": SimpleNamespace(info=lambda *a, **k: None),
+        }
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[helper], type_ignores=[])),
+                     "<settling>", "exec"), scope)
+        run = scope["_try_native_max_charge_after_settling"](
+            SimpleNamespace(source=source), 240, 14400.0)
+        if expect == "ok":
+            assert await run == {"success": True}
+            assert calls["sleeps"] == pending_tries
+        else:
+            with pytest.raises(_SettlingPending):
+                await run
+            assert calls["sleeps"] == (0 if source == "optimizer" else 12)
+    finally:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module

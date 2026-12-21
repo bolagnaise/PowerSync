@@ -4676,6 +4676,11 @@ class SensitiveDataFilter(logging.Filter):
 
 
 _LOGGER = logging.getLogger(__name__)
+
+# A user force charge waits this long for the previous native session's
+# physical settling before it gives up (live 2026-12-21).
+NATIVE_SETTLING_RETRY_SECONDS = 10
+NATIVE_SETTLING_MAX_WAIT_SECONDS = 120
 _LOGGER.addFilter(SensitiveDataFilter())
 
 
@@ -39418,6 +39423,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     _local_powerwall_runtime["set_tesla_control_method"] = _set_tesla_control_method
 
+    async def _try_native_max_charge_after_settling(call, duration, deadline):
+        """Let a user's force charge wait out the previous session's settling.
+
+        Settings are already restored then; only the physical settling sample
+        is pending, and the session watcher keeps checking it. Refusing with
+        HTTP 500 instead paused charging (live 2026-12-21 10:04: the retry at
+        10:07 worked). Optimizer calls keep failing fast and retry next tick.
+        """
+        from .powerwall_local.native_max_charge import NativeMaxRestorePending
+
+        waited = 0
+        while True:
+            try:
+                return await _try_native_max_charge(call, duration, deadline)
+            except NativeMaxRestorePending:
+                if (_control_call_source(call) == "optimizer"
+                        or waited >= NATIVE_SETTLING_MAX_WAIT_SECONDS
+                        or time.time() + NATIVE_SETTLING_RETRY_SECONDS >= deadline):
+                    raise
+                _LOGGER.info(
+                    "Force charge waiting for the previous native session to settle "
+                    "(%ds so far)", waited)
+                await asyncio.sleep(NATIVE_SETTLING_RETRY_SECONDS)
+                waited += NATIVE_SETTLING_RETRY_SECONDS
+
     async def _try_native_max_charge(call, duration, deadline):
         if _cloud_tariff_control_requested(call):
             return None
@@ -39493,9 +39523,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     raise HomeAssistantError("Previous battery control cleanup remains pending")
             controller = await _get_native_max_charge()
             if controller.pending:
-                # This request replaces the old session: its settling sample
-                # must not refuse the new force.
-                await controller.stop(superseding=True)
+                await controller.stop()
             _native_max_context.update(call=call, direction=direction, targetless=targetless,
                                        low_soc_export=low_soc_export)
             controller.adapter.direction = direction
@@ -42706,7 +42734,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
             return {"success": False, "error": "blocked by monitoring mode"}
 
-        native_result = await _try_native_max_charge(call, duration, requested_at + duration * 60)
+        native_result = await _try_native_max_charge_after_settling(
+            call, duration, requested_at + duration * 60)
         if native_result is not None:
             return native_result
         local_result = await _try_local_powerwall_force("charge", call, duration, command_power_w)

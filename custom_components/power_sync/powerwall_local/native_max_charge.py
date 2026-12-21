@@ -353,7 +353,7 @@ class NativeMaxChargeSession:
         async with self._lock:
             await self._cancel_watch()
             if self.record:
-                await self._restore_locked(superseding=True)
+                await self._restore_locked()
             if self.record:
                 # A parked tariff is still on the Powerwall. Tariff forcing
                 # must not replace its journal; Local V1R stays available.
@@ -462,16 +462,7 @@ class NativeMaxChargeSession:
                             self._watch_task = _monitor_task(self._watch(token, generation))
                 raise
 
-    async def _restore_locked(self, *, superseding=False):
-        """Restore the journalled session.
-
-        ``superseding`` is a new native force taking over the site. Settings
-        are already restored once the phase is ``settling``; waiting for the
-        old session's physical settling would only refuse the new request
-        (live 2026-12-21: a 10:04 force charge failed with "physical settling
-        is pending" and charging paused). The new session captures its own
-        baseline, so only that physical sample is skipped.
-        """
+    async def _restore_locked(self):
         if not self.record:
             return
         token = self.record["id"]
@@ -536,8 +527,7 @@ class NativeMaxChargeSession:
                 # so a physical settling sample would only mistake its power.
                 self.record["settle_skipped"] = True
             await self._save()
-        if (self.record["phase"] == "settling" and not self.record.get("settle_skipped")
-                and not superseding):
+        if self.record["phase"] == "settling" and not self.record.get("settle_skipped"):
             if await self.adapter.settled(deepcopy(self.record["baseline"])) is not True:
                 raise NativeMaxRestorePending("Native Max settings restored; physical settling is pending")
         restore_limits = getattr(self.adapter, "restore_limits", None)
@@ -727,13 +717,13 @@ class NativeMaxChargeSession:
         self._generation += 1
         self._abort_application()
 
-    async def stop(self, *, superseding=False):
+    async def stop(self):
         self.revoke()
         await self.load()
         async with self._lock:
             await self._cancel_watch()
             try:
-                await self._restore_locked(superseding=superseding)
+                await self._restore_locked()
             except BaseException:
                 if self.record and not self._closed:
                     self._watch_task = _monitor_task(
