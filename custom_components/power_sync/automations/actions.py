@@ -6447,7 +6447,24 @@ async def _set_ev_charging_amps_ble(
             hass, amps_entity, expected_identity, authorize, stock_token
         ):
             return False
-        if not await prepare_ev_submission(hass, amps_entity, operation="rate", amps=capped_amps):
+        admitted = await prepare_ev_submission(hass, amps_entity, operation="rate", amps=capped_amps)
+        if (
+            not admitted
+            and (last_ev_submission_refusal() or "").startswith("no fresh charge-current reading")
+            and await _await_fresh_ble_charge_setting(hass, ble_prefix)
+            and await _tesla_ble_scope_current(
+                hass, amps_entity, expected_identity, authorize, stock_token
+            )
+        ):
+            # A car that has just woken has not reported its current setting
+            # yet. Wait for its first BLE reading, as Start does, instead of
+            # refusing and falling to a cloud provider (live 2026-12-22 TESSY's
+            # 04:20 safe-rate pre-set fell to Teslemetry, out of credits, and
+            # the 05:00 charge never started).
+            admitted = await prepare_ev_submission(
+                hass, amps_entity, operation="rate", amps=capped_amps
+            )
+        if not admitted:
             return False
         if not await _tesla_ble_scope_current(
             hass, amps_entity, expected_identity, authorize, stock_token

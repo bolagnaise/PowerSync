@@ -1741,3 +1741,44 @@ def test_site_import_cap_w_treats_failed_config_read_as_unknown(admission):
     a = admission
     a.snapshot.raw['config'] = None
     assert a.m.site_import_cap_w(a.entry, a.runtime) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case,released', [
+    ('asleep', True), ('asleep_old_receipts', True), ('awake', False),
+    ('link_down', False), ('node_only', False), ('owner', False),
+])
+async def test_bridge_reporting_the_car_asleep_releases_reservation(admission, monkeypatch, case, released):
+    """Live 2026-12-22: a sleeping car's charge readings are never refreshed,
+    so W3RT1E's uncertain 7.5 kW from Monday 15:37 outlived its session and
+    blocked TESSY's 04:20 start. A car the bridge reports asleep over a live
+    BLE link draws nothing; two such reports release the reservation."""
+    a = admission
+    now = [NOW]
+    bridge = _paired_ble(a, monkeypatch)
+    await _stale_cloud_reservation(a, monkeypatch, now)
+    if case == 'asleep_old_receipts':
+        # A sleeping car keeps its last receipted stop from long ago.
+        bridge.state = 'Stopped'
+        bridge.at = bridge.draw_at = NOW - 600
+    else:
+        # No receipted stop at all: only the asleep report can release.
+        bridge.receipts = set()
+    asleep = SimpleNamespace(entity_id='binary_sensor.car_a_asleep',
+                             state='off' if case == 'awake' else 'on')
+    link = SimpleNamespace(state='off' if case == 'link_down' else 'on')
+    previous_get = a.hass.states.get
+    a.hass.states.get = lambda entity: asleep if entity == asleep.entity_id else previous_get(entity)
+    probe = sys.modules['managed_admission_probe.tesla_ble']
+    # The node-only status fallback must never stand in for the car link.
+    probe.get_tesla_ble_status_state = lambda _hass, prefix: SimpleNamespace(state='on')
+    probe.get_tesla_ble_connection_state = (
+        lambda _hass, prefix: None if case == 'node_only' else (link if prefix == 'car_a' else None))
+    if case == 'owner':
+        a.runtime['ev_ownership'] = {VIN: {'owner': 'powersync'}}
+    monkeypatch.setattr(a.m.time, 'time', lambda: now[0])
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    assert VIN in a.budget.managed  # one report is never enough
+    now[0] += 30
+    await a.m.refresh_managed_records(a.hass, a.budget)
+    assert (VIN not in a.budget.managed) is released

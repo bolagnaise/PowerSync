@@ -381,6 +381,41 @@ def ble_stop_report(hass, entry, vin):
         return None
 
 
+def ble_asleep_report(hass, entry, vin):
+    """Return a current "asleep" report from the exact VIN-mapped BLE bridge.
+
+    A Tesla cannot sleep while it charges. While the bridge holds its BLE link
+    to the car, its asleep sensor is a current state even though HA's
+    timestamps stop at the transition (the same rule the EV load observation
+    uses), so it is current zero-draw evidence. A sleeping car's charge
+    readings are never refreshed, so without this an uncertain headroom
+    reservation outlived the session by days (live 2026-12-22: W3RT1E's
+    7.5 kW from Monday 15:37 blocked TESSY's 04:20 start).
+    """
+    config = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
+    if config.get(CONF_EV_PROVIDER) not in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
+        return None
+    try:
+        from .const import TESLA_BLE_BINARY_ASLEEP
+        from .tesla_ble import get_tesla_ble_connection_state
+        from .tesla_ble_mapping import configured_ble_prefixes, parse_tesla_ble_vehicle_mapping
+        prefix = parse_tesla_ble_vehicle_mapping(
+            config.get(CONF_TESLA_BLE_VEHICLE_MAPPING)
+        ).get(str(vin).upper())
+        if prefix is None or prefix not in configured_ble_prefixes(config):
+            return None
+        asleep = hass.states.get(TESLA_BLE_BINARY_ASLEEP.format(prefix=prefix))
+        # Only the bridge's vehicle-specific BLE link counts: an online
+        # ESPHome node alone says nothing about contact with the car.
+        link = get_tesla_ble_connection_state(hass, prefix)
+        if (asleep is None or str(asleep.state).lower() != "on"
+                or link is None or str(link.state).lower() != "on"):
+            return None
+        return {"prefix": prefix, "timestamp": time.time(), "charging_state": "asleep"}
+    except Exception:
+        return None
+
+
 def vehicle_report_for_entry(hass, entry, vin):
     """Return the newest cloud or exact local report for this VIN."""
     reports = vehicle_reports(hass, vin)

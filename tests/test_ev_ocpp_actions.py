@@ -24933,3 +24933,63 @@ def test_smart_schedule_solar_update_passes_planned_battery_charge(
     asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", loadpoint))
 
     assert seen and seen[0] == expected_battery_kw
+
+
+def test_ble_rate_waits_for_a_woken_car_reading_then_retries_admission(monkeypatch):
+    """Live 2026-12-22: TESSY's 04:20 safe-rate pre-set after a BLE wake was
+    refused with "no fresh charge-current reading", fell to Teslemetry (out of
+    credits) and the 05:00 charge never started. Rate now waits for the woken
+    car's first BLE reading and asks admission once more, as Start does."""
+    now = datetime.now(timezone.utc)
+    hass = _Hass([
+        _State("number.car_charging_amps", "1", {"min": 0, "max": 32}),
+        _State("sensor.car_charging_state", "Stopped", last_updated=now),
+        _State("sensor.car_charge_current", "0", {"unit_of_measurement": "A"}, last_updated=now),
+    ])
+
+    async def no_wake(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(actions, "_wake_tesla_ble", no_wake)
+
+    async def prepared(*_args, charge_binding_holder=None, **_kwargs):
+        if charge_binding_holder is not None:
+            charge_binding_holder[:] = [(("sensor.car_charging_state", ()),)]
+        return True
+
+    monkeypatch.setattr(actions, "_tesla_ble_prepare_mutation", prepared)
+
+    async def not_satisfied(*_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(actions, "_tesla_ble_native_current_satisfied", not_satisfied)
+    monkeypatch.setattr(actions, "_tesla_ble_bridge_current_satisfied", lambda *_a, **_k: False)
+
+    async def scope_ok(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(actions, "_tesla_ble_scope_current", scope_ok)
+    calls = []
+    reasons = ["no fresh charge-current reading from number.car_charging_amps", "another refusal"]
+
+    async def prepare(*_args, **_kwargs):
+        calls.append("prepare")
+        return False
+
+    monkeypatch.setattr(actions, "prepare_ev_submission", prepare)
+    monkeypatch.setattr(actions, "last_ev_submission_refusal", lambda: reasons[len(calls) - 1])
+
+    async def fresh_reading(*_args, **_kwargs):
+        calls.append("wait")
+        return True
+
+    monkeypatch.setattr(actions, "_await_fresh_ble_charge_setting", fresh_reading)
+    assert asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 16)) is False
+    assert calls == ["prepare", "wait", "prepare"]
+    assert not any(domain == "number" for domain, _service, _data in hass.services.calls)
+
+    # Any other refusal is final: no wait and no second admission.
+    calls.clear()
+    reasons[:] = ["Waiting for shared site charging headroom"]
+    assert asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 16)) is False
+    assert calls == ["prepare"]
