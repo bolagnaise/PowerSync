@@ -804,6 +804,23 @@ class OptimizationEnabledSwitch(SwitchEntity):
         """Disable Smart Optimization while preserving saved LP settings."""
         _LOGGER.info("Disabling Smart Optimization from HA switch")
         self._attr_is_on = False
+        # Stop the optimizer while its Powerwall setup is still live, as the
+        # settings API does. The options write below reloads the entry, and
+        # unload refuses hardware writes, so an IDLE hold reserve restored only
+        # during unload would be left on the battery.
+        coordinator = (
+            self.hass.data.get(DOMAIN, {})
+            .get(self._entry.entry_id, {})
+            .get("optimization_coordinator")
+        )
+        if coordinator is not None and (
+            getattr(coordinator, "enabled", False)
+            or getattr(coordinator, "_pending_shutdown_licensing", None) is not None
+        ):
+            try:
+                await coordinator.disable()
+            except Exception as err:  # unload retries; still honour the switch
+                _LOGGER.warning("Smart Optimization disable cleanup incomplete: %s", err)
         new_options = {**self._entry.options}
         new_options[CONF_OPTIMIZATION_ENABLED] = False
         self.hass.config_entries.async_update_entry(

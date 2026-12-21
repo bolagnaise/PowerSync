@@ -432,3 +432,109 @@ def test_amber_confidence_switch_saves_and_replans_only_when_optimizer_enabled()
         assert coordinator.replans == 1
         asyncio.run(switch.async_turn_off())
         assert coordinator.replans == 1
+
+
+def _switch_turn_off():
+    """Execute the real HA switch turn-off without loading all HA platforms."""
+    import logging
+
+    tree = ast.parse(SWITCH_PATH.read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "OptimizationEnabledSwitch")
+    method = next(n for n in cls.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "async_turn_off")
+    namespace = dict(Any=object, DOMAIN="power_sync", _LOGGER=logging.getLogger(__name__),
+                     CONF_OPTIMIZATION_ENABLED="optimization_enabled")
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(SWITCH_PATH), "exec"), namespace)
+    return namespace[method.name]
+
+
+def _turn_off_fixture(coordinator):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    events: list[str] = []
+    entry = SimpleNamespace(entry_id="one", options={"optimization_enabled": True})
+    entry_data = {} if coordinator is None else {"optimization_coordinator": coordinator}
+
+    def update(_entry, *, options):
+        # The options write triggers the reload/unload, which refuses hardware
+        # writes ("Powerwall setup is stopping"). Cleanup must already be done.
+        events.append(("options", options["optimization_enabled"]))
+
+    hass = SimpleNamespace(
+        data={"power_sync": {"one": entry_data}},
+        config_entries=SimpleNamespace(async_update_entry=update),
+    )
+    switch = SimpleNamespace(hass=hass, _entry=entry, _attr_is_on=True, async_write_ha_state=Mock())
+    return switch, events
+
+
+def test_switch_off_restores_idle_hold_before_reload():
+    """ticket-236: switch-off during an IDLE hold left the 12% reserve on Tesla."""
+    import asyncio
+
+    class Coordinator:
+        enabled = True
+
+        def __init__(self, events):
+            self.events = events
+            self.pre_idle_backup_reserve = 0
+            self.battery_reserve = 12
+
+        async def disable(self):
+            self.events.append("disable")
+            self.battery_reserve = self.pre_idle_backup_reserve
+            self.enabled = False
+
+    events: list = []
+    coordinator = Coordinator(events)
+    switch, events_out = _turn_off_fixture(coordinator)
+    coordinator.events = events_out
+    asyncio.run(_switch_turn_off()(switch))
+
+    assert events_out == ["disable", ("options", False)]
+    assert coordinator.battery_reserve == 0
+    assert switch._attr_is_on is False
+
+
+def test_switch_off_still_persists_when_cleanup_fails_or_optimizer_absent():
+    import asyncio
+
+    class Failing:
+        enabled = True
+
+        async def disable(self):
+            raise RuntimeError("optimizer_restore_pending")
+
+    class Disabled:
+        enabled = False
+
+        async def disable(self):  # pragma: no cover - must not be called
+            raise AssertionError("an already-disabled optimizer must not be stopped again")
+
+    for coordinator in (Failing(), Disabled(), None):
+        switch, events = _turn_off_fixture(coordinator)
+        asyncio.run(_switch_turn_off()(switch))
+        assert events == [("options", False)]
+        assert switch._attr_is_on is False
+
+
+def test_switch_off_retries_unfinished_restore_while_setup_is_live():
+    """A disabled optimizer with a pending shutdown restore must finish it before reload."""
+    import asyncio
+
+    class Pending:
+        enabled = False
+        _pending_shutdown_licensing = True
+
+        def __init__(self):
+            self.calls = 0
+
+        async def disable(self):
+            self.calls += 1
+            self._pending_shutdown_licensing = None
+
+    coordinator = Pending()
+    switch, events = _turn_off_fixture(coordinator)
+    asyncio.run(_switch_turn_off()(switch))
+    assert coordinator.calls == 1
+    assert events == [("options", False)]
