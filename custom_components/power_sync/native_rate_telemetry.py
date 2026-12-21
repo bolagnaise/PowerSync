@@ -397,7 +397,7 @@ def ble_asleep_report(hass, entry, vin):
         return None
     try:
         from .const import TESLA_BLE_BINARY_ASLEEP
-        from .tesla_ble import get_tesla_ble_status_state
+        from .tesla_ble import get_tesla_ble_connection_state
         from .tesla_ble_mapping import configured_ble_prefixes, parse_tesla_ble_vehicle_mapping
         prefix = parse_tesla_ble_vehicle_mapping(
             config.get(CONF_TESLA_BLE_VEHICLE_MAPPING)
@@ -405,7 +405,9 @@ def ble_asleep_report(hass, entry, vin):
         if prefix is None or prefix not in configured_ble_prefixes(config):
             return None
         asleep = hass.states.get(TESLA_BLE_BINARY_ASLEEP.format(prefix=prefix))
-        link = get_tesla_ble_status_state(hass, prefix)
+        # Only the bridge's vehicle-specific BLE link counts: an online
+        # ESPHome node alone says nothing about contact with the car.
+        link = get_tesla_ble_connection_state(hass, prefix)
         if (asleep is None or str(asleep.state).lower() != "on"
                 or link is None or str(link.state).lower() != "on"):
             return None

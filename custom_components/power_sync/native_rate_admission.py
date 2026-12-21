@@ -745,8 +745,13 @@ async def _settle_from_local_ble(hass, budget, entry, runtime, registry, vin, re
     from .tesla_ev_recovery import get_headroom_recovery_route
 
     def local_report():
-        # A receipted stop first; otherwise a car the bridge reports asleep.
-        return ble_stop_report(hass, entry, vin) or ble_asleep_report(hass, entry, vin)
+        # A fresh receipted stop first; otherwise a car the bridge reports
+        # asleep. A sleeping car keeps its last stop receipts indefinitely,
+        # and an old receipt can never form the fresh pair a release needs.
+        stop = ble_stop_report(hass, entry, vin)
+        if stop is not None and 0 <= time.time() - stop["timestamp"] <= 15:
+            return stop
+        return ble_asleep_report(hass, entry, vin) or stop
 
     report = (local_report()
               if _managed_reconcile_allowed(hass, budget, vin, record) else None)
