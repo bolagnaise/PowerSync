@@ -8925,12 +8925,16 @@ async def _fresh_tesla_command_observation(
     # an unconfirmed BLE command) stays on the provider's free document while
     # the car's bridge is connected; the bridge reports the outcome itself.
     # Live 2026-12: these reads spent a credit after many BLE commands.
-    bridge_prefix = _resolve_ble_prefix_for_vehicle(hass, entry, canonical)
-    bridge_first = bool(
-        preferred_entity is None
-        and config.get(CONF_EV_PROVIDER) in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH)
-        and bridge_prefix and _is_ble_available(hass, bridge_prefix)
-    )
+    # Looked up at call time: source-extracted probes of this reader run
+    # without the bridge helpers, and then keep the provider's own rule.
+    resolve_bridge = globals().get("_resolve_ble_prefix_for_vehicle")
+    bridge_available = globals().get("_is_ble_available")
+    bridge_first = False
+    if (preferred_entity is None and resolve_bridge is not None
+            and bridge_available is not None
+            and config.get(CONF_EV_PROVIDER) in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH)):
+        bridge_prefix = resolve_bridge(hass, entry, canonical)
+        bridge_first = bool(bridge_prefix and bridge_available(hass, bridge_prefix))
     observation = await async_read_independent_tesla_vehicle(
         hass, canonical, preferred_entity_id=preferred_entity,
         timeout=remaining_timeout(),
