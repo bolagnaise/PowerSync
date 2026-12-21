@@ -3922,6 +3922,25 @@ async def async_release_native_route_bridge_stopped(hass, entry, vehicle_id, *, 
         why="because its BLE bridge reports it stopped and the cloud has no fresh reading")
 
 
+async def async_release_native_route_for_ble(hass, entry, vehicle_id, *, authorize):
+    """Release a settled Fleet/Teslemetry pin so the car's BLE bridge goes first.
+
+    In Both mode BLE is always the primary path. A settled native pin kept
+    every later Start, Rate and wake on the cloud provider instead (live
+    2026-12-21: TESSY's departure top-up failed eleven times on Teslemetry
+    "credits exhausted" while its bridge was connected). The caller has
+    already checked that a bridge mapped to this vehicle is available.
+    Nothing unresolved may remain, as for the other settled-route releases.
+    No command is sent or replayed.
+    """
+    def stale(runtime, vid, route):
+        return route.get("kind") == "ha"
+
+    return await _async_release_settled_route(
+        hass, entry, vehicle_id, authorize=authorize, stale=stale, label="native",
+        why="so its available BLE bridge goes first")
+
+
 async def async_release_stale_ble_route(hass, entry, vehicle_id, *, authorize):
     """Release a settled BLE pin after the vehicle's pairing changed.
 
