@@ -118,7 +118,7 @@ class PowerSyncSupportCard extends HTMLElement {
   startFailure(code) {
     // Kept beside the button: the form is long, so a message at the top goes unseen.
     const reasons = {
-      support_invitation_expired: 'This invitation has expired, was already used, or was not copied in full. Invitations last 30 minutes. Ask for a fresh one in your ticket, then paste it here.',
+      support_invitation_expired: 'This invitation has expired, was already used, or was not copied in full. Ask for a fresh one in your ticket, then paste it here.',
       support_version_mismatch: 'This PowerSync version cannot start a support session. Update PowerSync in HACS, restart Home Assistant, then try again.',
       support_capacity: 'Support has no free sessions right now. Try again in 30 minutes.',
       support_rate_limited: 'Too many attempts. Wait a minute, then try again.',
