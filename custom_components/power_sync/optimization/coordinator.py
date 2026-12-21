@@ -7636,6 +7636,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 try:
                     if await _set_startup_self_consumption():
                         _LOGGER.info("Optimizer startup: set self-consumption mode (battery serves load)")
+                        if self.battery_system == "tesla":
+                            # The Tesla handler confirmed the mode and the
+                            # restore reserve. Record it so the first cycle
+                            # verifies mode/reserve drift instead of
+                            # re-sending the same mode and reserve writes.
+                            self._last_executed_action = "self_consumption"
                     else:
                         _LOGGER.warning(
                             "Optimizer startup: self-consumption restore failed"

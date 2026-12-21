@@ -904,3 +904,94 @@ def test_paired_tesla_preserve_charge_keeps_solar_charging_path(opt_module):
     asyncio.run(coordinator._set_idle_hold_mode(battery, preserve_charge=True))
     zero_hold.assert_not_awaited()
     assert coordinator._pre_idle_backup_reserve == 55
+
+
+# ---------------------------------------------------------------------------
+# Ticket-21 (#21, rev 199): HA restart must not send the Tesla self-consumption
+# write set twice (startup restore, then the first optimizer cycle).
+# ---------------------------------------------------------------------------
+
+
+class _FakeTeslaSelfConsumptionBattery(_FakeBatteryWithTrust):
+    def __init__(self, percent, trust, *, startup_ok=True):
+        super().__init__(percent, trust)
+        self.startup_ok = startup_ok
+        self.mode = "self_consumption"
+        self.mode_writes = 0
+        self.reserve_writes = []
+
+    async def set_self_consumption_mode(self):
+        self.mode_writes += 1
+        return self.startup_ok
+
+    async def get_tesla_operation_mode(self):
+        return self.mode
+
+    async def set_backup_reserve(self, percent):
+        self.reserve_writes.append(percent)
+        self.percent = percent
+        return True
+
+
+def _restart_then_first_cycle(opt_module, battery):
+    coordinator = _execute_coordinator(opt_module, battery)
+    coordinator._last_executed_action = None
+    coordinator._last_executed_planned_action = None
+    coordinator._configured_startup_backup_reserve = lambda: (
+        0,
+        "persisted user backup reserve",
+    )
+
+    async def _resolve(_battery, reserve, source, source_metadata=None):
+        return reserve, source
+
+    coordinator._resolve_startup_backup_reserve = _resolve
+    coordinator._should_apply_offgrid_overlay = lambda: False
+    coordinator._energy_telemetry_ready = lambda: True
+    coordinator._energy_uses_native_battery_integration = lambda: False
+    coordinator._sync_brand_restore_targets = lambda _reserve: None
+    asyncio.run(coordinator._deferred_enable_restore())
+    startup_writes = (battery.mode_writes, list(battery.reserve_writes))
+    asyncio.run(coordinator._execute_optimizer_action(_self_consumption_action()))
+    return coordinator, startup_writes
+
+
+def test_restart_first_cycle_does_not_resend_tesla_self_consumption(opt_module):
+    """The reported variant: the startup restore confirmed self-consumption
+    with the 0% reserve, and the first cycle (also self_consumption) must only
+    verify mode/reserve instead of sending the same writes again."""
+
+    bc = _bc_module()
+    battery = _FakeTeslaSelfConsumptionBattery(0, bc.ReserveTrust.LIVE)
+
+    coordinator, startup_writes = _restart_then_first_cycle(opt_module, battery)
+
+    assert startup_writes == (1, [])
+    assert battery.mode_writes == 1
+    assert battery.reserve_writes == []
+    assert coordinator._last_executed_action == "self_consumption"
+
+
+def test_restart_first_cycle_still_repairs_tesla_mode_drift(opt_module):
+    """Guard: if Tesla reports another mode at the first cycle, the cycle
+    still reapplies self-consumption."""
+
+    bc = _bc_module()
+    battery = _FakeTeslaSelfConsumptionBattery(0, bc.ReserveTrust.LIVE)
+    battery.mode = "autonomous"
+
+    _restart_then_first_cycle(opt_module, battery)
+
+    assert battery.mode_writes == 2
+
+
+def test_restart_failed_startup_restore_is_retried_by_first_cycle(opt_module):
+    """Guard: an unconfirmed startup restore keeps the old marker, so the
+    first cycle retries the self-consumption transition."""
+
+    bc = _bc_module()
+    battery = _FakeTeslaSelfConsumptionBattery(0, bc.ReserveTrust.LIVE, startup_ok=False)
+
+    coordinator, _ = _restart_then_first_cycle(opt_module, battery)
+
+    assert battery.mode_writes == 2
