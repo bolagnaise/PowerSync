@@ -414,6 +414,48 @@ def _preferred_source(hass: Any, sources: list[_Source], entity_id: str) -> _Sou
     return None
 
 
+def _bridge_covers_vehicle(hass: Any, source: _Source) -> bool:
+    """Whether the car's own BLE bridge makes a Teslemetry cloud read needless.
+
+    A live Teslemetry read costs a credit even when it is not a paid refresh.
+    While a PowerSync entry maps this VIN to a BLE bridge that is available,
+    and the car's command route is not held on a cloud entity, the bridge
+    reports the car itself, so no live Teslemetry read is made for it.
+    Cached provider data and Tesla Fleet reads are unaffected. Live 2026-12:
+    these reads followed BLE charge-rate changes about every five minutes.
+    """
+    if source.domain != "teslemetry":
+        return False
+    try:
+        from .const import (
+            CONF_EV_PROVIDER, DOMAIN, EV_PROVIDER_BOTH, EV_PROVIDER_TESLA_BLE,
+        )
+        from .automations.actions import (
+            _is_ble_available, _resolve_ble_prefix_for_vehicle,
+        )
+        from .tesla_ev_recovery import get_vehicle_route
+
+        runtimes = getattr(hass, "data", {}).get(DOMAIN, {})
+        if not isinstance(runtimes, dict):
+            return False
+        for runtime in tuple(runtimes.values()):
+            entry = runtime.get("entry") if isinstance(runtime, dict) else None
+            if entry is None:
+                continue
+            config = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
+            if config.get(CONF_EV_PROVIDER) not in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
+                continue
+            prefix = _resolve_ble_prefix_for_vehicle(hass, entry, source.vin)
+            if not prefix or not _is_ble_available(hass, prefix):
+                continue
+            route = get_vehicle_route(hass, entry, source.vin, include_in_flight=False)
+            if route is None or route.get("kind") == "ble":
+                return True
+    except Exception:  # noqa: BLE001 - an unknown bridge state keeps the cloud read
+        return False
+    return False
+
+
 def _select_source(hass: Any, vin: str, preferred_entity_id: str | None) -> _Source | None:
     sources = _sources(hass, vin)
     if preferred_entity_id:
@@ -725,7 +767,7 @@ async def async_read_tesla_vehicle(
         return None
     timeout_value = min(timeout_value, MAX_TIMEOUT_SECONDS)
     source = _select_source(hass, canonical, preferred_entity_id)
-    if source is None:
+    if source is None or _bridge_covers_vehicle(hass, source):
         return None
     return await _read_shared(
         hass,
@@ -1018,6 +1060,8 @@ async def async_read_independent_tesla_vehicle(
     source = _select_source(hass, canonical, preferred_entity_id)
     if source is None:
         return fail("source_unavailable")
+    if _bridge_covers_vehicle(hass, source):
+        return fail("bridge_covers_vehicle")
     tessie_recovery_cutoff = None
     if tessie_start_recovery_after is not None:
         tessie_recovery_cutoff = _timestamp(tessie_start_recovery_after)
