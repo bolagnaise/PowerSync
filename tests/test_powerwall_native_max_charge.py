@@ -208,6 +208,51 @@ async def test_settling_pending_is_distinct_and_keeps_journal_claim_until_retry(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('via', ['stop', 'start'])
+async def test_new_force_supersedes_an_old_session_still_settling(via):
+    """Live 2026-12-21: a 10:04 force charge failed with "physical settling is
+    pending" and charging paused. A new force replaces the old session; only
+    its physical settling sample is skipped, never the settings restore."""
+    s, a, store, _ = setup()
+    original = deepcopy(a.current)
+    await s.start(120)
+    async def still_settling(_baseline):
+        return False
+    a.settled = still_settling
+    try:
+        with pytest.raises(m.NativeMaxRestorePending):
+            await s.stop()
+        old_id = store.data['id']
+        assert store.data['phase'] == 'settling' and a.current == original
+        if via == 'stop':
+            assert await s.stop(superseding=True)
+            assert store.data is None and a.barrier is None
+        await s.start(120)
+        assert store.data['phase'] == 'active' and store.data['id'] != old_id
+        assert store.data['baseline'] == original
+        assert a.events.count('restore') == 1 and a.events.count('release') == 1
+        assert a.events.count('apply_tariff') == 2
+    finally:
+        await s._cancel_watch()
+
+
+@pytest.mark.asyncio
+async def test_plain_stop_still_waits_for_physical_settling():
+    s, a, store, _ = setup()
+    await s.start(120)
+    async def still_settling(_baseline):
+        return False
+    a.settled = still_settling
+    try:
+        for _ in range(2):
+            with pytest.raises(m.NativeMaxRestorePending):
+                await s.stop()
+        assert store.data['phase'] == 'settling' and 'release' not in a.events
+    finally:
+        await s._cancel_watch()
+
+
+@pytest.mark.asyncio
 async def test_resume_ack_required_before_any_native_forcing_write():
     s,a,store,_=setup();a.resume_ok=False
     with pytest.raises(m.NativeMaxChargeError,match='resume'):

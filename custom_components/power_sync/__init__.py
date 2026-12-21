@@ -39493,7 +39493,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     raise HomeAssistantError("Previous battery control cleanup remains pending")
             controller = await _get_native_max_charge()
             if controller.pending:
-                await controller.stop()
+                # This request replaces the old session: its settling sample
+                # must not refuse the new force.
+                await controller.stop(superseding=True)
             _native_max_context.update(call=call, direction=direction, targetless=targetless,
                                        low_soc_export=low_soc_export)
             controller.adapter.direction = direction
