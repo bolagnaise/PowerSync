@@ -266,3 +266,76 @@ async def test_limit_still_falls_back_to_the_cloud(monkeypatch, case):
     assert await _set_limit(object(), entry, params) is False
 
     assert calls["cloud"] == 1
+
+
+# --- Recovery reads and wakes use the bridge first ------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,paid", [
+    ("bridge_connected", False),        # the bridge reports the outcome itself
+    ("bridge_unavailable", True),
+    ("checking_a_teslemetry_command", True),
+])
+async def test_unanchored_recovery_read_spends_no_teslemetry_credit_beside_a_bridge(
+        monkeypatch, case, paid):
+    """Live 2026-12: a paid refresh followed many unconfirmed BLE commands."""
+    from unittest.mock import AsyncMock
+
+    import power_sync.tesla_ev_observation as observation
+    import power_sync.tesla_ev_recovery as recovery_module
+
+    entry = _Entry()
+    entry.data = {}
+    entry.options = {"ev_provider": "both"}
+    independent = AsyncMock(return_value=None)
+    monkeypatch.setattr(observation, "async_read_tesla_vehicle", AsyncMock(return_value=None))
+    monkeypatch.setattr(observation, "async_read_independent_tesla_vehicle", independent)
+    monkeypatch.setattr(observation, "independent_tesla_source_binding",
+                        lambda *args, **kwargs: {"domain": "teslemetry"})
+    monkeypatch.setattr(recovery_module, "get_vehicle_route", lambda *args: None)
+    monkeypatch.setattr(actions, "_tesla_transport_authority",
+                        lambda *args, **kwargs: (lambda: True))
+    monkeypatch.setattr(actions, "_resolve_ble_prefix_for_vehicle",
+                        lambda hass, entry, vin: "bridge_a")
+    monkeypatch.setattr(actions, "_is_ble_available",
+                        lambda hass, prefix: case != "bridge_unavailable")
+    params = {"vehicle_vin": VIN_A}
+    if case == "checking_a_teslemetry_command":
+        params["_tesla_command_entity_id"] = "switch.car_a_charge"
+
+    assert await actions._fresh_tesla_command_observation(
+        object(), entry, VIN_A, params) is None
+
+    assert independent.await_args.kwargs["allow_paid_refresh"] is paid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge_wakes,cloud_wakes", [(True, 0), (False, 1)])
+async def test_recovery_wake_uses_the_paired_bridge_before_the_provider(
+        monkeypatch, bridge_wakes, cloud_wakes):
+    entry = _Entry()
+    calls = {"ble": [], "cloud": 0}
+
+    async def ble_wake(hass, vin, entry_id, *, wait_timeout=None):
+        calls["ble"].append((vin, entry_id, wait_timeout))
+        return bridge_wakes
+
+    async def cloud_wake(*args, **kwargs):
+        calls["cloud"] += 1
+        return True
+
+    async def read(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(actions, "_wake_tesla_ev_over_paired_ble", ble_wake)
+    monkeypatch.setattr(actions, "_wake_tesla_ha_recovery_route", cloud_wake)
+    monkeypatch.setattr(actions, "_fresh_tesla_command_observation", read)
+    route = {**ROUTE, "entity_identity": {"platform": "teslemetry"}}
+
+    _observation, observed, ok, _anchor = await actions._tesla_recovery_wake_read_if_missing(
+        object(), entry, VIN_A, {}, route, lambda: True, None, None)
+
+    assert ok is True and observed is None
+    assert calls["ble"] == [(VIN_A, entry.entry_id, 45.0)]
+    assert calls["cloud"] == cloud_wakes

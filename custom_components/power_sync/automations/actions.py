@@ -3194,6 +3194,7 @@ async def _wake_tesla_ev(
 
 async def _wake_tesla_ev_over_paired_ble(
     hass: HomeAssistant, vehicle_vin: Optional[str], entry_id: str | None,
+    *, wait_timeout: float | None = None,
 ) -> bool:
     """Wake the car through its own paired BLE bridge before any cloud wake.
 
@@ -3216,7 +3217,10 @@ async def _wake_tesla_ev_over_paired_ble(
     if not prefix or not _is_ble_available(hass, prefix):
         return False
     try:
-        woke = await _wake_tesla_ble(hass, prefix)
+        if wait_timeout is None:
+            woke = await _wake_tesla_ble(hass, prefix)
+        else:
+            woke = await _wake_tesla_ble(hass, prefix, max(1, int(wait_timeout)))
     except Exception as err:
         _LOGGER.debug("Tesla BLE %s: wake before cloud command failed: %s", prefix, err)
         return False
@@ -3397,9 +3401,22 @@ async def _tesla_recovery_wake_read_if_missing(
     if observed is not None or not route or route.get("kind") != "ha":
         return observation, observed, True, None
     wake_started_at = datetime.now(dt_timezone.utc).timestamp()
-    wake_result = await _wake_tesla_ha_recovery_route(
-        hass, vehicle_vin, route, params, authorize
-    )
+    # The car's own bridge wakes it first: a provider wake is a paid cloud
+    # command, and it fails outright when that account is out of credits.
+    # The bridge wake gets the same bounded budget as the provider's.
+    ble_budget = 45.0
+    deadline = params.get("_boost_start_deadline")
+    if type(deadline) in (int, float) and math.isfinite(deadline):
+        ble_budget = min(ble_budget, deadline - wake_started_at)
+    wake_result = None
+    if ble_budget >= 1 and await _wake_tesla_ev_over_paired_ble(
+        hass, vehicle_vin, getattr(entry, "entry_id", None), wait_timeout=ble_budget
+    ):
+        wake_result = True if authorize() else False
+    if wake_result is None:
+        wake_result = await _wake_tesla_ha_recovery_route(
+            hass, vehicle_vin, route, params, authorize
+        )
     if wake_result is not True:
         return observation, observed, wake_result is not False, None
     observation = await _fresh_tesla_command_observation(
@@ -8903,9 +8920,22 @@ async def _fresh_tesla_command_observation(
     # explicit command-recovery read stays on the exact cloud source. Only
     # Teslemetry needs paid refresh; routine observations never poll here.
     independent_failure: dict[str, Any] = {}
+    # A paid Teslemetry refresh is for checking a command that went through
+    # Teslemetry. A read with no cloud command behind it (for example after
+    # an unconfirmed BLE command) stays on the provider's free document while
+    # the car's bridge is connected; the bridge reports the outcome itself.
+    # Live 2026-12: these reads spent a credit after many BLE commands.
+    bridge_prefix = _resolve_ble_prefix_for_vehicle(hass, entry, canonical)
+    bridge_first = bool(
+        preferred_entity is None
+        and config.get(CONF_EV_PROVIDER) in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH)
+        and bridge_prefix and _is_ble_available(hass, bridge_prefix)
+    )
     observation = await async_read_independent_tesla_vehicle(
         hass, canonical, preferred_entity_id=preferred_entity,
-        timeout=remaining_timeout(), allow_paid_refresh=source_binding.get("domain") == "teslemetry",
+        timeout=remaining_timeout(),
+        allow_paid_refresh=(
+            source_binding.get("domain") == "teslemetry" and not bridge_first),
         authorize=independent_read_allowed,
         tessie_start_recovery_after=tessie_start_after,
         failure=independent_failure,

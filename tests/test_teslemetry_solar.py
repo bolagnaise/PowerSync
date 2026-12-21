@@ -385,7 +385,8 @@ async def test_service_provider_monitoring_handover_and_readback(monkeypatch):
     responses.extend([None, {**SETTINGS, 'enabled': False}])
     result = await call(put, enabled=False)
     assert result['readback_confirmed'] and not gate.blocked(VIN)
-    # Fleet's Cloud transaction already includes readback: exactly one call.
+    # PowerSync Fleet is battery only: with no bridge and no Teslemetry
+    # vehicle provider there is no route to the car at all.
     entry.options.clear()
     provider[0] = 'none'
     root.get_tesla_api_token = lambda *args: ('powersync-secret', 'powersync')
@@ -395,38 +396,19 @@ async def test_service_provider_monitoring_handover_and_readback(monkeypatch):
         return SETTINGS
     monkeypatch.setattr(m, 'request_settings', fleet_request)
     gate.requests.clear()
-    result = await call(put)
-    assert result['readback_confirmed'] and gate.blocked(VIN)
-    assert len(fleet_calls) == 1
-    assert fleet_calls[0][0][1] == 'powersync-secret'
-    assert fleet_calls[0][1] == {'provider': 'powersync'}
-    entry.options['monitoring_mode'] = True
-    with pytest.raises(m.SolarError): await call(put, enabled=False)
-    assert len(fleet_calls) == 1 and gate.blocked(VIN)
+    with pytest.raises(Exception, match='Teslemetry'):
+        await call(put)
+    assert fleet_calls == []
 
 
 @pytest.mark.asyncio
-async def test_powersync_fleet_uses_one_serialized_cloud_write_and_readback():
-    s = Session(Response({'settings': SETTINGS, 'readback_confirmed': True, 'powersync_control_blocked': True}))
-    assert await m.request_settings(s, 'powersync-secret', VIN, SETTINGS, provider='powersync') == SETTINGS
-    assert len(s.calls) == 1
-    args, options = s.calls[0]
-    assert args == ('POST', f'https://api.powersync.cc/v1/vehicles/{VIN}/native-solar')
-    assert options['json'] == {'action': 'set', 'provider': 'fleet', 'settings': SETTINGS, 'confirm_eligible': True}
-    assert options['headers'] == {'Authorization': 'Bearer powersync-secret'}
-    assert options['allow_redirects'] is False
-
-
-@pytest.mark.asyncio
-async def test_powersync_read_is_explicit_and_acknowledgement_is_not_readback():
+async def test_powersync_fleet_is_never_a_car_provider():
+    """Owner rule 2026-12-21: PowerSync Fleet is for the battery only."""
     s = Session(Response({'settings': SETTINGS}))
-    assert await m.request_settings(s, 'secret', VIN, provider='powersync') == SETTINGS
-    assert s.calls[0][1]['json'] == {'action': 'refresh', 'provider': 'fleet'}
-    for body in ({'response': {'result': True}}, {'settings': {'enabled': False}}, None):
-        with pytest.raises(m.SolarError):
-            await m.request_settings(Session(Response(body)), 'secret', VIN, SETTINGS, provider='powersync')
-    with pytest.raises(m.SolarError, match='HTTP 404'):
-        await m.request_settings(Session(Response({}, 404)), 'secret', VIN, provider='powersync')
+    for settings in (None, SETTINGS):
+        with pytest.raises(m.SolarError, match='Teslemetry or a BLE bridge'):
+            await m.request_settings(s, 'powersync-secret', VIN, settings, provider='powersync')
+    assert s.calls == []
 
 
 def test_native_connection_uses_provider_specific_credentials(monkeypatch):
@@ -438,9 +420,8 @@ def test_native_connection_uses_provider_specific_credentials(monkeypatch):
     monkeypatch.setitem(sys.modules, package.__name__, package)
     monkeypatch.setattr(m, '__package__', package.__name__)
     assert m.native_solar_connection(None, None) == ('teslemetry-secret', 'teslemetry')
+    # PowerSync Fleet credentials are never used for a car.
     package.get_tesla_vehicle_api_token = lambda *args: ('ha-fleet-oauth', 'tesla_fleet')
-    assert m.native_solar_connection(None, None) == ('powersync-secret', 'powersync')
-    package.get_tesla_api_token = lambda *args: ('other-token', 'fleet_api')
     assert m.native_solar_connection(None, None) == (None, 'none')
 
 

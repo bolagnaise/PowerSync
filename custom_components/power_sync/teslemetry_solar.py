@@ -60,25 +60,23 @@ def validate_settings(value):
 
 
 def native_solar_connection(hass, entry, vin=None):
-    """Prefer a local BLE companion bridge, then Teslemetry, then PowerSync Fleet.
+    """Prefer a local BLE companion bridge, then Teslemetry.
 
     The BLE provider applies only to the one bridge whose own firmware reports
     ``vin`` and carries the optional Charge on Solar package; installing that
     package is the explicit opt-in. Its "token" is the bridge object.
     HA's separate Tesla Fleet integration cannot sign our custom command.
-    PowerSync Fleet uses the existing PowerSync energy-account credentials.
+    PowerSync Fleet is for the home battery only and never talks to a car
+    (owner rule, 2026-12-21).
     """
     if vin:
         from .tesla_ble_solar import find_bridge
         bridge = find_bridge(hass, entry, vin)
         if bridge is not None:
             return bridge, "ble"
-    from . import get_tesla_vehicle_api_token, get_tesla_api_token
+    from . import get_tesla_vehicle_api_token
     token, provider = get_tesla_vehicle_api_token(hass, entry)
     if token and provider == "teslemetry":
-        return token, provider
-    token, provider = get_tesla_api_token(hass, entry)
-    if token and provider == "powersync":
         return token, provider
     return None, "none"
 
@@ -86,35 +84,20 @@ def native_solar_connection(hass, entry, vin=None):
 async def request_settings(session, token, vin, settings=None, *, provider="teslemetry"):
     if not re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", vin):
         raise SolarError("A valid vehicle VIN is required")
-    if provider not in {"teslemetry", "powersync"}:
-        raise SolarError("Select PowerSync Fleet or Teslemetry for native Charge on Solar")
-    fleet = provider == "powersync"
-    label = "PowerSync Fleet" if fleet else "Teslemetry"
-    url = (f"https://api.powersync.cc/v1/vehicles/{vin}/native-solar" if fleet else
-           f"https://api.teslemetry.com/api/1/vehicles/{vin}/custom_command/charge_on_solar")
-    payload = {"action": "set" if settings is not None else "refresh", "provider": "fleet"} if fleet else None
-    if settings is not None:
-        validated = validate_settings(settings)
-        if fleet:
-            payload.update(settings=validated, confirm_eligible=validated["enabled"])
-        else:
-            payload = validated
+    if provider != "teslemetry":
+        raise SolarError("Select Teslemetry or a BLE bridge for native Charge on Solar")
+    url = f"https://api.teslemetry.com/api/1/vehicles/{vin}/custom_command/charge_on_solar"
+    payload = validate_settings(settings) if settings is not None else None
     try:
         async with session.request(
-            "POST" if fleet or settings is not None else "GET", url,
+            "POST" if settings is not None else "GET", url,
             headers={"Authorization": f"Bearer {token}"},
             **({"json": payload} if payload is not None else {}),
-            timeout=100 if fleet else 45, allow_redirects=False,
+            timeout=45, allow_redirects=False,
         ) as response:
             if response.status != 200:
-                raise SolarError(f"{label} request failed (HTTP {response.status}); check vehicle registration, connection, virtual-key pairing and compatibility")
+                raise SolarError(f"Teslemetry request failed (HTTP {response.status}); check vehicle registration, connection, virtual-key pairing and compatibility")
             body = await response.json()
-        if fleet:
-            # PowerSync serializes write + readback in one DO request. Do not
-            # issue a second read: it would hit the shared paid-request cooldown.
-            if not isinstance(body, dict):
-                raise SolarError("PowerSync Fleet readback could not be confirmed")
-            return validate_settings(body.get("settings"))
         result = body.get("response") if isinstance(body, dict) else None
         if not isinstance(result, dict) or result.get("result") is False:
             raise SolarError("Teslemetry did not accept the request")
@@ -126,7 +109,7 @@ async def request_settings(session, token, vin, settings=None, *, provider="tesl
     except SolarError:
         raise
     except Exception as err:
-        raise SolarError(f"{label} request could not be confirmed; refresh before changing controller ownership") from err
+        raise SolarError("Teslemetry request could not be confirmed; refresh before changing controller ownership") from err
 
 
 class SolarOwnership:
@@ -331,7 +314,7 @@ def register_services(hass):
             raise HomeAssistantError("A valid vehicle VIN is required")
         token, provider = native_solar_connection(hass, entry, vin)
         if not token:
-            raise HomeAssistantError("Connect PowerSync Fleet, select Teslemetry as the vehicle API provider, or install the PowerSync Charge on Solar package on this car's BLE bridge")
+            raise HomeAssistantError("Select Teslemetry as the vehicle API provider, or install the PowerSync Charge on Solar package on this car's BLE bridge")
         gate = await ownership(hass, entry.entry_id)
         try:
             async with gate.lock:
@@ -372,8 +355,6 @@ def register_services(hass):
                     if provider == "ble":
                         # The bridge answers a write with the car's own readback.
                         observed = await token.request(settings)
-                    elif provider == "powersync":
-                        observed = await request_settings(async_get_clientsession(hass), token, vin, settings, provider=provider)
                     else:
                         if settings is not None:
                             await request_settings(async_get_clientsession(hass), token, vin, settings)

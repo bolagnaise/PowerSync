@@ -1082,8 +1082,8 @@ preserve_battery:
 get_teslemetry_charge_on_solar:
   name: Read native Tesla Charge on Solar
   description: >-
-    Read native Tesla Charge on Solar through this car's PowerSync BLE bridge,
-    PowerSync Fleet or the selected Teslemetry vehicle provider. Requires the
+    Read native Tesla Charge on Solar through this car's PowerSync BLE bridge
+    or the selected Teslemetry vehicle provider. Requires the
     bridge's Charge on Solar package or provider virtual-key pairing. Cloud
     request costs apply; Teslemetry and BLE reads may wake the car. A confirmed disabled read
     releases the PowerSync EV control hold.
