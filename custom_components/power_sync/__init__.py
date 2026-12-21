@@ -17361,6 +17361,18 @@ def _get_available_ev_vehicles(hass: HomeAssistant) -> list[dict]:
     return vehicles
 
 
+# How long a BLE vehicle reading stays primary over a newer Fleet/Teslemetry
+# one (Ben, 2026-12-21: BLE first for every vehicle sensor). Charging state and
+# power move quickly, so a short window keeps a stop seen first by the cloud.
+_BLE_PRIMARY_FRESH_SECONDS = {
+    "battery_level": 1800,
+    "charge_limit_soc": 1800,
+    "is_plugged_in": 1800,
+    "charging_state": 120,
+    "charger_power": 120,
+}
+
+
 class EVVehiclesView(HomeAssistantView):
     """HTTP view to get Tesla vehicles for mobile app."""
 
@@ -17443,8 +17455,18 @@ class EVVehiclesView(HomeAssistantView):
                     return None
             return _ev_observed_at(value)
 
+        now = dt_util.utcnow()
+
         def newer(field: str, *, fleet_field: str | None = None) -> bool:
+            """BLE is the primary source: a fresh BLE reading wins outright.
+
+            Fleet/Teslemetry only fills a field whose BLE reading is missing
+            or older than its freshness window and older than Fleet's.
+            """
             ble_at = observed(ble_v, field)
+            if ble_at is not None and (now - ble_at).total_seconds() <= (
+                    _BLE_PRIMARY_FRESH_SECONDS.get(field, 0)):
+                return True
             fleet_at = observed(fleet_v, fleet_field or field)
             return fleet_at is None or (ble_at is not None and ble_at > fleet_at)
 
@@ -17544,6 +17566,7 @@ class EVVehiclesView(HomeAssistantView):
         # the cached value (max 2h) to avoid falling back to stale Fleet API data.
         now_utc = dt_util.utcnow()
         ble_plug_cache_key = f"ev_ble_plug_cache_{prefix}"
+        plug_cached_at = None
         if plugged_in_definitive:
             self._hass.data.setdefault(DOMAIN, {}).setdefault("_ev_cache", {})[ble_plug_cache_key] = {
                 "is_plugged_in": is_plugged_in,
@@ -17554,6 +17577,9 @@ class EVVehiclesView(HomeAssistantView):
             if cached and (now_utc - cached["cached_at"]).total_seconds() < 7200:
                 is_plugged_in = cached["is_plugged_in"]
                 plugged_in_definitive = True  # treat cached as definitive
+                # Its age is the last valid flap reading, not the sensor's
+                # change to unavailable, so it can't claim BLE freshness.
+                plug_cached_at = cached["cached_at"]
 
         # Get charge power (only trust it if vehicle is actively charging)
         charger_power = None
@@ -17656,6 +17682,8 @@ class EVVehiclesView(HomeAssistantView):
                     ("is_plugged_in", charge_flap_state),
                 )
             },
+            **({"is_plugged_in_updated_at": plug_cached_at.isoformat()}
+               if plug_cached_at is not None else {}),
         }
 
     def _merge_tesla_ble_vehicles(
