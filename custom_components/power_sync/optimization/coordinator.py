@@ -188,6 +188,9 @@ _LOGGER = logging.getLogger(__name__)
 
 # Battery grid-charge targets under the Home Power mains limit use this step.
 _MAINS_CHARGE_STEP_W = 250.0
+# A refused force charge falls back to a 100% reserve charge, then retries
+# the force charge this often (owner's choice, 2026-12-22).
+CHARGE_REFUSAL_RESERVE_RETRY_SECONDS = 15 * 60
 
 
 def _home_power_site_import_limit_w(
@@ -1090,6 +1093,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # hardware reserve with the optimizer's LP floor.
         self._pre_idle_backup_reserve: int | None = None
         self._idle_hold_reserve: int | None = None
+        self._charge_refusal_reserve_hold: float | None = None
         self._idle_no_discharge_active = False
         self._scheduled_ev_no_discharge_active = False
         self._ev_preserve_zero_hold_at: float | None = None
@@ -1546,6 +1550,102 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "this site; holding the battery so it does not feed the car"
         )
         return True
+
+    async def _hold_reserve_after_charge_refusal(self, battery, action) -> bool:
+        """Charge with a 100% backup reserve when the Powerwall charge is refused.
+
+        Owner's choice (2026-12-22): a refused force charge in a planned
+        charge slot left the Powerwall in self-consumption, draining into the
+        cars during the free window. Tesla's own reserve charge is slower than
+        a force charge but cannot be refused by PowerSync's headroom checks.
+        The reserve is the IDLE hold's: the existing pre-IDLE restore returns
+        it to the user's reserve when the plan leaves the charge slot (retried
+        every cycle until confirmed), and startup restores the configured
+        reserve, never the live 100%.
+        """
+        if self.battery_system != "tesla" or not hasattr(battery, "set_backup_reserve"):
+            return False
+        if self._monitoring_mode_active():
+            return False
+        if self._charge_refusal_reserve_hold_near_demand():
+            # A reserve write has no auto-restore deadline, so it cannot be
+            # bounded before a demand window the way a force charge is.
+            return False
+        if self._pre_idle_backup_reserve is None:
+            restore_to = self._startup_backup_reserve
+            if restore_to is None:
+                restore_to = self._configured_startup_backup_reserve()[0]
+            if restore_to is None:
+                _LOGGER.warning(
+                    "Optimizer: charge refused and the user's backup reserve is "
+                    "unknown, so the 100%% reserve fallback cannot promise a restore; "
+                    "the next cycle retries the charge"
+                )
+                return False
+            if restore_to >= 100:
+                return False
+            self._pre_idle_backup_reserve = restore_to
+        if await fenced_call(
+            self, lambda: battery.set_backup_reserve(100), "set_backup_reserve"
+        ) is not True:
+            _LOGGER.warning(
+                "Optimizer: charge refused and the 100%% reserve fallback was not "
+                "confirmed; the next cycle retries"
+            )
+            return False
+        from ..action_events import publish_optimizer_action
+
+        self._idle_hold_reserve = 100
+        self._charge_refusal_reserve_hold = time.monotonic()
+        self._last_executed_planned_action = action.action
+        self._last_executed_action = "idle"
+        publish_optimizer_action(self, action, "runtime_target", "idle")
+        _LOGGER.warning(
+            "Optimizer: force charge was refused; charging with a 100%% backup "
+            "reserve instead (restores to %d%% when the charge slot ends)",
+            self._pre_idle_backup_reserve,
+        )
+        return True
+
+    def _charge_refusal_reserve_hold_continues(self) -> bool:
+        """Keep the reserve charge between force-charge retries."""
+        since = getattr(self, "_charge_refusal_reserve_hold", None)
+        return since is not None and 0 <= time.monotonic() - since < CHARGE_REFUSAL_RESERVE_RETRY_SECONDS
+
+    def _charge_refusal_reserve_hold_near_demand(self) -> bool:
+        """True in a demand window or when one starts within a retry period.
+
+        Checked when the fallback starts and every cycle it continues, so it
+        ends at least a cycle before demand starts.
+        """
+        try:
+            if self._is_in_demand_window():
+                return True
+            mins = self._minutes_to_demand_start()
+        except Exception:  # noqa: BLE001 - unknown demand state: stay safe
+            return True
+        return mins is not None and mins <= CHARGE_REFUSAL_RESERVE_RETRY_SECONDS / 60 + 1
+
+    async def _charge_refusal_reserve_hold_permitted(self, action: Any) -> bool:
+        """Grid charging through the reserve must obey blackout and SOC cap.
+
+        When either blocks, the hold ends: the IDLE exit restores the saved
+        reserve and the charge branch applies the blackout or cap handling.
+        """
+        if self._grid_charge_blackout_active_now():
+            return False
+        if self._charge_refusal_reserve_hold_near_demand():
+            return False
+        try:
+            cap_reached, _soc, _cap = await self._grid_charge_soc_cap_reached(action)
+        except Exception as err:  # noqa: BLE001 - block conservatively
+            _LOGGER.warning(
+                "Optimizer: SOC-cap check for the 100%% reserve charge failed; "
+                "ending it: %s",
+                err,
+            )
+            return False
+        return not cap_reached
 
     @restoration_work
     async def _release_scheduled_ev_no_discharge_mode(self, reason: str = "") -> bool:
@@ -15735,6 +15835,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if (
                 prev == "idle"
                 and effective_action == "charge"
+                and self._charge_refusal_reserve_hold_continues()
+                and await self._charge_refusal_reserve_hold_permitted(action)
+            ):
+                # Restoring the reserve to retry the force charge every cycle
+                # would interrupt the reserve charge. Retry periodically.
+                self._last_executed_planned_action = action.action
+                publish_optimizer_action(self, action, "runtime_target", "idle")
+                return
+            if (
+                prev == "idle"
+                and effective_action == "charge"
                 and self._mains_limit_charge_hold_continues(action)
             ):
                 # Exiting the hold would release it until the same mains
@@ -15759,6 +15870,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if prev == "idle" and effective_action != "idle":
                 self._idle_ev_grid_hold_applied = False
                 self._managed_ev_refusal_hold = False
+                self._charge_refusal_reserve_hold = None
                 self._mains_limit_charge_hold = False
                 if getattr(self, "_idle_no_discharge_active", False):
                     if not await self._restore_idle_no_discharge_mode(
@@ -16112,6 +16224,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 battery, action
                             ):
                                 return
+                            if await self._hold_reserve_after_charge_refusal(
+                                battery, action
+                            ):
+                                return
                             _LOGGER.warning(
                                 "Optimizer: force-charge command failed — keeping "
                                 "previous action marker so the next cycle retries"
@@ -16136,6 +16252,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         ), 'force_charge')
                         if force_result is False:
                             if await self._hold_after_managed_ev_charge_refusal(
+                                battery, action
+                            ):
+                                return
+                            if await self._hold_reserve_after_charge_refusal(
                                 battery, action
                             ):
                                 return
@@ -16338,6 +16458,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                     return
             elif effective_action == "idle":
+                # A planned IDLE replaces the 100% reserve charge with its own
+                # hold, so a later charge must not be suppressed as a retry.
+                self._charge_refusal_reserve_hold = None
                 # An EV-charging hold must stop discharge on every brand,
                 # including GoodWe when Conserve is unavailable.
                 ev_grid_hold = (
