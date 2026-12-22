@@ -297,6 +297,9 @@ needed, the exact PowerSync `entry_id`. It reports:
 - The retained attempt/hazard operations from the authoritative history union.
 - Which whole-inventory recovery action applies to Stop-only or mixed charging history.
 - Whether the configured bridges expose the companion recovery protocol.
+- `binding_blockers`: why recovery would answer `non_stop_or_unproven_history`,
+  for each held record and as a summary. See [Find what blocks
+  recovery](ev-command-recovery.md#ble-recovery-blockers).
 
 This action reads existing HA data only. It does not refresh telemetry, restart
 bridges, change settings, clear journals or unlock control.
