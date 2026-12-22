@@ -20101,6 +20101,23 @@ async def _dynamic_ev_update_surplus(
             new_amps,
         )
         new_amps = effective_current_amps
+    elif (
+        new_amps > effective_current_amps > 0
+        and load_probe_amps is None
+        and _site_sample_predates_ev_rate_change(live_status, state)
+    ):
+        # The opposite skew: the car already reports its new draw while the
+        # cached site reading was measured before it. Adding that draw back to
+        # a grid reading that never saw it invents surplus: 9.2 kW of solar
+        # read as 13.8 kW and took a car from 12 A to 16 A (ticket 231).
+        # Cuts are never held.
+        _LOGGER.debug(
+            "Solar surplus EV: holding %sA (wanted %sA) until a site reading "
+            "includes the last rate change",
+            effective_current_amps,
+            new_amps,
+        )
+        new_amps = effective_current_amps
 
     # Only update if change is significant (>= 1 amp)
     if abs(new_amps - effective_current_amps) >= 1 or load_probe_amps == 0:

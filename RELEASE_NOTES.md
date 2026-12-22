@@ -1,10 +1,9 @@
-<!-- release: v2.12.2180 -->
+<!-- release: v2.12.2181 -->
 
-## Local V1R no longer repeats the same battery command every 10 seconds
+## Solar Surplus no longer overshoots after an EV changes speed
 
-- **Change in behaviour (Tesla Local V1R):** during a charge or export, PowerSync still checks your Powerwall every 10 seconds, but only sends a new command when the power needs to change, an import or export limit needs it, the battery stops following the command, or the command is about to run out. A steady session now sends about one command every 80 seconds instead of six a minute.
-- Each command now lasts 2 minutes instead of 30 seconds. If Home Assistant or its network drops out during a V1R session, the battery stops by itself within about 2 minutes.
-- If the gateway stops answering, PowerSync keeps trying to release the battery for as long as its last command could still be running.
-- On Powerwall firmware 27.2 and later, Local V1R control is only for optimiser subscribers, because of changes in Tesla's firmware.
+After starting or raising a car's charge, PowerSync could combine the car's new charging power with an older solar and grid reading. The spare solar then looked larger than it was, so charging jumped too high, could draw on the home battery, and was then cut back sharply.
+
+PowerSync now waits for a site reading taken after the last change before raising the rate again. Reductions still happen straight away. This applies to Solar Surplus charging and to solar charging under Smart Schedule, and helps most when a Tesla on Bluetooth is paired with Tesla's slower cloud site data.
 
 Update through HACS and restart Home Assistant.
