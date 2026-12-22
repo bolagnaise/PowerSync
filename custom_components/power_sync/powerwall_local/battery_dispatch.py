@@ -459,6 +459,10 @@ def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, ta
         return -power
     power = min(target, maximum, headroom - reservation)
     if power <= 0:
+        _LOGGER.warning(
+            "Battery charge refused for import headroom: import limit %s W, site import cap %s W, "
+            "home load %.0f W, solar %.0f W, headroom %.0f W, unobserved EV reservation %.0f W",
+            import_limit, site_import, load, solar, headroom, reservation)
         raise ValueError("No grid import headroom for battery charging")
     return -power
 
