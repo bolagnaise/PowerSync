@@ -1120,6 +1120,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._initial_opt_task: asyncio.Task | None = None
         self._deferred_restore_task: asyncio.Task | None = None
         self._settings_reoptimize_task: asyncio.Task | None = None
+        self._blocked_action_stop_task: asyncio.Task | None = None
+        self._grid_charge_stopped_until_replan = False
         self._settings_reoptimize_requested = False
         self._economic_mode_revision = 0
         self._economic_replan_pending = False
@@ -10634,6 +10636,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             self._current_schedule = result.schedule
             run.committed = True
+            self._grid_charge_stopped_until_replan = False
             self._last_optimizer_result = result
             self._plan_revision = getattr(self, "_plan_revision", 0) + 1
             self._last_full_cycle_s = time.monotonic() - cycle_started
@@ -14644,6 +14647,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             runtime_action = "self_consumption"
             battery_export_price_blocked = True
+        if (
+            runtime_action == "charge"
+            and getattr(self, "_grid_charge_stopped_until_replan", False)
+            and not self._config.allow_grid_charge
+        ):
+            _LOGGER.info(
+                "Optimizer: plan predates grid charging being turned off; "
+                "using self_consumption until the next plan"
+            )
+            runtime_action = "self_consumption"
         if runtime_action in EXPORT_ACTIONS:
             settlement_export_prices = getattr(
                 self,
@@ -27316,6 +27329,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 config_updates.get("block_battery_export") is True
                 or not config_updates.get("allow_grid_charge", True)
             ):
+                if not self._config.allow_grid_charge:
+                    # Until a full solve honours the setting, the cached plan
+                    # and near-term repairs of it may still ask for a charge.
+                    self._grid_charge_stopped_until_replan = True
                 self._schedule_blocked_action_stop()
 
             # Persist settings to config entry

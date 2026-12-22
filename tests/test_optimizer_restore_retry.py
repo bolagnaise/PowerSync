@@ -1720,3 +1720,29 @@ def test_blocking_setting_stops_force_without_a_fresh_plan(opt_module, stale):
         assert not coordinator._optimizer_force_state.get("active")
 
     asyncio.run(_run())
+
+
+def test_stale_plan_cannot_restart_a_grid_charge_the_owner_turned_off(opt_module):
+    from unittest.mock import AsyncMock
+
+    async def _run():
+        coordinator, battery, planned, _replans = _blocked_action_coordinator(
+            opt_module, "charge"
+        )
+        battery.force_charge = AsyncMock(return_value=True)
+        coordinator._is_in_demand_window = lambda: False
+        coordinator._minutes_to_demand_start = lambda: None
+        coordinator._grid_charge_soc_cap_reached = AsyncMock(
+            return_value=(False, 0.5, 1.0)
+        )
+        coordinator._get_battery_state = AsyncMock(return_value=(0.5, 13500))
+        await coordinator.set_settings({"allow_grid_charge": False})
+        await coordinator._blocked_action_stop_task
+
+        # A near-term repair or refresh of the old plan still says charge.
+        await coordinator._execute_optimizer_action(planned)
+
+        battery.force_charge.assert_not_called()
+        assert coordinator._last_executed_action == "self_consumption"
+
+    asyncio.run(_run())
