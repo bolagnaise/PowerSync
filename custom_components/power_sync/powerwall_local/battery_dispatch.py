@@ -453,9 +453,6 @@ def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, ta
     headroom = maximum if import_limit is None else _number(import_limit, "grid import limit") - load + solar
     if site_import is not None:
         headroom = min(headroom, site_import - load + solar)
-    reservation = _number(config.get("native_ev_unobserved_w", 0), "native EV reservation")
-    if reservation < 0:
-        raise ValueError("Invalid native EV reservation")
     if target_basis == "battery" and battery_charge_takes_ev_headroom(snapshot):
         # The home battery takes precedence over the cars (owner's rule,
         # 2026-12-22). The gateway enforces its own site import limit, so a
@@ -469,7 +466,13 @@ def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, ta
         if measured_ev < 0:
             raise ValueError("Invalid measured EV draw")
         headroom += measured_ev
+        # Even an unknown reservation (an unloaded budget after a restart
+        # reads infinite) cannot refuse the battery here.
         reservation = 0.0
+    else:
+        reservation = _number(config.get("native_ev_unobserved_w", 0), "native EV reservation")
+        if reservation < 0:
+            raise ValueError("Invalid native EV reservation")
     if target_basis == "grid_import":
         if headroom < 0:
             # Do not pin the battery at zero output while uncontrolled loads
