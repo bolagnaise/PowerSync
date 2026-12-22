@@ -3421,3 +3421,46 @@ def test_without_a_gateway_limit_the_car_reservation_still_protects_the_connecti
     else:
         watts = module.battery_watts('charge', 15700, snap, cfg)
         assert load - solar - watts + reservation <= 14500 + 1e-6
+
+
+@pytest.mark.asyncio
+async def test_optimiser_charge_over_a_reserve_charge_is_not_shrunk_by_a_car_reservation():
+    """Live 2026-12-22 10:25: the optimiser's V1R charge asked 9016 W and the
+    gateway delivered ~1.5 kW, replacing a 100%-reserve charge running at
+    8.8 kW. The car reservation shrank the commanded watts. Under the
+    gateway's own limit the command now uses the import room the measured
+    load leaves (capped by the timed-dispatch ceiling)."""
+    c, client, _ = controller()
+    cfg = config(optimization_max_grid_import_w=14500, optimization_max_charge_w=15700,
+                 native_ev_unobserved_w=7360)
+    c.config = lambda: cfg
+    client.get_snapshot.return_value = site_snapshot(
+        import_kw=14.9, load_w=5600, solar_w=5950, soc=2, backup_reserve_percent=100)
+    try:
+        result = await c.start('charge', 9016, 60)
+        assert result['battery_power_w'] == -9016
+        assert client.dispatch_battery_power.call_args.args[0] == -9016
+    finally:
+        await c.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_charge_is_admitted_on_retry_once_a_car_reservation_appears_under_a_gateway_limit():
+    """10:07 / 10:10 / 10:20 refusals, then a retry: with the gateway limit
+    present the retry is admitted even while the reservation is unchanged."""
+    c, client, _ = controller()
+    cfg = config(optimization_max_grid_import_w=14500, optimization_max_charge_w=15700,
+                 native_ev_unobserved_w=7360)
+    c.config = lambda: cfg
+    # First attempt: gateway limit unread (sentinel) -> the reservation applies.
+    client.get_snapshot.return_value = snapshot(load_w=14000, solar_w=4100, soc=3)
+    with pytest.raises(Exception):
+        await c.start('charge', 15700, 60)
+    client.dispatch_battery_power.assert_not_called()
+    # Retry with the gateway's 14.9 kW limit readable -> admitted.
+    client.get_snapshot.return_value = site_snapshot(import_kw=14.9, load_w=14000, solar_w=4100, soc=3)
+    try:
+        result = await c.start('charge', 15700, 60)
+        assert result['battery_power_w'] == -4600
+    finally:
+        await c.stop()
