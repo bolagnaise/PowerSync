@@ -24721,6 +24721,58 @@ def test_surplus_holds_a_raise_until_the_car_reports_the_last_change():
     assert not actions._ble_reading_predates_ev_rate_change(before, old, "teslable", params)
 
 
+@pytest.mark.parametrize(
+    ("current_amps", "ev_kw", "sampled_ev_kw", "grid_w", "battery_w", "measured_after", "expected"),
+    [
+        # Ticket 231, 2026-12-22 15:31:31 and 15:32:36: the car's own meter had
+        # the new rate, the site reading was measured before it. 9.2 kW of
+        # solar read as 13.8 kW and 12.4 kW of surplus, and both went to 16 A.
+        (12, 8.82, 0.87, -6614, -1050, -0.7, []),
+        (11, 8.09, 3.60, -3661, -1170, -2.5, []),
+        # A site reading taken once the car settled may raise it again.
+        (5, 3.60, 3.60, -3661, -1170, 16, [11]),
+        # No measurement time: unchanged behaviour.
+        (5, 3.60, 3.60, -3661, -1170, None, [11]),
+        # A cut is never held.
+        (16, 11.60, 11.60, 0, 3080, -2, [11]),
+    ],
+)
+def test_surplus_holds_a_raise_until_the_site_reading_includes_the_last_change(
+    monkeypatch, current_amps, ev_kw, sampled_ev_kw, grid_w, battery_w,
+    measured_after, expected,
+):
+    vin = "5YJ3E1EA1JF000001"
+    charging_entity = "sensor.test_vehicle_charging"
+    hass = _Hass([_State(charging_entity, "charging")])
+    changed = datetime.now(timezone.utc) - timedelta(seconds=20)
+    state = _solar_surplus_state(current_amps=current_amps)
+    state["_ev_rate_changed_at"] = changed
+    state["params"].update(
+        owner_mode="smart_schedule_solar_surplus", vehicle_vin=vin,
+        voltage=240, phases=3, min_charge_amps=5, max_charge_amps=16,
+        household_buffer_kw=0.5, tesla_charging_state_entity=charging_entity,
+    )
+    monkeypatch.setitem(actions._dynamic_ev_state, "entry-1", {vin: state})
+    live = {
+        "battery_soc": 96, "battery_power": battery_w, "grid_power": grid_w,
+        "solar_power": 9200, "ev_power": sampled_ev_kw * 1000,
+        "ev_power_at_site_sample": sampled_ev_kw * 1000,
+    }
+    if measured_after is not None:
+        live["site_measured_at"] = changed + timedelta(seconds=measured_after)
+    calls = _install_solar_surplus_runtime_stubs(monkeypatch, live)
+    monkeypatch.setattr(actions, "_get_observed_ev_power_reading_kw",
+                        AsyncMock(return_value=(ev_kw, True)))
+    monkeypatch.setattr(actions, "_ev_can_take_power", lambda *a, **k: True)
+    monkeypatch.setattr(actions, "_refresh_dynamic_tesla_charger_capability",
+                        AsyncMock(return_value=True))
+    _set_external_policy(hass, vin, "override")
+
+    asyncio.run(actions._dynamic_ev_update_surplus(hass, _Entry(), "entry-1", vin))
+
+    assert calls == expected
+
+
 def test_ble_measured_power_uses_the_cars_phases_not_the_homes():
     from power_sync.tesla_ble import get_tesla_ble_measured_charge_power
 
