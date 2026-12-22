@@ -680,13 +680,14 @@ class LocalBatteryDispatch:
             return False
         running, wanted = abs(self._last_watts), abs(watts)
         if self._target_basis == "battery_output":
-            allowed = wanted
-        else:
-            # The most the limits allow, whatever power was requested. A
-            # target below the request was itself cut by the network envelope.
-            ceiling = target if target < self._target else TIMED_DISPATCH_MAX_W * 10
-            allowed = abs(battery_watts(self._mode, ceiling, snapshot, config,
-                                        target_basis=self._target_basis))
+            # An exact output: too little can breach a site limit as well as
+            # too much (a solar-only charge that leaves solar to export).
+            return abs(running - wanted) <= HOLD_LIMIT_TOLERANCE_W
+        # The most the limits allow, whatever power was requested. A
+        # target below the request was itself cut by the network envelope.
+        ceiling = target if target < self._target else TIMED_DISPATCH_MAX_W * 10
+        allowed = abs(battery_watts(self._mode, ceiling, snapshot, config,
+                                    target_basis=self._target_basis))
         if running > allowed + HOLD_LIMIT_TOLERANCE_W:
             return False
         return abs(running - wanted) <= HOLD_TARGET_TOLERANCE_W

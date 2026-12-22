@@ -94,6 +94,19 @@ def test_exceeding_a_limit_writes_at_once(clock, mode, first, then, cfg, expecte
     asyncio.run(run())
 
 
+def test_solar_only_charge_follows_rising_solar_under_an_export_cap(clock):
+    """A charge that stays too small leaves solar exporting past the cap."""
+    async def run():
+        def sample(solar):
+            return site_snapshot(export_kw=0, load_w=1000, solar_w=solar, grid_charging_enabled=False)
+        c, client = await started('charge', 2000, sample=sample(2800), target_basis='battery_output')
+        client.get_snapshot.return_value = sample(3000)
+        assert await c._write() == -2000
+        assert writes(client) == [-1800, -2000]
+        await c.stop()
+    asyncio.run(run())
+
+
 def test_a_tighter_network_envelope_writes_at_once(clock):
     async def run():
         approved = [2000]
