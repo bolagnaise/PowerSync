@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import hashlib
 import importlib.util
 import json
 import sys
@@ -308,6 +309,7 @@ def _coordinator_class(logger: _Logger):
         "aiohttp": SimpleNamespace(ClientError=_ClientError),
         "asyncio": asyncio,
         "datetime": datetime,
+        "hashlib": hashlib,
         "dt_util": _FrozenDtUtil,
         "timedelta": timedelta,
         "timezone": timezone,
@@ -619,6 +621,102 @@ def test_discovery_rejected_key_raises():
 
     with pytest.raises(_UpdateFailed, match="rejected the API key"):
         _run(coordinator)
+
+
+class _MemoryStore:
+    """Stand-in for HA storage that survives a simulated restart."""
+
+    def __init__(self) -> None:
+        self.data: dict[str, Any] | None = None
+
+    async def async_load(self):
+        return self.data
+
+    async def async_save(self, data):
+        self.data = data
+
+
+def _started_coordinator(store, *, value=2.0, resource_ids=("site-a",)):
+    """Build a freshly started direct-API coordinator on shared storage."""
+    coordinator = _make_coordinator(
+        lambda *_args: _Response(
+            200, {"forecasts": _forecast_rows(value)}, {}
+        ),
+        resource_ids=resource_ids,
+        custom=False,
+    )
+    del coordinator._save_forecast_cache
+    del coordinator._restore_forecast_cache
+    coordinator._forecast_store = store
+    coordinator._budget_interval = timedelta(hours=3)
+    return coordinator
+
+
+def _saved_forecast(age: timedelta, **kwargs) -> _MemoryStore:
+    """Fetch once, let the coordinator save it, then age the saved copy."""
+    store = _MemoryStore()
+    first = _started_coordinator(store, **kwargs)
+    _run(first)
+    assert first._test.tracked
+    store.data["fetched_at"] = (NOW_UTC - age).isoformat()
+    return store
+
+
+@pytest.mark.parametrize("resource_ids", [("site-a",), ("site-a", "site-b")])
+def test_restart_reuses_recent_forecast_without_spending_quota(resource_ids):
+    store = _saved_forecast(timedelta(hours=1), resource_ids=resource_ids)
+
+    restarted = _started_coordinator(store, value=9.0, resource_ids=resource_ids)
+    restarted._api_calls_today = 9
+    result = _run(restarted)
+
+    assert restarted._test.tracked == []
+    assert restarted._session.calls == []
+    assert restarted._api_calls_today == 9
+    assert result["forecasts"][0]["pv_estimate"] == 2.0 * len(resource_ids)
+    assert result["current_estimate_kw"] == 2.0 * len(resource_ids)
+    # The next fetch stays at its original time and restarts do not extend it.
+    assert restarted.update_interval == timedelta(hours=2)
+    assert store.data["fetched_at"] == (NOW_UTC - timedelta(hours=1)).isoformat()
+
+
+def test_schedule_returns_to_normal_after_the_shortened_interval():
+    store = _saved_forecast(timedelta(hours=1))
+    restarted = _started_coordinator(store, value=9.0)
+    restarted.data = _run(restarted)
+
+    result = _run(restarted)
+
+    assert restarted._test.tracked == [1]
+    assert result["forecasts"][0]["pv_estimate"] == 9.0
+    assert restarted.update_interval == timedelta(hours=3)
+
+
+@pytest.mark.parametrize("change", ["due", "key", "source", "legacy", "sites", "day"])
+def test_restart_fetches_when_saved_forecast_is_not_reusable(change):
+    store = _saved_forecast(timedelta(hours=3 if change == "due" else 1))
+    restarted = _started_coordinator(
+        store, value=9.0, resource_ids=("site-z",) if change == "sites" else ("site-a",)
+    )
+    if change == "key":
+        restarted._api_key = "another-key-654321"
+    elif change == "source":
+        store.data["source"] = "proxy"
+    elif change == "legacy":
+        del store.data["fetched_at"], store.data["account"]
+    elif change == "day":
+        store.data["date"] = "2026-10-08"
+
+    result = _run(restarted)
+
+    assert restarted._test.tracked == [1]
+    assert result["forecasts"][0]["pv_estimate"] == 9.0
+
+
+def test_saved_forecast_does_not_contain_the_api_key():
+    store = _saved_forecast(timedelta(hours=1))
+
+    assert "secret-key-123456" not in repr(store.data)
 
 
 # ---------------------------------------------------------------------------

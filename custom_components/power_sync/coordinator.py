@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, date, timezone
+import hashlib
 import json
 import logging
 import math
@@ -13816,6 +13817,9 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
     _proxy_sites: list[str] | None = None
     _endpoint_error: str | None = None
     _next_refresh_at: datetime | None = None
+    _budget_interval = timedelta(hours=3)
+    _startup_cache_checked = False
+    _short_interval_active = False
 
     def __init__(
         self,
@@ -13888,7 +13892,9 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
         safe_updates = max(1, int(max_updates_per_day * 0.8))
         update_hours = max(3, 24 // safe_updates)  # Minimum 3 hours
 
-        self._update_interval = timedelta(hours=update_hours)
+        # Kept apart from ``_update_interval``, which DataUpdateCoordinator
+        # overwrites whenever ``update_interval`` is changed temporarily.
+        self._budget_interval = timedelta(hours=update_hours)
 
         _LOGGER.info(
             f"Solcast coordinator: {n_resources} resource(s), "
@@ -13901,7 +13907,7 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
             hass,
             _LOGGER,
             name=f"{DOMAIN}_solcast_forecast",
-            update_interval=self._update_interval,
+            update_interval=self._budget_interval,
         )
 
     def _get_pv_estimate(self, period: dict[str, Any]) -> float:
@@ -14198,7 +14204,7 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
                 _LOGGER.warning(
                     f"Solcast API rate limit hit for resource {resource_id[:8]}... "
                     f"(API calls today: {self._api_calls_today}/{self.DAILY_API_LIMIT}). "
-                    f"Will use cached data until tomorrow."
+                    f"Will use cached data until the allowance resets at 00:00 UTC."
                 )
                 return None
             if response.status != 200:
@@ -14274,6 +14280,54 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
         """Change when the coordinator next refreshes."""
         self._next_refresh_at = self._utc_now() + interval
         self.update_interval = interval
+
+    def _account_fingerprint(self) -> str:
+        """Identify the endpoint and key a forecast came from, without the key."""
+        return hashlib.sha256(
+            f"{self._base_url}|{self._api_key}".encode()
+        ).hexdigest()[:16]
+
+    async def _reuse_forecast_after_restart(self) -> dict[str, Any] | None:
+        """Return the saved forecast when a restart happened before it was due.
+
+        Every restart or reload builds a new coordinator. Fetching each time
+        spends the daily allowance on top of the normal schedule, so a forecast
+        fetched directly within the current interval is kept and the next fetch
+        stays at its original time.
+        """
+        try:
+            cache = await self._forecast_store.async_load()
+            if (
+                not cache
+                or cache.get("source") != "api"
+                or cache.get("account") != self._account_fingerprint()
+                or not cache.get("fetched_at")
+            ):
+                return None
+            fetched_at = datetime.fromisoformat(cache["fetched_at"])
+            if fetched_at.tzinfo is None:
+                fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+            age = self._utc_now() - fetched_at
+            if not timedelta(0) <= age < self._budget_interval:
+                return None
+            # Applies the same-day, resource and estimate-type checks.
+            restored = await self._restore_forecast_cache()
+        except Exception as err:  # A bad cache must never block a real fetch.
+            _LOGGER.debug("Could not reuse saved Solcast forecast: %s", err)
+            return None
+        if not restored or not restored.get("forecasts"):
+            return None
+
+        result = self._publish_forecasts(restored["forecasts"], fetched_at=fetched_at)
+        self._set_refresh_interval(
+            max(self._budget_interval - age, timedelta(minutes=1))
+        )
+        self._short_interval_active = True
+        _LOGGER.info(
+            "Solcast: using the forecast saved before restart; next fetch in %s",
+            self.update_interval,
+        )
+        return result
 
     async def _cached_forecast_or_none(self) -> dict[str, Any] | None:
         """Return the last complete forecast from memory, storage or HA state."""
@@ -14426,7 +14480,7 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
                     "direct-API daily budget",
                     host,
                 )
-                self._set_refresh_interval(self._update_interval)
+                self._set_refresh_interval(self._budget_interval)
                 return None
         if not self._proxy_mode:
             return None
@@ -14661,6 +14715,12 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
                 "today_peak_kw": data.get("today_peak_kw"),
                 "tomorrow_peak_kw": data.get("tomorrow_peak_kw"),
                 "source": data.get("source"),
+                "fetched_at": (
+                    data["last_update"].isoformat()
+                    if isinstance(data.get("last_update"), datetime)
+                    else None
+                ),
+                "account": self._account_fingerprint(),
                 "estimate_type": data.get("estimate_type", self._estimate_type),
                 "forecasts": data.get("forecasts"),
                 # Also persist the in-memory full-day forecast cache so that
@@ -14880,7 +14940,7 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
             self._rate_limited = True
             _LOGGER.warning(
                 f"Solcast API daily limit reached ({self._api_calls_today}/{self.DAILY_API_LIMIT}). "
-                f"Using cached data until tomorrow."
+                f"Using cached data until the allowance resets at 00:00 UTC."
             )
 
         # Persist to survive restarts
@@ -14950,6 +15010,18 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
             proxy_result = await self._async_update_via_proxy()
             if proxy_result is not None:
                 return proxy_result
+
+        # The interval shortened after a restart applies to one refresh only.
+        if self._short_interval_active:
+            self._short_interval_active = False
+            self._set_refresh_interval(self._budget_interval)
+
+        # A restart alone must not spend another call from the daily allowance.
+        if self.data is None and not self._startup_cache_checked:
+            self._startup_cache_checked = True
+            reused = await self._reuse_forecast_after_restart()
+            if reused:
+                return reused
 
         # Check if we're rate limited — but verify with a real API call
         # on first update after restore (persisted counter may be stale)
@@ -15098,6 +15170,7 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
         self,
         forecasts: list[dict],
         source: str = "api",
+        fetched_at: datetime | None = None,
     ) -> dict[str, Any]:
         """Summarise raw Solcast forecast periods and persist the result."""
         # NOTE: estimated_actuals are skipped to save API calls; the full-day
@@ -15230,7 +15303,7 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
             "forecast_periods": len(forecasts),
             "forecasts": forecasts,  # Raw forecast periods for optimizer
             "estimate_type": self._estimate_type,
-            "last_update": dt_util.utcnow(),
+            "last_update": fetched_at or dt_util.utcnow(),
             "source": source,
             "resource_ids": list(self._resource_ids),
         }
