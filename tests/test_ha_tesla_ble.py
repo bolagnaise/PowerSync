@@ -160,6 +160,12 @@ def make_car(monkeypatch):
             return None
 
     monkeypatch.setattr(sys.modules["homeassistant.helpers.storage"], "Store", Store)
+    # Other test files reload these modules. Product code imports them when it
+    # runs, so point those imports at the copies this file patches.
+    for module in (actions, ble, commands, planner, recovery, status):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        package, _, name = module.__name__.rpartition(".")
+        monkeypatch.setattr(sys.modules[package], name, module, raising=False)
     monkeypatch.setattr(actions, "bind_vehicle", lambda *_args: None)
     monkeypatch.setattr(actions, "_tesla_transport_authority",
                         lambda *_args, **_kwargs: lambda: True)
