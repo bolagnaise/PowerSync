@@ -4103,6 +4103,11 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
         """Configure Smart Optimization options."""
         battery_system = self._selected_battery_system or BATTERY_SYSTEM_TESLA
         is_tesla = battery_system == BATTERY_SYSTEM_TESLA
+        # A Tesla Electric owner who left battery control off stays in
+        # Monitoring Mode unless they turn it off on this form.
+        default_monitoring_mode = bool(
+            self._tesla_electric_data.get(CONF_MONITORING_MODE, False)
+        )
         default_capacity_wh, default_charge_w, default_discharge_w = (
             _default_optimizer_specs_for(battery_system)
         )
@@ -4142,7 +4147,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
             self._optimization_provider = optimization_provider
             self._ml_options = {
                 CONF_MONITORING_MODE: bool(
-                    user_input.get(CONF_MONITORING_MODE, False)
+                    user_input.get(CONF_MONITORING_MODE, default_monitoring_mode)
                 )
             }
             if optimization_provider == OPT_PROVIDER_POWERSYNC:
@@ -4349,7 +4354,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
             ): EntitySelector(EntitySelectorConfig(domain="sensor")),
             vol.Required(
                 CONF_MONITORING_MODE,
-                default=False,
+                default=default_monitoring_mode,
             ): BooleanSelector(),
             vol.Required(
                 CONF_OPTIMIZATION_BACKUP_RESERVE,

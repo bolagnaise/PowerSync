@@ -81,6 +81,7 @@ def setup_flow():
     owner = SimpleNamespace(
         _selected_battery_system="solplanet",
         _selected_electricity_provider="localvolts",
+        _tesla_electric_data={},
         _selector_unit=lambda _: "$",
         async_show_form=lambda **kwargs: {"type": "form", **kwargs},
         async_step_battery_connection_profile_setup=next_step,
@@ -151,3 +152,23 @@ def test_invalid_power_limits_are_rejected(key, value):
     values[key] = value
     result = asyncio.run(owner.async_step_ml_options(values))
     assert result["errors"]["base"] == "solplanet_battery_specs_required"
+
+
+@pytest.mark.parametrize("declined", [True, False])
+def test_declining_tesla_electric_control_survives_the_optimiser_form(declined):
+    owner, namespace = setup_flow()
+    owner._selected_battery_system = "tesla"
+    owner._tesla_electric_data = {"monitoring_mode": declined}
+    result = asyncio.run(owner.async_step_ml_options())
+    fields = {}
+    for key, value in result["data_schema"].items():
+        fields.update(value.schema if hasattr(value, "options") else {key: value})
+    defaults = {key.schema: key.default for key in fields}
+    assert defaults["monitoring_mode"] is declined
+
+    # Submitting the form unchanged keeps the choice; turning it off is deliberate.
+    form = {"optimization_provider": namespace["OPT_PROVIDER_POWERSYNC"]}
+    asyncio.run(owner.async_step_ml_options({**form, "monitoring_mode": defaults["monitoring_mode"]}))
+    assert owner._ml_options["monitoring_mode"] is declined
+    asyncio.run(owner.async_step_ml_options({**form, "monitoring_mode": False}))
+    assert owner._ml_options["monitoring_mode"] is False

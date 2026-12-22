@@ -2192,7 +2192,7 @@ def test_initial_smart_optimization_configuration_exposes_enabled_toggle():
     assert "_normalize_optional_entity(" in method_source
     assert "user_input.get(CONF_OPTIMIZATION_PLANNED_EV_LOAD_ENTITY)" in method_source
     assert "CONF_MONITORING_MODE" in method_source
-    assert "user_input.get(CONF_MONITORING_MODE, False)" in method_source
+    assert "user_input.get(CONF_MONITORING_MODE, default_monitoring_mode)" in method_source
     assert "CONF_HARDWARE_BACKUP_RESERVE" in method_source
     schema_source = method_source[method_source.index("schema_fields") :]
     assert (
