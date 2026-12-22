@@ -27,6 +27,7 @@ from .ev_provider_vehicles import (
     provider_brand_for_vehicle_id,
 )
 from .service_calls import make_service_call
+from . import tesla_electric
 from .tesla_force_tariff import configured_force_discharge_prices
 from .tesla_calibration import (
     CALIBRATION_SOURCE_LOCAL_ALERT,
@@ -14101,6 +14102,15 @@ class ProviderConfigView(HomeAssistantView):
                         config.pop("globird_zerocharge_end", None)
                         config.pop("globird_zerocharge_import_cap_kwh", None)
 
+            elif electricity_provider == "tesla_electric":
+                config = {
+                    key: entry.options.get(key, entry.data.get(key))
+                    for key in tesla_electric.PLAN_KEYS
+                }
+                config["daily_supply_charge"] = entry.options.get(
+                    CONF_DAILY_SUPPLY_CHARGE, entry.data.get(CONF_DAILY_SUPPLY_CHARGE, 0.0)
+                )
+
             elif electricity_provider == "nz":
                 # NZ TOU settings
                 from .const import (
@@ -14194,7 +14204,9 @@ class ProviderConfigView(HomeAssistantView):
                     CONF_SUNGROW_CONNECTION_TYPE,
                     SUNGROW_CONNECTION_DIRECT,
                 ),
-            ) == SUNGROW_CONNECTION_IHOMEMANAGER:
+            ) == SUNGROW_CONNECTION_IHOMEMANAGER or tesla_electric.is_active(
+                entry.data, entry.options
+            ):
                 config["monitoring_mode"] = True
             else:
                 config["monitoring_mode"] = entry.options.get(
@@ -14437,7 +14449,9 @@ class ProviderConfigView(HomeAssistantView):
                     CONF_SUNGROW_CONNECTION_TYPE,
                     SUNGROW_CONNECTION_DIRECT,
                 ),
-            ) == SUNGROW_CONNECTION_IHOMEMANAGER:
+            ) == SUNGROW_CONNECTION_IHOMEMANAGER or tesla_electric.is_active(
+                entry.data, new_options
+            ):
                 new_options[CONF_MONITORING_MODE] = True
 
             active_provider = new_options.get(
@@ -14477,6 +14491,26 @@ class ProviderConfigView(HomeAssistantView):
                         )
                     new_options[option_key] = rate
 
+            tesla_electric_changed = False
+            if active_provider == "tesla_electric":
+                plan_keys = tesla_electric.PLAN_KEYS
+                saved_plan = {
+                    key: entry.options.get(key, entry.data.get(key)) for key in plan_keys
+                }
+                new_plan = {**saved_plan, **{key: data[key] for key in plan_keys if key in data}}
+                tesla_electric_changed = new_plan != saved_plan
+                if tesla_electric_changed:
+                    if plan_errors := tesla_electric.validate_plan(new_plan):
+                        return web.json_response(
+                            {
+                                "success": False,
+                                "error": "Check these Tesla Electric settings: "
+                                + ", ".join(sorted(plan_errors)),
+                            },
+                            status=400,
+                        )
+                    new_options.update(new_plan)
+
             if (
                 data.get("globird_plan")
                 and data.get("globird_plan") != GLOBIRD_PLAN_ZEROHERO_CUSTOM
@@ -14509,7 +14543,7 @@ class ProviderConfigView(HomeAssistantView):
                 new_options.get(CONF_MONITORING_MODE, False)
             )
             monitoring_handoff = (
-                "monitoring_mode" in data
+                ("monitoring_mode" in data or active_provider == "tesla_electric")
                 and not monitoring_was_enabled
                 and monitoring_will_be_enabled
             )
@@ -14525,6 +14559,7 @@ class ProviderConfigView(HomeAssistantView):
                 and not flow_power_plan_changed
                 and not demand_charge_changed
                 and not aemo_spike_changed
+                and not tesla_electric_changed
             ):
                 entry_data["_skip_reload"] = True
             elif aemo_spike_changed:
@@ -14671,6 +14706,26 @@ class TariffPriceView(HomeAssistantView):
                         sell_price_cents,
                     )
                     return web.json_response(result)
+
+            if electricity_provider == "tesla_electric":
+                price_source = self._hass.data.get(DOMAIN, {}).get(entry_id, {}).get(
+                    "aemo_sensor_coordinator"
+                )
+                rows = {
+                    row["channelType"]: row
+                    for row in (getattr(price_source, "data", None) or {}).get("current", [])
+                }
+                if not {"general", "feedIn"} <= rows.keys():
+                    return web.json_response(
+                        {"success": False, "error": "Tesla Electric prices are not available yet"},
+                        status=404,
+                    )
+                return web.json_response({
+                    "success": True,
+                    "import": {**rows["general"], "spikeStatus": None, "source": electricity_provider},
+                    "feedIn": {**rows["feedIn"], "spikeStatus": None, "source": electricity_provider},
+                    "provider": electricity_provider,
+                })
 
             # Dynamic pricing providers - fetch real-time prices from their API.
             # Flow Power uses the canonical tariff schedule above because raw
@@ -24265,14 +24320,15 @@ class PriceRecommendationView(HomeAssistantView):
                 self._config_entry.data.get(CONF_ELECTRICITY_PROVIDER, "amber")
             )
 
-            if electricity_provider in ("amber", "flow_power", "localvolts"):
-                # Amber/Flow Power/Localvolts: Read from coordinator data
+            if electricity_provider in ("amber", "flow_power", "localvolts", "tesla_electric"):
+                # Amber/Flow Power/Localvolts/Tesla Electric: Read from coordinator data
                 # (Localvolts rows use the same Amber-compatible shape).
                 try:
                     amber_coordinator = entry_data.get(
-                        "localvolts_coordinator"
-                        if electricity_provider == "localvolts"
-                        else "amber_coordinator"
+                        {
+                            "localvolts": "localvolts_coordinator",
+                            "tesla_electric": "aemo_sensor_coordinator",
+                        }.get(electricity_provider, "amber_coordinator")
                     )
                     if amber_coordinator and amber_coordinator.data:
                         current_prices = amber_coordinator.data.get("current", [])
@@ -25761,6 +25817,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         """Read config entry options with data fallback."""
         return entry.options.get(key, entry.data.get(key, default))
 
+    if tesla_electric.is_active(entry.data, entry.options) and not entry.options.get(
+        CONF_MONITORING_MODE
+    ):
+        # The plan permits monitoring only. Record it, so every reader of the
+        # setting agrees with the connection profile below.
+        hass.config_entries.async_update_entry(
+            entry, options={**entry.options, CONF_MONITORING_MODE: True}
+        )
     battery_connection_profile = resolve_connection_profile(
         entry.data,
         entry.options,
@@ -25872,6 +25936,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         expected_title = "PowerSync AGL Battery Rewards"
     elif electricity_provider == "localvolts":
         expected_title = "PowerSync Localvolts"
+    elif electricity_provider == "tesla_electric":
+        expected_title = "PowerSync Tesla Electric"
     elif electricity_provider == "octopus":
         expected_title = "PowerSync Octopus"
     elif electricity_provider == "epex":
@@ -26067,7 +26133,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         """
         if not _is_monitoring_mode():
             return True
-        if not curtailment_enabled:
+        if not curtailment_enabled or tesla_electric.is_active(entry.data, entry.options):
             return False
         entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
         if isinstance(entry_data, dict) and entry_data.get(
@@ -26694,6 +26760,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.info("Running in Amber TOU Sync mode (provider: %s)", electricity_provider)
     elif has_localvolts:
         _LOGGER.info("Running in Localvolts mode with real-time pricing")
+    elif electricity_provider == "tesla_electric":
+        _LOGGER.info("Running in Tesla Electric mode with AEMO API export pricing")
     elif has_flow_power_aemo:
         _LOGGER.info("Running in Flow Power mode with AEMO API pricing")
     elif has_flow_power_kwatch:
@@ -28335,6 +28403,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except Exception as e:
             _LOGGER.error("Failed to initialize AEMO price coordinator: %s", e)
             aemo_sensor_coordinator = None
+    elif electricity_provider == "tesla_electric":
+        from .coordinator import TeslaElectricPriceCoordinator
+        from .tesla_electric import TeslaElectricPlan
+
+        try:
+            tesla_electric_plan = TeslaElectricPlan.from_config(
+                {**entry.data, **entry.options}
+            )
+        except ValueError as err:
+            raise ConfigEntryNotReady(str(err)) from err
+        aemo_sensor_coordinator = TeslaElectricPriceCoordinator(
+            hass, tesla_electric_plan, async_get_clientsession(hass)
+        )
+        # Keep a coordinator whose first fetch failed: it retries by itself, and
+        # its consumers treat missing data as no price.
+        await aemo_sensor_coordinator.async_refresh()
+        _LOGGER.info(
+            "Tesla Electric price coordinator initialized for region %s",
+            tesla_electric_plan.region,
+        )
     elif use_aemo_pricing and not flow_power_state:
         _LOGGER.warning("AEMO price source selected but no region configured")
 
@@ -31542,6 +31630,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "⏭️  Battery/cloud tariff sync deferred - parked tariff restore owns "
                 "Tesla tariff uploads; refreshing display tariff schedule only"
             )
+        if electricity_provider_check == "tesla_electric" and not entry.options.get(
+            CONF_AUTO_SYNC_ENABLED,
+            entry.data.get(CONF_AUTO_SYNC_ENABLED, False),
+        ):
+            # Tesla is the retailer and keeps this plan's rates on the Powerwall,
+            # so PowerSync only refreshes its own price schedule by default.
+            skip_battery_tariff_sync = True
         if force_restore_sync_override:
             _LOGGER.info(
                 "Allowing one Tesla TOU sync during active force cleanup - %s",
@@ -31569,7 +31664,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         use_aemo_sensor = (
             aemo_sensor_coordinator is not None and
-            flow_power_price_source in ("aemo_sensor", "aemo")
+            (
+                electricity_provider_check == "tesla_electric"
+                or flow_power_price_source in ("aemo_sensor", "aemo")
+            )
         )
         use_kwatch = (
             flow_power_kwatch_coordinator is not None
@@ -32514,7 +32612,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         if skip_battery_tariff_sync:
             _LOGGER.info(
-                "Battery tariff upload skipped during active force session; "
+                "Battery tariff upload skipped (force session active or tariff sync off); "
                 "display tariff schedule refreshed"
             )
             return
@@ -44881,7 +44979,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             call.data.get("_allow_monitoring_restore")
             and (optimizer_owned_restore or force_mode_cleanup_restore)
         )
-        monitoring_restore_allowed = allow_monitoring_restore or sigenergy_native_control or force_restore
+        # An owner can still end a force left over from before this plan.
+        owner_force_restore = (
+            force_mode_cleanup_restore
+            and source in ("user", "manual")
+            and tesla_electric.is_active(entry.data, entry.options)
+        )
+        monitoring_restore_allowed = (
+            allow_monitoring_restore or sigenergy_native_control or force_restore
+            or owner_force_restore
+        )
 
         if _monitoring_mode_should_block_control(call) and not monitoring_restore_allowed:
             _LOGGER.info(
@@ -49617,6 +49724,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         the user's baseline). The schedule is persisted to the per-entry
         Store and resumes after HA restart.
         """
+        if battery_connection_profile.monitoring_only:
+            raise HomeAssistantError(battery_connection_profile.controls_summary)
         if getattr(hass, "data", {}).get("power_sync_license_manager") is not None:
             from .licensing.entry_routing import entry_service_data
         else:
@@ -51945,7 +52054,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     from .coordinator import SIGNAL_AEMO_NEW_DISPATCH, AEMOPriceCoordinator
     from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 
-    NEM_PROVIDERS = ("amber", "flow_power", "localvolts", "aemo_sensor")
+    NEM_PROVIDERS = ("amber", "flow_power", "localvolts", "tesla_electric", "aemo_sensor")
     is_nem_provider = electricity_provider in NEM_PROVIDERS
     aemo_startup_sync_pending = False
     aemo_dispatch_started_unsub = None
@@ -51980,6 +52089,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         if provider in ("octopus", "agl", "globird", "aemo_vpp", "other", "tou_only", "nz", "epex"):
             return False
+
+        if provider == "tesla_electric":
+            # The sync refreshes the price schedule; it uploads a tariff only
+            # when auto-sync is on.
+            return True
 
         if not entry.options.get(
             CONF_AUTO_SYNC_ENABLED,

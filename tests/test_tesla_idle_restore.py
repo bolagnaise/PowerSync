@@ -82,6 +82,7 @@ def restore_probe():
         _sigenergy_restore_native_control=lambda call: False,
         _monitoring_mode_should_block_control=lambda call: False,
         _is_monitoring_mode=lambda: False,
+        tesla_electric=NS(is_active=lambda data, options: options["electricity_provider"] == "tesla_electric"),
         _uses_native_battery_integration=lambda coordinator: False,
         _cancel_all_force_timers=lambda reason: None,
         _get_neovolt_entry_ids=lambda *args: [],
@@ -386,6 +387,16 @@ def test_monitoring_still_blocks_restore(restore_probe):
     probe.ns["_monitoring_mode_should_block_control"] = lambda call: True
     probe.run()
     assert probe.calls == []
+
+
+@pytest.mark.parametrize("force_active", [True, False])
+def test_monitoring_only_plan_can_still_end_an_earlier_force(restore_probe, force_active):
+    probe = restore_probe
+    probe.ns["entry"].options["electricity_provider"] = "tesla_electric"
+    probe.ns["force_charge_state"]["active"] = force_active
+    probe.ns["_monitoring_mode_should_block_control"] = lambda call: True
+    probe.run()
+    assert bool(probe.calls) is force_active
 
 
 def test_hold_cleanup_restores_only_reserve_despite_cached_tariff(restore_probe):

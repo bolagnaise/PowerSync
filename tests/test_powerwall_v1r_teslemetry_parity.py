@@ -1267,6 +1267,7 @@ def test_max_backup_keeps_route_specific_cleanup_and_refuses_unrestorable_fallba
         "DOMAIN": "power_sync",
         "ServiceCall": object,
         "HomeAssistantError": RuntimeError,
+        "battery_connection_profile": SimpleNamespace(monitoring_only=False),
         "SERVICE_SET_BACKUP_RESERVE": "set_backup_reserve",
         "make_service_call": load_power_sync_function("make_service_call", {"signature": signature,
             "ServiceCall": CurrentServiceCall}, path=ROOT / "service_calls.py"),

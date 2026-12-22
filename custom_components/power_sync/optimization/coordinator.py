@@ -287,7 +287,11 @@ POWERWALL_PRICE_FLIP_CENTS = 10.0
 # Providers whose current feed-in row is the price an export settles at.
 # Flow Power rows are wholesale; its contract rate replaces them later.
 LIVE_SETTLEMENT_EXPORT_PROVIDERS = frozenset(
-    {"AmberPriceCoordinator", "LocalvoltsPriceCoordinator"}
+    {
+        "AmberPriceCoordinator",
+        "LocalvoltsPriceCoordinator",
+        "TeslaElectricPriceCoordinator",
+    }
 )
 OPTIMIZER_FORCE_DISCHARGE_MIN_COMMITMENT = timedelta(minutes=20)
 TESLA_STALE_GRID_CHARGE_RESTORE_COOLDOWN = timedelta(minutes=5)
@@ -7106,6 +7110,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # boundary solve, so without a re-solve a spike interval was
             # only seen once it had already ended.
             "LocalvoltsPriceCoordinator",
+            "TeslaElectricPriceCoordinator",
         ]
 
         if coordinator_name == "OctopusPriceCoordinator" and self._is_octopus_dynamic_tariff():
@@ -12622,6 +12627,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "AEMOPriceCoordinator",
             "FlowPowerKWatchPriceCoordinator",
             "LocalvoltsPriceCoordinator",
+            "TeslaElectricPriceCoordinator",
         }
 
     @staticmethod
@@ -21301,7 +21307,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             import_prices, export_prices = self._apply_confidence_decay(
                                 import_prices, export_prices,
                                 confidence_horizon_hours=decay_horizon,
-                                firm_import_steps=min(firm_steps, display_import_steps),
+                                # Tesla Electric import is a contract rate, so
+                                # only its export price is a forecast.
+                                firm_import_steps=(
+                                    n_steps
+                                    if _provider == "tesla_electric"
+                                    else min(firm_steps, display_import_steps)
+                                ),
                                 firm_export_steps=min(firm_steps, display_export_steps),
                             )
 
