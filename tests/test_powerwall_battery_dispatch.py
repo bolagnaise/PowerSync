@@ -913,7 +913,7 @@ def test_discharge_renewal_waits_one_tick_for_incomplete_gateway_telemetry(monke
 
     The gateway omitted its battery meter on a renewal read and on the client's
     bounded retry. The lease was released and the battery charged from solar
-    until the next optimiser cycle. The accepted 30 s command still covered the
+    until the next optimiser cycle. The accepted command still covered the
     next renewal, which received complete telemetry.
     """
     monkeypatch.setattr(module, 'RENEW_SECONDS', .01)
@@ -924,13 +924,12 @@ def test_discharge_renewal_waits_one_tick_for_incomplete_gateway_telemetry(monke
         async def guard(write, controlled_export=0): return await write(2000)
         try:
             await c.start('discharge', 2000, 120, guarded_write=guard)
-            await _wait_until(lambda: client.dispatch_battery_power.await_count >= 3 or not c.pending)
+            await _wait_until(lambda: client.get_snapshot.await_count >= 4 or not c.pending)
             assert c.completion_reason is None and c.pending
-            assert client.dispatch_battery_power.await_count >= 3
             assert 'stopped' not in events
             client.resume_battery_operation.assert_not_awaited()
-            # Only the incomplete sample went without a watts request.
-            assert client.dispatch_battery_power.await_count == client.get_snapshot.await_count - 1
+            # The running command still fits, so no check repeats it.
+            assert client.dispatch_battery_power.await_count == 1
             assert any(r.levelname == 'WARNING' and 'battery power' in r.getMessage()
                        for r in caplog.records)
             assert not any(r.levelname == 'ERROR' for r in caplog.records)
@@ -956,10 +955,10 @@ def test_discharge_renewal_waits_when_the_whole_gateway_sample_is_empty(monkeypa
                 raise ValueError('Optimizer local export needs valid usable SOC')
         try:
             await c.start('discharge', 2000, 120, guarded_write=guard, snapshot_check=optimizer_check)
-            await _wait_until(lambda: client.dispatch_battery_power.await_count >= 3 or not c.pending)
+            await _wait_until(lambda: client.get_snapshot.await_count >= 4 or not c.pending)
             assert c.pending and c.completion_reason is None
             client.resume_battery_operation.assert_not_awaited()
-            assert client.dispatch_battery_power.await_count == client.get_snapshot.await_count - 1
+            assert client.dispatch_battery_power.await_count == 1
         finally:
             await c.stop()
     asyncio.run(run())
@@ -1137,12 +1136,12 @@ def test_renewal_rides_out_one_unreachable_gateway_read(monkeypatch, caplog, mod
         try:
             await c.start(mode, 500 if mode == 'charge' or basis == 'battery_output' else 2000, 120, target_basis=basis,
                           guarded_write=guard if mode == 'discharge' else None)
-            await _wait_until(lambda: client.dispatch_battery_power.await_count >= 3 or not c.pending)
+            await _wait_until(lambda: client.get_snapshot.await_count >= 4 or not c.pending)
             assert c.pending and c.completion_reason is None
             assert 'stopped' not in events
             client.resume_battery_operation.assert_not_awaited()
-            # Only the failed read went without a watts request.
-            assert client.dispatch_battery_power.await_count == client.get_snapshot.await_count - 1
+            # The running command still fits, so no check repeats it.
+            assert client.dispatch_battery_power.await_count == 1
             assert any(r.levelname == 'WARNING' and 'did not answer' in r.getMessage() for r in caplog.records)
         finally:
             await c.stop()
@@ -3165,7 +3164,7 @@ def test_permission_denied_resume_waits_for_accepted_lease_to_end(monkeypatch):
         await c.stop()
         assert not c.pending
         assert events == ['intent', 'stopped']
-        # The accepted 30 s lease (plus its signature window) had to end first.
+        # The accepted lease (plus its signature window) had to end first.
         assert clock.slept >= module.LEASE_SECONDS
     asyncio.run(run())
 

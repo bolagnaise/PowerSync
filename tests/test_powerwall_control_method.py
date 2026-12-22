@@ -248,7 +248,7 @@ async def test_crossing_threshold_during_local_renewal_releases_before_tariff_re
     monkeypatch.setattr(module, 'RENEW_SECONDS', 0)
     await local._renew()
     assert client.dispatch_battery_power.await_count == 1
-    assert client.resume_battery_operation.await_count == (1 if resume_ok else 3)
+    assert client.resume_battery_operation.await_count == (1 if resume_ok else module.RELEASE_ATTEMPTS)
     assert local.pending is not resume_ok
     assert ns['force_discharge_state']['active'] is not resume_ok
     refresh.assert_called_once()

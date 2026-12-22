@@ -29,9 +29,9 @@ _LOGGER = logging.getLogger(__name__)
 
 # Tesla's cloud adds seconds of latency compared with the LAN's 12 s.
 CLOUD_SIGNATURE_TTL_SECONDS = 30
-# Longer leases and renewals keep the number of cloud calls down
-# (about two a minute instead of six).
-CLOUD_LEASE_SECONDS = 90
+# Cloud dispatches are checked less often than LAN ones, and an unchanged
+# command is re-sent only as its lease runs down, to keep Tesla cloud calls low.
+CLOUD_LEASE_SECONDS = 120
 CLOUD_RENEW_SECONDS = 30
 # After a cloud refusal (Remote Service Access off), try again after this long.
 CLOUD_REFUSED_RETRY_SECONDS = 3600

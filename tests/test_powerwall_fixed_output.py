@@ -157,11 +157,12 @@ async def test_fixed_output_renewal_survives_solar_entering_standby():
                                guarded_write=guarded_write)
         client.get_snapshot.return_value = fixed_snapshot(solar=-3)
         assert await controller._write() == 1800
-        assert client.dispatch_battery_power.await_count == 2
+        # The unchanged command keeps running without another write.
+        assert client.dispatch_battery_power.await_count == 1
         client.get_snapshot.return_value = fixed_snapshot(load=-3)
         with pytest.raises(ValueError, match="coherent.*gateway Home Load: -3 W"):
             await controller._write()
-        assert client.dispatch_battery_power.await_count == 2
+        assert client.dispatch_battery_power.await_count == 1
     finally:
         await controller.stop()
 
@@ -317,7 +318,7 @@ async def test_zero_hold_renewal_survives_negative_gateway_home_load():
                                guarded_write=guarded_write)
         client.get_snapshot.return_value = fixed_snapshot(load=-24.25, solar=0)
         assert await controller._write() == 0
-        assert client.dispatch_battery_power.await_count == 2
+        assert client.dispatch_battery_power.await_count == 1
     finally:
         await controller.stop()
 
