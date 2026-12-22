@@ -1628,6 +1628,23 @@ def test_blocking_setting_stops_running_force_during_a_slow_solve(
     asyncio.run(_run())
 
 
+def test_blocking_setting_stops_a_force_whose_command_is_still_being_sent(opt_module):
+    async def _run():
+        coordinator, battery, _planned, _replans = _blocked_action_coordinator(
+            opt_module, "discharge"
+        )
+        coordinator._optimizer_force_state["active"] = False
+        async with coordinator._execute_lock:
+            await coordinator.set_settings({"block_battery_export": True})
+            coordinator._optimizer_force_state["active"] = True
+        await coordinator._blocked_action_stop_task
+
+        battery.restore_normal.assert_awaited_once()
+        assert not coordinator._optimizer_force_state.get("active")
+
+    asyncio.run(_run())
+
+
 @pytest.mark.parametrize(
     "force_type, source, settings",
     [

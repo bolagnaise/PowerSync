@@ -2996,6 +2996,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if not getattr(self, "_enabled", False):
             return
+        # A command already being sent may be about to start the blocked action,
+        # so queue behind it even though no force is recorded yet.
+        execute_lock = getattr(self, "_execute_lock", None)
+        command_in_flight = execute_lock is not None and execute_lock.locked()
+        if not command_in_flight and self._blocked_optimizer_force_type() is None:
+            return
         previous = getattr(self, "_blocked_action_stop_task", None)
         if previous is not None and not previous.done():
             return
@@ -3004,6 +3010,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "powersync_blocked_action_stop",
         )
 
+    def _blocked_optimizer_force_type(self) -> str | None:
+        """Return the running optimizer-owned force that settings now forbid."""
+        force_state = self._get_active_force_state() or {}
+        if (
+            not force_state.get("active")
+            or force_state.get("source", "user") != "optimizer"
+        ):
+            return None
+        force_type = force_state.get("type")
+        if force_type == "discharge" and self._user_blocks_battery_export():
+            return force_type
+        if force_type == "charge" and not self._config.allow_grid_charge:
+            return force_type
+        return None
+
     async def _stop_blocked_action(self) -> None:
         """Hand an optimizer-owned export or grid charge back to self-use now."""
         async with self._execute_lock:
@@ -3011,17 +3032,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self, "_executor", None
             ):
                 return
-            force_state = self._get_active_force_state() or {}
-            if (
-                not force_state.get("active")
-                or force_state.get("source", "user") != "optimizer"
-            ):
-                return
-            force_type = force_state.get("type")
-            blocked = (
-                force_type == "discharge" and self._user_blocks_battery_export()
-            ) or (force_type == "charge" and not self._config.allow_grid_charge)
-            if not blocked:
+            force_type = self._blocked_optimizer_force_type()
+            if force_type is None:
                 return
             # Built fresh, not from the cached plan: that plan predates the
             # setting, and a mode change in the same save has already cleared
