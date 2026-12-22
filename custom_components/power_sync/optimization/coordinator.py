@@ -1120,6 +1120,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._initial_opt_task: asyncio.Task | None = None
         self._deferred_restore_task: asyncio.Task | None = None
         self._settings_reoptimize_task: asyncio.Task | None = None
+        self._blocked_action_stop_task: asyncio.Task | None = None
+        self._grid_charge_stopped_until_replan = False
         self._settings_reoptimize_requested = False
         self._economic_mode_revision = 0
         self._economic_replan_pending = False
@@ -2974,6 +2976,90 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._run_settings_reoptimization(),
             "powersync_settings_reoptimize",
         )
+
+    def supersede_unfinished_solve(self) -> None:
+        """Drop a solve that started before a setting changed.
+
+        Its plan would use the old setting, and the replacement cannot start
+        until it ends, which on a large site takes minutes.
+        """
+        run = getattr(self, "_active_optimization_run", None)
+        if run is not None and not run.committed:
+            run.superseded.set()
+
+    def _schedule_blocked_action_stop(self) -> None:
+        """Stop a running battery action that a just-saved setting forbids.
+
+        The settings re-plan queues behind any solve in progress and then has
+        to finish its own, so on its own it can leave a blocked export or grid
+        charge running for minutes after the owner turned it off.
+        """
+        if not getattr(self, "_enabled", False):
+            return
+        # A command already being sent may be about to start the blocked action,
+        # so queue behind it even though no force is recorded yet.
+        execute_lock = getattr(self, "_execute_lock", None)
+        command_in_flight = execute_lock is not None and execute_lock.locked()
+        if not command_in_flight and self._blocked_optimizer_force_type() is None:
+            return
+        previous = getattr(self, "_blocked_action_stop_task", None)
+        if previous is not None and not previous.done():
+            return
+        self._blocked_action_stop_task = self.hass.async_create_background_task(
+            self._stop_blocked_action(),
+            "powersync_blocked_action_stop",
+        )
+
+    def _blocked_optimizer_force_type(self) -> str | None:
+        """Return the running optimizer-owned force that settings now forbid."""
+        force_state = self._get_active_force_state() or {}
+        if (
+            not force_state.get("active")
+            or force_state.get("source", "user") != "optimizer"
+        ):
+            return None
+        force_type = force_state.get("type")
+        if force_type == "discharge" and self._user_blocks_battery_export():
+            return force_type
+        if force_type == "charge" and not self._config.allow_grid_charge:
+            return force_type
+        return None
+
+    async def _stop_blocked_action(self) -> None:
+        """Hand an optimizer-owned export or grid charge back to self-use now."""
+        async with self._execute_lock:
+            if not getattr(self, "_enabled", False) or not getattr(
+                self, "_executor", None
+            ):
+                return
+            force_type = self._blocked_optimizer_force_type()
+            if force_type is None:
+                return
+            # Built fresh, not from the cached plan: that plan predates the
+            # setting, and a mode change in the same save has already cleared
+            # it. The queued re-plan follows with a real decision.
+            stop_action = ScheduleAction(
+                timestamp=dt_util.now(),
+                action="self_consumption",
+                power_w=0.0,
+            )
+            _LOGGER.info(
+                "Optimizer: stopping active force %s now because the owner "
+                "turned it off in settings",
+                force_type,
+            )
+            try:
+                await self._execute_optimizer_action(
+                    stop_action, execution_trigger="settings_stop"
+                )
+            except Exception as err:
+                _LOGGER.warning(
+                    "Optimizer: could not stop force %s after the settings "
+                    "change; the next plan retries: %s",
+                    force_type,
+                    err,
+                )
+        self.async_set_updated_data(self.get_api_data())
 
     def _dispatch_auto_apply_reserve_state(self) -> None:
         """Notify HA switches after config-flow/API/mobile changes."""
@@ -7910,7 +7996,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         pending_tasks = []
         for attr in (
             "_polling_task", "_initial_opt_task", "_deferred_restore_task",
-            "_settings_reoptimize_task", "_price_reoptimize_task",
+            "_settings_reoptimize_task", "_blocked_action_stop_task",
+            "_price_reoptimize_task",
             "_near_term_task",
         ):
             task = getattr(self, attr, None)
@@ -10560,6 +10647,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 schedule_timestamps,
             )
             self._current_schedule = result.schedule
+            run.committed = True
+            self._grid_charge_stopped_until_replan = False
             self._last_optimizer_result = result
             self._plan_revision = getattr(self, "_plan_revision", 0) + 1
             self._last_full_cycle_s = time.monotonic() - cycle_started
@@ -12852,6 +12941,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Anti-thrash protects slow tariff episodes; local V1R watts
             # start and stop in seconds, so follow each fresh plan at once.
             return None
+        if not getattr(self._config, "allow_grid_charge", True):
+            return None
 
         started_at = self._as_utc_datetime(force_state.get("started_at"))
         if started_at is None:
@@ -14467,14 +14558,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         price_source = getattr(self, "price_coordinator", None)
         degraded = getattr(getattr(self, "_last_optimizer_result", None), "degraded", False)
-        if not degraded and type(price_source).__name__ == "OctopusPriceCoordinator":
+        # Handing back to self-use at the owner's request needs no valid price or
+        # fresh plan, so the plan-freshness gates below must not delay it.
+        settings_stop = execution_trigger == "settings_stop"
+        needs_fresh_plan = not degraded and not settings_stop
+        if needs_fresh_plan and type(price_source).__name__ == "OctopusPriceCoordinator":
             revision = (price_source.data or {}).get("revision")
             if not getattr(price_source, "last_update_success", True) or (
                 revision is not None and revision != getattr(self, "_octopus_schedule_revision", None)
             ):
                 _LOGGER.info("Octopus action deferred until a valid current rate plan is available")
                 return
-        if not degraded and type(price_source).__name__ == "OctopusPriceCoordinator" and revision is not None:
+        if needs_fresh_plan and type(price_source).__name__ == "OctopusPriceCoordinator" and revision is not None:
             valid_current_price = False
             for row in (price_source.data or {}).get("current", []):
                 if row.get("channelType") != "general":
@@ -14488,7 +14583,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not valid_current_price:
                 _LOGGER.info("Octopus action deferred: current import price expired or unavailable")
                 return
-        if getattr(self, "battery_system", None) == "tesla" and hasattr(self, "_powerwall_plan_routes"):
+        if not settings_stop and getattr(self, "battery_system", None) == "tesla" and hasattr(self, "_powerwall_plan_routes"):
             from ..powerwall_local.control_method import control_method
             entry = getattr(self, "_entry", None)
             method = control_method({**getattr(entry, "data", {}), **getattr(entry, "options", {})})
@@ -14564,6 +14659,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             runtime_action = "self_consumption"
             battery_export_price_blocked = True
+        if (
+            runtime_action == "charge"
+            and getattr(self, "_grid_charge_stopped_until_replan", False)
+            and not self._config.allow_grid_charge
+        ):
+            _LOGGER.info(
+                "Optimizer: plan predates grid charging being turned off; "
+                "using self_consumption until the next plan"
+            )
+            runtime_action = "self_consumption"
         if runtime_action in EXPORT_ACTIONS:
             settlement_export_prices = getattr(
                 self,
@@ -26874,6 +26979,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return {"success": False, "error": "amber_forecast_confidence_enabled must be a boolean", "changes": []}
         rerun_after_settings = False
         charge_by_time_display_changed = False
+        config_before = copy.copy(getattr(self, "_config", None))
 
         if "daily_supply_charge" in settings:
             try:
@@ -27231,6 +27337,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.update_config(**config_updates)
             response["changes"].append(f"config: {list(config_updates.keys())}")
             rerun_after_settings = True
+            if (
+                config_updates.get("block_battery_export") is True
+                or not config_updates.get("allow_grid_charge", True)
+            ):
+                if not self._config.allow_grid_charge:
+                    # Until a full solve honours the setting, the cached plan
+                    # and near-term repairs of it may still ask for a charge.
+                    self._grid_charge_stopped_until_replan = True
+                self._schedule_blocked_action_stop()
 
             # Persist settings to config entry
             if self._entry:
@@ -27750,6 +27865,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.async_set_updated_data(self.get_api_data())
 
         if rerun_after_settings and getattr(self, "_enabled", False):
+            # The app also re-sends unchanged settings; those must not keep
+            # restarting a solve.
+            if getattr(self, "_config", None) != config_before:
+                self.supersede_unfinished_solve()
             self._schedule_settings_reoptimization()
 
         return response
