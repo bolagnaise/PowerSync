@@ -251,7 +251,7 @@ async def refresh_vehicle_sources(hass, vin, *, timeout=5):
     return any(not isinstance(result, BaseException) for result in results)
 
 
-def _ble_vehicle_report(hass, entry, vin):
+def _ble_vehicle_report(hass, entry, vin, *, measured_draw=False):
     """Build a report only from an explicitly VIN-mapped BLE bridge.
 
     A configured first-prefix fallback is deliberately insufficient for a
@@ -304,6 +304,8 @@ def _ble_vehicle_report(hass, entry, vin):
             if not math.isfinite(power_kw) or power_kw < 0:
                 return None
             amps = 0.0
+            if power_kw > 0 and not measured_draw:
+                return None
             if power_kw > 0:
                 # A charging car's receipted power is its measured draw.
                 # Express it as current at the car's own reported voltage
@@ -348,7 +350,8 @@ def _ble_vehicle_report(hass, entry, vin):
 
 def _ble_charger_electrical(hass, prefix):
     """Return the bridge's plausible (voltage, phases), or None."""
-    state = hass.states.get(f"sensor.{prefix}_charger_voltage")
+    state = (hass.states.get(f"sensor.{prefix}_charger_voltage")
+             or hass.states.get(f"sensor.{prefix}_charge_voltage"))
     try:
         voltage = float(state.state)
     except (AttributeError, TypeError, ValueError):
@@ -360,11 +363,13 @@ def _ble_charger_electrical(hass, prefix):
         phases = float(phases_state.state) if phases_state is not None else 1.0
     except (TypeError, ValueError):
         return None
-    # Some cars report 2 on a split-phase single circuit: one current path.
-    phases = 3 if phases == 3 else 1 if phases in (1, 2) else None
-    if phases is None:
+    # Code 2 means three-phase for some cars and one split-phase current
+    # path for others, so it cannot be resolved here. A missing count is
+    # reported as an explicit 1, so a three-phase profile rejects it rather
+    # than tripling the draw.
+    if phases not in (1.0, 3.0):
         return None
-    return voltage, phases
+    return voltage, int(phases)
 
 
 def ble_stop_report(hass, entry, vin):
@@ -461,14 +466,19 @@ def ble_asleep_report(hass, entry, vin):
         return None
 
 
-def vehicle_report_for_entry(hass, entry, vin):
-    """Return the newest cloud or exact local report for this VIN."""
+def vehicle_report_for_entry(hass, entry, vin, *, measured_draw=False):
+    """Return the newest cloud or exact local report for this VIN.
+
+    ``measured_draw`` admits a charging car's BLE power report. That report
+    carries only charge-state draw (no location, battery level or limit),
+    so only consumers that read the draw alone may ask for it.
+    """
     reports = vehicle_reports(hass, vin)
     config = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
     provider = config.get(CONF_EV_PROVIDER)
     local = None
     if provider in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
-        local = _ble_vehicle_report(hass, entry, vin)
+        local = _ble_vehicle_report(hass, entry, vin, measured_draw=measured_draw)
     if local is not None:
         reports.append(local)
     return max(reports,

@@ -497,7 +497,8 @@ def test_ble_report_proves_zero_draw_from_receipted_power(admission, monkeypatch
 
 
 @pytest.mark.parametrize('voltage,phases,expected_w', [
-    ('230', None, 7000), ('230', '2', 7000), ('230', '3', 7000), (None, None, None), ('12', None, None)])
+    ('230', None, 7000), ('230', '3', 7000), ('230', '2', None), (None, None, None), ('12', None, None),
+    ('legacy:230', None, 7000)])
 def test_ble_report_measures_a_charging_car_from_receipted_power(admission, monkeypatch, voltage, phases,
                                                                  expected_w):
     """Live 2026-12-22: TESSY charged at 7 kW over BLE from a power-only bridge.
@@ -521,7 +522,9 @@ def test_ble_report_measures_a_charging_car_from_receipted_power(admission, monk
         'sensor.car_a_charge_power_received': SimpleNamespace(state=stamp),
         'sensor.car_a_charging_state_received': SimpleNamespace(state=stamp),
     }
-    if voltage is not None:
+    if voltage is not None and voltage.startswith('legacy:'):
+        states['sensor.car_a_charge_voltage'] = SimpleNamespace(state=voltage.split(':')[1])
+    elif voltage is not None:
         states['sensor.car_a_charger_voltage'] = SimpleNamespace(state=voltage)
     if phases is not None:
         states['sensor.car_a_charger_phases'] = SimpleNamespace(state=phases)
@@ -534,7 +537,10 @@ def test_ble_report_measures_a_charging_car_from_receipted_power(admission, monk
     ble.tesla_ble_states_share_bridge = lambda _hass, prefix, *states: prefix == 'car_a'
     monkeypatch.setitem(sys.modules, ble.__name__, ble)
     telemetry = importlib.import_module('managed_admission_probe.native_rate_telemetry')
-    report = telemetry._ble_vehicle_report(a.hass, a.entry, VIN)
+    # Consumers that need location, battery level or limit never get this
+    # partial charge-only document (it would read as away and empty).
+    assert telemetry._ble_vehicle_report(a.hass, a.entry, VIN) is None
+    report = telemetry._ble_vehicle_report(a.hass, a.entry, VIN, measured_draw=True)
     if expected_w is None:
         assert report is None
         return
@@ -543,6 +549,9 @@ def test_ble_report_measures_a_charging_car_from_receipted_power(admission, monk
     assert charge['timestamp'] == NOW
     measured = charge['charger_actual_current'] * telemetry.charging_unit_w(charge, {})
     assert measured == pytest.approx(expected_w)
+    # A three-phase profile never triples a draw the bridge didn't report as three-phase.
+    if phases is None:
+        assert telemetry.charging_unit_w(charge, {'voltage': 230, 'phases': 3}) == 0
 
 
 def test_site_evidence_uses_entry_aware_ble_report(admission, monkeypatch):
@@ -553,7 +562,7 @@ def test_site_evidence_uses_entry_aware_ble_report(admission, monkeypatch):
         'charger_voltage': 230, 'charger_phases': 1,
         'charging_state': 'Charging'}}
     monkeypatch.setattr(telemetry, 'vehicle_report_for_entry',
-                        lambda hass, entry, vin: local)
+                        lambda hass, entry, vin, measured_draw=False: local)
     monkeypatch.setattr(telemetry, 'vehicle_report',
                         lambda *_: (_ for _ in ()).throw(AssertionError('cloud-only report used')))
     evidence = a.m._site_evidence(a.hass, a.entry, a.runtime, VIN, {})
