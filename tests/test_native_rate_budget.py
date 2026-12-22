@@ -729,3 +729,24 @@ async def test_unaligned_ble_car_reading_counts_the_full_reservation_instead_of_
     # The meter itself must still be fresh and finite.
     assert await admit(meter_at=NOW-16, vehicle_at=NOW-16) is None
     assert await admit(grid_w=math.nan) is None
+
+
+@pytest.mark.asyncio
+async def test_measured_w_counts_only_fresh_aligned_draw_of_this_sites_cars():
+    """The battery may take a managed car's measured draw (battery first)."""
+    budget = m.SharedRateBudget(Store(), clock=lambda: NOW)
+    journal = m.EntryRateJournal(budget, 'one', 'site')
+    await journal.async_save({'sessions': {'VIN': session()}})
+    budget.managed['MANAGED'] = {'site': 'site', 'identity': 'x', 'reserved_w': 7360}
+    budget.managed['ELSEWHERE'] = {'site': 'other', 'identity': 'y', 'reserved_w': 7360}
+    assert budget.measured_w('site') == 0
+    budget.observe('VIN', watts=2300, at=NOW, meter_at=NOW)
+    budget.observe('MANAGED', watts=7000, at=NOW-2, meter_at=NOW)
+    budget.observe('ELSEWHERE', watts=7000, at=NOW, meter_at=NOW)
+    budget.observe('UNCLAIMED', watts=5000, at=NOW, meter_at=NOW)
+    assert budget.measured_w('site') == 9300
+    # An old or unaligned reading is not measured draw.
+    budget.observe('MANAGED', watts=7000, at=NOW-20, meter_at=NOW-20)
+    assert budget.measured_w('site') == 2300
+    budget.observe('MANAGED', watts=7000, at=NOW-9, meter_at=NOW)
+    assert budget.measured_w('site') == 2300

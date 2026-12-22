@@ -206,6 +206,14 @@ def site_grid_limits_w(snapshot: Any, limits_config: dict | None = None) -> tupl
 
 
 
+def battery_charge_takes_ev_headroom(snapshot: Any) -> bool:
+    """Whether the gateway itself enforces a site import limit right now."""
+    try:
+        return site_grid_limits_w(snapshot)[0] is not None
+    except ValueError:
+        return False
+
+
 def export_discharge_ceiling_w(config: dict, learned_w: Any = None) -> float:
     """Battery-watt ceiling for a local discharge toward a grid-export target.
 
@@ -448,6 +456,20 @@ def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, ta
     reservation = _number(config.get("native_ev_unobserved_w", 0), "native EV reservation")
     if reservation < 0:
         raise ValueError("Invalid native EV reservation")
+    if target_basis == "battery" and battery_charge_takes_ev_headroom(snapshot):
+        # The home battery takes precedence over the cars (owner's rule,
+        # 2026-12-22). The gateway enforces its own site import limit, so a
+        # battery charge can never overload the connection: a car's
+        # reservation is not held back from the battery, and the measured
+        # draw of PowerSync's managed cars is room the battery may take.
+        # The EV controllers cut the cars to what is left. Without a
+        # gateway limit the battery cannot be the thing that enforces the
+        # import bound, so the reservation still applies.
+        measured_ev = _number(config.get("native_ev_measured_w", 0), "measured EV draw")
+        if measured_ev < 0:
+            raise ValueError("Invalid measured EV draw")
+        headroom += measured_ev
+        reservation = 0.0
     if target_basis == "grid_import":
         if headroom < 0:
             # Do not pin the battery at zero output while uncontrolled loads

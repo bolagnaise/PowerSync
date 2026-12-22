@@ -3317,3 +3317,46 @@ def test_other_dispatch_refusals_are_not_marked_as_permission_refusals(code):
             await c.start('discharge', 5000, 120)
         assert not control_method.is_permission_refusal(raised.value)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('measured_ev,reservation,expected', [
+    # Live 2026-12-22 10:07: TESSY 7 kW over a power-only BLE bridge, its
+    # 7360 W start reservation never offset; house+car 14 kW, solar 4.1 kW.
+    (0, 7360, -4600),
+    (7000, 7360, -10000),  # timed-dispatch ceiling
+    (7000, 360, -10000),
+    (0, 0, -4600),
+])
+def test_battery_charge_takes_precedence_over_cars_under_a_gateway_import_limit(
+        measured_ev, reservation, expected):
+    """The battery takes precedence over the cars (owner's rule, 2026-12-22).
+
+    The gateway enforces its own 14.9 kW site import limit, so no car
+    reservation may refuse or shrink the battery's grid charge, and a managed
+    car's measured draw is room the battery may take (the EV controllers cut
+    the car). Before, the reservation refused the charge outright while the
+    Powerwall drained into the car with the grid at 0 kW.
+    """
+    cfg = config(optimization_max_grid_import_w=14500, optimization_max_charge_w=15700,
+                 native_ev_unobserved_w=reservation, native_ev_measured_w=measured_ev)
+    snap = site_snapshot(import_kw=14.9, load_w=14000, solar_w=4100, soc=3)
+    assert module.battery_watts('charge', 15700, snap, cfg) == expected
+
+
+def test_car_reservation_still_bounds_the_battery_without_a_gateway_import_limit():
+    """Without a gateway limit nothing physical stops an overload, so the
+    reservation (and only the unmeasured part of a car's draw) still applies."""
+    cfg = config(optimization_max_grid_import_w=14500, optimization_max_charge_w=15700,
+                 native_ev_unobserved_w=7360, native_ev_measured_w=7000)
+    snap = snapshot(load_w=14000, solar_w=4100, soc=3)
+    with pytest.raises(ValueError, match='No grid import headroom'):
+        module.battery_watts('charge', 15700, snap, cfg)
+    cfg['native_ev_unobserved_w'] = 360
+    assert module.battery_watts('charge', 15700, snap, cfg) == -4240
+
+
+def test_battery_takes_ev_headroom_only_with_an_explicit_gateway_limit():
+    assert module.battery_charge_takes_ev_headroom(site_snapshot(import_kw=14.9))
+    assert not module.battery_charge_takes_ev_headroom(site_snapshot(import_kw=1e9))
+    assert not module.battery_charge_takes_ev_headroom(snapshot(raw={'config': None}))
+    assert not module.battery_charge_takes_ev_headroom(snapshot(raw={'config': {'site_info': {}}}))
