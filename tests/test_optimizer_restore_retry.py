@@ -1550,3 +1550,139 @@ def test_tesla_refusal_hold_then_planned_ev_grid_hold_keeps_one_no_discharge_hol
         assert coordinator._idle_ev_grid_hold_applied is False
 
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Settings that forbid the running action stop it without waiting for a solve
+# ---------------------------------------------------------------------------
+
+
+def _blocked_action_coordinator(opt_module, force_type, *, source="optimizer"):
+    from unittest.mock import AsyncMock
+
+    battery = SimpleNamespace(
+        restore_normal=AsyncMock(return_value=True),
+        set_self_consumption_mode=AsyncMock(return_value=True),
+    )
+    coordinator = _execute_coordinator(opt_module, battery)
+    coordinator._enabled = True
+    coordinator._execute_lock = asyncio.Lock()
+    coordinator._optimizer = None
+    coordinator._should_block_export_for_demand = lambda: False
+    # A slow solve holds this lock for the whole test.
+    coordinator._optimization_lock = asyncio.Lock()
+    state = {
+        "active": True, "source": source, "type": force_type,
+        "scope": "optimizer", "power_w": 5000,
+        "started_at": datetime.now(timezone.utc),
+    }
+    coordinator._optimizer_force_state = state
+    coordinator._get_active_force_state = lambda: dict(
+        coordinator._optimizer_force_state
+    )
+    planned = _self_consumption_action()
+    planned.action = "export" if force_type == "discharge" else "charge"
+    planned.power_w = 5000.0
+    coordinator._get_current_action = lambda: planned
+    # The cached plan still wants the action for the rest of the commitment.
+    coordinator._schedule_has_future_action = lambda *_: True
+    coordinator._last_executed_action = planned.action
+    coordinator.hass.async_create_background_task = (
+        lambda coro, name: asyncio.create_task(coro, name=name)
+    )
+    coordinator.hass.config_entries = SimpleNamespace(
+        async_update_entry=lambda *_, **__: None
+    )
+    coordinator.get_api_data = lambda: {}
+    coordinator.async_set_updated_data = lambda data: None
+    replans = []
+    coordinator._schedule_settings_reoptimization = lambda: replans.append(True)
+    return coordinator, battery, planned, replans
+
+
+@pytest.mark.parametrize(
+    "force_type, settings",
+    [
+        ("discharge", {"block_battery_export": True}),
+        ("charge", {"allow_grid_charge": False}),
+    ],
+)
+def test_blocking_setting_stops_running_force_during_a_slow_solve(
+    opt_module, force_type, settings
+):
+    async def _run():
+        coordinator, battery, planned, replans = _blocked_action_coordinator(
+            opt_module, force_type
+        )
+        async with coordinator._optimization_lock:
+            result = await coordinator.set_settings(settings)
+            assert result["success"] is True
+            await coordinator._blocked_action_stop_task
+
+        battery.restore_normal.assert_awaited_once()
+        assert coordinator._last_executed_action == "self_consumption"
+        assert not coordinator._optimizer_force_state.get("active")
+        assert planned.power_w == 5000.0  # the cached plan is not edited
+        assert replans == [True]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    "force_type, source, settings",
+    [
+        ("discharge", "user", {"block_battery_export": True}),
+        ("charge", "optimizer", {"block_battery_export": True}),
+        ("discharge", "optimizer", {"allow_grid_charge": False}),
+        ("discharge", "optimizer", {"block_battery_export": False}),
+    ],
+)
+def test_blocking_setting_leaves_other_forces_running(
+    opt_module, force_type, source, settings
+):
+    async def _run():
+        coordinator, battery, _planned, replans = _blocked_action_coordinator(
+            opt_module, force_type, source=source
+        )
+        await coordinator.set_settings(settings)
+        task = getattr(coordinator, "_blocked_action_stop_task", None)
+        if task is not None:
+            await task
+
+        battery.restore_normal.assert_not_called()
+        battery.set_self_consumption_mode.assert_not_called()
+        assert coordinator._optimizer_force_state["active"] is True
+        assert replans == [True]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    "settings, committed, dropped",
+    [
+        ({"block_battery_export": True}, False, True),
+        ({"min_export_price": 12}, False, True),
+        ({"allow_grid_charge": False}, False, True),
+        # Re-sending the current value must not restart the solve.
+        ({"block_battery_export": False}, False, False),
+        # A published plan may be mid-command; never interrupt it.
+        ({"block_battery_export": True}, True, False),
+    ],
+)
+def test_changed_setting_drops_only_an_unfinished_solve(
+    opt_module, settings, committed, dropped
+):
+    async def _run():
+        coordinator, _battery, _planned, replans = _blocked_action_coordinator(
+            opt_module, "discharge"
+        )
+        run = opt_module.OptimizationRun()
+        run.committed = committed
+        coordinator._active_optimization_run = run
+
+        await coordinator.set_settings(settings)
+
+        assert run.superseded.is_set() is dropped
+        assert replans == [True]
+
+    asyncio.run(_run())

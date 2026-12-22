@@ -185,6 +185,8 @@ async def _reoptimize_if_enabled(coordinator: Any, changed: bool) -> None:
         and bool(getattr(coordinator, "enabled", False))
         and hasattr(coordinator, "force_reoptimize")
     ):
+        if supersede := getattr(coordinator, "supersede_unfinished_solve", None):
+            supersede()
         await coordinator.force_reoptimize()
 
 

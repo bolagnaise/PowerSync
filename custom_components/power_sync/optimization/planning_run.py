@@ -23,6 +23,9 @@ class OptimizationRun:
     """Share the optional solver allowance across one coordinator cycle."""
 
     superseded: Event = field(default_factory=Event)
+    # Set once the plan is published. From then on the run only executes it, and
+    # a settings change must not interrupt its hardware command half way.
+    committed: bool = False
     preference_elapsed_s: float = 0.0
     preference_attempts: int = 0
     preference_skips: int = 0
