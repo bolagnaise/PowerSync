@@ -1608,6 +1608,25 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         since = getattr(self, "_charge_refusal_reserve_hold", None)
         return since is not None and 0 <= time.monotonic() - since < CHARGE_REFUSAL_RESERVE_RETRY_SECONDS
 
+    async def _charge_refusal_reserve_hold_permitted(self, action: Any) -> bool:
+        """Grid charging through the reserve must obey blackout and SOC cap.
+
+        When either blocks, the hold ends: the IDLE exit restores the saved
+        reserve and the charge branch applies the blackout or cap handling.
+        """
+        if self._grid_charge_blackout_active_now():
+            return False
+        try:
+            cap_reached, _soc, _cap = await self._grid_charge_soc_cap_reached(action)
+        except Exception as err:  # noqa: BLE001 - block conservatively
+            _LOGGER.warning(
+                "Optimizer: SOC-cap check for the 100%% reserve charge failed; "
+                "ending it: %s",
+                err,
+            )
+            return False
+        return not cap_reached
+
     @restoration_work
     async def _release_scheduled_ev_no_discharge_mode(self, reason: str = "") -> bool:
         """Release scheduled EV no-discharge mode when preserve is no longer active."""
@@ -15797,6 +15816,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 prev == "idle"
                 and effective_action == "charge"
                 and self._charge_refusal_reserve_hold_continues()
+                and await self._charge_refusal_reserve_hold_permitted(action)
             ):
                 # Restoring the reserve to retry the force charge every cycle
                 # would interrupt the reserve charge. Retry periodically.

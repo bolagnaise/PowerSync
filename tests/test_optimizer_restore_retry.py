@@ -1369,6 +1369,40 @@ def test_full_reserve_fallback_restores_when_the_charge_slot_ends(opt_module):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("block", [None, "blackout", "soc_cap", "cap_check_error"])
+def test_full_reserve_fallback_obeys_blackout_and_soc_cap(opt_module, block):
+    """The reserve charge is grid charging: a blackout or SOC cap ends it."""
+    from unittest.mock import AsyncMock
+
+    async def run():
+        coordinator, battery, _, action = _managed_ev_refusal_coordinator(
+            opt_module, reason="command_failed"
+        )
+        coordinator._monitoring_mode_active = lambda: False
+        await coordinator._execute_optimizer_action(action)
+        assert coordinator._charge_refusal_reserve_hold is not None
+
+        coordinator._grid_charge_blackout_active_now = lambda: block == "blackout"
+
+        async def cap(_action=None):
+            if block == "cap_check_error":
+                raise RuntimeError("soc unavailable")
+            return (block == "soc_cap", 0.9, 0.9)
+
+        coordinator._grid_charge_soc_cap_reached = cap
+        coordinator._restore_pre_idle_backup_reserve = AsyncMock(return_value=True)
+        await coordinator._execute_optimizer_action(action)
+        if block is None:
+            coordinator._restore_pre_idle_backup_reserve.assert_not_awaited()
+            assert coordinator._charge_refusal_reserve_hold is not None
+            assert coordinator._last_executed_action == "idle"
+        else:
+            coordinator._restore_pre_idle_backup_reserve.assert_awaited()
+            assert coordinator._charge_refusal_reserve_hold is None
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("case", ["monitoring", "unknown_reserve", "user_reserve_full", "reserve_unconfirmed", "not_tesla"])
 def test_full_reserve_fallback_is_skipped_when_it_cannot_be_safely_restored(opt_module, case):
     async def run():
