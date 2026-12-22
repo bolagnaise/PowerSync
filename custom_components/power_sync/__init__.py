@@ -14103,10 +14103,9 @@ class ProviderConfigView(HomeAssistantView):
                         config.pop("globird_zerocharge_import_cap_kwh", None)
 
             elif electricity_provider == "tesla_electric":
-                from .tesla_electric import PLAN_KEYS
-
                 config = {
-                    key: entry.options.get(key, entry.data.get(key)) for key in PLAN_KEYS
+                    key: entry.options.get(key, entry.data.get(key))
+                    for key in tesla_electric.PLAN_KEYS
                 }
                 config["daily_supply_charge"] = entry.options.get(
                     CONF_DAILY_SUPPLY_CHARGE, entry.data.get(CONF_DAILY_SUPPLY_CHARGE, 0.0)
@@ -14494,15 +14493,14 @@ class ProviderConfigView(HomeAssistantView):
 
             tesla_electric_changed = False
             if active_provider == "tesla_electric":
-                from .tesla_electric import PLAN_KEYS, validate_plan
-
+                plan_keys = tesla_electric.PLAN_KEYS
                 saved_plan = {
-                    key: entry.options.get(key, entry.data.get(key)) for key in PLAN_KEYS
+                    key: entry.options.get(key, entry.data.get(key)) for key in plan_keys
                 }
-                new_plan = {**saved_plan, **{key: data[key] for key in PLAN_KEYS if key in data}}
+                new_plan = {**saved_plan, **{key: data[key] for key in plan_keys if key in data}}
                 tesla_electric_changed = new_plan != saved_plan
                 if tesla_electric_changed:
-                    if plan_errors := validate_plan(new_plan):
+                    if plan_errors := tesla_electric.validate_plan(new_plan):
                         return web.json_response(
                             {
                                 "success": False,
@@ -14545,7 +14543,7 @@ class ProviderConfigView(HomeAssistantView):
                 new_options.get(CONF_MONITORING_MODE, False)
             )
             monitoring_handoff = (
-                "monitoring_mode" in data
+                ("monitoring_mode" in data or active_provider == "tesla_electric")
                 and not monitoring_was_enabled
                 and monitoring_will_be_enabled
             )
@@ -44981,8 +44979,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             call.data.get("_allow_monitoring_restore")
             and (optimizer_owned_restore or force_mode_cleanup_restore)
         )
-        # An owner can always end a force left over from an earlier plan.
-        owner_force_restore = force_mode_cleanup_restore and source in ("user", "manual")
+        # An owner can still end a force left over from before this plan.
+        owner_force_restore = (
+            force_mode_cleanup_restore
+            and source in ("user", "manual")
+            and tesla_electric.is_active(entry.data, entry.options)
+        )
         monitoring_restore_allowed = (
             allow_monitoring_restore or sigenergy_native_control or force_restore
             or owner_force_restore
