@@ -185,6 +185,9 @@ async def async_run_command(
                 "ha-tesla-ble: %s not sent; the car is not set up in that integration, "
                 "is out of Bluetooth range, or its key does not allow it", operation)
         return sole, False
+    if (params.get("vehicle_vin") or params.get("vehicle_id") or "_default") == "_default":
+        # The only car: the journal and its authority checks need its identity.
+        params["vehicle_vin"] = vehicle.vin
     entity_id = vehicle.command_entity(operation)
     if operation == "start" and _start_held_by_refusal(hass, params, vehicle):
         _record_start_refusal(hass, entry, params)

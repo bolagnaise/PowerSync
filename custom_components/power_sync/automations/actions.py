@@ -2362,11 +2362,17 @@ def _tesla_physical_charging_snapshot(
         ):
             fresh_measurements.add(measurement)
 
-    from ..ha_tesla_ble import entry_reading
+    from ..ha_tesla_ble import REPORT_MAX_AGE_SECONDS, entry_reading
 
     # One report from the car itself, stamped with the time the car sent it.
+    # A sleeping or unreachable car keeps its last "charging" report, which
+    # says nothing about now.
     ble_reading = entry_reading(hass, config_entry, vehicle_vin)
-    if ble_reading is not None and ble_reading.observed_at is not None and ble_reading.state_key:
+    if ble_reading is not None and ble_reading.asleep_now:
+        charging_observations.append((ble_reading.status_observed_at, "ha_tesla_ble", False))
+    elif (ble_reading is not None and ble_reading.observed_at is not None
+            and ble_reading.state_key
+            and (ble_reading.is_stopped or ble_reading.age_seconds <= REPORT_MAX_AGE_SECONDS)):
         charging_observations.append(
             (ble_reading.observed_at, "ha_tesla_ble", ble_reading.state_key == "charging")
         )

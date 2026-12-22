@@ -4994,7 +4994,7 @@ def ha_tesla_ble_report_settles(
     hass: Any, entry: Any, vehicle_id: Any, settle_at: float,
 ) -> dict[str, Any] | None:
     """Return the car's own charging state when it is newer than ``settle_at``."""
-    from .ha_tesla_ble import entry_reading
+    from .ha_tesla_ble import entry_reading, stop_report
 
     reading = entry_reading(hass, entry, vehicle_id)
     if reading is None:
@@ -5006,7 +5006,7 @@ def ha_tesla_ble_report_settles(
     if (reading.observed_at is None or reading.observed_at.timestamp() <= settle_at
             or not (reading.is_charging or reading.is_stopped)):
         return None
-    return {"charging_state": reading.state_key, "proven_stopped": reading.is_stopped,
+    return {"charging_state": reading.state_key, "proven_stopped": stop_report(reading) is not None,
             "received_at": reading.observed_at.timestamp()}
 
 

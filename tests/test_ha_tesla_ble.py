@@ -455,6 +455,40 @@ async def test_refresh_ends_as_soon_as_the_car_answers(make_car, known):
     assert await ble.async_refresh(car.hass, vehicle, max_age=0, timeout=0.02) is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation,value", [("rate", 10), ("limit", 90)])
+@pytest.mark.parametrize("request_id", [{}, {"vehicle_id": "_default"}])
+async def test_request_without_a_car_reaches_the_only_car(
+        make_car, operation, value, request_id):
+    car = make_car()
+    params = dict(request_id)
+    assert await commands.async_run_command(
+        car.hass, car.entry, params, operation, lambda: True, value) == (True, True)
+    assert car.sent() == [("set_value", value)]
+    assert params["vehicle_vin"] == VIN
+
+
+@pytest.mark.parametrize("amps,proven", [(12, False), (0, True)])
+def test_settling_a_lost_command_proves_a_stop_only_without_draw(make_car, amps, proven):
+    car = make_car(charger_actual_current=amps, charger_power=3 if amps else 0)
+    settle_at = datetime.now(timezone.utc).timestamp() - 30
+    report = recovery.ha_tesla_ble_report_settles(car.hass, car.entry, VIN, settle_at)
+    assert (report["charging_state"], report["proven_stopped"]) == ("stopped", proven)
+
+
+@pytest.mark.parametrize("asleep,age,charging", [
+    (False, 5, True), (True, 5, False), (False, 3600, False)])
+def test_physical_snapshot_ignores_a_retained_charging_report(make_car, asleep, age, charging):
+    car = make_car(charging_state="Charging", charger_actual_current=16, charger_power=4)
+    car.hass.states._states.pop("sensor.tesla_0000a1_charging_state")
+    car.age(age)
+    car.manager.vehicle_status["asleep"] = asleep
+    snapshot = actions._tesla_physical_charging_snapshot(
+        car.hass, car.entry, VIN, {"vehicle_vin": VIN})
+    assert snapshot["charging"] is charging
+    assert bool(snapshot["measurements"]) is charging
+
+
 def test_app_list_adds_or_merges_the_car(make_car):
     car = make_car("both")
     vehicles, merged = [], []
