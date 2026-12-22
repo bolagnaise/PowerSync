@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -246,7 +247,7 @@ async def async_get_latest_published_release(
                 )
                 return None
             tag = str((await response.json()).get("tag_name") or "").strip()
-    except (aiohttp.ClientError, TimeoutError) as err:
+    except (aiohttp.ClientError, TimeoutError, AttributeError, ValueError) as err:
         _LOGGER.debug(
             "PowerSync auto-update: published-release lookup failed: %s", err
         )
@@ -257,6 +258,32 @@ async def async_get_latest_published_release(
         _LOGGER.debug("PowerSync auto-update: published release has no usable tag")
         return None
     return PublishedRelease(tag=tag, version=version)
+
+
+async def _async_newer_release_than_listed(
+    hass: HomeAssistant, state: Any
+) -> PublishedRelease | None:
+    """Return the published release when HACS lists an older pending update.
+
+    HACS can list an update it cached hours ago. Returns None, so the listed
+    update is installed as before, when the lookup fails, the entity cannot take
+    a version, or HACS is not tracking numbered releases (e.g. a branch commit).
+    """
+    listed = str(state.attributes.get("latest_version") or "").strip()
+    if not _supports_specific_version(state) or not re.fullmatch(
+        r"v?\d+(?:\.\d+)+", listed
+    ):
+        return None
+    release = await async_get_latest_published_release(hass)
+    if (
+        release is None
+        or not _version_is_newer(release.version, listed)
+        or not _version_is_newer(
+            release.version, state.attributes.get("installed_version")
+        )
+    ):
+        return None
+    return release
 
 
 async def async_install_power_sync_update(
@@ -322,9 +349,14 @@ async def async_install_power_sync_update(
                 )
 
             if _state_has_pending_update(state):
+                newer_release = await _async_newer_release_than_listed(hass, state)
+                install_data = {ATTR_ENTITY_ID: entity_id}
+                if newer_release is not None:
+                    install_data["version"] = newer_release.tag
                 _LOGGER.info(
-                    "PowerSync auto-update: installing via %s "
-                    "(attempt %d, installed=%s, latest=%s)",
+                    "PowerSync auto-update: installing %s via %s "
+                    "(attempt %d, installed=%s, HACS latest=%s)",
+                    newer_release.tag if newer_release else "the listed update",
                     entity_id,
                     attempt,
                     state.attributes.get("installed_version"),
@@ -333,7 +365,7 @@ async def async_install_power_sync_update(
                 await hass.services.async_call(
                     UPDATE_DOMAIN,
                     SERVICE_INSTALL,
-                    {ATTR_ENTITY_ID: entity_id},
+                    install_data,
                     blocking=True,
                 )
                 return AutoUpdateInstallResult(
