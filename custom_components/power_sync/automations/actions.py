@@ -1902,6 +1902,36 @@ def _scheduled_ble_prefix(
     return None
 
 
+def _ble_complete_on_current_link(
+    hass: HomeAssistant, prefix: str, *, after: datetime | None = None,
+) -> bool:
+    """Whether the bridge reported Complete on its current link and nothing shows draw.
+
+    A dropped link leaves stale readings, so Complete must have been received
+    since the link came up and, when given, after ``after``. No BLE current or
+    power reading of any age may show draw.
+    """
+    from ..tesla_ble import (
+        get_tesla_ble_charge_current_state, get_tesla_ble_charge_power_state,
+        get_tesla_ble_charging_state, get_tesla_ble_connected_at,
+        get_tesla_ble_observed_at,
+    )
+
+    charging = get_tesla_ble_charging_state(hass, prefix)
+    if str(getattr(charging, "state", "")).strip().lower() != "complete":
+        return False
+    observed_at = get_tesla_ble_observed_at(hass, charging)
+    connected_at = get_tesla_ble_connected_at(hass, prefix)
+    if connected_at is None or not _datetime_is_after(observed_at, connected_at):
+        return False
+    if after is not None and not _datetime_is_after(observed_at, after):
+        return False
+    return not any(map(_reading_shows_draw, (
+        get_tesla_ble_charge_power_state(hass, prefix),
+        get_tesla_ble_charge_current_state(hass, prefix),
+    )))
+
+
 async def _scheduled_tesla_charge_complete(
     hass: HomeAssistant, config_entry: ConfigEntry, vehicle_id: str,
 ) -> bool:
@@ -1920,7 +1950,9 @@ async def _scheduled_tesla_charge_complete(
         ):
             return str(getattr(charging, "state", "")).strip().lower() == "complete"
     if vehicle_id.startswith("ble_"):
-        return False
+        # No other source to ask. The bridge stays quiet once a car has
+        # finished, so an ageing Complete is not a reason to wake it.
+        return bool(prefix) and _ble_complete_on_current_link(hass, prefix)
     # Resolve the same exact-vehicle sensor that the Scheduled release reads.
     entity_id = await _get_tesla_ev_entity(
         hass, r"sensor\..*_(charging_state|charging|charge_state)(?:_\d+)?$",
@@ -2038,12 +2070,6 @@ def _dynamic_tesla_charge_complete_hold(
     confirmed Start. No measured BLE current or power reading of any age, and
     no measured site EV power, may show draw.
     """
-    from ..tesla_ble import (
-        get_tesla_ble_charge_current_state, get_tesla_ble_charge_power_state,
-        get_tesla_ble_charging_state, get_tesla_ble_connected_at,
-        get_tesla_ble_observed_at,
-    )
-
     params = state.get("params") or {}
     if params.get("charger_type", "tesla") != "tesla" or not isinstance(live_status, dict):
         return False
@@ -2055,22 +2081,9 @@ def _dynamic_tesla_charge_complete_hold(
         else vehicle_id
     )
     prefix = _scheduled_ble_prefix(hass, config_entry, target_vehicle_id)
-    if not prefix:
-        return False
-    charging = get_tesla_ble_charging_state(hass, prefix)
-    if str(getattr(charging, "state", "")).strip().lower() != "complete":
-        return False
-    observed_at = get_tesla_ble_observed_at(hass, charging)
-    connected_at = get_tesla_ble_connected_at(hass, prefix)
-    if connected_at is None or not _datetime_is_after(observed_at, connected_at):
-        return False
-    started_at = state.get("last_start_command_at")
-    if started_at is not None and not _datetime_is_after(observed_at, started_at):
-        return False
-    return not any(map(_reading_shows_draw, (
-        get_tesla_ble_charge_power_state(hass, prefix),
-        get_tesla_ble_charge_current_state(hass, prefix),
-    )))
+    return bool(prefix) and _ble_complete_on_current_link(
+        hass, prefix, after=state.get("last_start_command_at"),
+    )
 
 
 def _hold_dynamic_tesla_at_charge_complete(

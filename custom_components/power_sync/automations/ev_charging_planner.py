@@ -14677,6 +14677,10 @@ class ScheduledChargingExecutor:
                     # A car at its own charge limit draws nothing; do not
                     # start it again or hold the home battery for it.
                     results[vin]["reason"] = "Vehicle reports charge complete"
+                    if vin in previously_failed:
+                        # Still the same refused car: when this reading ages
+                        # and a Start is retried, do not pulse the hold.
+                        self._failed_starts.add(vin)
                     _LOGGER.debug("Scheduled charging: %s reports charge complete; not starting", vin[:8])
                     continue
                 if self._state.price_gap_hold:

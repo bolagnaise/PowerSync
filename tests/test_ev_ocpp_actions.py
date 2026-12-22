@@ -15312,6 +15312,40 @@ def test_scheduled_charge_complete_prefers_a_current_paired_ble_report(
     assert asyncio.run(actions._scheduled_tesla_charge_complete(hass, entry, vehicle)) is complete
 
 
+@pytest.mark.parametrize(
+    ("ble_state", "linked_ago", "amps", "complete"),
+    [
+        ("Complete", 3600, "0", True),   # quiet since it finished, same link (ticket 480)
+        ("Complete", 60, "0", False),    # link came up after the reading: check again
+        ("Complete", None, "0", False),  # link down
+        ("Complete", 3600, "9", False),  # a reading still shows draw
+        ("Stopped", 3600, "0", False),
+    ],
+)
+def test_scheduled_ble_only_car_stays_complete_on_the_same_link(
+    monkeypatch, ble_state, linked_ago, amps, complete,
+):
+    now = datetime.now(timezone.utc)
+    reported = now - timedelta(seconds=900)
+    hass = _Hass([
+        _State("sensor.car_charging_state", ble_state, last_reported=reported),
+        _State("sensor.car_charge_current", amps, {"unit_of_measurement": "A"}, last_reported=reported),
+        _State(
+            "binary_sensor.car_ble_status",
+            "off" if linked_ago is None else "on",
+            last_changed=now - timedelta(seconds=linked_ago or 60),
+        ),
+    ])
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+    entry = _Entry()
+    entry.options = {
+        "ev_provider": actions.EV_PROVIDER_TESLA_BLE,
+        "tesla_ble_entity_prefix": "car",
+    }
+
+    assert asyncio.run(actions._scheduled_tesla_charge_complete(hass, entry, "ble_car")) is complete
+
+
 @pytest.mark.parametrize("recovered", [False, True])
 def test_solar_recovery_retries_with_possible_load_and_unavailable_telemetry(
     monkeypatch, caplog, recovered,
