@@ -1299,18 +1299,184 @@ def test_tesla_charge_refused_for_managed_ev_holds_battery(opt_module):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("reason", ["gateway_unreachable", "command_failed"])
-def test_tesla_charge_refused_for_other_reasons_keeps_retry_marker(opt_module, reason):
-    """Only the managed-EV refusal holds; other refusals keep retrying."""
+@pytest.mark.parametrize("reason", ["gateway_unreachable", "command_failed", "no_grid_import_headroom"])
+def test_tesla_charge_refused_for_other_reasons_charges_with_a_full_reserve(opt_module, reason):
+    """Owner's choice (2026-12-22): a refused force charge falls back to a
+    100% backup reserve so the battery charges instead of feeding the cars.
+
+    Live 22 Dec 10:07-10:20: every local force charge was refused ("No grid
+    import headroom") and the Powerwall drained to 1% into TESSY. Before, the
+    marker kept the battery in self-consumption.
+    """
+    from unittest.mock import AsyncMock
+
     async def run():
-        coordinator, battery, _, action = _managed_ev_refusal_coordinator(
+        coordinator, battery, failure, action = _managed_ev_refusal_coordinator(
             opt_module, reason=reason
         )
+        coordinator._monitoring_mode_active = lambda: False
 
         await coordinator._execute_optimizer_action(action)
 
         battery.set_tesla_idle_hold.assert_not_awaited()
+        battery.set_backup_reserve.assert_awaited_once_with(100)
+        assert coordinator._last_executed_action == "idle"
+        assert coordinator._last_executed_planned_action == "charge"
+        assert coordinator._pre_idle_backup_reserve == 20
+        assert coordinator._idle_hold_reserve == 100
+
+        # Inside the retry window the reserve charge is left alone.
+        await coordinator._execute_optimizer_action(action)
+        battery.force_charge.assert_awaited_once()
+        battery.set_backup_reserve.assert_awaited_once()
+        assert coordinator._last_executed_action == "idle"
+
+        # After it, the force charge is retried once; when it is admitted the
+        # user's reserve is restored and the hold ends.
+        coordinator._charge_refusal_reserve_hold -= (
+            opt_module.CHARGE_REFUSAL_RESERVE_RETRY_SECONDS + 1
+        )
+        failure["value"] = None
+        battery.force_charge.side_effect = None
+        battery.force_charge.return_value = True
+        coordinator._restore_pre_idle_backup_reserve = AsyncMock(return_value=True)
+        await coordinator._execute_optimizer_action(action)
+        coordinator._restore_pre_idle_backup_reserve.assert_awaited_once()
+        assert battery.force_charge.await_count == 2
+        assert coordinator._last_executed_action == "charge"
+        assert coordinator._charge_refusal_reserve_hold is None
+
+    asyncio.run(run())
+
+
+def test_full_reserve_fallback_restores_when_the_charge_slot_ends(opt_module):
+    from unittest.mock import AsyncMock
+
+    async def run():
+        coordinator, battery, _, action = _managed_ev_refusal_coordinator(
+            opt_module, reason="command_failed"
+        )
+        coordinator._monitoring_mode_active = lambda: False
+        await coordinator._execute_optimizer_action(action)
+        assert coordinator._last_executed_action == "idle"
+
+        coordinator._restore_pre_idle_backup_reserve = AsyncMock(return_value=True)
+        await coordinator._execute_optimizer_action(_self_consumption_action())
+        coordinator._restore_pre_idle_backup_reserve.assert_awaited_once()
+        assert coordinator._charge_refusal_reserve_hold is None
+        assert coordinator._last_executed_action != "idle"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("block", [None, "blackout", "soc_cap", "cap_check_error"])
+def test_full_reserve_fallback_obeys_blackout_and_soc_cap(opt_module, block):
+    """The reserve charge is grid charging: a blackout or SOC cap ends it."""
+    from unittest.mock import AsyncMock
+
+    async def run():
+        coordinator, battery, _, action = _managed_ev_refusal_coordinator(
+            opt_module, reason="command_failed"
+        )
+        coordinator._monitoring_mode_active = lambda: False
+        await coordinator._execute_optimizer_action(action)
+        assert coordinator._charge_refusal_reserve_hold is not None
+
+        coordinator._grid_charge_blackout_active_now = lambda: block == "blackout"
+
+        async def cap(_action=None):
+            if block == "cap_check_error":
+                raise RuntimeError("soc unavailable")
+            return (block == "soc_cap", 0.9, 0.9)
+
+        coordinator._grid_charge_soc_cap_reached = cap
+        coordinator._restore_pre_idle_backup_reserve = AsyncMock(return_value=True)
+        await coordinator._execute_optimizer_action(action)
+        if block is None:
+            coordinator._restore_pre_idle_backup_reserve.assert_not_awaited()
+            assert coordinator._charge_refusal_reserve_hold is not None
+            assert coordinator._last_executed_action == "idle"
+        else:
+            coordinator._restore_pre_idle_backup_reserve.assert_awaited()
+            assert coordinator._charge_refusal_reserve_hold is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "demand, expected",
+    [(None, True), (60, True), (16, False), (5, False), ("in_window", False), ("error", False)],
+)
+def test_full_reserve_fallback_stays_clear_of_demand_windows(opt_module, demand, expected):
+    """A reserve write has no restore deadline, so it never runs into demand."""
+
+    async def run():
+        coordinator, battery, _, action = _managed_ev_refusal_coordinator(
+            opt_module, reason="command_failed"
+        )
+        coordinator._monitoring_mode_active = lambda: False
+        coordinator._is_in_demand_window = lambda: demand == "in_window"
+
+        def mins():
+            if demand == "error":
+                raise RuntimeError("tariff unavailable")
+            return 0 if demand == "in_window" else demand
+
+        coordinator._minutes_to_demand_start = mins
+        assert await coordinator._hold_reserve_after_charge_refusal(battery, action) is expected
+        if not expected:
+            battery.set_backup_reserve.assert_not_awaited()
+
+        # A running fallback also ends once demand comes within reach.
+        coordinator._grid_charge_blackout_active_now = lambda: False
+
+        async def cap(_action=None):
+            return (False, 0.5, 1.0)
+
+        coordinator._grid_charge_soc_cap_reached = cap
+        assert await coordinator._charge_refusal_reserve_hold_permitted(action) is expected
+
+    asyncio.run(run())
+
+
+def test_planned_idle_ends_the_reserve_fallback_retry_wait(opt_module):
+    """IDLE replaces the reserve charge, so a new charge must not be held back."""
+    async def run():
+        coordinator, battery, _, action = _managed_ev_refusal_coordinator(
+            opt_module, reason="command_failed"
+        )
+        coordinator._monitoring_mode_active = lambda: False
+        await coordinator._execute_optimizer_action(action)
+        assert coordinator._charge_refusal_reserve_hold is not None
+
+        idle = _self_consumption_action()
+        idle.action = "idle"
+        await coordinator._execute_optimizer_action(idle)
+        assert coordinator._charge_refusal_reserve_hold is None
+        assert coordinator._charge_refusal_reserve_hold_continues() is False
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["monitoring", "unknown_reserve", "user_reserve_full", "reserve_unconfirmed", "not_tesla"])
+def test_full_reserve_fallback_is_skipped_when_it_cannot_be_safely_restored(opt_module, case):
+    async def run():
+        coordinator, battery, _, action = _managed_ev_refusal_coordinator(
+            opt_module, reason="command_failed"
+        )
+        coordinator._monitoring_mode_active = lambda: case == "monitoring"
+        if case == "unknown_reserve":
+            coordinator._startup_backup_reserve = None
+            coordinator._configured_startup_backup_reserve = lambda: (None, "none")
+        if case == "user_reserve_full":
+            coordinator._startup_backup_reserve = 100
+        if case == "reserve_unconfirmed":
+            battery.set_backup_reserve.return_value = False
+        if case == "not_tesla":
+            coordinator.battery_system = "sigenergy"
+        assert await coordinator._hold_reserve_after_charge_refusal(battery, action) is False
         assert coordinator._last_executed_action == "self_consumption"
+        assert getattr(coordinator, "_charge_refusal_reserve_hold", None) is None
 
     asyncio.run(run())
 
