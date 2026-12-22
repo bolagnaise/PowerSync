@@ -1403,6 +1403,61 @@ def test_full_reserve_fallback_obeys_blackout_and_soc_cap(opt_module, block):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "demand, expected",
+    [(None, True), (60, True), (16, False), (5, False), ("in_window", False), ("error", False)],
+)
+def test_full_reserve_fallback_stays_clear_of_demand_windows(opt_module, demand, expected):
+    """A reserve write has no restore deadline, so it never runs into demand."""
+
+    async def run():
+        coordinator, battery, _, action = _managed_ev_refusal_coordinator(
+            opt_module, reason="command_failed"
+        )
+        coordinator._monitoring_mode_active = lambda: False
+        coordinator._is_in_demand_window = lambda: demand == "in_window"
+
+        def mins():
+            if demand == "error":
+                raise RuntimeError("tariff unavailable")
+            return 0 if demand == "in_window" else demand
+
+        coordinator._minutes_to_demand_start = mins
+        assert await coordinator._hold_reserve_after_charge_refusal(battery, action) is expected
+        if not expected:
+            battery.set_backup_reserve.assert_not_awaited()
+
+        # A running fallback also ends once demand comes within reach.
+        coordinator._grid_charge_blackout_active_now = lambda: False
+
+        async def cap(_action=None):
+            return (False, 0.5, 1.0)
+
+        coordinator._grid_charge_soc_cap_reached = cap
+        assert await coordinator._charge_refusal_reserve_hold_permitted(action) is expected
+
+    asyncio.run(run())
+
+
+def test_planned_idle_ends_the_reserve_fallback_retry_wait(opt_module):
+    """IDLE replaces the reserve charge, so a new charge must not be held back."""
+    async def run():
+        coordinator, battery, _, action = _managed_ev_refusal_coordinator(
+            opt_module, reason="command_failed"
+        )
+        coordinator._monitoring_mode_active = lambda: False
+        await coordinator._execute_optimizer_action(action)
+        assert coordinator._charge_refusal_reserve_hold is not None
+
+        idle = _self_consumption_action()
+        idle.action = "idle"
+        await coordinator._execute_optimizer_action(idle)
+        assert coordinator._charge_refusal_reserve_hold is None
+        assert coordinator._charge_refusal_reserve_hold_continues() is False
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("case", ["monitoring", "unknown_reserve", "user_reserve_full", "reserve_unconfirmed", "not_tesla"])
 def test_full_reserve_fallback_is_skipped_when_it_cannot_be_safely_restored(opt_module, case):
     async def run():

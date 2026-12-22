@@ -1567,6 +1567,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         if self._monitoring_mode_active():
             return False
+        if self._charge_refusal_reserve_hold_near_demand():
+            # A reserve write has no auto-restore deadline, so it cannot be
+            # bounded before a demand window the way a force charge is.
+            return False
         if self._pre_idle_backup_reserve is None:
             restore_to = self._startup_backup_reserve
             if restore_to is None:
@@ -1608,6 +1612,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         since = getattr(self, "_charge_refusal_reserve_hold", None)
         return since is not None and 0 <= time.monotonic() - since < CHARGE_REFUSAL_RESERVE_RETRY_SECONDS
 
+    def _charge_refusal_reserve_hold_near_demand(self) -> bool:
+        """True in a demand window or when one starts within a retry period.
+
+        Checked when the fallback starts and every cycle it continues, so it
+        ends at least a cycle before demand starts.
+        """
+        try:
+            if self._is_in_demand_window():
+                return True
+            mins = self._minutes_to_demand_start()
+        except Exception:  # noqa: BLE001 - unknown demand state: stay safe
+            return True
+        return mins is not None and mins <= CHARGE_REFUSAL_RESERVE_RETRY_SECONDS / 60 + 1
+
     async def _charge_refusal_reserve_hold_permitted(self, action: Any) -> bool:
         """Grid charging through the reserve must obey blackout and SOC cap.
 
@@ -1615,6 +1633,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         reserve and the charge branch applies the blackout or cap handling.
         """
         if self._grid_charge_blackout_active_now():
+            return False
+        if self._charge_refusal_reserve_hold_near_demand():
             return False
         try:
             cap_reached, _soc, _cap = await self._grid_charge_soc_cap_reached(action)
@@ -16438,6 +16458,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                     return
             elif effective_action == "idle":
+                # A planned IDLE replaces the 100% reserve charge with its own
+                # hold, so a later charge must not be suppressed as a retry.
+                self._charge_refusal_reserve_hold = None
                 # An EV-charging hold must stop discharge on every brand,
                 # including GoodWe when Conserve is unavailable.
                 ev_grid_hold = (
