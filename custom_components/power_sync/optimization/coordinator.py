@@ -3035,7 +3035,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 force_type,
             )
             try:
-                await self._execute_optimizer_action(stop_action)
+                await self._execute_optimizer_action(
+                    stop_action, execution_trigger="settings_stop"
+                )
             except Exception as err:
                 _LOGGER.warning(
                     "Optimizer: could not stop force %s after the settings "
@@ -14541,14 +14543,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         price_source = getattr(self, "price_coordinator", None)
         degraded = getattr(getattr(self, "_last_optimizer_result", None), "degraded", False)
-        if not degraded and type(price_source).__name__ == "OctopusPriceCoordinator":
+        # Handing back to self-use at the owner's request needs no valid price or
+        # fresh plan, so the plan-freshness gates below must not delay it.
+        settings_stop = execution_trigger == "settings_stop"
+        needs_fresh_plan = not degraded and not settings_stop
+        if needs_fresh_plan and type(price_source).__name__ == "OctopusPriceCoordinator":
             revision = (price_source.data or {}).get("revision")
             if not getattr(price_source, "last_update_success", True) or (
                 revision is not None and revision != getattr(self, "_octopus_schedule_revision", None)
             ):
                 _LOGGER.info("Octopus action deferred until a valid current rate plan is available")
                 return
-        if not degraded and type(price_source).__name__ == "OctopusPriceCoordinator" and revision is not None:
+        if needs_fresh_plan and type(price_source).__name__ == "OctopusPriceCoordinator" and revision is not None:
             valid_current_price = False
             for row in (price_source.data or {}).get("current", []):
                 if row.get("channelType") != "general":
@@ -14562,7 +14568,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not valid_current_price:
                 _LOGGER.info("Octopus action deferred: current import price expired or unavailable")
                 return
-        if getattr(self, "battery_system", None) == "tesla" and hasattr(self, "_powerwall_plan_routes"):
+        if not settings_stop and getattr(self, "battery_system", None) == "tesla" and hasattr(self, "_powerwall_plan_routes"):
             from ..powerwall_local.control_method import control_method
             entry = getattr(self, "_entry", None)
             method = control_method({**getattr(entry, "data", {}), **getattr(entry, "options", {})})

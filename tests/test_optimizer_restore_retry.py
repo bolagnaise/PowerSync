@@ -1686,3 +1686,32 @@ def test_changed_setting_drops_only_an_unfinished_solve(
         assert replans == [True]
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("stale", ["octopus_revision", "octopus_failed", "tesla_route"])
+def test_blocking_setting_stops_force_without_a_fresh_plan(opt_module, stale):
+    async def _run():
+        coordinator, battery, _planned, _replans = _blocked_action_coordinator(
+            opt_module, "discharge"
+        )
+        if stale == "tesla_route":
+            coordinator.battery_system = "tesla"
+            coordinator._powerwall_plan_routes = {"charge": "old", "discharge": "old"}
+            coordinator._powerwall_plan_method = "old"
+        else:
+            coordinator.price_coordinator = type(
+                "OctopusPriceCoordinator", (), {}
+            )()
+            coordinator.price_coordinator.data = {"revision": 2, "current": []}
+            coordinator.price_coordinator.last_update_success = (
+                stale != "octopus_failed"
+            )
+            coordinator._octopus_schedule_revision = 1
+
+        await coordinator.set_settings({"block_battery_export": True})
+        await coordinator._blocked_action_stop_task
+
+        battery.restore_normal.assert_awaited_once()
+        assert not coordinator._optimizer_force_state.get("active")
+
+    asyncio.run(_run())
