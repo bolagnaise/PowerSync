@@ -19894,6 +19894,21 @@ async def _dynamic_ev_update_surplus(
             params.get("charger_type", "tesla") == "tesla"
             and state.get("transport_recovery_pending")
         )
+        if (
+            params.get("charger_type", "tesla") == "tesla"
+            and not tesla_start_pending
+            and not restart_telemetry_pending
+            and current_vehicle_power_available
+            and current_vehicle_charging_state == "stopped"
+            and current_amps >= _TESLA_STOPPED_ACCESSORY_MAX_AMPS
+            and observed_current_power_kw
+            < _TESLA_STOPPED_ACCESSORY_MAX_AMPS * voltage * phases / 1000
+        ):
+            # Cabin overheat protection or climate draw on a stopped car is
+            # not a charge. Counting it as one only moved the amps up and down
+            # and never sent the Start (ticket 231). A stopped report alone can
+            # lag, so the draw must also be well short of the commanded rate.
+            effective_current_amps = 0
         if effective_current_amps == 0 or tesla_start_pending:
             # An uncertain Start retains possible draw in current_amps. Missing
             # telemetry must not let that reservation bypass fresh-read recovery.

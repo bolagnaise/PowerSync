@@ -14375,6 +14375,68 @@ def test_solar_surplus_does_not_repeat_stop_for_stopped_tesla_accessory_draw(
 
 
 @pytest.mark.parametrize(
+    ("current_amps", "power_kw", "charging", "starts", "expected_amps"),
+    [
+        # Ticket 231, 2026-12-22: cabin overheat protection drew 1.5-1.9 kW on
+        # a stopped three-phase car. It was read as charging, so the session
+        # moved between 13 A and 14 A and never sent a Start.
+        (13, 1.52, "stopped", 1, []),
+        (13, 1.88, "stopped", 1, []),
+        # From 0 A the first tick writes the rate; the next one sees the car
+        # is not following it.
+        (0, 1.52, "stopped", 1, []),
+        # A stopped car at 0 kW already started; a charging car needs no Start.
+        (13, 0.0, "stopped", 1, []),
+        (13, 1.52, "charging", 0, [14]),
+        # Draw at a real charging rate outweighs a lagging stopped state.
+        (13, 9.0, "stopped", 0, [24]),
+    ],
+)
+def test_solar_surplus_starts_stopped_tesla_with_accessory_draw(
+    monkeypatch, current_amps, power_kw, charging, starts, expected_amps,
+):
+    vin = "5YJ3E1EA1JF000001"
+    charging_entity = "sensor.test_vehicle_charging"
+    hass = _Hass([_State(charging_entity, charging)])
+    state = _solar_surplus_state(current_amps=current_amps)
+    state["params"].update(
+        owner_mode="smart_schedule_solar_surplus", vehicle_vin=vin,
+        voltage=240, phases=3, min_charge_amps=5, max_charge_amps=24,
+        sustained_surplus_minutes=2, tesla_charging_state_entity=charging_entity,
+    )
+    monkeypatch.setitem(actions._dynamic_ev_state, "entry-1", {vin: state})
+    calls = _install_solar_surplus_runtime_stubs(monkeypatch, {
+        "battery_soc": 93, "battery_power": -1260,
+        "grid_power": -7515, "solar_power": 10908,
+    })
+    monkeypatch.setattr(actions, "_get_observed_ev_power_reading_kw",
+                        AsyncMock(return_value=(power_kw, True)))
+    monkeypatch.setattr(actions, "_ev_can_take_power", lambda *a, **k: True)
+    monkeypatch.setattr(actions, "_refresh_dynamic_tesla_charger_capability",
+                        AsyncMock(return_value=True))
+    restart = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_restart_owned_tesla", restart)
+    _set_external_policy(hass, vin, "override")
+
+    async def tick():
+        await actions._dynamic_ev_update_surplus(hass, _Entry(), "entry-1", vin)
+
+    if not current_amps:
+        asyncio.run(tick())
+        assert state["current_amps"] >= 5
+    asyncio.run(tick())
+    assert restart.await_count == 0
+    if starts:
+        # The normal sustained-surplus delay still applies before the Start.
+        assert state["high_surplus_start"] is not None
+        state["high_surplus_start"] = datetime.now() - timedelta(minutes=3)
+        asyncio.run(tick())
+    assert restart.await_count == starts
+    if not starts:
+        assert calls == expected_amps
+
+
+@pytest.mark.parametrize(
     "case,expected",
     [
         ("fresh", [0]),
