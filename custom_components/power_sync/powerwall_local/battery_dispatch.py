@@ -455,19 +455,15 @@ def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, ta
         headroom = min(headroom, site_import - load + solar)
     if target_basis == "battery" and battery_charge_takes_ev_headroom(snapshot):
         # The home battery takes precedence over the cars (owner's rule,
-        # 2026-12-22). The gateway enforces its own site import limit, so a
-        # battery charge can never overload the connection: a car's
-        # reservation is not held back from the battery, and the measured
-        # draw of PowerSync's managed cars is room the battery may take.
-        # The EV controllers cut the cars to what is left. Without a
-        # gateway limit the battery cannot be the thing that enforces the
-        # import bound, so the reservation still applies.
-        measured_ev = _number(config.get("native_ev_measured_w", 0), "measured EV draw")
-        if measured_ev < 0:
-            raise ValueError("Invalid measured EV draw")
-        headroom += measured_ev
-        # Even an unknown reservation (an unloaded budget after a restart
-        # reads infinite) cannot refuse the battery here.
+        # 2026-12-22). A car's reservation for demand not yet seen never
+        # refuses or shrinks the battery's charge; the EV controllers fit
+        # the cars around the battery instead. Measured load (which already
+        # includes any charging car) still bounds the charge against the
+        # configured and recorded import limits, and the gateway enforces
+        # its own site limit physically. Even an unknown reservation (an
+        # unloaded budget after a restart reads infinite) cannot refuse
+        # the battery here. Without a gateway limit the reservation still
+        # protects the connection.
         reservation = 0.0
     else:
         reservation = _number(config.get("native_ev_unobserved_w", 0), "native EV reservation")

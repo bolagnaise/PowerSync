@@ -329,19 +329,6 @@ class SharedRateBudget:
                 total += max(0.0, record["reserved_w"]-measured)
         return total
 
-    def measured_w(self, site):
-        """Fresh, aligned measured draw of the cars this site reserves for."""
-        now = self.clock()
-        vins = {vin for entry in self.entries.values() if entry.get("site") == site
-                for vin in entry.get("sessions", {})}
-        vins |= {vin for vin, record in self.managed.items() if record.get("site") == site}
-        total = 0.0
-        for vin in vins:
-            sample = self.observed.get(vin)
-            if sample and 0 <= now-sample[1] <= 15 and 0 <= now-sample[2] <= 15 and abs(sample[1]-sample[2]) <= 5:
-                total += sample[0]
-        return total
-
     def site_armed(self, site):
         return site in self.armed_sites or any(entry.get("site") == site and entry.get("sessions")
                                              for entry in self.entries.values())

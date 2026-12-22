@@ -38752,7 +38752,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if budget := hass.data.get("power_sync_native_rate_budget"):
             from .native_rate_budget import site_identity
             config["native_ev_unobserved_w"] = budget.unobserved_w(site_identity(entry))
-            config["native_ev_measured_w"] = budget.measured_w(site_identity(entry))
             config["native_ev_rate_armed"] = budget.site_armed(site_identity(entry))
         if limits_state := _local_powerwall_runtime.get("native_site_limits_state"):
             from .powerwall_local.native_site_limits import recorded_limits_w, identity_for_entry

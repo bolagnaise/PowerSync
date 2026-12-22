@@ -3320,35 +3320,43 @@ def test_other_dispatch_refusals_are_not_marked_as_permission_refusals(code):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('measured_ev,reservation,expected', [
+@pytest.mark.parametrize('reservation,expected', [
     # Live 2026-12-22 10:07: TESSY 7 kW over a power-only BLE bridge, its
     # 7360 W start reservation never offset; house+car 14 kW, solar 4.1 kW.
-    (0, 7360, -4600),
-    (7000, 7360, -10000),  # timed-dispatch ceiling
-    (7000, 360, -10000),
-    (0, 0, -4600),
+    (7360, -4600),
+    (14720, -4600),   # both cars reserved
+    (math.inf, -4600),  # budget not loaded yet after an HA restart
+    (0, -4600),
 ])
-def test_battery_charge_takes_precedence_over_cars_under_a_gateway_import_limit(
-        measured_ev, reservation, expected):
+def test_battery_charge_takes_precedence_over_cars_under_a_gateway_import_limit(reservation, expected):
     """The battery takes precedence over the cars (owner's rule, 2026-12-22).
 
-    The gateway enforces its own 14.9 kW site import limit, so no car
-    reservation may refuse or shrink the battery's grid charge, and a managed
-    car's measured draw is room the battery may take (the EV controllers cut
-    the car). Before, the reservation refused the charge outright while the
-    Powerwall drained into the car with the grid at 0 kW.
+    With the gateway enforcing its own 14.9 kW site import limit, no car
+    reservation may refuse or shrink the battery's grid charge. Before, the
+    reservation refused the charge outright while the Powerwall drained into
+    the car with the grid at 0 kW. Measured load (car included) still bounds
+    the charge against the configured 14.5 kW limit.
     """
     cfg = config(optimization_max_grid_import_w=14500, optimization_max_charge_w=15700,
-                 native_ev_unobserved_w=reservation, native_ev_measured_w=measured_ev)
+                 native_ev_unobserved_w=reservation)
     snap = site_snapshot(import_kw=14.9, load_w=14000, solar_w=4100, soc=3)
     assert module.battery_watts('charge', 15700, snap, cfg) == expected
 
 
+def test_a_tighter_software_import_cap_still_bounds_battery_first_charging():
+    """A configured cap below the gateway limit is never exceeded."""
+    cfg = config(optimization_max_grid_import_w=6000, optimization_max_charge_w=15700,
+                 native_ev_unobserved_w=7360)
+    snap = site_snapshot(import_kw=14.9, load_w=5000, solar_w=0)
+    watts = module.battery_watts('charge', 15700, snap, cfg)
+    assert watts == -1000 and 5000 - watts <= 6000
+
+
 def test_car_reservation_still_bounds_the_battery_without_a_gateway_import_limit():
     """Without a gateway limit nothing physical stops an overload, so the
-    reservation (and only the unmeasured part of a car's draw) still applies."""
+    reservation still applies."""
     cfg = config(optimization_max_grid_import_w=14500, optimization_max_charge_w=15700,
-                 native_ev_unobserved_w=7360, native_ev_measured_w=7000)
+                 native_ev_unobserved_w=7360)
     snap = snapshot(load_w=14000, solar_w=4100, soc=3)
     with pytest.raises(ValueError, match='No grid import headroom'):
         module.battery_watts('charge', 15700, snap, cfg)
@@ -3388,25 +3396,23 @@ _FREE_WINDOW_CASES = {
 def test_free_window_battery_charge_is_never_refused_for_a_car_under_a_gateway_limit(case, limits):
     load, solar, soc, reservation, measured = _FREE_WINDOW_CASES[case]
     cfg = config(optimization_max_charge_w=15700, native_ev_unobserved_w=reservation,
-                 native_ev_measured_w=measured,
                  optimization_max_grid_import_w=None if limits == 'none_set' else 14500)
     if limits == 'optimiser_and_home_power':
         cfg['native_site_import_cap_w'] = 17250  # 75 A Home Power mains limit
     snap = site_snapshot(import_kw=14.9, load_w=load, solar_w=solar, soc=soc)
     watts = module.battery_watts('charge', 15700, snap, cfg)
     assert watts < 0, case
-    # Never more than the battery may take, and never past the import limits
-    # once the managed cars are cut to make room.
+    # Never more than the battery may take, and never past any import limit.
     assert -watts <= min(15700, module.TIMED_DISPATCH_MAX_W)
     limit = 14900 if limits == 'none_set' else 14500
-    assert load - measured - solar - watts <= limit + 1e-6
+    assert load - solar - watts <= limit + 1e-6
 
 
 @pytest.mark.parametrize('case', sorted(_FREE_WINDOW_CASES))
 def test_without_a_gateway_limit_the_car_reservation_still_protects_the_connection(case):
     load, solar, soc, reservation, measured = _FREE_WINDOW_CASES[case]
     cfg = config(optimization_max_charge_w=15700, optimization_max_grid_import_w=14500,
-                 native_ev_unobserved_w=reservation, native_ev_measured_w=measured)
+                 native_ev_unobserved_w=reservation)
     snap = snapshot(load_w=load, solar_w=solar, soc=soc)
     headroom = 14500 - load + solar - reservation
     if headroom <= 0:
