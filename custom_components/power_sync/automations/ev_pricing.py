@@ -140,7 +140,7 @@ class RetailInterval(NamedTuple):
     cents: float
 
 
-INTERVAL_RETAIL_PROVIDERS = ("epex", "localvolts", "octopus")
+INTERVAL_RETAIL_PROVIDERS = ("epex", "localvolts", "octopus", "tesla_electric")
 
 
 def _finite_price(value: Any) -> float | None:
@@ -239,7 +239,10 @@ def provider_retail_intervals(hass, entry, provider, now, channel="general"):
     """
     options = {**entry.data, **entry.options}
     runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
-    coordinator_key = f"{provider}_coordinator"
+    # Tesla Electric publishes its retail rows in the AEMO coordinator slot.
+    coordinator_key = (
+        "aemo_sensor_coordinator" if provider == "tesla_electric" else f"{provider}_coordinator"
+    )
     coordinator = runtime.get(coordinator_key)
     if provider == "epex":
         key = "epex_import_price_entity" if channel == "general" else "epex_export_price_entity"

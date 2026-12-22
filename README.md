@@ -90,6 +90,7 @@ Solar inverters that bypass the battery can be curtailed during negative feed-in
 |----------|---------|---------|
 | **Amber Electric** | Australia | Dynamic 5-min & 30-min pricing plus partial-day metered cost (API token required) |
 | **Localvolts** | Australia | Real-time 5-min wholesale pricing (API key + Partner ID) |
+| **Tesla Electric** | Australia | Dynamic Plan: fixed peak, off-peak and midday import rates, with exports at 90% of the live AEMO price. [Read this before allowing battery control](docs/electricity-providers.md#tesla-electric) |
 | **Flow Power / AEMO** | Australia | Official Flow Power Web Data API or AEMO wholesale pricing |
 | **AGL Battery Rewards** | Australia | Address-specific import tariff with configurable calendar seasons, daily 5pm-9pm evening feed-in rates, and off-peak feed-in rates |
 | **Globird / AEMO VPP** | Australia | Retail tariff schedule + AEMO spike detection |

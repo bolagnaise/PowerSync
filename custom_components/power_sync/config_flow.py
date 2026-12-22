@@ -55,6 +55,7 @@ from .demand_charge_config import (
     normalize_demand_charge_days,
 )
 from .monitoring import async_prepare_monitoring_handoff, finish_monitoring_handoff
+from . import tesla_electric
 from .powerwall_host import normalize_powerwall_gateway_host
 from .tesla_force_tariff import (
     configured_force_discharge_prices,
@@ -739,6 +740,93 @@ CONF_NETWORK_TARIFF_COMBINED = "network_tariff_combined"
 CUSTOM_TOU_PROVIDER_OPTIONS = ("agl", "globird", "aemo_vpp", "other", "tou_only")
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _tesla_electric_network_schema(current: str | None = None) -> vol.Schema:
+    """Build the Tesla Electric network picker."""
+    return vol.Schema({
+        vol.Required(
+            tesla_electric.CONF_NETWORK,
+            default=current if current in tesla_electric.NETWORKS else vol.UNDEFINED,
+        ): SelectSelector(SelectSelectorConfig(
+            options=[
+                SelectOptionDict(value=key, label=preset.label)
+                for key, preset in tesla_electric.NETWORKS.items()
+            ],
+            mode=SelectSelectorMode.DROPDOWN,
+        )),
+    })
+
+
+def _tesla_electric_plan_defaults(network: str) -> dict[str, Any]:
+    """Return the published offer for a network as form values."""
+    preset = tesla_electric.NETWORKS[network]
+    return {
+        tesla_electric.CONF_PEAK_RATE: preset.peak_rate,
+        tesla_electric.CONF_PEAK_WINDOWS: preset.peak_windows,
+        tesla_electric.CONF_MIDDAY_RATE: preset.midday_rate,
+        tesla_electric.CONF_MIDDAY_WINDOWS: preset.midday_windows,
+        tesla_electric.CONF_OFFPEAK_RATE: preset.offpeak_rate,
+        tesla_electric.CONF_EXPORT_PERCENT: tesla_electric.DEFAULT_EXPORT_PERCENT,
+        CONF_DAILY_SUPPLY_CHARGE: preset.daily_supply,
+        tesla_electric.CONF_ALLOW_CONTROL: False,
+    }
+
+
+def _tesla_electric_plan_schema(
+    values: dict[str, Any], rate_unit: str, daily_unit: str
+) -> vol.Schema:
+    """Build the editable Tesla Electric plan form."""
+
+    def number(unit: str, maximum: float) -> NumberSelector:
+        return NumberSelector(NumberSelectorConfig(
+            min=0, max=maximum, step=0.0001 if unit == daily_unit else 0.01,
+            unit_of_measurement=unit, mode=NumberSelectorMode.BOX,
+        ))
+
+    fields = {
+        tesla_electric.CONF_PEAK_RATE: (vol.Required, number(rate_unit, 200)),
+        tesla_electric.CONF_PEAK_WINDOWS: (vol.Required, TextSelector()),
+        # Optional: a network may have no midday rate.
+        tesla_electric.CONF_MIDDAY_RATE: (vol.Optional, number(rate_unit, 200)),
+        tesla_electric.CONF_MIDDAY_WINDOWS: (vol.Optional, TextSelector()),
+        tesla_electric.CONF_OFFPEAK_RATE: (vol.Required, number(rate_unit, 200)),
+        tesla_electric.CONF_EXPORT_PERCENT: (vol.Required, number("%", 100)),
+        CONF_DAILY_SUPPLY_CHARGE: (vol.Optional, number(daily_unit, 20)),
+        tesla_electric.CONF_ALLOW_CONTROL: (vol.Required, BooleanSelector()),
+    }
+    return vol.Schema({
+        marker(
+            key,
+            description=(
+                {"suggested_value": values[key]}
+                if values.get(key) not in (None, "") else None
+            ),
+        ): selector
+        for key, (marker, selector) in fields.items()
+    })
+
+
+def _tesla_electric_settings(network: str, user_input: dict[str, Any]) -> dict[str, Any]:
+    """Turn a submitted plan form into config entry settings.
+
+    Tesla's plan terms bar other Powerwall optimisation programs, so PowerSync
+    only monitors until the owner accepts that and allows control. Tesla keeps
+    the plan's rates on the Powerwall itself, so tariff sync starts off.
+    """
+    return {
+        CONF_ELECTRICITY_PROVIDER: tesla_electric.PROVIDER,
+        tesla_electric.CONF_NETWORK: network,
+        tesla_electric.CONF_PEAK_WINDOWS: "",
+        tesla_electric.CONF_MIDDAY_WINDOWS: "",
+        tesla_electric.CONF_MIDDAY_RATE: None,
+        CONF_DAILY_SUPPLY_CHARGE: 0.0,
+        **user_input,
+        CONF_AEMO_REGION: tesla_electric.NETWORKS[network].region,
+        CONF_AEMO_SPIKE_ENABLED: False,
+        CONF_AUTO_SYNC_ENABLED: False,
+        CONF_MONITORING_MODE: not user_input.get(tesla_electric.CONF_ALLOW_CONTROL, False),
+    }
 
 
 def _flow_power_form_selection(
@@ -2236,6 +2324,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
         self._flow_power_main_options: dict[str, Any] = {}
         self._octopus_data: dict[str, Any] = {}  # Octopus Energy UK configuration
         self._localvolts_data: dict[str, Any] = {}  # Localvolts configuration
+        self._tesla_electric_data: dict[str, Any] = {}  # Tesla Electric plan
         self._epex_data: dict[str, Any] = {}  # EPEX Day-Ahead (EU) configuration
         self._selected_electricity_provider: str = "amber"
         self._custom_tariff_data: dict[
@@ -2439,6 +2528,11 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                 self._aemo_only_mode = False
                 self._amber_data = {}
                 return await self.async_step_localvolts()
+            elif provider == tesla_electric.PROVIDER:
+                # Tesla Electric: fixed TOU import, wholesale-linked export
+                self._aemo_only_mode = False
+                self._amber_data = {}
+                return await self.async_step_tesla_electric()
             elif provider == "octopus":
                 # Octopus Energy UK: Dynamic pricing
                 self._aemo_only_mode = False
@@ -3237,6 +3331,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
             **self._flow_power_data,
             **self._octopus_data,
             **self._localvolts_data,
+            **self._tesla_electric_data,
             **self._epex_data,
             **getattr(self, "_sigenergy_data", {}),
             **getattr(self, "_sungrow_data", {}),
@@ -3322,6 +3417,8 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
             title = "PowerSync CovaU SolarMax"
         elif self._selected_electricity_provider == "localvolts":
             title = "PowerSync Localvolts"
+        elif self._selected_electricity_provider == tesla_electric.PROVIDER:
+            title = "PowerSync Tesla Electric"
         elif self._selected_electricity_provider == "octopus":
             title = "PowerSync Octopus"
         elif self._selected_electricity_provider == "other":
@@ -3656,6 +3753,39 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
         return self.async_show_form(
             step_id="epex",
             data_schema=data_schema,
+            errors=errors,
+        )
+
+    async def async_step_tesla_electric(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Choose the electricity network for the Tesla Electric plan."""
+        if user_input is not None:
+            self._tesla_electric_network = user_input[tesla_electric.CONF_NETWORK]
+            return await self.async_step_tesla_electric_plan()
+        return self.async_show_form(
+            step_id="tesla_electric", data_schema=_tesla_electric_network_schema()
+        )
+
+    async def async_step_tesla_electric_plan(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Confirm the plan's rates and whether PowerSync may control the battery."""
+        errors: dict[str, str] = {}
+        network = self._tesla_electric_network
+        values = _tesla_electric_plan_defaults(network)
+        if user_input is not None:
+            settings = _tesla_electric_settings(network, user_input)
+            errors = tesla_electric.validate_plan(settings)
+            if not errors:
+                self._tesla_electric_data = settings
+                return await self.async_step_battery_system()
+            values = user_input
+        return self.async_show_form(
+            step_id="tesla_electric_plan",
+            data_schema=_tesla_electric_plan_schema(
+                values, self._selector_unit(), self._selector_unit("daily")
+            ),
             errors=errors,
         )
 
@@ -10822,6 +10952,8 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 return await self._async_route_custom_tou_options(provider)
             if provider == "localvolts":
                 return await self.async_step_localvolts_options()
+            if provider == tesla_electric.PROVIDER:
+                return await self.async_step_tesla_electric_options()
             if provider == "octopus":
                 return await self.async_step_octopus_options()
             if provider == "epex":
@@ -14648,6 +14780,8 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     return await self._async_route_custom_tou_options(self._provider)
                 elif self._provider == "localvolts":
                     return await self.async_step_localvolts_options()
+                elif self._provider == tesla_electric.PROVIDER:
+                    return await self.async_step_tesla_electric_options()
                 elif self._provider == "octopus":
                     return await self.async_step_octopus_options()
                 elif self._provider == "epex":
@@ -15717,6 +15851,8 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             return await self._async_route_custom_tou_options(provider)
         if provider == "localvolts":
             return await self.async_step_localvolts_options()
+        if provider == tesla_electric.PROVIDER:
+            return await self.async_step_tesla_electric_options()
         if provider == "octopus":
             return await self.async_step_octopus_options()
         if provider == "epex":
@@ -18625,6 +18761,68 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                         TextSelectorConfig(type=TextSelectorType.PASSWORD)
                     ),
                 }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_tesla_electric_options(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Choose or change the network for the Tesla Electric plan."""
+        if user_input is not None:
+            self._tesla_electric_network = user_input[tesla_electric.CONF_NETWORK]
+            return await self.async_step_tesla_electric_plan_options()
+        return self.async_show_form(
+            step_id="tesla_electric_options",
+            data_schema=_tesla_electric_network_schema(
+                self._get_option(tesla_electric.CONF_NETWORK)
+            ),
+        )
+
+    async def async_step_tesla_electric_plan_options(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Edit the plan's rates and whether PowerSync may control the battery."""
+        errors: dict[str, str] = {}
+        network = self._tesla_electric_network
+        already_active = (
+            self._get_option(CONF_ELECTRICITY_PROVIDER) == tesla_electric.PROVIDER
+        )
+        values = _tesla_electric_plan_defaults(network)
+        if already_active:
+            if network == self._get_option(tesla_electric.CONF_NETWORK):
+                values = {key: self._get_option(key) for key in values}
+            # The Monitoring Mode switch may have changed since setup.
+            values[tesla_electric.CONF_ALLOW_CONTROL] = not self._get_option(
+                CONF_MONITORING_MODE, False
+            )
+        if user_input is not None:
+            settings = _tesla_electric_settings(network, user_input)
+            errors = tesla_electric.validate_plan(settings)
+            if not errors:
+                if already_active:
+                    settings[CONF_AUTO_SYNC_ENABLED] = self._get_option(
+                        CONF_AUTO_SYNC_ENABLED, False
+                    )
+                if settings[CONF_MONITORING_MODE] and not self._get_option(
+                    CONF_MONITORING_MODE, False
+                ):
+                    # Release the battery before monitoring mode takes effect.
+                    try:
+                        await async_prepare_monitoring_handoff(self.hass, self.config_entry)
+                        self.hass.config_entries.async_update_entry(
+                            self.config_entry,
+                            options={**self.config_entry.options, CONF_MONITORING_MODE: True},
+                        )
+                    finally:
+                        finish_monitoring_handoff(self.hass, self.config_entry)
+                self._amber_options = settings
+                return await self.async_step_demand_charge_options()
+            values = user_input
+        return self.async_show_form(
+            step_id="tesla_electric_plan_options",
+            data_schema=_tesla_electric_plan_schema(
+                values, self._selector_unit(), self._selector_unit("daily")
             ),
             errors=errors,
         )

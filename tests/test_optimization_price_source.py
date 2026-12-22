@@ -290,6 +290,10 @@ class LocalvoltsPriceCoordinator(AEMOPriceCoordinator):
     pass
 
 
+class TeslaElectricPriceCoordinator(AEMOPriceCoordinator):
+    pass
+
+
 def test_native_price_boundaries_are_preserved_for_optimizer_slots(opt_module):
     coordinator_class = opt_module.OptimizationCoordinator
     entry = {
@@ -2106,6 +2110,56 @@ def test_localvolts_attaches_dynamic_price_listener(opt_module):
     assert coordinator._is_dynamic_pricing is True
     assert coordinator.price_coordinator.listener_added is True
     assert coordinator._price_update_generation_key() == ("2026-05-03T08:30:00+00:00",)
+
+
+def test_tesla_electric_plans_on_retail_prices_and_replans_on_new_ones(opt_module):
+    """Import is the plan's fixed rate for the whole horizon; export is 90% of AEMO."""
+    te = importlib.import_module("power_sync.tesla_electric")
+    preset = te.NETWORKS["ausgrid"]
+    plan = te.TeslaElectricPlan.from_config({
+        te.CONF_NETWORK: "ausgrid",
+        te.CONF_PEAK_RATE: preset.peak_rate,
+        te.CONF_OFFPEAK_RATE: preset.offpeak_rate,
+        te.CONF_MIDDAY_RATE: preset.midday_rate,
+        te.CONF_PEAK_WINDOWS: preset.peak_windows,
+        te.CONF_MIDDAY_WINDOWS: preset.midday_windows,
+    })
+    # The stubbed clock reads 08:30 UTC, which is 18:30 in Sydney.
+    now = datetime(2026, 5, 3, 8, 30, tzinfo=timezone.utc)
+    wholesale = [
+        {
+            "channelType": "general",
+            "perKwh": 10.0,
+            "nemTime": (now + timedelta(minutes=30 * step)).isoformat(),
+            "duration": 30,
+        }
+        for step in range(1, 9)
+    ]
+    current, forecast = plan.price_rows(40.0, now + timedelta(minutes=5), wholesale)
+    coordinator = _coordinator_with_dynamic_price_provider(
+        opt_module, "tesla_electric", forecast, current=current, horizon_hours=4,
+    )
+    price_source = TeslaElectricPriceCoordinator()
+    price_source.data = {"current": current, "forecast": forecast}
+    coordinator.price_coordinator = price_source
+    decay = []
+    coordinator._apply_confidence_decay = lambda imports, exports, **kwargs: (
+        decay.append(kwargs) or (imports, exports)
+    )
+
+    imports, exports = asyncio.run(coordinator._get_price_forecast())
+
+    assert imports == pytest.approx([0.602] * 30 + [0.196] * 18)
+    assert exports == pytest.approx([0.36] + [0.09] * 47)
+    assert decay[0]["firm_import_steps"] == 48
+    assert decay[0]["firm_export_steps"] == 0
+
+    coordinator._price_listener_unsub = None
+    coordinator._octopus_gate_listener_unsub = None
+    coordinator._is_dynamic_pricing = False
+    asyncio.run(coordinator._setup_price_listener())
+    assert coordinator._is_dynamic_pricing is True
+    assert price_source.listener_added is True
 
 
 def test_flow_power_optimizer_uses_v2_pea_formula(opt_module, monkeypatch):

@@ -10,6 +10,7 @@
 - [Solplanet battery](Battery-Solplanet)
 - [Connection methods and sensors](Connection-Methods)
 - [Electricity providers](Electricity-Providers)
+- [Tesla Electric](Provider-Tesla-Electric)
 - [Tariffs and time periods](Tariffs-and-Time-Periods)
 - [Amber Smart Shift](Amber-Smart-Shift)
 

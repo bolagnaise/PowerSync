@@ -5890,6 +5890,7 @@ class AEMOPriceCoordinator(DataUpdateCoordinator):
         # Adaptive polling state
         self._next_boundary: datetime | None = None
         self._polling_mode: str = "active"  # Start active to get first data fast
+        self._wholesale_forecast: list[dict[str, Any]] | None = None
 
         super().__init__(
             hass,
@@ -5979,6 +5980,15 @@ class AEMOPriceCoordinator(DataUpdateCoordinator):
     # Main update loop
     # ------------------------------------------------------------------
 
+    def _retail_prices(
+        self,
+        current: list[dict[str, Any]],
+        forecast: list[dict[str, Any]],
+        dispatch: dict[str, Any] | None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return the rows to publish; subclasses apply a retail plan here."""
+        return current, forecast
+
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from AEMO API using adaptive polling.
 
@@ -6048,8 +6058,10 @@ class AEMOPriceCoordinator(DataUpdateCoordinator):
                 forecast = await self._client.get_price_forecast(self.region, periods=96)
 
             # If no new forecast, preserve existing
-            if not forecast and self.data:
-                forecast = self.data.get("forecast")
+            if forecast:
+                self._wholesale_forecast = forecast
+            else:
+                forecast = getattr(self, "_wholesale_forecast", None)
 
             if not forecast:
                 raise UpdateFailed(f"Failed to fetch AEMO forecast for {self.region}")
@@ -6094,6 +6106,9 @@ class AEMOPriceCoordinator(DataUpdateCoordinator):
                     },
                 )
 
+            current_prices, forecast = self._retail_prices(
+                current_prices, forecast, current_price_data
+            )
             return {
                 "current": current_prices,
                 "forecast": forecast,
@@ -6104,6 +6119,30 @@ class AEMOPriceCoordinator(DataUpdateCoordinator):
 
         except Exception as err:
             raise UpdateFailed(f"Error fetching AEMO data: {err}") from err
+
+
+class TeslaElectricPriceCoordinator(AEMOPriceCoordinator):
+    """Tesla Electric Dynamic Plan prices built from the AEMO feed.
+
+    Import comes from the plan's fixed time-of-use rates and export from a
+    share of AEMO's price, so every consumer reads retail prices.
+    """
+
+    def __init__(self, hass: HomeAssistant, plan: Any, session: aiohttp.ClientSession) -> None:
+        """Initialize for one owner's plan."""
+        self.plan = plan
+        super().__init__(hass, plan.region, session)
+
+    def _retail_prices(self, current, forecast, dispatch):
+        """Apply the plan to the wholesale rows."""
+        price = end = None
+        if dispatch:
+            # AEMO stamps a dispatch price with the end of its interval, in AEST.
+            end = datetime.strptime(
+                dispatch["timestamp"], "%Y/%m/%d %H:%M:%S"
+            ).replace(tzinfo=timezone(timedelta(hours=10)))
+            price = dispatch["price"] / 10.0
+        return self.plan.price_rows(price, end, forecast)
 
 
 # Keep old name as alias for backwards compatibility

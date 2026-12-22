@@ -2640,7 +2640,7 @@ class PriceForecaster:
         elif electricity_provider == "localvolts":
             return self._get_localvolts_forecast(hours)
 
-        elif electricity_provider in ("epex", "octopus"):
+        elif electricity_provider in ("epex", "octopus", "tesla_electric"):
             from .ev_pricing import provider_retail_intervals
 
             now = dt_util.now()
