@@ -43,7 +43,7 @@ def writes(client):
 
 def test_steady_export_is_written_only_as_its_lease_runs_down(clock):
     async def run():
-        c, client = await started('discharge', 2000)
+        c, client = await started('discharge', 2000, sample=snapshot(battery_w=2790))
         for _ in range(60):  # ten minutes of checks
             clock.now += module.RENEW_SECONDS
             await c._write(retry_stale_snapshot=True)
@@ -156,6 +156,7 @@ def test_unchanged_command_reports_its_real_remaining_lease(clock):
         c.acknowledged = ack
         await c.start('discharge', 2000, 3600)
         await c._cancel_task()
+        client.get_snapshot.return_value = snapshot(battery_w=2800)
         clock.now += 30
         await c._write()
         assert acknowledged == [(2800, module.LEASE_SECONDS), (2800, module.LEASE_SECONDS - 30)]
@@ -165,11 +166,29 @@ def test_unchanged_command_reports_its_real_remaining_lease(clock):
 
 def test_lease_that_reaches_the_deadline_is_not_extended(clock):
     async def run():
-        c, client = await started('discharge', 2000, seconds=90)
+        c, client = await started('discharge', 2000, seconds=90, sample=snapshot(battery_w=2800))
         for _ in range(8):
             clock.now += module.RENEW_SECONDS
             await c._write()
         assert len(writes(client)) == 1
+        await c.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('measured,expected', [(2700, 1), (1000, 2), (-1500, 2), (None, 1)])
+def test_a_command_the_battery_is_not_following_is_sent_again(clock, measured, expected):
+    """The gateway may end a long command early; do not wait for the lease."""
+    async def run():
+        c, client = await started('discharge', 2000, sample=snapshot(battery_w=0))
+        clock.now += module.RENEW_SECONDS
+        await c._write()  # Still ramping: too soon to judge.
+        assert len(writes(client)) == 1
+        client.get_snapshot.return_value = snapshot(battery_w=measured)
+        clock.now += module.HOLD_VERIFY_SECONDS
+        await c._write()
+        clock.now += module.RENEW_SECONDS
+        await c._write()  # At most one repeat per verify interval.
+        assert len(writes(client)) == expected
         await c.stop()
     asyncio.run(run())
 

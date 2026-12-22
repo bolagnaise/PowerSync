@@ -106,6 +106,11 @@ RELEASE_ATTEMPTS = 14
 # allow, or this far from the requested power.
 HOLD_LIMIT_TOLERANCE_W = 100
 HOLD_TARGET_TOLERANCE_W = 250
+# Re-send a command this old when the measured battery power is not following
+# it, in case the gateway ended it early. Also the shortest repeat interval for
+# a battery that cannot reach the power, such as one tapering near full.
+HOLD_VERIFY_SECONDS = 30
+HOLD_FOLLOW_TOLERANCE = .25
 TELEMETRY_MAX_AGE_SECONDS = 5
 # Shortest pause before re-reading after a renewal skipped an incomplete sample.
 TELEMETRY_WAIT_MIN_PAUSE_SECONDS = 1
@@ -561,6 +566,7 @@ class LocalBatteryDispatch:
         self._lease_until = 0.0
         # The start() whose accepted command is running, if any.
         self._lease_generation = None
+        self._commanded_at = 0.0
         self._force_write = False
         self._telemetry_wait_used = False
         self._renewal_sample = None
@@ -677,6 +683,11 @@ class LocalBatteryDispatch:
         # A lease that already reaches the deadline has nothing to extend.
         if (self._lease_until - now < checks * self._renew_seconds()
                 and now + remaining > self._lease_until + 1):
+            return False
+        measured = snapshot.battery_w
+        if (now - self._commanded_at >= HOLD_VERIFY_SECONDS and type(measured) in (int, float)
+                and not abs(measured - self._last_watts) <= max(
+                    HOLD_TARGET_TOLERANCE_W, HOLD_FOLLOW_TOLERANCE * abs(self._last_watts))):
             return False
         running, wanted = abs(self._last_watts), abs(watts)
         if self._target_basis == "battery_output":
@@ -1171,6 +1182,8 @@ class LocalBatteryDispatch:
             # The gateway runs this command until at least this time.
             self._lease_until = submitted_at + remaining
             self._lease_generation = self._generation
+            self._commanded_at = submitted_at
+            _LOGGER.debug("Powerwall battery command accepted: %.0f W for %d s", watts, remaining)
             self._accepted_lease_seconds = remaining
             self._telemetry_wait_used = False
             self._note_grid_import_estimate(snapshot)
