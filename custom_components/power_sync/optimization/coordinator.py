@@ -3019,16 +3019,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             blocked = (
                 force_type == "discharge" and self._user_blocks_battery_export()
             ) or (force_type == "charge" and not self._config.allow_grid_charge)
-            current_action = self._get_current_action()
-            if not blocked or current_action is None:
+            if not blocked:
                 return
-            # The cached plan predates the setting. Run its slot as ordinary
-            # self-use; the queued re-plan replaces it with a fresh decision.
-            stop_action = copy.copy(current_action)
-            stop_action.action = "self_consumption"
-            stop_action.power_w = 0.0
-            stop_action.battery_charge_w = 0.0
-            stop_action.battery_discharge_w = 0.0
+            # Built fresh, not from the cached plan: that plan predates the
+            # setting, and a mode change in the same save has already cleared
+            # it. The queued re-plan follows with a real decision.
+            stop_action = ScheduleAction(
+                timestamp=dt_util.now(),
+                action="self_consumption",
+                power_w=0.0,
+            )
             _LOGGER.info(
                 "Optimizer: stopping active force %s now because the owner "
                 "turned it off in settings",
