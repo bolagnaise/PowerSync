@@ -349,6 +349,7 @@ def _stale_ac_curtailment_case(
         "entry": entry,
         "aemo_dispatch_generation": old_generation,
         "_is_monitoring_mode": lambda: False,
+        "tesla_electric": SimpleNamespace(is_active=lambda *_: False),
         "_entry_value": lambda key, default=None: entry.options.get(
             key, entry.data.get(key, default)
         ),
@@ -604,6 +605,7 @@ def _run_fast_load_following_case(
         "hass": hass,
         "entry": entry,
         "_is_monitoring_mode": lambda: monitoring_mode,
+        "tesla_electric": SimpleNamespace(is_active=lambda *_: False),
         "_entry_value": lambda key, default=None: entry.options.get(
             key, entry.data.get(key, default)
         ),
@@ -1471,6 +1473,7 @@ def test_solar_curtailment_monitoring_mode_blocks_automatic_command_routes(
     namespace = {
         "ServiceCall": object,
         "_is_monitoring_mode": lambda: True,
+        "tesla_electric": SimpleNamespace(is_active=lambda *_: False),
         "_entry_value": lambda key, default=None: entry.options.get(
             key, entry.data.get(key, default)
         ),
@@ -1525,6 +1528,7 @@ def test_solar_curtailment_monitoring_mode_explicit_permission_routes_control(
     namespace = {
         "ServiceCall": object,
         "_is_monitoring_mode": lambda: True,
+        "tesla_electric": SimpleNamespace(is_active=lambda *_: False),
         "_entry_value": lambda key, default=None: entry.options.get(
             key, entry.data.get(key, default)
         ),

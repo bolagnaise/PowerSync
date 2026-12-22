@@ -2192,7 +2192,7 @@ def test_initial_smart_optimization_configuration_exposes_enabled_toggle():
     assert "_normalize_optional_entity(" in method_source
     assert "user_input.get(CONF_OPTIMIZATION_PLANNED_EV_LOAD_ENTITY)" in method_source
     assert "CONF_MONITORING_MODE" in method_source
-    assert "user_input.get(CONF_MONITORING_MODE, default_monitoring_mode)" in method_source
+    assert "user_input.get(CONF_MONITORING_MODE, False)" in method_source
     assert "CONF_HARDWARE_BACKUP_RESERVE" in method_source
     schema_source = method_source[method_source.index("schema_fields") :]
     assert (
@@ -2400,6 +2400,7 @@ def test_native_optimizer_saves_daily_supply_charge_for_custom_tou(
     namespace = {
         **{name: value for name, value in vars(constants).items() if name.isupper()},
         "__package__": settings.__package__,
+        "tesla_electric": load_power_sync_submodule("tesla_electric"),
         "_default_optimizer_specs_for": lambda system: (10000, 5000, 5000),
         "merge_optimization_section_input": settings.merge_optimization_section_input,
         "parse_cost_neutral_daily_target": load_power_sync_submodule(
@@ -2657,7 +2658,7 @@ def test_options_optimization_uses_effective_battery_system():
     assert "battery_system = self._effective_battery_system()" in method_source
     assert "is_custom = battery_system == BATTERY_SYSTEM_CUSTOM" in method_source
     assert "if is_custom:\n                optimization_provider = OPT_PROVIDER_POWERSYNC" in method_source
-    assert "if is_custom or is_sungrow_ihomemanager:" in method_source
+    assert "if is_custom or is_sungrow_ihomemanager or tesla_electric.is_active(" in method_source
     assert "monitoring_mode = True" in method_source
 
 

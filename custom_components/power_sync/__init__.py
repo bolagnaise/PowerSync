@@ -27,6 +27,7 @@ from .ev_provider_vehicles import (
     provider_brand_for_vehicle_id,
 )
 from .service_calls import make_service_call
+from . import tesla_electric
 from .tesla_force_tariff import configured_force_discharge_prices
 from .tesla_calibration import (
     CALIBRATION_SOURCE_LOCAL_ALERT,
@@ -14204,7 +14205,9 @@ class ProviderConfigView(HomeAssistantView):
                     CONF_SUNGROW_CONNECTION_TYPE,
                     SUNGROW_CONNECTION_DIRECT,
                 ),
-            ) == SUNGROW_CONNECTION_IHOMEMANAGER:
+            ) == SUNGROW_CONNECTION_IHOMEMANAGER or tesla_electric.is_active(
+                entry.data, entry.options
+            ):
                 config["monitoring_mode"] = True
             else:
                 config["monitoring_mode"] = entry.options.get(
@@ -14447,7 +14450,9 @@ class ProviderConfigView(HomeAssistantView):
                     CONF_SUNGROW_CONNECTION_TYPE,
                     SUNGROW_CONNECTION_DIRECT,
                 ),
-            ) == SUNGROW_CONNECTION_IHOMEMANAGER:
+            ) == SUNGROW_CONNECTION_IHOMEMANAGER or tesla_electric.is_active(
+                entry.data, new_options
+            ):
                 new_options[CONF_MONITORING_MODE] = True
 
             active_provider = new_options.get(
@@ -25814,6 +25819,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         """Read config entry options with data fallback."""
         return entry.options.get(key, entry.data.get(key, default))
 
+    if tesla_electric.is_active(entry.data, entry.options) and not entry.options.get(
+        CONF_MONITORING_MODE
+    ):
+        # The plan permits monitoring only. Record it, so every reader of the
+        # setting agrees with the connection profile below.
+        hass.config_entries.async_update_entry(
+            entry, options={**entry.options, CONF_MONITORING_MODE: True}
+        )
     battery_connection_profile = resolve_connection_profile(
         entry.data,
         entry.options,
@@ -26122,7 +26135,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         """
         if not _is_monitoring_mode():
             return True
-        if not curtailment_enabled:
+        if not curtailment_enabled or tesla_electric.is_active(entry.data, entry.options):
             return False
         entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
         if isinstance(entry_data, dict) and entry_data.get(
@@ -44968,7 +44981,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             call.data.get("_allow_monitoring_restore")
             and (optimizer_owned_restore or force_mode_cleanup_restore)
         )
-        monitoring_restore_allowed = allow_monitoring_restore or sigenergy_native_control or force_restore
+        # An owner can always end a force left over from an earlier plan.
+        owner_force_restore = force_mode_cleanup_restore and source in ("user", "manual")
+        monitoring_restore_allowed = (
+            allow_monitoring_restore or sigenergy_native_control or force_restore
+            or owner_force_restore
+        )
 
         if _monitoring_mode_should_block_control(call) and not monitoring_restore_allowed:
             _LOGGER.info(
@@ -49704,6 +49722,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         the user's baseline). The schedule is persisted to the per-entry
         Store and resumes after HA restart.
         """
+        if battery_connection_profile.monitoring_only:
+            raise HomeAssistantError(battery_connection_profile.controls_summary)
         if getattr(hass, "data", {}).get("power_sync_license_manager") is not None:
             from .licensing.entry_routing import entry_service_data
         else:

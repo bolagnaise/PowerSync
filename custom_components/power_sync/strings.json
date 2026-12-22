@@ -1370,7 +1370,7 @@
       },
       "tesla_electric_plan": {
         "title": "Tesla Electric rates",
-        "description": "Check these against your own plan in the Tesla app, because Tesla can change its rates. **Before you allow battery control:** Tesla's plan terms say you will not take part in other optimisation programs for your Powerwall, and that manually overriding Tesla's control may affect your warranty. PowerSync controlling the battery may breach those terms. Until you turn control on, PowerSync only monitors.",
+        "description": "Check these against your own plan in the Tesla app, because Tesla can change its rates. **Prices and monitoring only:** Tesla's plan terms rule out other optimisation programs for your Powerwall, so PowerSync shows live prices, costs and its plan but never controls the battery on this plan.",
         "data": {
           "tesla_electric_peak_rate": "Peak rate",
           "tesla_electric_peak_windows": "Peak times",
@@ -1378,8 +1378,7 @@
           "tesla_electric_midday_windows": "Midday times",
           "tesla_electric_offpeak_rate": "Off-peak rate",
           "tesla_electric_export_percent": "Export credit (% of market price)",
-          "daily_supply_charge": "Daily supply charge ($)",
-          "tesla_electric_allow_control": "Let PowerSync control my battery"
+          "daily_supply_charge": "Daily supply charge ($)"
         },
         "data_description": {
           "tesla_electric_peak_rate": "Including GST, in cents per kWh.",
@@ -1388,8 +1387,7 @@
           "tesla_electric_midday_windows": "Same format as the peak times.",
           "tesla_electric_offpeak_rate": "Applies at every other time.",
           "tesla_electric_export_percent": "Tesla credits this share of AEMO's five-minute price, and never less than 0c.",
-          "daily_supply_charge": "In dollars per day.",
-          "tesla_electric_allow_control": "Leave off to use live prices and monitoring only. Turn on only if you have read the warning above and accept it."
+          "daily_supply_charge": "In dollars per day."
         },
         "submit": "Next"
       }
@@ -3412,7 +3410,7 @@
       },
       "tesla_electric_plan_options": {
         "title": "Tesla Electric rates",
-        "description": "Check these against your own plan in the Tesla app, because Tesla can change its rates. **Before you allow battery control:** Tesla's plan terms say you will not take part in other optimisation programs for your Powerwall, and that manually overriding Tesla's control may affect your warranty. PowerSync controlling the battery may breach those terms. Until you turn control on, PowerSync only monitors.",
+        "description": "Check these against your own plan in the Tesla app, because Tesla can change its rates. **Prices and monitoring only:** Tesla's plan terms rule out other optimisation programs for your Powerwall, so PowerSync shows live prices, costs and its plan but never controls the battery on this plan.",
         "data": {
           "tesla_electric_peak_rate": "Peak rate",
           "tesla_electric_peak_windows": "Peak times",
@@ -3420,8 +3418,7 @@
           "tesla_electric_midday_windows": "Midday times",
           "tesla_electric_offpeak_rate": "Off-peak rate",
           "tesla_electric_export_percent": "Export credit (% of market price)",
-          "daily_supply_charge": "Daily supply charge ($)",
-          "tesla_electric_allow_control": "Let PowerSync control my battery"
+          "daily_supply_charge": "Daily supply charge ($)"
         },
         "data_description": {
           "tesla_electric_peak_rate": "Including GST, in cents per kWh.",
@@ -3430,8 +3427,7 @@
           "tesla_electric_midday_windows": "Same format as the peak times.",
           "tesla_electric_offpeak_rate": "Applies at every other time.",
           "tesla_electric_export_percent": "Tesla credits this share of AEMO's five-minute price, and never less than 0c.",
-          "daily_supply_charge": "In dollars per day.",
-          "tesla_electric_allow_control": "Leave off to use live prices and monitoring only. Turn on only if you have read the warning above and accept it."
+          "daily_supply_charge": "In dollars per day."
         },
         "submit": "Next"
       }

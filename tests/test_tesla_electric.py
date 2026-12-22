@@ -241,7 +241,7 @@ FLOW_NAMES = {
 }
 
 
-def test_control_and_tariff_upload_start_off():
+def test_plan_saves_monitoring_mode_and_no_tariff_upload():
     build = namespace_of(
         "config_flow.py", {"_tesla_electric_settings", "_tesla_electric_plan_defaults"},
         **FLOW_NAMES,
@@ -254,9 +254,6 @@ def test_control_and_tariff_upload_start_off():
     assert saved["daily_supply_charge"] == 1.01
     assert saved["monitoring_mode"] is True
     assert saved["auto_sync_enabled"] is False
-
-    form[te.CONF_ALLOW_CONTROL] = True
-    assert build["_tesla_electric_settings"]("citipower", form)["monitoring_mode"] is False
 
 
 def options_flow(options):
@@ -310,35 +307,29 @@ def submit(flow, network, **changes):
     return asyncio.run(run())
 
 
-def test_switching_to_the_plan_releases_the_battery_unless_control_is_accepted():
+def test_switching_to_the_plan_releases_the_battery():
     amber = {"electricity_provider": "amber", "auto_sync_enabled": True, "monitoring_mode": False}
     flow, events = options_flow(amber)
     shown, result = submit(flow, "ausgrid")
-    assert shown[te.CONF_ALLOW_CONTROL] is False
+    assert not any("control" in field for field in shown)
     assert result == {"type": "next"}
     assert events == ["handoff", True, "finished"]
     assert flow._amber_options["monitoring_mode"] is True
     assert flow._amber_options["auto_sync_enabled"] is False
 
-    flow, events = options_flow(amber)
-    submit(flow, "ausgrid", **{te.CONF_ALLOW_CONTROL: True})
-    assert events == []
-    assert flow._amber_options["monitoring_mode"] is False
 
-
-def test_editing_the_plan_keeps_the_owners_rates_and_choices():
+def test_editing_the_plan_keeps_the_owners_rates():
     saved = settings(
         electricity_provider="tesla_electric", daily_supply_charge=1.5,
-        auto_sync_enabled=True, monitoring_mode=False,
-        **{te.CONF_PEAK_RATE: 61.0, te.CONF_ALLOW_CONTROL: True},
+        auto_sync_enabled=False, monitoring_mode=True,
+        **{te.CONF_PEAK_RATE: 61.0},
     )
     flow, events = options_flow(saved)
     shown, _ = submit(flow, "ausgrid")
     assert shown[te.CONF_PEAK_RATE] == 61.0
     assert shown["daily_supply_charge"] == 1.5
     assert events == []
-    assert flow._amber_options["auto_sync_enabled"] is True
-    assert flow._amber_options["monitoring_mode"] is False
+    assert flow._amber_options["monitoring_mode"] is True
 
     # A different network starts from its own published rates.
     shown, _ = submit(flow, "endeavour")
@@ -349,14 +340,14 @@ def test_editing_the_plan_keeps_the_owners_rates_and_choices():
 
 
 @pytest.mark.parametrize("filename", ["strings.json", "translations/en.json"])
-def test_owner_is_warned_before_allowing_control(filename):
+def test_owner_is_told_the_plan_is_monitoring_only(filename):
     strings = json.loads((COMPONENT / filename).read_text())
     for scope, step in (("config", "tesla_electric_plan"), ("options", "tesla_electric_plan_options")):
         text = strings[scope]["step"][step]
         assert "other optimisation programs" in text["description"]
-        assert "warranty" in text["description"]
+        assert "never controls the battery" in text["description"]
         fields = set(text["data"])
-        assert fields == {*te.PLAN_KEYS, "daily_supply_charge", te.CONF_ALLOW_CONTROL} - {te.CONF_NETWORK}
+        assert fields == {*te.PLAN_KEYS, "daily_supply_charge"} - {te.CONF_NETWORK}
         assert {
             "tesla_electric_network", "tesla_electric_windows",
             "tesla_electric_overlap", "tesla_electric_rate",

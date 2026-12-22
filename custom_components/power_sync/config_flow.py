@@ -769,7 +769,6 @@ def _tesla_electric_plan_defaults(network: str) -> dict[str, Any]:
         tesla_electric.CONF_OFFPEAK_RATE: preset.offpeak_rate,
         tesla_electric.CONF_EXPORT_PERCENT: tesla_electric.DEFAULT_EXPORT_PERCENT,
         CONF_DAILY_SUPPLY_CHARGE: preset.daily_supply,
-        tesla_electric.CONF_ALLOW_CONTROL: False,
     }
 
 
@@ -793,7 +792,6 @@ def _tesla_electric_plan_schema(
         tesla_electric.CONF_OFFPEAK_RATE: (vol.Required, number(rate_unit, 200)),
         tesla_electric.CONF_EXPORT_PERCENT: (vol.Required, number("%", 100)),
         CONF_DAILY_SUPPLY_CHARGE: (vol.Optional, number(daily_unit, 20)),
-        tesla_electric.CONF_ALLOW_CONTROL: (vol.Required, BooleanSelector()),
     }
     return vol.Schema({
         marker(
@@ -810,9 +808,8 @@ def _tesla_electric_plan_schema(
 def _tesla_electric_settings(network: str, user_input: dict[str, Any]) -> dict[str, Any]:
     """Turn a submitted plan form into config entry settings.
 
-    Tesla's plan terms bar other Powerwall optimisation programs, so PowerSync
-    only monitors until the owner accepts that and allows control. Tesla keeps
-    the plan's rates on the Powerwall itself, so tariff sync starts off.
+    PowerSync only monitors on this plan (see tesla_electric.is_active). Tesla
+    keeps the plan's rates on the Powerwall itself, so tariff sync is off.
     """
     return {
         CONF_ELECTRICITY_PROVIDER: tesla_electric.PROVIDER,
@@ -825,7 +822,7 @@ def _tesla_electric_settings(network: str, user_input: dict[str, Any]) -> dict[s
         CONF_AEMO_REGION: tesla_electric.NETWORKS[network].region,
         CONF_AEMO_SPIKE_ENABLED: False,
         CONF_AUTO_SYNC_ENABLED: False,
-        CONF_MONITORING_MODE: not user_input.get(tesla_electric.CONF_ALLOW_CONTROL, False),
+        CONF_MONITORING_MODE: True,
     }
 
 
@@ -3770,7 +3767,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
     async def async_step_tesla_electric_plan(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Confirm the plan's rates and whether PowerSync may control the battery."""
+        """Confirm the plan's rates."""
         errors: dict[str, str] = {}
         network = self._tesla_electric_network
         values = _tesla_electric_plan_defaults(network)
@@ -4103,11 +4100,8 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
         """Configure Smart Optimization options."""
         battery_system = self._selected_battery_system or BATTERY_SYSTEM_TESLA
         is_tesla = battery_system == BATTERY_SYSTEM_TESLA
-        # A Tesla Electric owner who left battery control off stays in
-        # Monitoring Mode unless they turn it off on this form.
-        default_monitoring_mode = bool(
-            self._tesla_electric_data.get(CONF_MONITORING_MODE, False)
-        )
+        # Tesla Electric's plan permits monitoring only.
+        monitoring_locked = bool(self._tesla_electric_data)
         default_capacity_wh, default_charge_w, default_discharge_w = (
             _default_optimizer_specs_for(battery_system)
         )
@@ -4146,8 +4140,8 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
                 return await self.async_step_ml_options()
             self._optimization_provider = optimization_provider
             self._ml_options = {
-                CONF_MONITORING_MODE: bool(
-                    user_input.get(CONF_MONITORING_MODE, default_monitoring_mode)
+                CONF_MONITORING_MODE: monitoring_locked or bool(
+                    user_input.get(CONF_MONITORING_MODE, False)
                 )
             }
             if optimization_provider == OPT_PROVIDER_POWERSYNC:
@@ -4354,7 +4348,7 @@ class PowerSyncConfigFlow(AmberSetupMixin, config_entries.ConfigFlow, domain=DOM
             ): EntitySelector(EntitySelectorConfig(domain="sensor")),
             vol.Required(
                 CONF_MONITORING_MODE,
-                default=default_monitoring_mode,
+                default=monitoring_locked,
             ): BooleanSelector(),
             vol.Required(
                 CONF_OPTIMIZATION_BACKUP_RESERVE,
@@ -13193,7 +13187,9 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             new_data[CONF_OPTIMIZATION_AUTO_APPLY_RESERVE] = auto_apply_reserve_enabled
             new_options[CONF_OPTIMIZATION_AUTO_APPLY_RESERVE] = auto_apply_reserve_enabled
             monitoring_mode = bool(user_input.get(CONF_MONITORING_MODE, False))
-            if is_custom or is_sungrow_ihomemanager:
+            if is_custom or is_sungrow_ihomemanager or tesla_electric.is_active(
+                self.config_entry.data, self.config_entry.options
+            ):
                 monitoring_mode = True
             new_data[CONF_MONITORING_MODE] = monitoring_mode
             new_options[CONF_MONITORING_MODE] = monitoring_mode
@@ -18787,7 +18783,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
     async def async_step_tesla_electric_plan_options(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Edit the plan's rates and whether PowerSync may control the battery."""
+        """Edit the plan's rates."""
         errors: dict[str, str] = {}
         network = self._tesla_electric_network
         already_active = (
@@ -18797,21 +18793,11 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         if already_active:
             if network == self._get_option(tesla_electric.CONF_NETWORK):
                 values = {key: self._get_option(key) for key in values}
-            # The Monitoring Mode switch may have changed since setup.
-            values[tesla_electric.CONF_ALLOW_CONTROL] = not self._get_option(
-                CONF_MONITORING_MODE, False
-            )
         if user_input is not None:
             settings = _tesla_electric_settings(network, user_input)
             errors = tesla_electric.validate_plan(settings)
             if not errors:
-                if already_active:
-                    settings[CONF_AUTO_SYNC_ENABLED] = self._get_option(
-                        CONF_AUTO_SYNC_ENABLED, False
-                    )
-                if settings[CONF_MONITORING_MODE] and not self._get_option(
-                    CONF_MONITORING_MODE, False
-                ):
+                if not self._get_option(CONF_MONITORING_MODE, False):
                     # Release the battery before monitoring mode takes effect.
                     try:
                         await async_prepare_monitoring_handoff(self.hass, self.config_entry)

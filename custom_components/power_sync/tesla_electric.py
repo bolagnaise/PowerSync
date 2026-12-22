@@ -16,6 +16,11 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 PROVIDER = "tesla_electric"
+# Tesla's plan terms bar other Powerwall optimisation programs, so PowerSync
+# shows prices, costs and its plan here but never sends a battery command.
+MONITORING_ONLY_MESSAGE = (
+    "PowerSync only monitors on Tesla Electric's plan and doesn't control the battery"
+)
 
 CONF_NETWORK = "tesla_electric_network"
 CONF_PEAK_RATE = "tesla_electric_peak_rate"
@@ -24,10 +29,14 @@ CONF_MIDDAY_RATE = "tesla_electric_midday_rate"
 CONF_PEAK_WINDOWS = "tesla_electric_peak_windows"
 CONF_MIDDAY_WINDOWS = "tesla_electric_midday_windows"
 CONF_EXPORT_PERCENT = "tesla_electric_export_percent"
-CONF_ALLOW_CONTROL = "tesla_electric_allow_control"
 RATE_KEYS = (CONF_PEAK_RATE, CONF_OFFPEAK_RATE, CONF_MIDDAY_RATE)
 WINDOW_KEYS = (CONF_PEAK_WINDOWS, CONF_MIDDAY_WINDOWS)
 PLAN_KEYS = (CONF_NETWORK, *RATE_KEYS, *WINDOW_KEYS, CONF_EXPORT_PERCENT)
+
+
+def is_active(data: Mapping[str, Any], options: Mapping[str, Any]) -> bool:
+    """Whether a config entry uses this plan, which permits monitoring only."""
+    return options.get("electricity_provider", data.get("electricity_provider")) == PROVIDER
 DEFAULT_EXPORT_PERCENT = 90.0
 
 REGION_TIMEZONES = {

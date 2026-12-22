@@ -1929,6 +1929,9 @@ function psOptimizerAccess(licensing) {
 // accept commands, and says so in its attributes.
 function psMonitoringLock(state) {
   if (state?.attributes?.locked_on !== true) return '';
+  if (state.attributes.locked_reason === 'electricity_plan') {
+    return 'Always on: Tesla Electric’s plan terms allow monitoring only.';
+  }
   return state.attributes.locked_reason === 'telemetry_only_connection'
     ? 'Always on: this battery connection is read-only.'
     : 'Always on for this battery connection.';

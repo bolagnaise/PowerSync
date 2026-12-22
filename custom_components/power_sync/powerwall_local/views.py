@@ -28,6 +28,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
+from .. import tesla_electric
 from ..powerwall_control_http import async_get_clientsession
 from ..powerwall_control import coordinator_for
 
@@ -903,6 +904,17 @@ class PowerwallOffGridView(HomeAssistantView):
                     "error": "action must be 'go_off_grid' or 'reconnect'",
                 },
                 status=400,
+            )
+        if action in ("go_off_grid", "off_grid") and tesla_electric.is_active(
+            entry.data, entry.options
+        ):
+            return web.json_response(
+                {
+                    "success": False,
+                    "error": tesla_electric.MONITORING_ONLY_MESSAGE,
+                    "reason": "monitoring_only_plan",
+                },
+                status=409,
             )
 
         coordinator = await ensure_coordinator(self._hass, entry)

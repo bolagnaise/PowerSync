@@ -97,6 +97,25 @@ def test_all_supported_battery_systems_have_registered_profiles():
     )
 
 
+def test_tesla_electric_plan_makes_any_connection_monitoring_only():
+    const, profiles = _load_profile_modules()
+    tesla = {const.CONF_BATTERY_SYSTEM: const.BATTERY_SYSTEM_TESLA}
+    plan = {const.CONF_ELECTRICITY_PROVIDER: "tesla_electric"}
+
+    normal = profiles.resolve_connection_profile(tesla, {})
+    locked = profiles.resolve_connection_profile(tesla, plan)
+    assert normal.monitoring_only is False
+    assert locked.monitoring_only is True
+    assert "only monitors" in locked.controls_summary
+    assert locked.profile_id == normal.profile_id
+
+    # Options override the provider chosen at setup, in both directions.
+    assert profiles.resolve_connection_profile({**tesla, **plan}, {}).monitoring_only is True
+    assert profiles.resolve_connection_profile(
+        {**tesla, **plan}, {const.CONF_ELECTRICITY_PROVIDER: "amber"}
+    ).monitoring_only is False
+
+
 def test_legacy_entries_resolve_to_their_existing_route():
     const, profiles = _load_profile_modules()
 

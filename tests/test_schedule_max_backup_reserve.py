@@ -52,6 +52,8 @@ import types
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 # Reuse the fixture/fake scaffolding already built for the RSV-1/RSV-2
 # regression suite (pytest prepends this directory to sys.path).
 from test_reserve_source_of_truth import (
@@ -319,6 +321,7 @@ def test_handle_schedule_max_backup_uses_resolve_restore_target_not_stale_cache(
         namespace = {
             "hass": hass,
             "entry": entry,
+            "battery_connection_profile": SimpleNamespace(monitoring_only=False),
             "DOMAIN": "power_sync",
             "ServiceCall": object,
             "make_service_call": _service_call_factory(),
@@ -387,6 +390,7 @@ def test_handle_schedule_max_backup_falls_back_to_site_info_when_optimizer_unava
         namespace = {
             "hass": hass,
             "entry": entry,
+            "battery_connection_profile": SimpleNamespace(monitoring_only=False),
             "DOMAIN": "power_sync",
             "ServiceCall": object,
             "make_service_call": _service_call_factory(),
@@ -552,3 +556,17 @@ def test_force_save_last_resort_defaults_to_zero_when_nothing_usable():
             func_name, startup_reserve=None, pre_idle=None, api_reserve=None, opt_coord=None
         )
         assert result == 0
+
+
+def test_handle_schedule_max_backup_is_refused_on_a_monitoring_only_connection():
+    namespace = {
+        "ServiceCall": object,
+        "HomeAssistantError": RuntimeError,
+        "battery_connection_profile": SimpleNamespace(
+            monitoring_only=True, controls_summary="PowerSync only monitors"
+        ),
+    }
+    exec(textwrap.dedent(_function_source("handle_schedule_max_backup")), namespace)
+    # Refused before the handler reads or changes anything else.
+    with pytest.raises(RuntimeError, match="only monitors"):
+        asyncio.run(namespace["handle_schedule_max_backup"](SimpleNamespace(data={"duration_minutes": 30})))

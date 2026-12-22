@@ -9,15 +9,15 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "da0f154dbfb1d5d698df3dada6b6d7bc62af157bbf78f68cd09ed8bb4cd2cac0",
+      "config_flow.py": "084af962948841d7306862f3f3ae579ec0faf2a318ace7315ae7fff35859a9c0",
       "const.py": "53fd6b1e5e071e1b54cafca0077c31e361349c3a5b21bb4e405c0b485b563baa",
-      "battery_backend/profiles.py": "3b97c299bc1c344041d289b09a1cdf7f4d9889c397be449a9b264b761696c80f",
+      "battery_backend/profiles.py": "b8f6ca5c51957de5b35222d4dd23eeaa5e815babb3ec086aa5ae8c108ec5ae61",
       "battery_backend/discovery.py": "93d1076c674c458dcfb4a180501e6e86087de5f4c4715b94fee8614783440e79",
       "settings_metadata.py": "d2443be19209667762cf7750dd90099525d4cdbde5cce453eefdfafb6cf5a743",
-      "strings.json": "4076f0a5837a09d387b181c3dcdba46bcc10b964cf71b81815e3848dcb020aa0",
-      "translations/en.json": "4076f0a5837a09d387b181c3dcdba46bcc10b964cf71b81815e3848dcb020aa0",
+      "strings.json": "753296ca90c3d5ec6a65c3fadd2336c16bd0c1e3e72d0b1889325202c40306f4",
+      "translations/en.json": "753296ca90c3d5ec6a65c3fadd2336c16bd0c1e3e72d0b1889325202c40306f4",
       "services.yaml": "b4f708847ac39bbc37bc76e96d7945bd6617ff02f8a6ceda5205cb3de42edbd7",
-      "switch.py": "8935af73e4828a8f1a8991860cbc2bd4507b4e7578a255d9df61559d9ecf057d",
+      "switch.py": "a4ebef7a15fd050d11fa4f7f7f97ca47ff045052fa977f7721afd50f8ee5d365",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
       "number.py": "40580ccd7a21f43aa78d46c101c83f1da6a6eaf2f178d2ea8e2ecd299da14263",
       "sensor.py": "e1a06afbbb260476da7f1178c2f25d6d36b4558428432faf8f097ea59bd0c995",
@@ -543,7 +543,6 @@
       "config.tariff_season.to_month": "Ends in",
       "config.tesla_electric.tesla_electric_network": "Electricity network",
       "config.tesla_electric_plan.daily_supply_charge": "Daily supply charge ($)",
-      "config.tesla_electric_plan.tesla_electric_allow_control": "Let PowerSync control my battery",
       "config.tesla_electric_plan.tesla_electric_export_percent": "Export credit (% of market price)",
       "config.tesla_electric_plan.tesla_electric_midday_rate": "Midday (solar sponge) rate",
       "config.tesla_electric_plan.tesla_electric_midday_windows": "Midday times",
@@ -1027,7 +1026,6 @@
       "options.tesla_connection.update_teslemetry_token": "New API token (leave blank to keep current)",
       "options.tesla_electric_options.tesla_electric_network": "Electricity network",
       "options.tesla_electric_plan_options.daily_supply_charge": "Daily supply charge ($)",
-      "options.tesla_electric_plan_options.tesla_electric_allow_control": "Let PowerSync control my battery",
       "options.tesla_electric_plan_options.tesla_electric_export_percent": "Export credit (% of market price)",
       "options.tesla_electric_plan_options.tesla_electric_midday_rate": "Midday (solar sponge) rate",
       "options.tesla_electric_plan_options.tesla_electric_midday_windows": "Midday times",
@@ -9121,16 +9119,6 @@
       "rendering": "conditional union; see page availability notes"
     },
     {
-      "scope": "config",
-      "form": "tesla_electric_plan",
-      "field": "tesla_electric_allow_control",
-      "label": "Let PowerSync control my battery",
-      "page": "Provider-Tesla-Electric.md",
-      "source_line": 3770,
-      "group": null,
-      "rendering": "conditional union; see page availability notes"
-    },
-    {
       "scope": "options",
       "form": "tesla_electric_options",
       "field": "tesla_electric_network",
@@ -9205,16 +9193,6 @@
       "form": "tesla_electric_plan_options",
       "field": "daily_supply_charge",
       "label": "Daily supply charge ($)",
-      "page": "Provider-Tesla-Electric.md",
-      "source_line": 18782,
-      "group": null,
-      "rendering": "conditional union; see page availability notes"
-    },
-    {
-      "scope": "options",
-      "form": "tesla_electric_plan_options",
-      "field": "tesla_electric_allow_control",
-      "label": "Let PowerSync control my battery",
       "page": "Provider-Tesla-Electric.md",
       "source_line": 18782,
       "group": null,
@@ -13401,10 +13379,6 @@
       "page": "Provider-Tesla-Electric",
       "status": "documented"
     },
-    "config.tesla_electric_plan.tesla_electric_allow_control": {
-      "page": "Provider-Tesla-Electric",
-      "status": "documented"
-    },
     "options.tesla_electric_options.tesla_electric_network": {
       "page": "Provider-Tesla-Electric",
       "status": "documented"
@@ -13434,10 +13408,6 @@
       "status": "documented"
     },
     "options.tesla_electric_plan_options.daily_supply_charge": {
-      "page": "Provider-Tesla-Electric",
-      "status": "documented"
-    },
-    "options.tesla_electric_plan_options.tesla_electric_allow_control": {
       "page": "Provider-Tesla-Electric",
       "status": "documented"
     }

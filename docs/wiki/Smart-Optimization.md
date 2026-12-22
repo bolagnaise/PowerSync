@@ -81,7 +81,7 @@ When Monitoring Mode is switched on, PowerSync first releases its active battery
 
 While Monitoring Mode is on, the **Live status** line in **Smart Optimization settings** says Smart Optimization is planning only and sends no battery commands, rather than calling it running.
 
-On a read-only battery connection, such as Sungrow iHomeManager, Monitoring Mode is always on and the switch refuses to turn off. The Monitoring Mode switch then reports `locked_on: true` and `locked_reason: telemetry_only_connection`, so dashboards can show it as fixed. Other connections report no lock attributes.
+On a read-only battery connection, such as Sungrow iHomeManager, Monitoring Mode is always on and the switch refuses to turn off. The Monitoring Mode switch then reports `locked_on: true` and `locked_reason: telemetry_only_connection`, so dashboards can show it as fixed. The same applies on [Tesla Electric's Dynamic Plan](Provider-Tesla-Electric), with `locked_reason: electricity_plan`. Other setups report no lock attributes.
 
 ## Planning after a restart
 

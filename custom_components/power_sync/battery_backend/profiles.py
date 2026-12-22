@@ -6,9 +6,10 @@ construct a hardware client.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
+from .. import tesla_electric
 from ..const import (
     ALPHAESS_CONNECTION_CLOUD_ONLY,
     ALPHAESS_CONNECTION_MODBUS_CLOUD,
@@ -341,4 +342,9 @@ def resolve_connection_profile(
     profile = PROFILE_REGISTRY.get(str(requested)) if requested else None
     if profile is None or profile.battery_system != system:
         profile = PROFILE_REGISTRY[legacy_profile_id(system, data, options)]
+    if tesla_electric.is_active(data, options):
+        return replace(
+            profile, monitoring_only=True,
+            controls_summary=tesla_electric.MONITORING_ONLY_MESSAGE,
+        )
     return profile

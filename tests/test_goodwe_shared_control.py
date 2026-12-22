@@ -467,14 +467,15 @@ def test_actual_setup_persistence_callback_requires_verified_durable_save(env):
     assert env.inverter.frames == []
 
 
-@pytest.mark.parametrize("enabled,monitoring,opt_in,expected", [
-    (True, False, False, True),
-    (False, False, False, False),
-    (True, True, False, False),
-    (True, True, True, True),
+@pytest.mark.parametrize("enabled,monitoring,opt_in,plan_allows,expected", [
+    (True, False, False, True, True),
+    (False, False, False, True, False),
+    (True, True, False, True, False),
+    (True, True, True, True, True),
+    (True, True, True, False, False),
 ])
 def test_actual_setup_permission_follows_goodwe_curtailment_toggle(
-    env, enabled, monitoring, opt_in, expected
+    env, enabled, monitoring, opt_in, plan_allows, expected
 ):
     """#29: the gate read other brands' toggles, so GoodWe was always refused."""
     root = Path(__file__).parents[1] / "custom_components/power_sync"
@@ -505,7 +506,8 @@ def test_actual_setup_permission_follows_goodwe_curtailment_toggle(
         "CONF_CURTAILMENT_CONTROL_IN_MONITORING_MODE",
         "DEFAULT_CURTAILMENT_CONTROL_IN_MONITORING_MODE")}
     namespace.update(entry=NS(options=options, data={}, entry_id="entry"), hass=NS(data={}),
-                     _is_monitoring_mode=lambda: monitoring, _entry_value=lambda *_a: opt_in)
+                     _is_monitoring_mode=lambda: monitoring, _entry_value=lambda *_a: opt_in,
+                     tesla_electric=NS(is_active=lambda *_a: not plan_allows))
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), "gate", "exec"), namespace)
     env.controller.set_restore_persistence(env.persist, namespace[wiring.args[1].id])
     assert run(env.controller.curtail()) is expected

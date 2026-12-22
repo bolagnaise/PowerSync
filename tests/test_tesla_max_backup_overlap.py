@@ -35,6 +35,7 @@ def overlap(admission, request):
     core = importlib.import_module(f"{admission.m.__package__}.powerwall_control")
     site = core.coordinator_for(hass, entry)
     ns["_local_powerwall_route_lock"] = site.route_lock
+    ns["battery_connection_profile"] = NS(monitoring_only=False)
     runtime.update(powerwall_site_control=site, force_charge_state=ns["force_charge_state"],
                    force_discharge_state=ns["force_discharge_state"], hold_soc_state=ns["hold_soc_state"],
                    self_consumption_state=ns["self_consumption_state"])
