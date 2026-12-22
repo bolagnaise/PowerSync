@@ -18,7 +18,7 @@ DOMAIN = "power_sync"
 RUNTIME_RECOVERY_KEY = "ev_transport_recovery"
 RECOVERY_KEY = RUNTIME_RECOVERY_KEY
 LEGACY_RECOVERY_KEY = "transport_recovery"
-ROUTE_KINDS = frozenset({"ble", "teslemetry_bt", "teslemetry_bluetooth", "ha"})
+ROUTE_KINDS = frozenset({"ble", "ha_tesla_ble", "teslemetry_bt", "teslemetry_bluetooth", "ha"})
 OUTCOMES = frozenset({
     "not_sent", "sent_unknown", "accepted_unconfirmed", "confirmed", "rejected"
 })
@@ -3982,7 +3982,8 @@ async def async_release_stale_ble_route(hass, entry, vehicle_id, *, authorize):
     route from the current configuration.
     """
     def stale(runtime, vid, route):
-        return (route.get("kind") == "ble"
+        # An ha-tesla-ble pin has the same dead end after a provider change.
+        return (route.get("kind") in ("ble", "ha_tesla_ble")
                 and route.get("session_scope") is None
                 and isinstance(route.get("entity_identity"), Mapping)
                 and _identity(hass, str(route.get("entity_id") or ""))
@@ -4799,7 +4800,14 @@ def _bridge_stopped_reading(
         return "the car has no paired BLE bridge", None
     prefix = vehicle_ble_prefix(config, vid, resolved_prefixes=resolve_ble_prefixes(hass, config))
     if not prefix:
-        return "the car has no paired BLE bridge", None
+        from .ha_tesla_ble import entry_reading, stop_report
+
+        # ha-tesla-ble identifies the car by VIN and records when it was read.
+        report = stop_report(entry_reading(hass, entry, vid))
+        if report is None or report["timestamp"] <= settle_at:
+            return "the car has no paired BLE bridge or newer ha-tesla-ble report", None
+        return None, {"prefix": report["prefix"], "charging_state": report["charging_state"],
+                      "received_at": report["timestamp"]}
     return _bridge_charging_reading(hass, prefix, settle_at, _BLE_STOPPED_STATES)
 
 
@@ -4980,6 +4988,130 @@ async def async_expire_native_rate_attempts(
             _restore_sidecar_state(state, state_before)
             return False, "the recovery journal could not be saved"
         return True, f"retired {len(pending)} unconfirmed cloud charge-current write(s)"
+
+
+def ha_tesla_ble_report_settles(
+    hass: Any, entry: Any, vehicle_id: Any, settle_at: float,
+) -> dict[str, Any] | None:
+    """Return the car's own charging state when it is newer than ``settle_at``."""
+    from .ha_tesla_ble import entry_reading
+
+    reading = entry_reading(hass, entry, vehicle_id)
+    if reading is None:
+        return None
+    if reading.asleep_now and reading.status_observed_at.timestamp() > settle_at:
+        # A sleeping car cannot charge, and its charge report stops updating.
+        return {"charging_state": "asleep", "proven_stopped": True,
+                "received_at": reading.status_observed_at.timestamp()}
+    if (reading.observed_at is None or reading.observed_at.timestamp() <= settle_at
+            or not (reading.is_charging or reading.is_stopped)):
+        return None
+    return {"charging_state": reading.state_key, "proven_stopped": reading.is_stopped,
+            "received_at": reading.observed_at.timestamp()}
+
+
+def ha_tesla_ble_settle_at(hass: Any, entry: Any, vehicle_id: Any) -> float | None:
+    """When every unanswered ha-tesla-ble Start or Stop has had time to land.
+
+    None when no attempt needs a new report from the car.
+    """
+    runtime = _runtime(hass, entry)
+    ledger = _ledger(runtime, str(vehicle_id or ""), migrate=False) if runtime else None
+    settle = [
+        submitted + BLE_ATTEMPT_SETTLE_SECONDS
+        for _, record in _unresolved_ha_tesla_ble_attempts(ledger or {})
+        if str(record.get("operation") or "").strip().lower() not in _REPORTLESS_BLE_OPERATIONS
+        and (submitted := _epoch(record.get("submitted_epoch"))) is not None
+    ]
+    return max(settle) if settle else None
+
+
+def _unresolved_ha_tesla_ble_attempts(
+    ledger: Mapping[str, Any],
+) -> list[tuple[str, Mapping[str, Any]]]:
+    attempts = ledger.get("attempts", {})
+    return [
+        (str(key), record)
+        for key, record in (attempts.items() if isinstance(attempts, Mapping) else ())
+        if isinstance(record, Mapping)
+        and isinstance(record.get("route"), Mapping)
+        and record["route"].get("kind") == "ha_tesla_ble"
+        and not record.get("recovery_retired")
+        and record.get("outcome", "pending") in ("pending", "sent_unknown")
+    ]
+
+
+async def async_expire_ha_tesla_ble_attempts(
+    hass: Any, entry: Any, vehicle_id: Any, *, authorize: Any = None,
+) -> tuple[bool, str]:
+    """Retire ha-tesla-ble commands whose answer was lost.
+
+    The same rules as the other local and cloud expiries: a rate or limit
+    write cannot start or stop charging, so it stops mattering at once. A
+    Start or Stop is settled once the car itself reports its charging state,
+    or that it is asleep, after the command had time to land. Control then
+    resumes from the car's real state. Other routes' attempts stay held.
+    """
+    vid = str(vehicle_id or "")
+    runtime = _runtime(hass, entry)
+    if runtime is None or runtime.get(_RECOVERY_STOPPING_KEY) is True:
+        return False, "recovery runtime unavailable"
+    async with _journal_lock(runtime):
+        if authorize is not None and not authorize():
+            return False, "recovery authority changed"
+        if _journal_malformed(runtime, vid) or not _sidecar_ready(runtime):
+            return False, "the durable recovery journal is not usable"
+        ledger = _ledger(runtime, vid, migrate=False)
+        if not isinstance(ledger, dict):
+            return False, "no retained attempts"
+        pending = _unresolved_ha_tesla_ble_attempts(ledger)
+        if not pending:
+            return False, "no unresolved ha-tesla-ble attempts"
+        state = runtime[_SIDECAR_STATE_KEY]
+        incidents = state.get("incidents", {}) if isinstance(state, Mapping) else {}
+        if any(isinstance(incident, Mapping) and incident.get("phase") != "released"
+               and _incident_covers_vehicle(incident, vid)
+               for incident in (incidents.values() if isinstance(incidents, Mapping) else ())):
+            return False, "a recovery incident is open"
+        settle_at = None
+        for key, record in pending:
+            submitted = _epoch(record.get("submitted_epoch"))
+            operation = str(record.get("operation") or "").strip().lower()
+            if (submitted is None or operation not in _EXPIRABLE_BLE_OPERATIONS
+                    or _attempt_in_flight(record.get("attempt_id"))):
+                return False, f"attempt {key} is still being sent or is not a known command"
+            if operation not in _REPORTLESS_BLE_OPERATIONS:
+                settle_at = max(settle_at or 0.0, submitted + BLE_ATTEMPT_SETTLE_SECONDS)
+        report = None
+        if settle_at is not None:
+            report = ha_tesla_ble_report_settles(hass, entry, vid, settle_at)
+            if report is None:
+                return False, "waiting for a newer report from the car"
+        before = _snapshot_recovery(runtime)
+        state_before = deepcopy(state)
+        _retire_recovery_liabilities(
+            runtime,
+            [{"vehicle_id": vid, "attempt_id": key} for key, _ in pending],
+            f"settled:{vid}:{uuid4().hex}",
+            {"kind": "ha_tesla_ble_attempt_expiry", "vehicle_id": vid,
+             "attempts": [key for key, _ in pending], "vehicle_report": report},
+            stopped_proven=bool(report and report["proven_stopped"]),
+        )
+        history = [*ledger.get("attempts", {}).values(), *_hazards(ledger)]
+        if all(isinstance(item, Mapping) and item.get("recovery_retired") for item in history):
+            # Nothing is left unresolved: return to the configured route choice.
+            ledger["route"] = None
+        try:
+            saved = await _persist_recovery_sidecar(hass, entry, runtime)
+        except BaseException:
+            _restore_recovery(runtime, before)
+            _restore_sidecar_state(state, state_before)
+            raise
+        if not saved:
+            _restore_recovery(runtime, before)
+            _restore_sidecar_state(state, state_before)
+            return False, "the recovery journal could not be saved"
+        return True, f"retired {len(pending)} unanswered ha-tesla-ble command(s)"
 
 
 def cleanup_stop_held_for_deadline(hass: Any, entry: Any, vehicle_id: Any, deadline: Any) -> bool:

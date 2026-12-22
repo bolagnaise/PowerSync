@@ -107,11 +107,17 @@ CONF_EV_PROVIDER = "ev_provider"
 EV_PROVIDER_FLEET_API = "fleet_api"  # Tesla Fleet API / Teslemetry
 EV_PROVIDER_TESLA_BLE = "tesla_ble"  # ESPHome Tesla BLE
 EV_PROVIDER_TESLEMETRY_BT = "teslemetry_bt"  # Teslemetry Bluetooth (native HA)
+EV_PROVIDER_HA_TESLA_BLE = "ha_tesla_ble"  # yoziru/ha-tesla-ble (HA Bluetooth)
 EV_PROVIDER_BOTH = "both"  # Use both providers (any local BLE/BT + Fleet API fallback)
+
+# Home Assistant domain of the ha-tesla-ble integration. It has the same text as
+# EV_PROVIDER_TESLA_BLE, which is a different route (an ESPHome bridge).
+HA_TESLA_BLE_DOMAIN = "tesla_ble"
 
 EV_PROVIDERS = {
     EV_PROVIDER_FLEET_API: "Tesla Fleet API / Teslemetry",
     EV_PROVIDER_TESLA_BLE: "Tesla BLE (ESPHome)",
+    EV_PROVIDER_HA_TESLA_BLE: "Tesla BLE (ha-tesla-ble integration)",
     EV_PROVIDER_TESLEMETRY_BT: "Teslemetry Bluetooth",
     EV_PROVIDER_BOTH: "Both (Fleet API + local BLE/BT)",
 }

@@ -30,6 +30,8 @@ def _manual_plugged_in_method():
     )
     namespace = {
         "DOMAIN": "power_sync",
+        "CONF_EV_PROVIDER": "ev_provider",
+        "EV_PROVIDER_HA_TESLA_BLE": "ha_tesla_ble",
         "dt_util": SimpleNamespace(utcnow=lambda: None),
         "get_tesla_ble_plug_state": lambda *_args: None,
         "_ble_prefix_for_vehicle": lambda *_args: None,

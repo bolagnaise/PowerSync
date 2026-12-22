@@ -20,6 +20,21 @@ def _fresh_at(state):
     return value.timestamp() if value else 0.0
 
 
+def _reported_at(hass, state):
+    """When the car last reported this setting.
+
+    ha-tesla-ble rewrites every entity on any update, so for its entities only
+    the time it recorded for the car's own report counts.
+    """
+    from homeassistant.helpers import entity_registry as er
+
+    from .ha_tesla_ble import setting_observed_at
+
+    entity_id = getattr(state, "entity_id", None)
+    observed_at = setting_observed_at(hass, er.async_get(hass).async_get(entity_id)) if entity_id else None
+    return _fresh_at(state) if observed_at is None else observed_at
+
+
 def _finite(value):
     if isinstance(value, bool):
         raise ValueError("Invalid telemetry")
@@ -57,7 +72,7 @@ async def _write_current(hass, config_entry, vehicle_id, observed, amps, authori
         registration = er.async_get(hass).async_get(observed.entity_id)
         identity = _entity_identity(registration)
         if (not authorize() or state is None or identity != observed.identity
-                or not 0 <= time.time()-_fresh_at(state) <= 90
+                or not 0 <= time.time()-_reported_at(hass, state) <= 90
                 or _finite(state.state) != observed.current_amps):
             return False
         minimum = max(1, math.ceil(_finite(state.attributes.get("min"))))
@@ -65,7 +80,7 @@ async def _write_current(hass, config_entry, vehicle_id, observed, amps, authori
         if type(amps) is not int or not minimum <= amps <= maximum:
             return False
         submitted = time.time()
-        previous_report = _fresh_at(state)
+        previous_report = _reported_at(hass, state)
         # No await between the last authorization and provider submission.
         if not authorize():
             return False
@@ -80,8 +95,8 @@ async def _write_current(hass, config_entry, vehicle_id, observed, amps, authori
             registration = er.async_get(hass).async_get(observed.entity_id)
             if not authorize() or _entity_identity(registration) != observed.identity:
                 return False
-            if (current and _fresh_at(current) > previous_report
-                    and _fresh_at(current) >= submitted and _finite(current.state) == amps):
+            if (current and _reported_at(hass, current) > previous_report
+                    and _reported_at(hass, current) >= submitted and _finite(current.state) == amps):
                 return True
             await asyncio.sleep(0.5)
         return False
@@ -181,7 +196,7 @@ class NativeRatePorts:
             current_amps = _finite(state.state) if state is not None else None
         except (TypeError, ValueError):
             return base
-        if (state is None or not 0 <= now-_fresh_at(state) <= 90
+        if (state is None or not 0 <= now-_reported_at(self.hass, state) <= 90
                 or current_amps != session.get("confirmed_amps")
                 or _entity_identity(er.async_get(self.hass).async_get(observed.entity_id)) != observed.identity):
             return base
@@ -295,7 +310,7 @@ class NativeRatePorts:
             _resolve_teslemetry_bt_prefix_for_vehicle,
             _get_tesla_ev_number_entity, _canonical_dynamic_tesla_vehicle_id)
         from .const import (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_TESLEMETRY_BT,
-                           EV_PROVIDER_BOTH, EV_PROVIDER_FLEET_API)
+                           EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH, EV_PROVIDER_FLEET_API)
         from homeassistant.helpers import entity_registry as er
         # Once acquired, keep the exact provider identity through restoration.
         session = self.controller.sessions.get(vin, {})
@@ -313,6 +328,11 @@ class NativeRatePorts:
                 )
                 if prefix:
                     candidates.append(f"number.{prefix}_charging_amps")
+            if provider in (EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH):
+                from .ha_tesla_ble import configured_vehicle, entry_config
+                ble_vehicle = configured_vehicle(self.hass, entry_config(self.entry), lookup_vin)
+                if ble_vehicle is not None and ble_vehicle.command_entity("rate"):
+                    candidates.append(ble_vehicle.command_entity("rate"))
             if provider in (EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):
                 from .teslemetry_bluetooth_commands import resolve_native_current
                 native_target = resolve_native_current(self.hass, lookup_vin)
@@ -354,7 +374,7 @@ class NativeRatePorts:
             entity_id = next((candidate for candidate in candidates
                 if (state := self.hass.states.get(candidate)) is not None
                 and str(state.state) not in ("unknown", "unavailable")
-                and 0 <= time.time()-_fresh_at(state) <= 90
+                and 0 <= time.time()-_reported_at(self.hass, state) <= 90
                 and _entity_identity(registry.async_get(candidate))), None)
         state = self.hass.states.get(entity_id) if entity_id else None
         identity = _entity_identity(registry.async_get(entity_id)) if entity_id else None
@@ -465,7 +485,7 @@ class NativeRatePorts:
             unit_w,
             str(charge.get("charging_state", "")).lower() == "charging",
             _near_site(location, self.hass.config.latitude, self.hass.config.longitude),
-            _fresh_at(state) if cleanup else min(_timestamp(charge.get("timestamp")), _timestamp(location.get("timestamp")), _fresh_at(state)),
+            _reported_at(self.hass, state) if cleanup else min(_timestamp(charge.get("timestamp")), _timestamp(location.get("timestamp")), _reported_at(self.hass, state)),
             meter_at if getattr(local, "last_update_success", False) else 0,
             window.identity if window else None, window.start if window else None,
             window.end if window else None, window.read_at if window else None,

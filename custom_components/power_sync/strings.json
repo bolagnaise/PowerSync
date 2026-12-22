@@ -1005,7 +1005,7 @@
         },
         "data_description": {
           "tesla_api_provider": "Controls how PowerSync reads and writes your Powerwall TOU schedule. PowerSync.cc is free and handles OAuth for you.",
-          "tesla_ev_api_provider": "Only needed if PowerSync should send commands to a Tesla vehicle (for example start/stop charging). Choose None if you only have a Powerwall, or you control the car only over local Bluetooth (Tesla BLE (ESPHome) or Teslemetry Bluetooth). Both mode needs a vehicle API provider."
+          "tesla_ev_api_provider": "Only needed if PowerSync should send commands to a Tesla vehicle (for example start/stop charging). Choose None if you only have a Powerwall, or you control the car only over local Bluetooth (Tesla BLE (ESPHome), Tesla BLE (ha-tesla-ble integration) or Teslemetry Bluetooth). Both mode needs a vehicle API provider."
         },
         "submit": "Next"
       },
@@ -1911,7 +1911,7 @@
         },
         "data_description": {
           "tesla_api_provider": "Controls how PowerSync reads and writes your Powerwall TOU schedule. PowerSync.cc is free and handles OAuth for you.",
-          "tesla_ev_api_provider": "Only needed if PowerSync should send commands to a Tesla vehicle (for example start/stop charging). Choose None if you only have a Powerwall, or you control the car only over local Bluetooth (Tesla BLE (ESPHome) or Teslemetry Bluetooth). Both mode needs a vehicle API provider.",
+          "tesla_ev_api_provider": "Only needed if PowerSync should send commands to a Tesla vehicle (for example start/stop charging). Choose None if you only have a Powerwall, or you control the car only over local Bluetooth (Tesla BLE (ESPHome), Tesla BLE (ha-tesla-ble integration) or Teslemetry Bluetooth). Both mode needs a vehicle API provider.",
           "powerwall_local_ip": "Optional. Provides direct LAN access for live local polling and fast gateway writes — pairing handles authentication via RSA signing, no password required.",
           "update_teslemetry_token": "Paste a new token to rotate it. Leave blank to keep your existing token."
         },
@@ -2405,7 +2405,7 @@
         "data_description": {
           "electricity_provider": "If your retailer is not listed, choose Other / Custom TOU to enter rates manually.",
           "tesla_api_provider": "Controls how PowerSync reads and writes your Powerwall TOU schedule. PowerSync.cc is free and handles OAuth for you.",
-          "tesla_ev_api_provider": "Only needed if PowerSync should send commands to a Tesla vehicle (for example start/stop charging). Choose None if you only have a Powerwall, or you control the car only over local Bluetooth (Tesla BLE (ESPHome) or Teslemetry Bluetooth). Both mode needs a vehicle API provider."
+          "tesla_ev_api_provider": "Only needed if PowerSync should send commands to a Tesla vehicle (for example start/stop charging). Choose None if you only have a Powerwall, or you control the car only over local Bluetooth (Tesla BLE (ESPHome), Tesla BLE (ha-tesla-ble integration) or Teslemetry Bluetooth). Both mode needs a vehicle API provider."
         }
       },
       "init_sigenergy": {
@@ -3081,12 +3081,12 @@
         },
         "data_description": {
           "ev_charging_enabled": "Let PowerSync control charging for Tesla vehicles. Not needed for OCPP, Zaptec, generic or Sigenergy chargers; set those up in their sections below.",
-          "ev_provider": "Tesla Fleet API / Teslemetry = cloud API. Tesla BLE (ESPHome) = local Bluetooth through an ESPHome bridge. Teslemetry Bluetooth = local Bluetooth through the Teslemetry Bluetooth integration in Home Assistant, detected automatically. Both = either local Bluetooth option with Fleet API fallback; choose it when the car also has a Teslemetry or Tesla Fleet integration."
+          "ev_provider": "Tesla Fleet API / Teslemetry = cloud API. Tesla BLE (ESPHome) = local Bluetooth through an ESPHome bridge. Tesla BLE (ha-tesla-ble integration) = local Bluetooth through the Tesla BLE integration (yoziru/ha-tesla-ble), detected automatically once your car is set up there. Teslemetry Bluetooth = local Bluetooth through the Teslemetry Bluetooth integration in Home Assistant, detected automatically. Both = the local Bluetooth options with Fleet API fallback; choose it when the car also has a Teslemetry or Tesla Fleet integration."
         },
         "sections": {
           "tesla_esphome_ble": {
             "name": "Tesla BLE (ESPHome) bridge",
-            "description": "Only used with the Tesla BLE (ESPHome) or Both control method. Teslemetry Bluetooth needs nothing here.",
+            "description": "Only used with the Tesla BLE (ESPHome) or Both control method. The ha-tesla-ble integration and Teslemetry Bluetooth need nothing here.",
             "data": {
               "tesla_ble_entity_prefix": "Tesla BLE entity prefix",
               "tesla_ble_vehicle_mapping": "Tesla VIN to BLE bridge mapping"

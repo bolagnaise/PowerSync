@@ -1250,6 +1250,17 @@ async def get_ev_location(
                 location = "home"
                 _LOGGER.debug("Tesla BLE %s has current presence/plug signal, assuming location=home", prefix)
                 break
+    if location == "unknown" and config_entry:
+        from ..ha_tesla_ble import at_home, configured_vins, entry_config
+
+        # In Bluetooth range means home. Out of range stays unknown, not away.
+        if any(
+            at_home(hass, config_entry, vin)
+            for vin in ([vehicle_vin] if vehicle_vin
+                        else configured_vins(hass, entry_config(config_entry)))
+        ):
+            location = "home"
+            _LOGGER.debug("ha-tesla-ble has the car in Bluetooth range, assuming location=home")
 
     # Location caching: remember last known location per vehicle.
     # When car is asleep, all sensors are unavailable — cache lets us remember where it was.
@@ -1325,7 +1336,8 @@ async def discover_all_tesla_vehicles(
             - ``device`` (DeviceEntry | None): HA device registry entry when
               available; ``None`` for BLE vehicles. Used by ``EVVehiclesView``
               to scan entities belonging to the device without a second lookup.
-            - ``source`` (str): ``"fleet_api"`` or ``"tesla_ble"``
+            - ``source`` (str): ``"fleet_api"``, ``"ha_tesla_ble"`` or
+              ``"tesla_ble"``
             - ``ble_prefix`` (str | None): BLE entity prefix for BLE vehicles,
               ``None`` for Fleet API vehicles
     """
@@ -1394,6 +1406,31 @@ async def discover_all_tesla_vehicles(
                 ]
         vehicles.extend(by_vin.values())
 
+    # Method 1b: cars in the ha-tesla-ble integration, which knows the VIN.
+    # A car another integration already listed keeps that row.
+    from ..ha_tesla_ble import configured_vins, read_vehicle, resolve_vehicle
+
+    listed_vins = {str(vehicle["vin"]).upper() for vehicle in vehicles}
+    for ble_vin in configured_vins(hass, opts):
+        ble_vehicle = resolve_vehicle(hass, ble_vin)
+        if ble_vin in listed_vins or ble_vehicle is None:
+            continue
+        ble_device = device_registry.async_get(ble_vehicle.device_id)
+        ble_reading = read_vehicle(hass, ble_vehicle)
+        vehicles.append({
+            "vin": ble_vin,
+            "name": (
+                getattr(ble_device, "name_by_user", None)
+                or getattr(ble_device, "name", None)
+                or (ble_reading.name if ble_reading is not None else ble_vin)
+            ),
+            "device_id": ble_vehicle.device_id,
+            "device": ble_device,
+            "device_ids": [ble_vehicle.device_id],
+            "source": "ha_tesla_ble",
+            "ble_prefix": None,
+        })
+
     # Method 2 — ESPHome Tesla BLE fallback. BLE-only setups don't register a
     # Tesla-domain device in the HA registry (the ESPHome bridge registers under
     # the "esphome" domain with no VIN identifier), so Method 1 never surfaces
@@ -1448,6 +1485,27 @@ async def discover_all_tesla_vehicles(
 
     _LOGGER.debug(f"Discovered {len(vehicles)} Tesla vehicle(s)")
     return vehicles
+
+
+def _ha_tesla_ble_plugged_in(hass, config_entry, vehicle_vin: str) -> Optional[bool]:
+    """Return the plug state from ha-tesla-ble, or None when it cannot say.
+
+    A car in range that has not reported charging since Home Assistant started
+    is most likely asleep. With no other source it counts as plugged in, like a
+    sleeping cloud car: missing a charge window is worse than one refused start.
+    """
+    from ..ha_tesla_ble import at_home, entry_reading, plugged_in
+    from .ha_tesla_ble_commands import is_sole_route
+
+    if not config_entry:
+        return None
+    plugged = plugged_in(hass, config_entry, vehicle_vin)
+    if (plugged is None and is_sole_route(config_entry)
+            and at_home(hass, config_entry, vehicle_vin)):
+        reading = entry_reading(hass, config_entry, vehicle_vin)
+        if reading is None or not reading.state_key:
+            return True
+    return plugged
 
 
 async def is_ev_plugged_in(
@@ -1636,6 +1694,9 @@ async def is_ev_plugged_in(
                     plugged,
                 )
                 return plugged
+        plugged = _ha_tesla_ble_plugged_in(hass, config_entry, vehicle_vin)
+        if plugged is not None:
+            return plugged
 
     # Method 0: Teslemetry Bluetooth — check sensor.*_charging_state
     import re as _re
@@ -1726,6 +1787,12 @@ async def is_ev_plugged_in(
         for prefix in _configured_ble_prefixes(config_entry, None, hass=hass):
             if _tesla_ble_plugged_in_status(hass, prefix) is True:
                 return True
+        if config_entry:
+            from ..ha_tesla_ble import configured_vins, entry_config
+
+            return any(
+                _ha_tesla_ble_plugged_in(hass, config_entry, vin) is True
+                for vin in configured_vins(hass, entry_config(config_entry)))
 
     return False
 
@@ -1945,7 +2012,9 @@ async def is_ev_actively_charging(
                 )
                 return True
 
-    return False
+    from ..ha_tesla_ble import charging_now
+
+    return charging_now(hass, config_entry, vehicle_vin, max_age=max_age_s)
 
 
 async def get_ev_battery_level(
@@ -2024,6 +2093,12 @@ async def get_ev_battery_level(
             if level is not None:
                 return level
 
+    from ..ha_tesla_ble import REPORT_MAX_AGE_SECONDS, battery_level
+
+    level = battery_level(hass, config_entry, vehicle_vin, max_age=REPORT_MAX_AGE_SECONDS)
+    if level is not None:
+        return level
+
     # Method 2: Check Tesla Fleet/Teslemetry entities
     entity_registry = er.async_get(hass)
     device_registry = dr.async_get(hass)
@@ -2054,10 +2129,12 @@ async def get_ev_battery_level(
                     return level
 
     try:
-        return _paired_ble_vehicle_soc(hass, config_entry, vehicle_vin)
+        level = _paired_ble_vehicle_soc(hass, config_entry, vehicle_vin)
     except Exception as err:
         _LOGGER.debug("Error reading paired Tesla BLE battery level: %s", err)
-        return None
+        level = None
+    # A sleeping car keeps its last level, so an old reading is still useful.
+    return level if level is not None else battery_level(hass, config_entry, vehicle_vin)
 
 
 class LoadProfileEstimator:
@@ -6138,6 +6215,19 @@ class AutoScheduleExecutor:
                             return id_str
                         break
 
+        # Then ha-tesla-ble cars no other integration listed, in the same
+        # order as discover_all_tesla_vehicles.
+        from ..ha_tesla_ble import configured_vins
+
+        listed = {vin.upper() for vin in fleet_vins}
+        for ble_vin in configured_vins(self.hass, config):
+            if ble_vin in listed:
+                continue
+            fleet_vins.append(ble_vin)
+            vehicle_num += 1
+            if str(vehicle_num) == str(vehicle_id):
+                return ble_vin
+
         # BLE vehicles follow fleet vehicles
         if ev_provider in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
             ble_prefixes = resolve_ble_prefixes(self.hass, config)
@@ -6978,6 +7068,13 @@ class AutoScheduleExecutor:
                     live_soc = int(level)
                     break
 
+        if live_soc is None:
+            from ..ha_tesla_ble import battery_level
+
+            level = battery_level(self.hass, entry, vehicle_vin)
+            if level is not None:
+                live_soc = int(level)
+
         # Check cached Tesla vehicles from PowerSync
         if live_soc is None:
             entry_data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
@@ -7123,6 +7220,11 @@ class AutoScheduleExecutor:
                     ble_prefix,
                 )
                 break
+        if location == "unknown":
+            from ..ha_tesla_ble import at_home
+
+            if at_home(self.hass, getattr(self, "config_entry", None), vehicle_vin):
+                location = "home"
 
         # Method 3 (fallback): Use last known location from cache
         # If car is asleep and all sensors are unavailable, use where it was last seen.
@@ -7151,6 +7253,12 @@ class AutoScheduleExecutor:
             DEFAULT_TESLA_BLE_ENTITY_PREFIX,
         )
         from homeassistant.helpers import entity_registry as er, device_registry as dr
+
+        plugged = _ha_tesla_ble_plugged_in(
+            self.hass, getattr(self, "config_entry", None),
+            self._resolve_vehicle_vin(vehicle_id))
+        if plugged is not None:
+            return plugged
 
         # Method 1: Check Tesla Fleet/Teslemetry entities
         entity_registry = er.async_get(self.hass)
@@ -11118,7 +11226,7 @@ def get_solar_surplus_vehicle_configs(
     opts = {**getattr(config_entry, "data", {}), **getattr(config_entry, "options", {})}
     charger_type = _configured_charger_type(opts)
     if charger_type == "tesla":
-        from ..const import CONF_EV_PROVIDER, EV_PROVIDER_TESLA_BLE
+        from ..const import CONF_EV_PROVIDER, EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_TESLA_BLE
 
         # Tesla BLE installations created before the per-vehicle editor can
         # have Solar Surplus enabled without a stored vehicle profile.  A
@@ -11134,6 +11242,16 @@ def get_solar_surplus_vehicle_configs(
                 "display_name": "Tesla BLE charger",
                 "charger_type": "tesla",
             }]
+        if opts.get(CONF_EV_PROVIDER) == EV_PROVIDER_HA_TESLA_BLE:
+            from ..ha_tesla_ble import configured_vins
+
+            vins = configured_vins(hass, opts)
+            if len(vins) == 1:
+                return [{
+                    "vehicle_id": vins[0],
+                    "display_name": "Tesla BLE charger",
+                    "charger_type": "tesla",
+                }]
         return []
 
     params = _with_configured_charger_entities(
@@ -12384,13 +12502,9 @@ class PriceLevelChargingExecutor:
             tesla_device_map: Dict[str, str] = {}  # device_id -> VIN
             for device in iter_device_entries(device_reg):
                 # Check various Tesla integration identifiers.
-                # Historical note: an earlier version also tested
-                # `domain in ("tesla_ble", "tesla_bluetooth")` here, but
-                # neither is a real HA integration domain — ESPHome Tesla
-                # BLE bridges register under `esphome` with empty
-                # identifiers[], so that extra check never matched. Removed
-                # to avoid misleading future readers. BLE discovery is
-                # handled separately via binary_sensor.{prefix}_status.
+                # Bluetooth cars are not matched here: ESPHome bridges
+                # register under `esphome` with no VIN, and ha-tesla-ble
+                # (domain `tesla_ble`) is read below through its own module.
                 for identifier in device.identifiers:
                     if len(identifier) >= 2:
                         domain = identifier[0]
@@ -12452,6 +12566,12 @@ class PriceLevelChargingExecutor:
         if paired_soc is not None:
             _LOGGER.debug("Found EV battery level from paired Tesla BLE bridge: %s%%", paired_soc)
             return int(paired_soc)
+
+        from ..ha_tesla_ble import battery_level
+
+        level = battery_level(self.hass, getattr(self, "config_entry", None), vehicle_vin)
+        if level is not None:
+            return int(level)
 
         # Method 3: Search known EV integration platforms for battery sensors
         # Uses entity registry platform field to only match real EV integrations
