@@ -1,5 +1,6 @@
 """Local power dispatch: export semantics, lease failure and ownership recovery."""
 import asyncio
+import math
 import importlib.util
 import inspect
 from pathlib import Path
@@ -3317,3 +3318,106 @@ def test_other_dispatch_refusals_are_not_marked_as_permission_refusals(code):
             await c.start('discharge', 5000, 120)
         assert not control_method.is_permission_refusal(raised.value)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('reservation,expected', [
+    # Live 2026-12-22 10:07: TESSY 7 kW over a power-only BLE bridge, its
+    # 7360 W start reservation never offset; house+car 14 kW, solar 4.1 kW.
+    (7360, -4600),
+    (14720, -4600),   # both cars reserved
+    (math.inf, -4600),  # budget not loaded yet after an HA restart
+    (0, -4600),
+])
+def test_battery_charge_takes_precedence_over_cars_under_a_gateway_import_limit(reservation, expected):
+    """The battery takes precedence over the cars (owner's rule, 2026-12-22).
+
+    With the gateway enforcing its own 14.9 kW site import limit, no car
+    reservation may refuse or shrink the battery's grid charge. Before, the
+    reservation refused the charge outright while the Powerwall drained into
+    the car with the grid at 0 kW. Measured load (car included) still bounds
+    the charge against the configured 14.5 kW limit.
+    """
+    cfg = config(optimization_max_grid_import_w=14500, optimization_max_charge_w=15700,
+                 native_ev_unobserved_w=reservation)
+    snap = site_snapshot(import_kw=14.9, load_w=14000, solar_w=4100, soc=3)
+    assert module.battery_watts('charge', 15700, snap, cfg) == expected
+
+
+def test_a_tighter_software_import_cap_still_bounds_battery_first_charging():
+    """A configured cap below the gateway limit is never exceeded."""
+    cfg = config(optimization_max_grid_import_w=6000, optimization_max_charge_w=15700,
+                 native_ev_unobserved_w=7360)
+    snap = site_snapshot(import_kw=14.9, load_w=5000, solar_w=0)
+    watts = module.battery_watts('charge', 15700, snap, cfg)
+    assert watts == -1000 and 5000 - watts <= 6000
+
+
+def test_car_reservation_still_bounds_the_battery_without_a_gateway_import_limit():
+    """Without a gateway limit nothing physical stops an overload, so the
+    reservation still applies."""
+    cfg = config(optimization_max_grid_import_w=14500, optimization_max_charge_w=15700,
+                 native_ev_unobserved_w=7360)
+    snap = snapshot(load_w=14000, solar_w=4100, soc=3)
+    with pytest.raises(ValueError, match='No grid import headroom'):
+        module.battery_watts('charge', 15700, snap, cfg)
+    cfg['native_ev_unobserved_w'] = 360
+    assert module.battery_watts('charge', 15700, snap, cfg) == -4240
+
+
+def test_battery_takes_ev_headroom_only_with_an_explicit_gateway_limit():
+    assert module.battery_charge_takes_ev_headroom(site_snapshot(import_kw=14.9))
+    assert not module.battery_charge_takes_ev_headroom(site_snapshot(import_kw=1e9))
+    assert not module.battery_charge_takes_ev_headroom(snapshot(raw={'config': None}))
+    assert not module.battery_charge_takes_ev_headroom(snapshot(raw={'config': {'site_info': {}}}))
+
+
+# Replays of the free-window refusals (20-22 Dec 2026) and edge cases. The
+# invariant: with the gateway enforcing its own site import limit and room to
+# import, a battery charge is admitted (negative watts), whatever the cars'
+# reservations or reading freshness. Values are the live ones where known.
+_FREE_WINDOW_CASES = {
+    # name: (load_w incl. cars, solar_w, soc, unobserved EV reservation, measured EV draw)
+    '22dec_tessy_power_only_bridge_reservation_never_offset': (14000, 4100, 3, 7360, 0),
+    '22dec_after_fix_reading_fresh': (14000, 4100, 3, 360, 7000),
+    '22dec_ble_20s_cadence_reading_just_stale': (14000, 4100, 3, 7360, 0),
+    '22dec_both_cars_reserved_one_asleep': (8300, 4100, 3, 14720, 0),
+    '22dec_both_cars_charging_9a': (11500, 6100, 2, 4140, 4140),
+    '21dec_w3rt1e_stale_managed_record_car_asleep': (5000, 4000, 40, 7552, 0),
+    '20dec_car_charging_battery_permission_off': (12000, 3000, 25, 7360, 7000),
+    'ha_restart_budget_not_loaded': (9000, 4000, 10, math.inf, 0),
+    'just_woken_car_no_reading_yet': (6000, 4000, 20, 7360, 0),
+    'battery_nearly_empty_car_charging': (13000, 0, 1, 7360, 0),
+    'no_cars': (3000, 4000, 50, 0, 0),
+}
+
+
+@pytest.mark.parametrize('case', sorted(_FREE_WINDOW_CASES))
+@pytest.mark.parametrize('limits', ['optimiser_only', 'optimiser_and_home_power', 'none_set'])
+def test_free_window_battery_charge_is_never_refused_for_a_car_under_a_gateway_limit(case, limits):
+    load, solar, soc, reservation, measured = _FREE_WINDOW_CASES[case]
+    cfg = config(optimization_max_charge_w=15700, native_ev_unobserved_w=reservation,
+                 optimization_max_grid_import_w=None if limits == 'none_set' else 14500)
+    if limits == 'optimiser_and_home_power':
+        cfg['native_site_import_cap_w'] = 17250  # 75 A Home Power mains limit
+    snap = site_snapshot(import_kw=14.9, load_w=load, solar_w=solar, soc=soc)
+    watts = module.battery_watts('charge', 15700, snap, cfg)
+    assert watts < 0, case
+    # Never more than the battery may take, and never past any import limit.
+    assert -watts <= min(15700, module.TIMED_DISPATCH_MAX_W)
+    limit = 14900 if limits == 'none_set' else 14500
+    assert load - solar - watts <= limit + 1e-6
+
+
+@pytest.mark.parametrize('case', sorted(_FREE_WINDOW_CASES))
+def test_without_a_gateway_limit_the_car_reservation_still_protects_the_connection(case):
+    load, solar, soc, reservation, measured = _FREE_WINDOW_CASES[case]
+    cfg = config(optimization_max_charge_w=15700, optimization_max_grid_import_w=14500,
+                 native_ev_unobserved_w=reservation)
+    snap = snapshot(load_w=load, solar_w=solar, soc=soc)
+    headroom = 14500 - load + solar - reservation
+    if headroom <= 0:
+        with pytest.raises(ValueError, match='No grid import headroom|Non-finite'):
+            module.battery_watts('charge', 15700, snap, cfg)
+    else:
+        watts = module.battery_watts('charge', 15700, snap, cfg)
+        assert load - solar - watts + reservation <= 14500 + 1e-6

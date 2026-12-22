@@ -729,3 +729,4 @@ async def test_unaligned_ble_car_reading_counts_the_full_reservation_instead_of_
     # The meter itself must still be fresh and finite.
     assert await admit(meter_at=NOW-16, vehicle_at=NOW-16) is None
     assert await admit(grid_w=math.nan) is None
+

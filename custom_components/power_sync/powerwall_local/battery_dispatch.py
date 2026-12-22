@@ -206,6 +206,14 @@ def site_grid_limits_w(snapshot: Any, limits_config: dict | None = None) -> tupl
 
 
 
+def battery_charge_takes_ev_headroom(snapshot: Any) -> bool:
+    """Whether the gateway itself enforces a site import limit right now."""
+    try:
+        return site_grid_limits_w(snapshot)[0] is not None
+    except ValueError:
+        return False
+
+
 def export_discharge_ceiling_w(config: dict, learned_w: Any = None) -> float:
     """Battery-watt ceiling for a local discharge toward a grid-export target.
 
@@ -445,9 +453,22 @@ def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, ta
     headroom = maximum if import_limit is None else _number(import_limit, "grid import limit") - load + solar
     if site_import is not None:
         headroom = min(headroom, site_import - load + solar)
-    reservation = _number(config.get("native_ev_unobserved_w", 0), "native EV reservation")
-    if reservation < 0:
-        raise ValueError("Invalid native EV reservation")
+    if target_basis == "battery" and battery_charge_takes_ev_headroom(snapshot):
+        # The home battery takes precedence over the cars (owner's rule,
+        # 2026-12-22). A car's reservation for demand not yet seen never
+        # refuses or shrinks the battery's charge; the EV controllers fit
+        # the cars around the battery instead. Measured load (which already
+        # includes any charging car) still bounds the charge against the
+        # configured and recorded import limits, and the gateway enforces
+        # its own site limit physically. Even an unknown reservation (an
+        # unloaded budget after a restart reads infinite) cannot refuse
+        # the battery here. Without a gateway limit the reservation still
+        # protects the connection.
+        reservation = 0.0
+    else:
+        reservation = _number(config.get("native_ev_unobserved_w", 0), "native EV reservation")
+        if reservation < 0:
+            raise ValueError("Invalid native EV reservation")
     if target_basis == "grid_import":
         if headroom < 0:
             # Do not pin the battery at zero output while uncontrolled loads
@@ -459,6 +480,10 @@ def battery_watts(mode: str, target_w: float, snapshot: Any, config: dict, *, ta
         return -power
     power = min(target, maximum, headroom - reservation)
     if power <= 0:
+        _LOGGER.warning(
+            "Battery charge refused for import headroom: import limit %s W, site import cap %s W, "
+            "home load %.0f W, solar %.0f W, headroom %.0f W, unobserved EV reservation %.0f W",
+            import_limit, site_import, load, solar, headroom, reservation)
         raise ValueError("No grid import headroom for battery charging")
     return -power
 

@@ -418,7 +418,7 @@ def _site_evidence(hass, entry, runtime, vin, profile, *, native_entity_id=None,
             native = None
         data = {"charge_state": native["charge"]} if native is not None else {}
     else:
-        data = vehicle_report_for_entry(hass, entry, vin) or {}
+        data = vehicle_report_for_entry(hass, entry, vin, measured_draw=True) or {}
     charge = _section(data, "charge_state")
     unit = charging_unit_w(charge, profile)
     actual_ev = _number(charge.get("charger_actual_current")) * unit
@@ -599,7 +599,7 @@ async def refresh_managed_records(hass, budget, *, vins=None, site=None, native_
                     setting_entity_id, setting_identity = state.entity_id, _identity(recovered)
             setting_amps = _number(getattr(state, "state", None))
             setting_at = _setting_fresh_at(hass, registry, state) if state is not None else 0.0
-            charge = _section(vehicle_report_for_entry(hass, entry, vin) or {}, "charge_state")
+            charge = _section(vehicle_report_for_entry(hass, entry, vin, measured_draw=True) or {}, "charge_state")
         current = _number(charge.get("charger_actual_current"))
         unit = charging_unit_w(charge, {})
         if not math.isfinite(current) or current < 0 or (current > 0 and unit <= 0):

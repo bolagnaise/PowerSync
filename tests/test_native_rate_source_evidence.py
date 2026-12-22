@@ -390,7 +390,7 @@ async def test_fresh_ble_setting_without_fresh_draw_uses_pinned_native_read(admi
     else:
         report.pop('timestamp')
     a.charge['timestamp'] = NOW-1200
-    monkeypatch.setattr(telemetry(), 'vehicle_report_for_entry', lambda *_: {'charge_state': report})
+    monkeypatch.setattr(telemetry(), 'vehicle_report_for_entry', lambda *_, **__: {'charge_state': report})
     calls = []
 
     async def native_read(hass, entry, vin, entity_id, *, authorize, **kwargs):
@@ -416,7 +416,7 @@ async def test_ble_stale_setting_cannot_borrow_another_native_producer(admission
     ticket, local, registry = await ble_attempt(a, monkeypatch)
     if fresh_setting:
         local.last_reported = datetime.fromtimestamp(NOW, timezone.utc)
-        monkeypatch.setattr(telemetry(), 'vehicle_report_for_entry', lambda *_: None)
+        monkeypatch.setattr(telemetry(), 'vehicle_report_for_entry', lambda *_, **__: None)
     marker = a.m._EV_SUBMISSION_CONTEXT.get()['params']['_tesla_ble_native_observation_target']
     if change == 'attempt': marker['attempt_id'] = 'different'
     if change == 'provider': a.entry.options['ev_provider'] = 'tesla_ble'
