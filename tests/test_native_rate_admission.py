@@ -496,6 +496,55 @@ def test_ble_report_proves_zero_draw_from_receipted_power(admission, monkeypatch
         assert report['charge_state']['timestamp'] == NOW
 
 
+@pytest.mark.parametrize('voltage,phases,expected_w', [
+    ('230', None, 7000), ('230', '2', 7000), ('230', '3', 7000), (None, None, None), ('12', None, None)])
+def test_ble_report_measures_a_charging_car_from_receipted_power(admission, monkeypatch, voltage, phases,
+                                                                 expected_w):
+    """Live 2026-12-22: TESSY charged at 7 kW over BLE from a power-only bridge.
+
+    The local report was missing for any nonzero power, so the car's 7.4 kW
+    managed reservation was never offset by its measured draw. The battery
+    charge was then refused for lack of grid import headroom with the grid
+    at 0 kW. A receipted charging power is the car's measured draw.
+    """
+    a = admission
+    a.entry.data.update(
+        ev_provider='both',
+        tesla_ble_entity_prefix='car_a',
+        tesla_ble_vehicle_mapping=f'{VIN}=car_a',
+    )
+    stamp = datetime.fromtimestamp(NOW, timezone.utc)
+    ble = ModuleType('managed_admission_probe.tesla_ble')
+    power_state = SimpleNamespace(state='7', entity_id='sensor.car_a_charge_power')
+    charging = SimpleNamespace(state='Charging', entity_id='sensor.car_a_charging_state')
+    states = {
+        'sensor.car_a_charge_power_received': SimpleNamespace(state=stamp),
+        'sensor.car_a_charging_state_received': SimpleNamespace(state=stamp),
+    }
+    if voltage is not None:
+        states['sensor.car_a_charger_voltage'] = SimpleNamespace(state=voltage)
+    if phases is not None:
+        states['sensor.car_a_charger_phases'] = SimpleNamespace(state=phases)
+    a.hass.states.get = lambda entity: states.get(entity)
+    ble.get_tesla_ble_charge_current_state = lambda _hass, prefix: None
+    ble.get_tesla_ble_charge_power_state = lambda _hass, prefix: power_state if prefix == 'car_a' else None
+    ble.get_tesla_ble_charging_state = lambda _hass, prefix: charging if prefix == 'car_a' else None
+    ble.get_tesla_ble_observed_at = lambda _hass, state: stamp if state is not None else None
+    ble.get_tesla_ble_companion_state = lambda hass, entity_id, suffix: hass.states.get(f'{entity_id}{suffix}')
+    ble.tesla_ble_states_share_bridge = lambda _hass, prefix, *states: prefix == 'car_a'
+    monkeypatch.setitem(sys.modules, ble.__name__, ble)
+    telemetry = importlib.import_module('managed_admission_probe.native_rate_telemetry')
+    report = telemetry._ble_vehicle_report(a.hass, a.entry, VIN)
+    if expected_w is None:
+        assert report is None
+        return
+    charge = report['charge_state']
+    assert charge['charging_state'] == 'Charging'
+    assert charge['timestamp'] == NOW
+    measured = charge['charger_actual_current'] * telemetry.charging_unit_w(charge, {})
+    assert measured == pytest.approx(expected_w)
+
+
 def test_site_evidence_uses_entry_aware_ble_report(admission, monkeypatch):
     a = admission
     telemetry = importlib.import_module('managed_admission_probe.native_rate_telemetry')

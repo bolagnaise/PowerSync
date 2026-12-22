@@ -298,11 +298,35 @@ def _ble_vehicle_report(hass, entry, vin):
                     or not tesla_ble_states_share_bridge(hass, prefix, current, charging)):
                 return None
             try:
-                if float(current.state) != 0:
-                    return None
+                power_kw = float(current.state)
             except (TypeError, ValueError):
                 return None
+            if not math.isfinite(power_kw) or power_kw < 0:
+                return None
             amps = 0.0
+            if power_kw > 0:
+                # A charging car's receipted power is its measured draw.
+                # Express it as current at the car's own reported voltage
+                # so current x voltage gives back the measured watts. Tesla
+                # rounds power down to whole kW, so this never overstates
+                # the draw that offsets a headroom reservation.
+                electrical = _ble_charger_electrical(hass, prefix)
+                if electrical is None:
+                    return None
+                voltage, phases = electrical
+                amps = power_kw * 1000 / (voltage * phases)
+                current_at = get_tesla_ble_observed_at(hass, current)
+                charging_at = get_tesla_ble_observed_at(hass, charging)
+                state = str(getattr(charging, "state", "") or "").strip()
+                if current_at is None or charging_at is None or not state:
+                    return None
+                return {"charge_state": {
+                    "timestamp": min(current_at, charging_at).timestamp(),
+                    "charging_state": state,
+                    "charger_actual_current": amps,
+                    "charger_voltage": voltage,
+                    "charger_phases": phases,
+                }}
         current_at = get_tesla_ble_observed_at(hass, current)
         charging_at = get_tesla_ble_observed_at(hass, charging)
         if current_at is None or charging_at is None:
@@ -320,6 +344,27 @@ def _ble_vehicle_report(hass, entry, vin):
         }}
     except Exception:
         return None
+
+
+def _ble_charger_electrical(hass, prefix):
+    """Return the bridge's plausible (voltage, phases), or None."""
+    state = hass.states.get(f"sensor.{prefix}_charger_voltage")
+    try:
+        voltage = float(state.state)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not math.isfinite(voltage) or not 90 <= voltage <= 300:
+        return None
+    phases_state = hass.states.get(f"sensor.{prefix}_charger_phases")
+    try:
+        phases = float(phases_state.state) if phases_state is not None else 1.0
+    except (TypeError, ValueError):
+        return None
+    # Some cars report 2 on a split-phase single circuit: one current path.
+    phases = 3 if phases == 3 else 1 if phases in (1, 2) else None
+    if phases is None:
+        return None
+    return voltage, phases
 
 
 def ble_stop_report(hass, entry, vin):
