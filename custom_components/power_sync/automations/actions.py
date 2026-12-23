@@ -18062,7 +18062,11 @@ async def _update_smart_schedule_battery_target_group(
     optimizer_ceilings: Dict[str, int] = {}
     planned_group_kw = []
     lendable_group_kw = []
-    battery_charge_planned = _battery_grid_charge_planned(hass, config_entry)
+    # Deadline sessions (no battery reservation) may still borrow.
+    battery_charge_planned = (
+        target_battery_charge_kw > 0
+        and _battery_grid_charge_planned(hass, config_entry)
+    )
     for vehicle_id, state in sessions:
         params = state.get("params") or {}
         planned_kw = _optimizer_planned_ev_charge_kw(
@@ -22547,7 +22551,12 @@ async def _dynamic_ev_update(
         if (
             params.get("charger_type", "tesla") == "tesla"
             and not no_grid_import
-            and not _battery_grid_charge_planned(hass, config_entry)
+            # Battery first only for sessions that reserve the battery's
+            # charge; deadline (prioritise-EV) sessions may still borrow.
+            and not (
+                target_battery_charge_kw > 0
+                and _battery_grid_charge_planned(hass, config_entry)
+            )
         ):
             lendable_kw = managed_borrowable_w(hass, config_entry, vehicle_id, params)/1000
             if lendable_kw > 0:

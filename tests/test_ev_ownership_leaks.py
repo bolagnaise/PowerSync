@@ -1744,3 +1744,24 @@ def test_free_window_car_raise_never_takes_the_batterys_charge(monkeypatch):
     commanded = [call.args[3] for call in setter.await_args_list]
     # ~1 kW of spare import is about 4 A at 230 V; never the plan's 22 A.
     assert all(amps <= 15 for amps in commanded), commanded
+
+
+def test_deadline_session_still_borrows_while_the_battery_grid_charges(monkeypatch):
+    """A deadline session (no battery reservation) keeps borrowing priority."""
+    _install_ev_planner_stub(monkeypatch, plugged_in=True)
+    monkeypatch.setattr(actions, '_release_dynamic_tesla_if_away', AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, '_refresh_dynamic_tesla_charger_capability', AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, '_reconcile_stopped_smart_schedule_tesla', AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value={
+        'battery_power':-10000, 'grid_power':14900, 'ev_power':2400, 'battery_soc':50}))
+    monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *args: 5.5)
+    monkeypatch.setattr(actions, '_optimizer_planned_battery_charge_kw', lambda *args: 4.0)
+    monkeypatch.setattr(actions, 'managed_borrowable_w', lambda *args: 10000)
+    setter = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', setter)
+    state = _fleet_dynamic_state(); state['current_amps'] = 10
+    state['params'].update(max_grid_import_kw=14.9, reserve_battery_charge=False)
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state['entry-1'] = {FLEET_VIN: state}
+    asyncio.run(actions._dynamic_ev_update(_Hass(), _Entry(), 'entry-1', FLEET_VIN))
+    assert [call.args[3] for call in setter.await_args_list] == [22]
