@@ -143,6 +143,19 @@ def _current_registry_helpers(monkeypatch):
     monkeypatch.setitem(sys.modules, "homeassistant.helpers.device_registry", actions.dr)
 
 
+@pytest.fixture(autouse=True)
+def _restore_dynamic_sessions():
+    """Sessions left active here appear as extra cars in later test files.
+
+    Every file shares this module-level map and the "entry-1" id, so which
+    file fails depends on how CI spreads files over its workers.
+    """
+    before = dict(actions._dynamic_ev_state)
+    yield
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state.update(before)
+
+
 class _State:
     def __init__(self, entity_id: str, state: str, attributes: dict | None = None) -> None:
         self.entity_id = entity_id
