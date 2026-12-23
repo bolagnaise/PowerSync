@@ -42,6 +42,8 @@ data:
 
 Re-enable it with the same action and `enabled: true`. Check battery charge both when your morning window begins and when it crosses the minimum; a numeric-state crossing alone misses a battery already below the threshold. Include an appropriate check after Home Assistant restarts. Use a margin above the battery's absolute minimum because telemetry and charging evaluation are periodic.
 
+When a car starts charging by itself, Price Level doesn't stop it while Scheduled Charging allows charging at the current time and price. Scheduled takes over that charge. Price Level still stops it during a demand window that blocks grid charging, or when the car's external session policy is set to abort.
+
 These actions change the mode's saved eligibility, not the physical charger directly. Scheduled Charging, Price Level and Smart Schedule apply changes on the normal EV evaluation cycle. Solar Surplus also uses its existing disable cleanup. Enabling a mode does not force a charging start, and disabling one mode does not disable other eligible charging modes. A successful action confirms the setting was saved, not that the charger physically stopped. Monitoring Mode and existing ownership and provider safeguards still apply.
 
 ## Solar Surplus charge limits

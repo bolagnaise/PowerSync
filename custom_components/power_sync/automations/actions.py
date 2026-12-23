@@ -2481,6 +2481,13 @@ async def _wait_for_tesla_physical_start(
     from ..tesla_ev_observation import TeslaVehicleObservation, get_tesla_vehicle_observation
     config = {**config_entry.data, **config_entry.options}
     canonical = canonical_tesla_vehicle_id(config, str(vehicle_vin or ""))
+    # Without BLE control the resolver falls back to a default bridge, which may
+    # belong to another car.
+    ble_prefix = (
+        _resolve_ble_prefix_for_vehicle(hass, config_entry, vehicle_vin)
+        if config.get(CONF_EV_PROVIDER) in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH)
+        else ""
+    )
     while True:
         direct = params.get("_tesla_start_observation")
         cached = get_tesla_vehicle_observation(hass, canonical,
@@ -2523,6 +2530,11 @@ async def _wait_for_tesla_physical_start(
                 and (
                     measurement_appeared
                     or measurement_refreshed
+                    or bool(ble_prefix) and _tesla_ble_charging_reply_after(
+                        hass, ble_prefix,
+                        TESLA_BLE_SWITCH_CHARGER.format(prefix=ble_prefix),
+                        command_started_at,
+                    )
                 )
             )
         ):
@@ -4523,7 +4535,7 @@ async def _wait_for_ble_command_readback(
             if state is None:
                 continue
             fresh = _ble_state_observed_after(state, command_started_at, hass=hass)
-            if not fresh and not idle_power_proof:
+            if not fresh and not idle_power_proof and charging_prefix is None:
                 continue
             value = str(state.state).strip().lower()
             if isinstance(expected, str):
@@ -4536,6 +4548,19 @@ async def _wait_for_ble_command_readback(
                 except (TypeError, ValueError):
                     matches = False
             if not matches:
+                continue
+            if not fresh and charging_prefix is not None:
+                # The car was already charging, so its state did not change.
+                # A later reply from it while it draws current confirms that.
+                measured = get_tesla_ble_charge_current_state(hass, charging_prefix)
+                try:
+                    drawing = measured is not None and float(measured.state) >= 0.1
+                except (TypeError, ValueError):
+                    drawing = False
+                if drawing and _tesla_ble_charging_reply_after(
+                    hass, charging_prefix, charge_binding_target, command_started_at
+                ):
+                    return True
                 continue
             if not fresh:
                 # An unchanged stopped state is suppressed by HA's ESPHome
@@ -5080,6 +5105,85 @@ def _tesla_ble_has_fresh_charge_snapshot(
     # latest one the bridge published.
     if _tesla_ble_native_power_sample_after(hass, ble_prefix, cutoff) is not None:
         return True
+    return _tesla_ble_charging_reply_after(hass, ble_prefix, target_entity, cutoff)
+
+
+# Values a car sends in the same reply as its charging state.
+_TESLA_BLE_CHARGE_REPLY_SENSORS = (
+    "charge_current", "charger_current", "charge_power", "charger_power",
+    "charger_voltage", "charger_power_estimated", "energy_added",
+    "charge_energy_added",
+)
+
+
+def _tesla_ble_charging_reply_after(
+    hass: HomeAssistant, ble_prefix: str, target_entity: str | None, cutoff: datetime
+) -> bool:
+    """Whether a charging car's reply changed a charge value after ``cutoff``.
+
+    Bridges without receipt sensors publish a value only when it changes, so
+    during a steady charge the "Charging" state and the amps keep an old time
+    for hours (Discord #480). Voltage and energy added keep changing, and the
+    car sends them in the same reply as its charging state. Only a changed
+    value from the target's own ESPHome device counts. As with the older
+    timestamp checks, a bridge reconnecting to Home Assistant also counts.
+    """
+    from ..tesla_ble import get_tesla_ble_charging_state, get_tesla_ble_companion_state
+
+    if not target_entity:
+        return False
+    charging = get_tesla_ble_charging_state(hass, ble_prefix)
+    if charging is None or str(charging.state).strip().lower() != "charging":
+        return False
+    if any(
+        get_tesla_ble_companion_state(hass, charging.entity_id, suffix) is not None
+        for suffix in ("_sample", "_received")
+    ):
+        return False  # This bridge stamps its replies; those decide.
+    asleep = hass.states.get(TESLA_BLE_BINARY_ASLEEP.format(prefix=ble_prefix))
+    if asleep is not None and str(asleep.state).strip().lower() == "on":
+        return False
+    try:
+        registry = er.async_get(hass)
+        target = registry.async_get(target_entity)
+    except Exception:
+        return False
+    if (
+        target is None
+        or str(getattr(target, "platform", "")).lower() != "esphome"
+        or not getattr(target, "config_entry_id", None)
+        or not getattr(target, "device_id", None)
+    ):
+        return False
+
+    def same_bridge(entity_id: str) -> bool:
+        registration = registry.async_get(entity_id)
+        return registration is not None and all(
+            getattr(registration, field, None) == getattr(target, field, None)
+            for field in ("platform", "config_entry_id", "device_id")
+        )
+
+    if not same_bridge(charging.entity_id):
+        return False
+    now = datetime.now(dt_timezone.utc)
+    for name in _TESLA_BLE_CHARGE_REPLY_SENSORS:
+        entity_id = f"sensor.{ble_prefix}_{name}"
+        state = hass.states.get(entity_id)
+        changed_at = getattr(state, "last_changed", None)
+        if not isinstance(changed_at, datetime):
+            continue
+        if changed_at.tzinfo is None:
+            changed_at = changed_at.replace(tzinfo=dt_timezone.utc)
+        try:
+            value = float(state.state)
+        except (TypeError, ValueError):
+            continue
+        if (
+            math.isfinite(value) and value >= 0
+            and cutoff <= changed_at <= now
+            and same_bridge(entity_id)
+        ):
+            return True
     return False
 
 
@@ -6711,6 +6815,50 @@ async def _set_ev_charging_amps_ble(
 _TESLA_BLE_LIVE_POLL_SECONDS = 120
 
 
+def _tesla_ble_reported_setting_satisfied(
+    hass: HomeAssistant, ble_prefix: str, amps_entity: str, number: Any, target_amps: int,
+) -> bool:
+    """Whether a charging car already runs at ``target_amps``, by its own reply.
+
+    For bridges with neither a current-limit nor a last-update sensor. Their
+    amps number follows the car's requested current, but shows a new request
+    before the car accepts it, so a recent change does not count.
+    """
+    from ..tesla_ble import get_tesla_ble_charge_current_state
+
+    now = datetime.now(dt_timezone.utc)
+    changed_at = getattr(number, "last_changed", None)
+    if not isinstance(changed_at, datetime):
+        return False
+    if changed_at.tzinfo is None:
+        changed_at = changed_at.replace(tzinfo=dt_timezone.utc)
+    if (now - changed_at).total_seconds() <= _TESLA_BLE_COMMAND_CONFIRMATION_SECONDS:
+        return False
+    measured = get_tesla_ble_charge_current_state(hass, ble_prefix)
+    try:
+        if (
+            abs(float(number.state) - target_amps) >= 0.1
+            or abs(float(measured.state) - target_amps) > 1
+        ):
+            return False
+    except (AttributeError, TypeError, ValueError):
+        return False
+    # The reply must be later than the setting. A bridge that reconnects to Home
+    # Assistant replays all its values together, which is not a new reply.
+    if not _tesla_ble_charging_reply_after(
+        hass, ble_prefix, amps_entity, max(
+            now - timedelta(seconds=_TESLA_BLE_LIVE_POLL_SECONDS),
+            changed_at + timedelta(seconds=5),
+        )
+    ):
+        return False
+    _LOGGER.debug(
+        "Tesla BLE %s already charges at %sA; the current write was not sent",
+        ble_prefix, target_amps,
+    )
+    return True
+
+
 def _tesla_ble_bridge_current_satisfied(
     hass: HomeAssistant,
     ble_prefix: str,
@@ -6730,6 +6878,10 @@ def _tesla_ble_bridge_current_satisfied(
     limit = hass.states.get(f"sensor.{ble_prefix}_current_limit")
     number = hass.states.get(amps_entity)
     poll = hass.states.get(_TESLA_BLE_SENSOR_LAST_UPDATE.format(prefix=ble_prefix))
+    if limit is None and poll is None and number is not None:
+        return _tesla_ble_reported_setting_satisfied(
+            hass, ble_prefix, amps_entity, number, target_amps
+        )
     if limit is None or number is None or poll is None:
         return False
     try:

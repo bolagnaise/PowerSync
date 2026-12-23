@@ -12223,6 +12223,9 @@ class PriceLevelChargingExecutor:
         self._vehicle_states: Dict[str, PriceLevelChargingState] = {}  # Per-VIN state tracking
         self._preserve_home_battery_active = False
         # Site reading for the current evaluation, set by the coordinator.
+        # Set by the coordinator for one evaluation: Scheduled wants to charge
+        # now, so a charge nobody owns is Scheduled's to take, not ours to stop.
+        self.scheduled_wants_charge = False
         self.live_status: dict = {}
 
     def _try_solar_handover(self, vehicle_vin: str) -> bool:
@@ -13127,6 +13130,21 @@ class PriceLevelChargingExecutor:
         )
         return True
 
+    def _scheduled_may_take(self, loadpoint_id: str, *, tesla: bool = False) -> bool:
+        """Whether a charge nobody owns should be left for Scheduled to take.
+
+        A demand window, or a car set to stop outside charges, still stops it.
+        """
+        if not self.scheduled_wants_charge or self._is_grid_charging_blocked_now():
+            return False
+        if tesla and _configured_charger_type(
+            {**self.config_entry.data, **self.config_entry.options}
+        ) != "tesla":
+            return False  # Scheduled controls the other charger, not this car.
+        return _external_session_policy(
+            self.hass, self.config_entry, loadpoint_id, "price_level"
+        ) != "abort"
+
     async def _stop_charging(self, reason: str, vehicle_vin: Optional[str] = None) -> bool:
         """Stop EV charging.
 
@@ -13479,6 +13497,11 @@ class PriceLevelChargingExecutor:
                 await self._start_charging(mode, reason, vehicle_vin=loadpoint_id)
             elif not should_charge and state.is_charging:
                 await self._stop_charging(reason, vehicle_vin=loadpoint_id)
+            elif not should_charge and untracked_charge and self._scheduled_may_take(loadpoint_id):
+                state.last_decision = "waiting"
+                state.last_decision_reason = (
+                    f"{reason}; Scheduled charging allows this charge now"
+                )
             elif not should_charge and (pending or (enabled and untracked_charge)):
                 # The action seam rechecks ownership before dispatch. A pending
                 # start belongs to PowerSync and must be cancellable even before
@@ -13817,6 +13840,17 @@ class PriceLevelChargingExecutor:
                 vehicle_state.last_decision = "external"
                 vehicle_state.last_decision_reason = (
                     f"{reason}; external charging controls this session"
+                )
+                await self.apply_preserve_home_battery(False, reason)
+                return decision
+            if (
+                external_action != "abort"
+                and not should_charge
+                and self._scheduled_may_take(pseudo_vin)
+            ):
+                vehicle_state.last_decision = "waiting"
+                vehicle_state.last_decision_reason = (
+                    f"{reason}; Scheduled charging allows this charge now"
                 )
                 await self.apply_preserve_home_battery(False, reason)
                 return decision
@@ -14243,6 +14277,17 @@ class PriceLevelChargingExecutor:
                                 )
                                 _LOGGER.info(
                                     "%s (%s) is externally charging; Price-Level is yielding",
+                                    name,
+                                    vin,
+                                )
+                            elif self._scheduled_may_take(vin, tesla=True):
+                                vehicle_state.last_decision = "waiting"
+                                vehicle_state.last_decision_reason = (
+                                    f"{reason}; Scheduled charging allows this charge now"
+                                )
+                                _LOGGER.info(
+                                    "Price-level charging leaving %s (%s) alone: Scheduled "
+                                    "charging allows it now",
                                     name,
                                     vin,
                                 )
@@ -15394,7 +15439,23 @@ class EVChargingModeCoordinator:
         # This handles per-vehicle start/stop directly
         if price_level_exec:
             price_level_exec.live_status = live_status or {}
-            vehicle_results = await price_level_exec.evaluate_all_vehicles(current_price_cents)
+            # Scheduled runs after Price Level. Ask it first, so Price Level
+            # does not stop a car Scheduled is about to take (Discord #480).
+            price_level_exec.scheduled_wants_charge = False
+            if scheduled_exec:
+                try:
+                    wanted, _reason, _source = await scheduled_exec.get_charging_decision(
+                        current_price_cents
+                    )
+                    price_level_exec.scheduled_wants_charge = bool(
+                        wanted and not scheduled_exec._state.price_gap_hold
+                    )
+                except Exception as err:
+                    _LOGGER.debug("Scheduled decision unavailable: %s", err)
+            try:
+                vehicle_results = await price_level_exec.evaluate_all_vehicles(current_price_cents)
+            finally:
+                price_level_exec.scheduled_wants_charge = False
 
             # Log per-vehicle decisions
             for vin, (should_charge, reason, mode) in vehicle_results.items():
