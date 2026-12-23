@@ -685,6 +685,70 @@ async def test_read_only_recovery_status_preserves_every_retained_record(invento
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change,expected", [
+    (None, []),
+    ("entry", ["esphome_entry_changed"]),
+    ("device", ["device_changed"]),
+    ("unique_id", ["entity_unique_id_changed"]),
+    ("disabled", ["entity_missing_or_disabled"]),
+    ("renamed", ["entity_renamed"]),
+    ("provider", ["pairing_settings_changed"]),
+    ("prefix_setting", ["pairing_settings_changed"]),
+])
+async def test_recovery_status_names_the_binding_that_refuses_recovery(inventory, change, expected):
+    """ticket-264: every held Stop was refused without saying which check failed."""
+    from power_sync.tesla_ble_recovery_status import ble_recovery_status
+    c = inventory
+    c.declared[:] = c.declared[:1]
+    charger = "switch.bridge_a_charger"
+    if change == "entry":
+        c.config_entries["readded"] = c.config_entries["bridge_a"]
+        for registration in c.registrations.values():
+            if registration.config_entry_id == "bridge_a":
+                registration.config_entry_id = "readded"
+    elif change == "device":
+        for registration in c.registrations.values():
+            if registration.device_id == "bridge_a":
+                registration.device_id = "replacement"
+    elif change == "unique_id":
+        c.registrations[charger].unique_id = "new-firmware-charger"
+    elif change == "disabled":
+        c.registrations[charger].disabled_by = "user"
+    elif change == "renamed":
+        moved = c.registrations.pop(charger)
+        moved.entity_id = "switch.garage_tesla_charger"
+        c.registrations[moved.entity_id] = moved
+        registry = recovery._registry(c.hass)
+        registry.async_get_entity_id = lambda domain, platform, unique_id: next(
+            (eid for eid, row in c.registrations.items()
+             if row.unique_id == unique_id and row.platform == platform), None)
+    elif change == "provider":
+        c.entry.data["ev_provider"] = "both"
+    elif change == "prefix_setting":
+        c.entry.data["tesla_ble_entity_prefix"] = "bridge_a"
+
+    before = deepcopy(c.store.value)
+    status = ble_recovery_status(c.hass, c.entry)
+    rows = [row for row in status["retained_history"] if row["vehicle_id"] == c.aliases["bridge_a"]]
+    attempts = [row for row in rows if not row["hazard_id"]]
+    assert len(attempts) == 14 and all(row["operation"] == "stop" for row in rows)
+    assert all(row["binding_blockers"] == expected for row in rows)
+    assert set(expected) <= set(status["recovery"]["binding_blockers"])
+    assert all(row.get("saved_ev_provider") == ("tesla_ble" if change == "provider" else None) for row in rows)
+    assert c.store.value == before and c.calls == []
+
+    # The explanation agrees with the unchanged recovery guard.
+    if expected:
+        with pytest.raises(stop.StopRecoveryRefused) as refused:
+            await recover(c)
+        assert str(refused.value) == ("bridge_recovery_firmware_required"
+                                      if change in {"disabled", "renamed"} else "non_stop_or_unproven_history")
+        assert c.calls == [] and len(stop._live_refs(c.runtime)) == 35
+    else:
+        assert (await recover(c))["success"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("requested", [None, "other-entry", 12, "missing-entry"])
 async def test_status_service_routes_exact_entry_without_manual_control_cleanup(inventory, requested):
     import ast

@@ -32,6 +32,7 @@ from ..const import (
     DOMAIN,
 )
 from .views import _get_entry, ensure_client, ensure_coordinator
+from .. import tesla_electric
 from ..battery_backend.profiles import resolve_connection_profile
 from .calibration_delay import validate_delay_hours
 from .exceptions import PowerwallLocalError
@@ -338,6 +339,8 @@ async def _handle_go_off_grid(hass: HomeAssistant, call: ServiceCall) -> None:
         raise HomeAssistantError("PowerSync not configured")
     if not entry.data.get(CONF_POWERWALL_LOCAL_PAIRED):
         raise HomeAssistantError("Powerwall not paired for local control")
+    if tesla_electric.is_active(entry.data, entry.options):
+        raise HomeAssistantError(tesla_electric.MONITORING_ONLY_MESSAGE)
 
     coordinator = await ensure_coordinator(hass, entry)
     client = (

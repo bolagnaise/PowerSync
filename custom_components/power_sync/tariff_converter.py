@@ -1733,6 +1733,7 @@ def _build_tariff_structure(
         "flow_power": "Flow Power",
         "globird": "Globird",  # Added for safety, though TOU sync should be skipped for Globird
         "octopus": "Octopus Energy",
+        "tesla_electric": "Tesla Electric",
     }
     provider_name = provider_names.get(electricity_provider, electricity_provider.title())
     # Build TOU periods

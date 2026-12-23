@@ -35,6 +35,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
+from .. import tesla_electric
 from ..const import (
     CONF_POWERWALL_LOCAL_PAIRED,
     CONF_POWERWALL_OFFGRID_AS_CURTAILMENT,
@@ -138,7 +139,9 @@ class PowerwallCurtailmentFallback:
         ).get("solar_production_runtime")
         if reason == "negative_import_price" or (production and production.wants_import()):
             return False
-        if not self._is_enabled():
+        if not self._is_enabled() or tesla_electric.is_active(
+            self._entry.data, self._entry.options
+        ):
             return False
         if self._active:
             # Idempotent — already in the state the caller wanted.

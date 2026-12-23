@@ -9,21 +9,21 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "13e8602d4f7fedae2c3ccd2f836a6d6fc9bcaa35f95782acc04369231dc6c2e1",
-      "const.py": "121e07ea12927fefae884284c18b97f704efdd0f1f6132f690c51711d630e9f2",
-      "battery_backend/profiles.py": "3b97c299bc1c344041d289b09a1cdf7f4d9889c397be449a9b264b761696c80f",
+      "config_flow.py": "084af962948841d7306862f3f3ae579ec0faf2a318ace7315ae7fff35859a9c0",
+      "const.py": "ce5c22dd8a6bc5ef53fdc3ebf5cb17a2862c43fe864c9284d9162c97b328f9cb",
+      "battery_backend/profiles.py": "b8f6ca5c51957de5b35222d4dd23eeaa5e815babb3ec086aa5ae8c108ec5ae61",
       "battery_backend/discovery.py": "93d1076c674c458dcfb4a180501e6e86087de5f4c4715b94fee8614783440e79",
       "settings_metadata.py": "d2443be19209667762cf7750dd90099525d4cdbde5cce453eefdfafb6cf5a743",
-      "strings.json": "d56ddf2254025b9856a7b50acc06a92ce8b86a992dcfc0541df84806a34df95a",
-      "translations/en.json": "d56ddf2254025b9856a7b50acc06a92ce8b86a992dcfc0541df84806a34df95a",
+      "strings.json": "93a61a1d23778fa27c00f847c6892ffafdce40c50f45e75f68a2c7e045a4039f",
+      "translations/en.json": "93a61a1d23778fa27c00f847c6892ffafdce40c50f45e75f68a2c7e045a4039f",
       "services.yaml": "b4f708847ac39bbc37bc76e96d7945bd6617ff02f8a6ceda5205cb3de42edbd7",
-      "switch.py": "8935af73e4828a8f1a8991860cbc2bd4507b4e7578a255d9df61559d9ecf057d",
+      "switch.py": "17b340731c377abc00135504a3a0208b08bb901a01ad196d451953793e6a74de",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
       "number.py": "40580ccd7a21f43aa78d46c101c83f1da6a6eaf2f178d2ea8e2ecd299da14263",
-      "sensor.py": "bde1fffe8c9a3acc28f28c08d0422e4f7d50e644966a5411ebde92392557f200",
+      "sensor.py": "8db6c6e4a319cf6e2d0e78096005623ac0844de95dda4385630239b0f0d1af12",
       "binary_sensor.py": "2a35b3dadb1a63f97f5ec8a1094c470d563717b87cceeb844b252894ccb049ae",
       "button.py": "69368d0dc0f8a1a9e336fed0da117103676670003db81d3360fc24bc0e6123b0",
-      "automations/actions.py": "87e01b6e3593f1543113483a1ab0051115c2e8991cc123f84c836bb3e06b3e5f",
+      "automations/actions.py": "5e5f7b7f25e7e9474ea30309e4883c6491cf0dc0b74bf8c39371df6f1b5b39e0",
       "licensing/presentation.py": "86c40df621ad1a3c4d892da1d3989ed7fef405408e164e8ea171eb8dd380e76f",
       "amber_smartshift/__init__.py": "979f85cb66d8ca1e88394cb74ecc275645f2c7598aac3e65f43e4180293ee032",
       "amber_smartshift/client.py": "c713ecb9e1f3ea26ddea2d0b058dc69e779192cdd3a747ee8cf30277358620ec",
@@ -88,6 +88,8 @@
       "PowerSyncConfigFlow.async_step_sungrow",
       "PowerSyncConfigFlow.async_step_tariff_period",
       "PowerSyncConfigFlow.async_step_tariff_season",
+      "PowerSyncConfigFlow.async_step_tesla_electric",
+      "PowerSyncConfigFlow.async_step_tesla_electric_plan",
       "PowerSyncConfigFlow.async_step_tesla_ev_teslemetry_token",
       "PowerSyncConfigFlow.async_step_tesla_provider",
       "PowerSyncConfigFlow.async_step_teslemetry",
@@ -160,6 +162,8 @@
       "PowerSyncOptionsFlow.async_step_tariff_period_options",
       "PowerSyncOptionsFlow.async_step_tariff_season_options",
       "PowerSyncOptionsFlow.async_step_tesla_connection",
+      "PowerSyncOptionsFlow.async_step_tesla_electric_options",
+      "PowerSyncOptionsFlow.async_step_tesla_electric_plan_options",
       "PowerSyncOptionsFlow.async_step_tesla_site",
       "PowerSyncOptionsFlow.async_step_teslemetry_token",
       "PowerSyncOptionsFlow.async_step_weather",
@@ -211,7 +215,8 @@
       "localvolts",
       "nz",
       "octopus",
-      "other"
+      "other",
+      "tesla_electric"
     ],
     "ui_labels": {
       "config.aemo_config.aemo_region": "NEM region",
@@ -536,6 +541,14 @@
       "config.tariff_season.remove_season": "Remove a season",
       "config.tariff_season.season_name": "Season name",
       "config.tariff_season.to_month": "Ends in",
+      "config.tesla_electric.tesla_electric_network": "Electricity network",
+      "config.tesla_electric_plan.daily_supply_charge": "Daily supply charge ($)",
+      "config.tesla_electric_plan.tesla_electric_export_percent": "Export credit (% of market price)",
+      "config.tesla_electric_plan.tesla_electric_midday_rate": "Midday (solar sponge) rate",
+      "config.tesla_electric_plan.tesla_electric_midday_windows": "Midday times",
+      "config.tesla_electric_plan.tesla_electric_offpeak_rate": "Off-peak rate",
+      "config.tesla_electric_plan.tesla_electric_peak_rate": "Peak rate",
+      "config.tesla_electric_plan.tesla_electric_peak_windows": "Peak times",
       "config.tesla_ev_teslemetry_token.tesla_ev_teslemetry_token": "Teslemetry API token",
       "config.tesla_provider.tesla_api_provider": "Powerwall API provider",
       "config.tesla_provider.tesla_ev_api_provider": "Vehicle API provider",
@@ -1011,6 +1024,14 @@
       "options.tesla_connection.tesla_api_provider": "Powerwall API provider",
       "options.tesla_connection.tesla_ev_api_provider": "Vehicle API provider",
       "options.tesla_connection.update_teslemetry_token": "New API token (leave blank to keep current)",
+      "options.tesla_electric_options.tesla_electric_network": "Electricity network",
+      "options.tesla_electric_plan_options.daily_supply_charge": "Daily supply charge ($)",
+      "options.tesla_electric_plan_options.tesla_electric_export_percent": "Export credit (% of market price)",
+      "options.tesla_electric_plan_options.tesla_electric_midday_rate": "Midday (solar sponge) rate",
+      "options.tesla_electric_plan_options.tesla_electric_midday_windows": "Midday times",
+      "options.tesla_electric_plan_options.tesla_electric_offpeak_rate": "Off-peak rate",
+      "options.tesla_electric_plan_options.tesla_electric_peak_rate": "Peak rate",
+      "options.tesla_electric_plan_options.tesla_electric_peak_windows": "Peak times",
       "options.tesla_site.tesla_energy_site_id": "Tesla energy site",
       "options.teslemetry_token.teslemetry_api_token": "API token",
       "options.weather_options.no_solar_installed": "No solar installed",
@@ -1956,6 +1977,34 @@
       "owner": "PowerSyncOptionsFlow.async_step_solplanet_connection",
       "pages": [
         "Battery-Solplanet"
+      ],
+      "disposition": "document_current_route"
+    },
+    {
+      "owner": "PowerSyncConfigFlow.async_step_tesla_electric",
+      "pages": [
+        "Provider-Tesla-Electric"
+      ],
+      "disposition": "document_current_route"
+    },
+    {
+      "owner": "PowerSyncConfigFlow.async_step_tesla_electric_plan",
+      "pages": [
+        "Provider-Tesla-Electric"
+      ],
+      "disposition": "document_current_route"
+    },
+    {
+      "owner": "PowerSyncOptionsFlow.async_step_tesla_electric_options",
+      "pages": [
+        "Provider-Tesla-Electric"
+      ],
+      "disposition": "document_current_route"
+    },
+    {
+      "owner": "PowerSyncOptionsFlow.async_step_tesla_electric_plan_options",
+      "pages": [
+        "Provider-Tesla-Electric"
       ],
       "disposition": "document_current_route"
     }
@@ -8988,6 +9037,166 @@
       "source_line": 12238,
       "group": null,
       "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "config",
+      "form": "tesla_electric",
+      "field": "tesla_electric_network",
+      "label": "Electricity network",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 3759,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "config",
+      "form": "tesla_electric_plan",
+      "field": "tesla_electric_peak_rate",
+      "label": "Peak rate",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 3770,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "config",
+      "form": "tesla_electric_plan",
+      "field": "tesla_electric_peak_windows",
+      "label": "Peak times",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 3770,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "config",
+      "form": "tesla_electric_plan",
+      "field": "tesla_electric_midday_rate",
+      "label": "Midday (solar sponge) rate",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 3770,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "config",
+      "form": "tesla_electric_plan",
+      "field": "tesla_electric_midday_windows",
+      "label": "Midday times",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 3770,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "config",
+      "form": "tesla_electric_plan",
+      "field": "tesla_electric_offpeak_rate",
+      "label": "Off-peak rate",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 3770,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "config",
+      "form": "tesla_electric_plan",
+      "field": "tesla_electric_export_percent",
+      "label": "Export credit (% of market price)",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 3770,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "config",
+      "form": "tesla_electric_plan",
+      "field": "daily_supply_charge",
+      "label": "Daily supply charge ($)",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 3770,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "tesla_electric_options",
+      "field": "tesla_electric_network",
+      "label": "Electricity network",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 18768,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "tesla_electric_plan_options",
+      "field": "tesla_electric_peak_rate",
+      "label": "Peak rate",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 18782,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "tesla_electric_plan_options",
+      "field": "tesla_electric_peak_windows",
+      "label": "Peak times",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 18782,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "tesla_electric_plan_options",
+      "field": "tesla_electric_midday_rate",
+      "label": "Midday (solar sponge) rate",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 18782,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "tesla_electric_plan_options",
+      "field": "tesla_electric_midday_windows",
+      "label": "Midday times",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 18782,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "tesla_electric_plan_options",
+      "field": "tesla_electric_offpeak_rate",
+      "label": "Off-peak rate",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 18782,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "tesla_electric_plan_options",
+      "field": "tesla_electric_export_percent",
+      "label": "Export credit (% of market price)",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 18782,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "tesla_electric_plan_options",
+      "field": "daily_supply_charge",
+      "label": "Daily supply charge ($)",
+      "page": "Provider-Tesla-Electric.md",
+      "source_line": 18782,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
     }
   ],
   "profiles": [
@@ -9192,6 +9401,10 @@
     {
       "id": "localvolts",
       "page": "Provider-Localvolts"
+    },
+    {
+      "id": "tesla_electric",
+      "page": "Provider-Tesla-Electric"
     },
     {
       "id": "flow_power",
@@ -13132,6 +13345,70 @@
     },
     "options.solplanet_connection.solplanet_inverter_efficiency_percent": {
       "page": "Battery-Solplanet",
+      "status": "documented"
+    },
+    "config.tesla_electric.tesla_electric_network": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "config.tesla_electric_plan.tesla_electric_peak_rate": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "config.tesla_electric_plan.tesla_electric_peak_windows": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "config.tesla_electric_plan.tesla_electric_midday_rate": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "config.tesla_electric_plan.tesla_electric_midday_windows": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "config.tesla_electric_plan.tesla_electric_offpeak_rate": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "config.tesla_electric_plan.tesla_electric_export_percent": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "config.tesla_electric_plan.daily_supply_charge": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "options.tesla_electric_options.tesla_electric_network": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "options.tesla_electric_plan_options.tesla_electric_peak_rate": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "options.tesla_electric_plan_options.tesla_electric_peak_windows": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "options.tesla_electric_plan_options.tesla_electric_midday_rate": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "options.tesla_electric_plan_options.tesla_electric_midday_windows": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "options.tesla_electric_plan_options.tesla_electric_offpeak_rate": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "options.tesla_electric_plan_options.tesla_electric_export_percent": {
+      "page": "Provider-Tesla-Electric",
+      "status": "documented"
+    },
+    "options.tesla_electric_plan_options.daily_supply_charge": {
+      "page": "Provider-Tesla-Electric",
       "status": "documented"
     }
   }

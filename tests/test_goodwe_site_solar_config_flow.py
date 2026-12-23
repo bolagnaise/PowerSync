@@ -402,7 +402,7 @@ def _setup_flow(flow: _Flow):
     for name in (
         "_amber_data", "_teslemetry_data", "_site_data", "_aemo_data", "_agl_data",
         "_globird_data", "_covau_data", "_flow_power_data", "_octopus_data",
-        "_localvolts_data", "_epex_data",
+        "_localvolts_data", "_tesla_electric_data", "_epex_data",
     ):
         extras[name] = {}
     obj = flow.bind(flow._class_of(_SETUP_METHODS[0]), _SETUP_METHODS, extras)

@@ -10,6 +10,8 @@ import types
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parent.parent / "custom_components" / "power_sync"
 
@@ -318,6 +320,79 @@ def test_install_uses_published_tag_when_hacs_metadata_stays_stale():
             True,
         ),
     ]
+
+
+@pytest.mark.parametrize(
+    ("features", "installed", "listed", "published", "expected_version"),
+    [
+        # HACS cached 2.12.2173 while 2.12.2186 was already published (#480).
+        (3, "2.12.2171", "2.12.2173", "2.12.2186", "v2.12.2186"),
+        (3, "2.12.2171", "2.12.2186", "2.12.2186", None),
+        # A newer listed version (e.g. a beta) is never downgraded.
+        (3, "2.12.2171", "2.12.2190", "2.12.2186", None),
+        # Lookup unavailable, no version support, or branch tracking.
+        (3, "2.12.2171", "2.12.2173", None, None),
+        (1, "2.12.2171", "2.12.2173", "2.12.2186", None),
+        (3, "abc1234", "def5678", "2.12.2186", None),
+    ],
+)
+def test_pending_hacs_update_installs_newest_published_release(
+    monkeypatch, features, installed, listed, published, expected_version
+):
+    state = _State(
+        "update.powersync_update",
+        "on",
+        {
+            "friendly_name": "PowerSync update",
+            "supported_features": features,
+            "installed_version": installed,
+            "latest_version": listed,
+        },
+    )
+    hass = _Hass([state])
+
+    async def _published_release(_hass):
+        if published is None:
+            return None
+        return auto_update.PublishedRelease(f"v{published}", published)
+
+    monkeypatch.setattr(
+        auto_update, "async_get_latest_published_release", _published_release
+    )
+    result = asyncio.run(auto_update.async_install_power_sync_update(hass))
+
+    expected = {"entity_id": "update.powersync_update"}
+    if expected_version:
+        expected["version"] = expected_version
+    assert result.action == auto_update.AUTO_UPDATE_ACTION_INSTALLED
+    assert [
+        data for domain, service, data, _ in hass.services.calls
+        if (domain, service) == ("update", "install")
+    ] == [expected]
+
+
+def test_malformed_release_response_is_treated_as_unavailable(monkeypatch):
+    """A bad GitHub reply must not stop the listed update installing."""
+
+    class _Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def json(self):
+            raise ValueError("not JSON")
+
+    helper = types.ModuleType("homeassistant.helpers.aiohttp_client")
+    helper.async_get_clientsession = lambda _hass: types.SimpleNamespace(
+        get=lambda *_args, **_kwargs: _Response()
+    )
+    monkeypatch.setitem(sys.modules, helper.__name__, helper)
+
+    assert asyncio.run(auto_update.async_get_latest_published_release(None)) is None
 
 
 def test_stale_hacs_metadata_fails_closed_without_specific_version_support():

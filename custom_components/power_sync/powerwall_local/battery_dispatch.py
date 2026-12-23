@@ -2,8 +2,9 @@
 
 Thanks to Scotty (cool.scotty) and Brett (Teslemetry). Scotty identified and
 tested the timed local command. Unlike tariff-based
-dispatch, it requests battery watts directly. Every renewal uses fresh local
-telemetry and the caller's current safety/ownership gates.
+dispatch, it requests battery watts directly. Every check uses fresh local
+telemetry and the caller's current safety/ownership gates, and sends a new
+command only when the running one no longer fits or its lease is ending.
 """
 
 from __future__ import annotations
@@ -80,7 +81,9 @@ class GridChargingPermissionError(ValueError):
 
 
 _LOGGER = logging.getLogger(__name__)
-LEASE_SECONDS = 30
+# The gateway ends an accepted command by itself after this long, so the battery
+# stops even when Home Assistant or its network does not come back.
+LEASE_SECONDS = 120
 # A signed dispatch command expires this long after signing (transport
 # _SIGNATURE_TTL_SECONDS); the gateway cannot start it any later.
 DISPATCH_SIGNATURE_TTL_SECONDS = 12
@@ -90,7 +93,24 @@ _LEASE_BOUND_MARGIN_SECONDS = 3
 _GATEWAY_PERMISSION_DENIED = 7
 # google.rpc UNIMPLEMENTED: a firmware without the command refuses it for good too.
 _GATEWAY_UNIMPLEMENTED = 12
+# How often a running dispatch is checked against fresh telemetry. A check sends
+# a new command only when the running one no longer fits (see _command_still_fits).
 RENEW_SECONDS = 10
+# Re-send an unchanged command once this many checks or fewer fit in its lease.
+LEASE_REFRESH_CHECKS = 4
+CLOUD_LEASE_REFRESH_CHECKS = 2
+# Release retries, one per check interval: enough to outlast a full lease plus
+# its signature window.
+RELEASE_ATTEMPTS = 14
+# Keep the running command while it is no more than this above what the limits
+# allow, or this far from the requested power.
+HOLD_LIMIT_TOLERANCE_W = 100
+HOLD_TARGET_TOLERANCE_W = 250
+# Re-send a command this old when the measured battery power is not following
+# it, in case the gateway ended it early. Also the shortest repeat interval for
+# a battery that cannot reach the power, such as one tapering near full.
+HOLD_VERIFY_SECONDS = 30
+HOLD_FOLLOW_TOLERANCE = .25
 TELEMETRY_MAX_AGE_SECONDS = 5
 # Shortest pause before re-reading after a renewal skipped an incomplete sample.
 TELEMETRY_WAIT_MIN_PAUSE_SECONDS = 1
@@ -493,7 +513,7 @@ class LocalBatteryDispatch:
 
     persist() records intent BEFORE the first command. stop() clears it only
     after the specific resume acknowledgement. A lost process can leave at
-    most a thirty-second hardware lease; restart cleanup never replays power.
+    most one LEASE_SECONDS hardware lease; restart cleanup never replays power.
     """
 
     def __init__(self, client, config, allowed, persist, stopped, guarded_write=None, acknowledged=None, failed=None,
@@ -544,6 +564,10 @@ class LocalBatteryDispatch:
         # a read that did not connect, or a command it did not take.
         self.released_for_gateway_fault = False
         self._lease_until = 0.0
+        # The start() whose accepted command is running, if any.
+        self._lease_generation = None
+        self._commanded_at = 0.0
+        self._force_write = False
         self._telemetry_wait_used = False
         self._renewal_sample = None
 
@@ -584,6 +608,8 @@ class LocalBatteryDispatch:
             if (expected_generation is None or self.charge_generation != expected_generation
                     or time.monotonic() >= self._deadline):
                 return None
+            # The caller needs the gateway to acknowledge the exact reservation.
+            self._force_write = True
             try:
                 watts = await self._write_with_limit_retry()
             except BaseException as err:
@@ -592,6 +618,8 @@ class LocalBatteryDispatch:
                 await self._cancel_task()
                 await self._release()
                 raise
+            finally:
+                self._force_write = False
             return {"generation": self._generation, "battery_power_w": watts,
                     "acknowledged_at": time.time()}
 
@@ -633,13 +661,47 @@ class LocalBatteryDispatch:
         return CLOUD_LEASE_SECONDS if self._cloud_route() else LEASE_SECONDS
 
     def _renew_seconds(self) -> int:
-        # Renew on the cloud cadence only when the accepted lease leaves the
-        # same slack as on the LAN. The first cloud command after a local
-        # refusal still carries a LAN-sized lease.
+        # Check on the cloud cadence only when the accepted lease leaves room
+        # for a missed check. A command near the deadline can be shorter.
         accepted = getattr(self, "_accepted_lease_seconds", 0)
-        if self._cloud_route() and accepted - CLOUD_RENEW_SECONDS >= LEASE_SECONDS - RENEW_SECONDS:
+        if self._cloud_route() and accepted >= CLOUD_RENEW_SECONDS * (CLOUD_LEASE_REFRESH_CHECKS + 1):
             return CLOUD_RENEW_SECONDS
         return RENEW_SECONDS
+
+    def _command_still_fits(self, watts, target, snapshot, config, remaining) -> bool:
+        """True when the running command can continue without a new write.
+
+        Every write is a signed request the gateway must act on, so an
+        unchanged command is not repeated. ``watts`` is what fresh telemetry
+        and the current limits would request now.
+        """
+        if (self._force_write or self._lease_generation != self._generation
+                or self._pending_watts is not None):
+            return False
+        now = time.monotonic()
+        checks = CLOUD_LEASE_REFRESH_CHECKS if self._cloud_route() else LEASE_REFRESH_CHECKS
+        # A lease that already reaches the deadline has nothing to extend.
+        if (self._lease_until - now < checks * self._renew_seconds()
+                and now + remaining > self._lease_until + 1):
+            return False
+        measured = snapshot.battery_w
+        if (now - self._commanded_at >= HOLD_VERIFY_SECONDS and type(measured) in (int, float)
+                and not abs(measured - self._last_watts) <= max(
+                    HOLD_TARGET_TOLERANCE_W, HOLD_FOLLOW_TOLERANCE * abs(self._last_watts))):
+            return False
+        running, wanted = abs(self._last_watts), abs(watts)
+        if self._target_basis == "battery_output":
+            # An exact output: too little can breach a site limit as well as
+            # too much (a solar-only charge that leaves solar to export).
+            return abs(running - wanted) <= HOLD_LIMIT_TOLERANCE_W
+        # The most the limits allow, whatever power was requested. A
+        # target below the request was itself cut by the network envelope.
+        ceiling = target if target < self._target else TIMED_DISPATCH_MAX_W * 10
+        allowed = abs(battery_watts(self._mode, ceiling, snapshot, config,
+                                    target_basis=self._target_basis))
+        if running > allowed + HOLD_LIMIT_TOLERANCE_W:
+            return False
+        return abs(running - wanted) <= HOLD_TARGET_TOLERANCE_W
 
     def _permission_refused(self, operation: str) -> bool:
         """The gateway explicitly refused this exact request as not permitted."""
@@ -1066,6 +1128,13 @@ class LocalBatteryDispatch:
                 current_config[f"gateway_{self._mode}_limit_w"] = self._device_limit(self._mode)
             watts = battery_watts(self._mode, target, snapshot, current_config, target_basis=self._target_basis,
                                   output_mode=self._output_mode)
+            if self._command_still_fits(watts, target, snapshot, current_config, remaining):
+                self._telemetry_wait_used = False
+                self._note_grid_import_estimate(snapshot)
+                if self.acknowledged is not None:
+                    await self.acknowledged(
+                        self._last_watts, max(0, math.floor(self._lease_until - time.monotonic())))
+                return True
             self._command_may_have_reached = True
             self._resume_confirmed = False
             self._pending_watts = watts
@@ -1112,10 +1181,12 @@ class LocalBatteryDispatch:
             self._pending_watts = None
             # The gateway runs this command until at least this time.
             self._lease_until = submitted_at + remaining
+            self._lease_generation = self._generation
+            self._commanded_at = submitted_at
+            _LOGGER.debug("Powerwall battery command accepted: %.0f W for %d s", watts, remaining)
             self._accepted_lease_seconds = remaining
             self._telemetry_wait_used = False
-            self.grid_import_estimate_w = (_number(snapshot.load_w, "home power")
-                - _number(snapshot.solar_w, "solar power") - watts) if self._target_basis == "grid_import" else None
+            self._note_grid_import_estimate(snapshot)
             if self.acknowledged is not None:
                 await self.acknowledged(watts, remaining)
             return True
@@ -1146,6 +1217,10 @@ class LocalBatteryDispatch:
         else:
             await write(self._target)
         return self._last_watts
+
+    def _note_grid_import_estimate(self, snapshot):
+        self.grid_import_estimate_w = (_number(snapshot.load_w, "home power")
+            - _number(snapshot.solar_w, "solar power") - self._last_watts) if self._target_basis == "grid_import" else None
 
     async def _renew(self):
         try:
@@ -1188,14 +1263,16 @@ class LocalBatteryDispatch:
                 self.released_for_telemetry_gap = isinstance(
                     err, (_MissingTelemetryReading, _TelemetryUnreachable))
                 self._note_gateway_fault(err)
-            # Retry release only; never renew power after a failed cycle.
-            for attempt in range(3):
+            # Retry release only; never renew power after a failed cycle. Keep
+            # trying while the last command could still be running, so a gateway
+            # that comes back is released without waiting for the lease to end.
+            for attempt in range(RELEASE_ATTEMPTS):
                 try:
                     async with self._lock:
                         await self._release()
                     return
                 except Exception:
-                    if attempt < 2:
+                    if attempt < RELEASE_ATTEMPTS - 1:
                         await asyncio.sleep(RENEW_SECONDS)
                     else:
                         _LOGGER.error("Powerwall local cleanup remains pending for restart or manual retry")
@@ -1352,6 +1429,7 @@ class LocalBatteryDispatch:
             self._pending_watts = None
             self._last_watts = 0.0
             self._lease_until = 0.0
+            self._lease_generation = None
             if retain_intent:
                 return
             await self._restore_grid_charging(restore_grid_charging)

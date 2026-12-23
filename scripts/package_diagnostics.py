@@ -21,7 +21,7 @@ def build(output,*,require_clean=False):
         'diagnostics_access/__init__.py','diagnostics_access/wire.py','diagnostics_access/bridge.py',
         'diagnostics_access/provision.py','ha_read/__init__.py','ha_read/reader.py')}
     files['__main__.py'] = b'from diagnostics_access.bridge import main\nmain()\n'
-    files['requirements.txt'] = b'cryptography==46.0.7\n'
+    files['requirements.txt'] = b'cryptography==50.0.2\n'
     target = output/'powersync-diagnostics-bridge.zip'
     with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for name, raw in sorted(files.items()):

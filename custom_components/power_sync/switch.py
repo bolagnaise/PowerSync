@@ -76,6 +76,7 @@ from .const import (
     TESLA_CAPABILITY_WAIT_SECONDS,
     POWERWALL_LOCAL_POLL_INTERVAL,
 )
+from . import tesla_electric
 from .monitoring import async_prepare_monitoring_handoff, finish_monitoring_handoff
 from .tesla_grid_control import tesla_grid_charging_enabled_from_site_info
 
@@ -184,6 +185,8 @@ async def _reoptimize_if_enabled(coordinator: Any, changed: bool) -> None:
         and bool(getattr(coordinator, "enabled", False))
         and hasattr(coordinator, "force_reoptimize")
     ):
+        if supersede := getattr(coordinator, "supersede_unfinished_solve", None):
+            supersede()
         await coordinator.force_reoptimize()
 
 
@@ -1336,9 +1339,17 @@ class MonitoringModeSwitch(SwitchEntity):
             ),
         ) == SUNGROW_CONNECTION_IHOMEMANAGER
 
+    def _locked_reason(self) -> str | None:
+        """Return why monitoring mode can never be turned off, if it can't."""
+        if self._telemetry_only():
+            return "telemetry_only_connection"
+        if tesla_electric.is_active(self._entry.data, self._entry.options):
+            return "electricity_plan"
+        return None
+
     def _current_value(self) -> bool:
         """Read the current config-entry option instead of a startup cache."""
-        if self._telemetry_only():
+        if self._locked_reason():
             return True
         return bool(
             self._entry.options.get(
@@ -1359,8 +1370,8 @@ class MonitoringModeSwitch(SwitchEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Tell dashboards when turning monitoring off would be refused."""
-        if self._telemetry_only():
-            return {"locked_on": True, "locked_reason": "telemetry_only_connection"}
+        if locked_reason := self._locked_reason():
+            return {"locked_on": True, "locked_reason": locked_reason}
         pending = (
             self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
             .get("monitoring_restore_pending")
@@ -1416,10 +1427,12 @@ class MonitoringModeSwitch(SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable monitoring mode — resume normal battery/inverter control."""
-        if self._telemetry_only():
+        if locked_reason := self._locked_reason():
             _LOGGER.warning(
-                "Monitoring mode cannot be disabled for the telemetry-only "
-                "Sungrow iHomeManager connection"
+                "Monitoring mode cannot be disabled: %s",
+                tesla_electric.MONITORING_ONLY_MESSAGE
+                if locked_reason == "electricity_plan"
+                else "the Sungrow iHomeManager connection is telemetry-only",
             )
             self._attr_is_on = True
             self.async_write_ha_state()

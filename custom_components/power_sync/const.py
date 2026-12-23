@@ -756,6 +756,7 @@ AEMO_SENSOR_30MIN_PATTERN = "sensor.aemo_nem_{region}_current_30min_forecast"
 ELECTRICITY_PROVIDERS = {
     "amber": "Amber Electric — real-time wholesale pricing (AU)",
     "localvolts": "Localvolts — 5-minute NEM wholesale pricing (AU)",
+    "tesla_electric": "Tesla Electric — Dynamic Plan, time-of-use import and 90% wholesale export (AU)",
     "flow_power": "Flow Power — wholesale with Happy Hour exports (AU)",
     "agl": "AGL Battery Rewards — evening peak feed-in tariff (AU)",
     "globird": "Globird — static tariff with AEMO spike export (AU)",

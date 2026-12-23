@@ -1935,6 +1935,36 @@ def _scheduled_ble_prefix(
     return None
 
 
+def _ble_complete_on_current_link(
+    hass: HomeAssistant, prefix: str, *, after: datetime | None = None,
+) -> bool:
+    """Whether the bridge reported Complete on its current link and nothing shows draw.
+
+    A dropped link leaves stale readings, so Complete must have been received
+    since the link came up and, when given, after ``after``. No BLE current or
+    power reading of any age may show draw.
+    """
+    from ..tesla_ble import (
+        get_tesla_ble_charge_current_state, get_tesla_ble_charge_power_state,
+        get_tesla_ble_charging_state, get_tesla_ble_connected_at,
+        get_tesla_ble_observed_at,
+    )
+
+    charging = get_tesla_ble_charging_state(hass, prefix)
+    if str(getattr(charging, "state", "")).strip().lower() != "complete":
+        return False
+    observed_at = get_tesla_ble_observed_at(hass, charging)
+    connected_at = get_tesla_ble_connected_at(hass, prefix)
+    if connected_at is None or not _datetime_is_after(observed_at, connected_at):
+        return False
+    if after is not None and not _datetime_is_after(observed_at, after):
+        return False
+    return not any(map(_reading_shows_draw, (
+        get_tesla_ble_charge_power_state(hass, prefix),
+        get_tesla_ble_charge_current_state(hass, prefix),
+    )))
+
+
 async def _scheduled_tesla_charge_complete(
     hass: HomeAssistant, config_entry: ConfigEntry, vehicle_id: str,
 ) -> bool:
@@ -1953,7 +1983,9 @@ async def _scheduled_tesla_charge_complete(
         ):
             return str(getattr(charging, "state", "")).strip().lower() == "complete"
     if vehicle_id.startswith("ble_"):
-        return False
+        # No other source to ask. The bridge stays quiet once a car has
+        # finished, so an ageing Complete is not a reason to wake it.
+        return bool(prefix) and _ble_complete_on_current_link(hass, prefix)
     # Resolve the same exact-vehicle sensor that the Scheduled release reads.
     entity_id = await _get_tesla_ev_entity(
         hass, r"sensor\..*_(charging_state|charging|charge_state)(?:_\d+)?$",
@@ -2071,12 +2103,6 @@ def _dynamic_tesla_charge_complete_hold(
     confirmed Start. No measured BLE current or power reading of any age, and
     no measured site EV power, may show draw.
     """
-    from ..tesla_ble import (
-        get_tesla_ble_charge_current_state, get_tesla_ble_charge_power_state,
-        get_tesla_ble_charging_state, get_tesla_ble_connected_at,
-        get_tesla_ble_observed_at,
-    )
-
     params = state.get("params") or {}
     if params.get("charger_type", "tesla") != "tesla" or not isinstance(live_status, dict):
         return False
@@ -2088,22 +2114,9 @@ def _dynamic_tesla_charge_complete_hold(
         else vehicle_id
     )
     prefix = _scheduled_ble_prefix(hass, config_entry, target_vehicle_id)
-    if not prefix:
-        return False
-    charging = get_tesla_ble_charging_state(hass, prefix)
-    if str(getattr(charging, "state", "")).strip().lower() != "complete":
-        return False
-    observed_at = get_tesla_ble_observed_at(hass, charging)
-    connected_at = get_tesla_ble_connected_at(hass, prefix)
-    if connected_at is None or not _datetime_is_after(observed_at, connected_at):
-        return False
-    started_at = state.get("last_start_command_at")
-    if started_at is not None and not _datetime_is_after(observed_at, started_at):
-        return False
-    return not any(map(_reading_shows_draw, (
-        get_tesla_ble_charge_power_state(hass, prefix),
-        get_tesla_ble_charge_current_state(hass, prefix),
-    )))
+    return bool(prefix) and _ble_complete_on_current_link(
+        hass, prefix, after=state.get("last_start_command_at"),
+    )
 
 
 def _hold_dynamic_tesla_at_charge_complete(
@@ -20100,6 +20113,21 @@ async def _dynamic_ev_update_surplus(
             params.get("charger_type", "tesla") == "tesla"
             and state.get("transport_recovery_pending")
         )
+        if (
+            params.get("charger_type", "tesla") == "tesla"
+            and not tesla_start_pending
+            and not restart_telemetry_pending
+            and current_vehicle_power_available
+            and current_vehicle_charging_state == "stopped"
+            and current_amps >= _TESLA_STOPPED_ACCESSORY_MAX_AMPS
+            and observed_current_power_kw
+            < _TESLA_STOPPED_ACCESSORY_MAX_AMPS * voltage * phases / 1000
+        ):
+            # Cabin overheat protection or climate draw on a stopped car is
+            # not a charge. Counting it as one only moved the amps up and down
+            # and never sent the Start (ticket 231). A stopped report alone can
+            # lag, so the draw must also be well short of the commanded rate.
+            effective_current_amps = 0
         if effective_current_amps == 0 or tesla_start_pending:
             # An uncertain Start retains possible draw in current_amps. Missing
             # telemetry must not let that reservation bypass fresh-read recovery.
@@ -20288,6 +20316,23 @@ async def _dynamic_ev_update_surplus(
         _LOGGER.debug(
             "Solar surplus EV: holding %sA (wanted %sA) until the car reports "
             "the last rate change",
+            effective_current_amps,
+            new_amps,
+        )
+        new_amps = effective_current_amps
+    elif (
+        new_amps > effective_current_amps > 0
+        and load_probe_amps is None
+        and _site_sample_predates_ev_rate_change(live_status, state)
+    ):
+        # The opposite skew: the car already reports its new draw while the
+        # cached site reading was measured before it. Adding that draw back to
+        # a grid reading that never saw it invents surplus: 9.2 kW of solar
+        # read as 13.8 kW and took a car from 12 A to 16 A (ticket 231).
+        # Cuts are never held.
+        _LOGGER.debug(
+            "Solar surplus EV: holding %sA (wanted %sA) until a site reading "
+            "includes the last rate change",
             effective_current_amps,
             new_amps,
         )

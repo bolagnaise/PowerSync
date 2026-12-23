@@ -195,6 +195,29 @@ Leave the records, pairing and bindings intact. The action returns
 `success: false` with a reason when required proof or scope is missing. A refusal
 is not permission to clear a journal or manually enable the BLE switch.
 
+<a id="ble-recovery-blockers"></a>
+
+#### Find what blocks recovery
+
+If recovery answers `non_stop_or_unproven_history`, run
+`power_sync.get_ble_recovery_status` and read `binding_blockers`. It compares
+each held command with the bridge as it is now. It changes nothing.
+
+| Value | Meaning |
+| --- | --- |
+| `esphome_entry_changed` | The bridge was removed and added again in ESPHome. |
+| `device_changed`, `entity_unique_id_changed`, `entity_platform_changed` | The saved control now belongs to a different device or firmware identity. |
+| `entity_renamed` | The saved control has a new entity ID. Restore its original name. |
+| `entity_missing_or_disabled`, `charger_entity_missing_or_disabled` | The saved control or the bridge's Charger switch is missing or disabled. |
+| `pairing_settings_changed` | The EV provider, BLE prefix or vehicle mapping changed after the command. |
+| `quarantine_bridge_changed`, `vehicle_changed`, `saved_route_changed` | The record belongs to a different bridge, vehicle or route. |
+| `attempt_record_missing`, `unsupported_operation`, `not_a_bridge_command` | Bridge recovery cannot cover this record. |
+
+When `saved_ev_provider` appears, the EV provider setting is the only pairing
+setting that changed. Select that provider again, run recovery, then change it
+back if you need to. An empty list means the saved bindings match; recovery
+still checks the complete inventory and fresh readings from the car.
+
 If all records were durably released but a bridge unlock was interrupted, repeat
 the **same complete inventory**. PowerSync checks the completed incident and
 collects fresh proof before finishing that exact generation's unlock. It does

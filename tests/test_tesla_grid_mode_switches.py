@@ -869,5 +869,13 @@ def test_monitoring_switch_tells_dashboards_when_it_cannot_be_turned_off():
     assert locked.is_on is True
     assert entry.options["monitoring_mode"] is True
 
+    # Tesla Electric's plan terms allow monitoring only, whatever the option says.
+    entry, plan = make({"electricity_provider": "tesla_electric", "monitoring_mode": False})
+    assert plan.is_on is True
+    assert plan.extra_state_attributes == {"locked_on": True, "locked_reason": "electricity_plan"}
+    entry.options["monitoring_mode"] = True
+    asyncio.run(plan.async_turn_off())
+    assert entry.options["monitoring_mode"] is True
+
     _, direct = make({"sungrow_connection_type": "direct", "monitoring_mode": True})
     assert direct.extra_state_attributes == {}

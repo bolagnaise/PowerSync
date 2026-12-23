@@ -244,9 +244,9 @@ def test_cloud_route_uses_longer_leases_and_renewals():
     dispatch.client = SimpleNamespace(dispatch_route="cloud",
                                       dispatch_signature_ttl_seconds=cloud_mod.CLOUD_SIGNATURE_TTL_SECONDS)
     assert dispatch._lease_seconds() == cloud_mod.CLOUD_LEASE_SECONDS
-    # The first cloud command after a local refusal carries a LAN-sized lease:
-    # renew on the LAN cadence so it doesn't lapse.
-    dispatch._accepted_lease_seconds = battery_dispatch.LEASE_SECONDS
+    # A short command near the deadline is checked on the LAN cadence so it
+    # doesn't lapse.
+    dispatch._accepted_lease_seconds = 30
     assert dispatch._renew_seconds() == battery_dispatch.RENEW_SECONDS
     dispatch._accepted_lease_seconds = cloud_mod.CLOUD_LEASE_SECONDS
     assert dispatch._renew_seconds() == cloud_mod.CLOUD_RENEW_SECONDS

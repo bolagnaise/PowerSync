@@ -72,6 +72,8 @@ class SolarProductionRuntime:
         retail = {
             "amber": self.coordinators[0], "localvolts": self.coordinators[1],
             "octopus": self.coordinators[2], "epex": self.coordinators[3],
+            # Tesla Electric publishes retail rows in the AEMO coordinator slot.
+            "tesla_electric": self.data.get("aemo_sensor_coordinator"),
         }.get(provider)
         return current_import_price((retail,), datetime.now(timezone.utc))
 

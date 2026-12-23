@@ -2400,6 +2400,7 @@ def test_native_optimizer_saves_daily_supply_charge_for_custom_tou(
     namespace = {
         **{name: value for name, value in vars(constants).items() if name.isupper()},
         "__package__": settings.__package__,
+        "tesla_electric": load_power_sync_submodule("tesla_electric"),
         "_default_optimizer_specs_for": lambda system: (10000, 5000, 5000),
         "merge_optimization_section_input": settings.merge_optimization_section_input,
         "parse_cost_neutral_daily_target": load_power_sync_submodule(
@@ -2657,7 +2658,7 @@ def test_options_optimization_uses_effective_battery_system():
     assert "battery_system = self._effective_battery_system()" in method_source
     assert "is_custom = battery_system == BATTERY_SYSTEM_CUSTOM" in method_source
     assert "if is_custom:\n                optimization_provider = OPT_PROVIDER_POWERSYNC" in method_source
-    assert "if is_custom or is_sungrow_ihomemanager:" in method_source
+    assert "if is_custom or is_sungrow_ihomemanager or tesla_electric.is_active(" in method_source
     assert "monitoring_mode = True" in method_source
 
 

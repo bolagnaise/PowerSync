@@ -6,7 +6,60 @@ This endpoint never refreshes, restarts, unlocks or reconciles a producer.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
+
+
+_EV_PROVIDERS = ("fleet_api", "tesla_ble", "teslemetry_bt", "both")
+
+
+def _binding_blockers(hass: Any, entry: Any, runtime: dict, ref: dict, record: Any) -> tuple[list[str], str | None]:
+    """Name each saved-binding check that would refuse this record's recovery.
+
+    Explains the recovery action's own guards without relaxing any of them.
+    The second value is the EV provider setting that was active when the
+    record was saved, when changing only that setting explains the mismatch.
+    """
+    from . import tesla_ev_recovery as manager
+
+    if not isinstance(record, dict) or not record:
+        return ["attempt_record_missing"], None
+    route = record.get("route")
+    if not isinstance(route, dict) or route.get("kind") != "ble":
+        return ["not_a_bridge_command"], None
+    blockers = []
+    if record.get("operation") not in {"start", "stop", "rate", "limit"}:
+        blockers.append("unsupported_operation")
+    if manager._record_compatible(hass, entry, runtime, ref["vehicle_id"], record):
+        charger = manager._identity(hass, f"switch.{route.get('prefix')}_charger")
+        if charger is None:
+            blockers.append("charger_entity_missing_or_disabled")
+        elif not manager._liability_matches_stock_scope(ref, charger):
+            blockers.append("quarantine_bridge_changed")
+        return blockers, None
+    saved = route.get("entity_identity")
+    saved = saved if isinstance(saved, dict) else {}
+    current = manager._identity(hass, str(route.get("entity_id") or ""))
+    if current is None:
+        blockers.append("entity_renamed" if manager._renamed_entity(hass, saved)
+                        else "entity_missing_or_disabled")
+    else:
+        blockers.extend(code for field, code in (
+            ("platform", "entity_platform_changed"), ("config_entry_id", "esphome_entry_changed"),
+            ("device_id", "device_changed"), ("unique_id", "entity_unique_id_changed"),
+        ) if current.get(field) != saved.get(field))
+    if route.get("vehicle_id") not in (None, ref["vehicle_id"]):
+        blockers.append("vehicle_changed")
+    saved_provider = None
+    if route.get("pairing_digest") != manager._pairing_digest(entry, route, identity=saved):
+        blockers.append("pairing_settings_changed")
+        for provider in _EV_PROVIDERS:
+            probe = SimpleNamespace(entry_id=entry.entry_id, data=entry.data,
+                                    options={**entry.options, "ev_provider": provider})
+            if route.get("pairing_digest") == manager._pairing_digest(probe, route, identity=saved):
+                saved_provider = provider
+                break
+    return blockers or ["saved_route_changed"], saved_provider
 
 
 def ble_recovery_status(hass: Any, entry: Any) -> dict[str, Any]:
@@ -29,10 +82,13 @@ def ble_recovery_status(hass: Any, entry: Any) -> dict[str, Any]:
         record = root.get("vehicles", {}).get(ref["vehicle_id"], {}).get("attempts", {}).get(ref.get("attempt_id"), {})
         operation = record.get("operation", "unknown")
         route = record.get("route") or {}
+        blockers, saved_provider = _binding_blockers(hass, entry, runtime, ref, record)
         rows.append({
             "vehicle_id": ref["vehicle_id"], "attempt_id": ref.get("attempt_id"),
             "hazard_id": ref.get("hazard_id"), "operation": operation,
             "transport": route.get("kind", ref.get("kind", "unknown")),
+            "binding_blockers": blockers,
+            **({"saved_ev_provider": saved_provider} if saved_provider else {}),
         })
     operations = sorted({row["operation"] if isinstance(row["operation"], str) else "unknown" for row in rows})
     # This is a candidate pathway only. The operator action still validates
@@ -89,6 +145,8 @@ def ble_recovery_status(hass: Any, entry: Any) -> dict[str, Any]:
         "recovery": {
             "required": bool(rows or pending), "operations": operations,
             "pending_commit_incidents": [item["incident_id"] for item in pending],
+            # Why recovery would answer ``non_stop_or_unproven_history``.
+            "binding_blockers": sorted({code for row in rows for code in row["binding_blockers"]}),
             "candidate_service": (pending_service if pending else
                                   "power_sync.recover_ble_stop_history" if stop_only else
                                   "power_sync.recover_ble_command_history" if charging_history or held_only else None),

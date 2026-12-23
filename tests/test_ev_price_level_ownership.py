@@ -5160,6 +5160,39 @@ def test_scheduled_charge_complete_car_does_not_pulse_preserve(fake_actions, mon
     assert state.get("active") is False
 
 
+def test_scheduled_complete_reading_expiring_between_starts_does_not_pulse_preserve(
+    fake_actions, monkeypatch,
+):
+    """Ticket 480: the failed Start refreshed Complete, which forgot the failure."""
+    fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=False)
+    # Complete is stale, the Start refreshes it, then it goes stale again.
+    fake_actions._scheduled_tesla_charge_complete = AsyncMock(side_effect=[False, True, True] * 3)
+
+    hass = _FakeHass()
+    runtime = hass.data["power_sync"]["entry-1"]
+    runtime["automation_store"]._data["scheduled_charging"] = {"preserve_home_battery": True}
+    published = []
+    state = runtime.setdefault("scheduled_ev_preserve_state", {})
+    runtime["optimization_coordinator"] = SimpleNamespace(
+        request_ev_preservation_refresh=lambda: published.append(bool(state.get("active"))),
+    )
+    monkeypatch.setattr(
+        ev_planner,
+        "discover_all_tesla_vehicles",
+        AsyncMock(return_value=[{"vin": VIN, "source": "fleet_api"}]),
+    )
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    monkeypatch.setattr(ev_planner, "is_ev_actively_charging", AsyncMock(return_value=False))
+
+    executor = ev_planner.ScheduledChargingExecutor(hass, _FakeConfigEntry())
+    for _ in range(9):
+        assert asyncio.run(executor._start_charging("Scheduled window")) is False
+
+    assert fake_actions._action_start_ev_charging_dynamic.await_count == 3
+    assert published == [True, False]
+
+
 @pytest.mark.parametrize("drawing", [False, True])
 def test_scheduled_failed_start_does_not_pulse_preserve(fake_actions, monkeypatch, drawing):
     """Ticket 480: each failed Start retry requested then cleared preserve."""

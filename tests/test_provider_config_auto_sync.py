@@ -32,7 +32,7 @@ def _handler_globals() -> dict:
     sys.modules[package_name] = package
     globals_: dict = {}
     try:
-        for module_name in ("const", "currency", "zerohero"):
+        for module_name in ("const", "currency", "zerohero", "tesla_electric"):
             spec = importlib.util.spec_from_file_location(
                 f"{package_name}.{module_name}",
                 INIT_PATH.parent / f"{module_name}.py",
@@ -44,6 +44,7 @@ def _handler_globals() -> dict:
                 name: value for name, value in vars(module).items()
                 if not name.startswith("__")
             })
+            globals_[module_name] = module
     finally:
         for name in list(sys.modules):
             if name == package_name or name.startswith(package_name + "."):
@@ -174,6 +175,31 @@ def test_spike_settings_save_reloads_existing_handler(class_name, payload):
     for key, value in payload.items():
         saved_key = {"enabled": "aemo_spike_enabled", "region": "aemo_region"}.get(key, key)
         assert entry.options[saved_key] == value
+
+
+def test_saving_the_tesla_electric_plan_forces_monitoring_mode():
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={
+        "electricity_provider": "tesla_electric", "monitoring_mode": False,
+    })
+    hass = SimpleNamespace(data={"power_sync": {entry.entry_id: {}}}, config_entries=SimpleNamespace(
+        async_entries=lambda domain: [entry],
+        async_update_entry=lambda entry, *, options: setattr(entry, "options", options),
+    ))
+    async def request_json():
+        return {"aemo_spike_threshold": 5000}
+    handoffs = []
+    async def prepare(hass, entry):
+        handoffs.append(entry.options["monitoring_mode"])
+    post, _ = _settings_post("ProviderConfigView")
+    post.__globals__.update(
+        async_prepare_monitoring_handoff=prepare,
+        finish_monitoring_handoff=lambda *_: handoffs.append("finished"),
+    )
+    response = asyncio.run(post(SimpleNamespace(_hass=hass), SimpleNamespace(json=request_json)))
+    assert response.status == 200, response.payload
+    assert entry.options["monitoring_mode"] is True
+    # The battery is released before Monitoring Mode takes effect.
+    assert handoffs == [False, "finished"]
 
 
 def test_provider_config_demand_charge_updates_use_the_reload_lifecycle():

@@ -457,7 +457,7 @@ def test_ev_price_recommendation_reads_localvolts_earnings_as_positive():
     view = next(node for node in tree.body
                 if isinstance(node, ast.ClassDef) and node.name == "PriceRecommendationView")
     view_source = ast.get_source_segment(source, view)
-    assert 'electricity_provider in ("amber", "flow_power", "localvolts")' in view_source
+    assert 'electricity_provider in ("amber", "flow_power", "localvolts", "tesla_electric")' in view_source
     assert '"localvolts_coordinator"' in view_source
     assert 'export_price_cents = -price.get("perKwh", -8.0)' in view_source
 

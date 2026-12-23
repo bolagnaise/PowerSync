@@ -767,7 +767,7 @@ def test_sigenergy_restore_normal_uses_context_aware_native_control():
     assert "if _is_monitoring_mode()" not in helper_source
     assert "sigenergy_native_control = _sigenergy_restore_native_control(call)" in restore_source
     assert "force_restore = bool(call.data.get(\"_force_restore\"))" in restore_source
-    assert "monitoring_restore_allowed = allow_monitoring_restore or sigenergy_native_control or force_restore" in restore_source
+    assert "allow_monitoring_restore or sigenergy_native_control or force_restore" in restore_source
     assert "native_control = sigenergy_native_control" in restore_source
     assert "native_control=native_control" in restore_source
 
@@ -817,9 +817,13 @@ def test_monitoring_switch_cannot_disable_ihomemanager_telemetry_only_mode():
     assert current_source is not None
     assert turn_off_source is not None
     assert "SUNGROW_CONNECTION_IHOMEMANAGER" in telemetry_source
-    assert "self._telemetry_only()" in current_source
+    locked_reason = ast.get_source_segment(
+        source, _find_class_method(tree, "MonitoringModeSwitch", "_locked_reason")
+    )
+    assert "self._telemetry_only()" in locked_reason
+    assert "self._locked_reason()" in current_source
     assert "return True" in current_source
-    assert "self._telemetry_only()" in turn_off_source
+    assert "self._locked_reason()" in turn_off_source
     assert "Monitoring mode cannot be disabled" in turn_off_source
     assert "self._attr_is_on = True" in turn_off_source
     assert turn_off_source.index("return") < turn_off_source.index(
