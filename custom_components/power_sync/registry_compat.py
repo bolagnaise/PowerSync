@@ -113,3 +113,45 @@ def remove_inactive_entry_rows(
             entity_registry.async_remove(entity.entity_id)
             removed.append(entity.entity_id)
     return removed
+
+
+# Entities created only by the native Amber Smart Shift battery connection.
+# ``battery_mode`` and the force charge/discharge switches are shared with
+# other battery systems, so they are deliberately not listed.
+AMBER_SMARTSHIFT_ENTITY_KEYS: dict[str, tuple[str, ...]] = {
+    "sensor": (
+        "amber_override",
+        "amber_control_owner",
+        "amber_command_status",
+        "amber_power_state",
+        "amber_last_battery_poll",
+        "amber_battery_capacity",
+        "amber_interval_import_cost",
+        "amber_interval_export_earnings",
+        "amber_interval_net_earnings",
+    ),
+    "switch": ("amber_smartshift",),
+    "binary_sensor": ("amber_battery_connection",),
+}
+
+
+def remove_inactive_amber_smartshift_rows(
+    entity_registry: Any, *, platform: str, entry_id: str
+) -> list[str]:
+    """Remove Smart Shift rows after the entry moves to another battery system.
+
+    The dashboard shows Amber battery controls in place of the normal ones
+    while these entities exist, even when they are unavailable.
+    """
+    removed: list[str] = []
+    for entity_domain, keys in AMBER_SMARTSHIFT_ENTITY_KEYS.items():
+        removed.extend(
+            remove_inactive_entry_rows(
+                entity_registry,
+                platform=platform,
+                entry_id=entry_id,
+                entity_domain=entity_domain,
+                keys=keys,
+            )
+        )
+    return removed

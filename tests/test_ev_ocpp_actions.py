@@ -15322,8 +15322,9 @@ def test_scheduled_charge_complete_prefers_a_current_paired_ble_report(
         ("Stopped", 3600, "0", False),
     ],
 )
+@pytest.mark.parametrize("link_entity", ["ble_status", "present"])
 def test_scheduled_ble_only_car_stays_complete_on_the_same_link(
-    monkeypatch, ble_state, linked_ago, amps, complete,
+    monkeypatch, ble_state, linked_ago, amps, complete, link_entity,
 ):
     now = datetime.now(timezone.utc)
     reported = now - timedelta(seconds=900)
@@ -15331,7 +15332,7 @@ def test_scheduled_ble_only_car_stays_complete_on_the_same_link(
         _State("sensor.car_charging_state", ble_state, last_reported=reported),
         _State("sensor.car_charge_current", amps, {"unit_of_measurement": "A"}, last_reported=reported),
         _State(
-            "binary_sensor.car_ble_status",
+            f"binary_sensor.car_{link_entity}",
             "off" if linked_ago is None else "on",
             last_changed=now - timedelta(seconds=linked_ago or 60),
         ),
@@ -25201,3 +25202,24 @@ def test_ble_rate_waits_for_a_woken_car_reading_then_retries_admission(monkeypat
     reasons[:] = ["Waiting for shared site charging headroom"]
     assert asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 16)) is False
     assert calls == ["prepare"]
+
+
+def test_untracked_stop_that_names_no_car_reports_failure(monkeypatch, caplog):
+    """Ticket #480: "Stopped" was logged although no car received a Stop."""
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
+    stop = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_action_stop_ev_charging", stop)
+    entry = _Entry()
+    params = {"charger_type": "tesla", "vehicle_vin": None, "vehicle_id": None}
+    outcome: dict = {}
+
+    assert asyncio.run(actions._action_stop_ev_charging_dynamic(
+        _Hass([]), entry, {**params, "stop_untracked": True, "_stop_outcome": outcome},
+    )) is False
+    assert "No Stop was sent" in caplog.text
+    assert outcome == {"no_target": True}
+    # Ending tracked sessions when there are none stays a harmless no-op.
+    assert asyncio.run(actions._action_stop_ev_charging_dynamic(
+        _Hass([]), entry, dict(params),
+    )) is True
+    stop.assert_not_awaited()

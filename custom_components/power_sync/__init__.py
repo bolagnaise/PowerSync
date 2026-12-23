@@ -20,7 +20,11 @@ from .settings_metadata import (
     optimizer_settings_schema,
     split_optimizer_reserve_values,
 )
-from .registry_compat import is_vehicle_location_tracker, iter_device_entries
+from .registry_compat import (
+    is_vehicle_location_tracker,
+    iter_device_entries,
+    remove_inactive_amber_smartshift_rows,
+)
 from .ev_provider_vehicles import (
     PROVIDER_PREFIX_TUPLE,
     is_provider_vehicle_id,
@@ -18532,7 +18536,14 @@ class EVVehicleCommandView(HomeAssistantView):
                 _LOGGER.debug(
                     "Wall Connector loadpoint %s reports VIN %s", vehicle_id, connector_vin
                 )
-                return connector_vin
+                # BLE-only cars are tracked by bridge everywhere else. Use the
+                # same id, so one car cannot hold two sessions (#480).
+                from .tesla_ble_mapping import ble_only_mapped_prefix
+
+                mapped_prefix = ble_only_mapped_prefix(
+                    self._get_powersync_config(), connector_vin
+                )
+                return f"ble_{mapped_prefix}" if mapped_prefix else connector_vin
 
         config = self._get_powersync_config()
         ev_provider = config.get(CONF_EV_PROVIDER, EV_PROVIDER_FLEET_API)
@@ -18732,6 +18743,51 @@ class EVVehicleCommandView(HomeAssistantView):
         _LOGGER.warning("Could not determine vehicle location - no location entity found")
         return True  # Default to True to not block commands if we can't check
 
+    def _normalized_status_says_plugged_in(self, vehicle_vin: str | None) -> bool:
+        """Whether the status the dashboard shows has this exact car connected.
+
+        The dashboard derives `is_connected` from the normalized vehicle
+        status, which includes identity-safe Wall Connector observations.
+        Reuse that same current resolution before rejecting a manual start,
+        otherwise a card can say CONNECTED while a narrower provider-only
+        check returns "Vehicle is not plugged in". `_get_ev_vehicles_status`
+        already fences away vehicles, ambiguous connectors, and older direct
+        observations, so this does not weaken the command safety boundary.
+        """
+        entry = self._get_powersync_entry()
+        if not entry or not vehicle_vin:
+            return False
+        connector_vin = vehicle_vin.strip().upper()
+        if vehicle_vin.startswith("ble_"):
+            from .tesla_ble_mapping import ble_only_vin_for_prefix
+
+            connector_vin = ble_only_vin_for_prefix(
+                self._get_powersync_config(), vehicle_vin[4:]
+            )
+        for vehicle in _get_ev_vehicles_status(self._hass, entry):
+            # An unmatched Wall Connector row names its car only through
+            # the exact VIN the connector currently reports.
+            if vehicle.get("_wall_connector_vehicle_unmatched"):
+                matches = connector_vin is not None and _wall_connector_loadpoint_vin(
+                    self._hass, entry, vehicle.get("vehicle_id")
+                ) == connector_vin
+            elif vehicle_vin.startswith("ble_"):
+                # One prefix can contain another: exact bridge only.
+                matches = _vehicle_has_exact_identifier(vehicle, vehicle_vin)
+            else:
+                matches = _vehicle_matches_identifier(vehicle, vehicle_vin)
+            if (
+                matches
+                and vehicle.get("site_presence") != "away"
+                and vehicle.get("is_connected") is True
+            ):
+                _LOGGER.debug(
+                    "Vehicle plugged in from normalized current status for %s",
+                    vehicle_vin,
+                )
+                return True
+        return False
+
     async def _is_vehicle_plugged_in(self, vehicle_vin: str | None = None) -> bool:
         """Check if vehicle is plugged in."""
         # Check BLE charge_flap sensor for BLE vehicles
@@ -18741,13 +18797,16 @@ class EVVehicleCommandView(HomeAssistantView):
             if state and state.state == "on":
                 return True
             if state and state.state == "off":
-                return False
+                return self._normalized_status_says_plugged_in(vehicle_vin)
             # unavailable/unknown — check cache
             ble_plug_cache_key = f"ev_ble_plug_cache_{ble_prefix}"
             cached = self._hass.data.get(DOMAIN, {}).get("_ev_cache", {}).get(ble_plug_cache_key)
             if cached:
                 if (dt_util.utcnow() - cached["cached_at"]).total_seconds() < 7200:
-                    return cached["is_plugged_in"]
+                    return bool(
+                        cached["is_plugged_in"]
+                        or self._normalized_status_says_plugged_in(vehicle_vin)
+                    )
             _LOGGER.debug(f"BLE vehicle {ble_prefix}: cannot determine plug state")
             return True  # Default True to not block commands
 
@@ -18826,35 +18885,8 @@ class EVVehicleCommandView(HomeAssistantView):
                     # the Wall Connector names this car as plugged in (#480).
                     negative_binary_evidence = charging_state_entity
 
-        # The dashboard derives `is_connected` from the normalized vehicle
-        # status, which includes identity-safe Wall Connector observations.
-        # Reuse that same current resolution before rejecting a manual start,
-        # otherwise a card can say CONNECTED while this narrower provider-only
-        # check returns "Vehicle is not plugged in". `_get_ev_vehicles_status`
-        # already fences away vehicles, ambiguous connectors, and older direct
-        # observations, so this does not weaken the command safety boundary.
-        entry = self._get_powersync_entry()
-        if entry and vehicle_vin:
-            for vehicle in _get_ev_vehicles_status(self._hass, entry):
-                # An unmatched Wall Connector row names its car only through
-                # the exact VIN the connector currently reports.
-                matches = (
-                    _wall_connector_loadpoint_vin(
-                        self._hass, entry, vehicle.get("vehicle_id")
-                    ) == vehicle_vin.strip().upper()
-                    if vehicle.get("_wall_connector_vehicle_unmatched")
-                    else _vehicle_matches_identifier(vehicle, vehicle_vin)
-                )
-                if (
-                    matches
-                    and vehicle.get("site_presence") != "away"
-                    and vehicle.get("is_connected") is True
-                ):
-                    _LOGGER.debug(
-                        "Vehicle plugged in from normalized current status for %s",
-                        vehicle_vin,
-                    )
-                    return True
+        if self._normalized_status_says_plugged_in(vehicle_vin):
+            return True
 
         if negative_binary_evidence:
             _LOGGER.debug(
@@ -30609,6 +30641,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Migrate legacy entity IDs to power_sync_ prefix
     _migrate_entity_ids(hass, entry)
+
+    if not is_amber_smartshift:
+        removed_smartshift = remove_inactive_amber_smartshift_rows(
+            er.async_get(hass), platform=DOMAIN, entry_id=entry.entry_id
+        )
+        if removed_smartshift:
+            _LOGGER.info(
+                "Removed %d inactive Amber Smart Shift entities: %s",
+                len(removed_smartshift),
+                ", ".join(removed_smartshift),
+            )
 
     # Set up platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

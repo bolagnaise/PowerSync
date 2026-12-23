@@ -344,6 +344,10 @@ Only used with the Tesla BLE (ESPHome) or Both control method. Teslemetry Blueto
 | Tesla BLE entity prefix | Only used for ESPHome bridges (Tesla BLE (ESPHome) or Both). Must match your ESPHome device name(s). For multiple vehicles: my_tesla, wifes_tesla. Default: tesla_ble. Not needed for Teslemetry Bluetooth. | Saved/detected value or the form’s shown fallback |
 | Tesla VIN to BLE bridge mapping | Needed when PowerSync controls more than one Tesla: in Both mode, or with Tesla BLE (ESPHome) and several entity prefixes. Enter VIN=prefix pairs separated by commas, for example 5YJTEST0000000001=tesla_bridge_a,5YJTEST0000000002=tesla_bridge_b. In Both mode, cars without a mapping use Fleet API commands only. With Tesla BLE (ESPHome), a Wall Connector start for an unmapped VIN is not sent to any car. | Saved/detected value or the form’s shown fallback |
 
+Multi-car firmware (esphome-tesla-ble-multi) works without a **Status** or **BLE Status** entity: PowerSync finds each car by its **Present** sensor. Keep the entity's original name. Renaming it to `_ble_status` makes PowerSync treat "nearby" as a live connection.
+
+With several cars, Solar Surplus only charges cars that have saved EV charging settings. If it is on and no car matches, PowerSync logs one warning saying so.
+
 #### OCPP charger
 
 Chargers added through the HACS OCPP integration.

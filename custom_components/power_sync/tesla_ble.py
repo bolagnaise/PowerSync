@@ -11,6 +11,7 @@ from .const import (
     TESLA_BLE_BINARY_CHARGE_FLAP,
     TESLA_BLE_BINARY_CHARGER,
     TESLA_BLE_BINARY_CONNECTION_STATUS,
+    TESLA_BLE_BINARY_PRESENT,
     TESLA_BLE_BINARY_STATUS,
     TESLA_BLE_SENSOR_BATTERY,
     TESLA_BLE_SENSOR_CHARGE_LEVEL,
@@ -312,13 +313,40 @@ def get_tesla_ble_status_state(hass: Any, prefix: str) -> Any | None:
     while the Tesla BLE component itself exposes ``BLE Status``. A connected
     Wi-Fi node does not prove a vehicle BLE connection. When both exist they
     must both be on; retain node-only compatibility and component-only discovery.
+
+    A bridge with neither entity may publish per-car ``Present`` instead. It is
+    used here only, for discovery and nearby evidence: it stays on for minutes
+    after the link drops, so it is never a connection state or connection time.
     """
     node_id, _connection_id = tesla_ble_status_entity_ids(prefix)
     node = hass.states.get(node_id)
     connection = get_tesla_ble_connection_state(hass, prefix)
     if node is not None and str(node.state).lower() != "on":
         return node
-    return connection if connection is not None else node
+    if connection is not None:
+        return connection
+    if node is not None:
+        return node
+    return hass.states.get(TESLA_BLE_BINARY_PRESENT.format(prefix=prefix))
+
+
+def tesla_ble_vehicle_out_of_reach(hass: Any, prefix: str) -> bool:
+    """Whether the bridge's own vehicle signal says it cannot reach the car.
+
+    Its last plug and charge readings are then stale. A node-only bridge has no
+    vehicle signal and never qualifies.
+    """
+    status = get_tesla_ble_status_state(hass, prefix)
+    if status is None:
+        return False
+    value = str(status.state).strip().lower()
+    if hass.states.get(TESLA_BLE_BINARY_CONNECTION_STATUS.format(prefix=prefix)) is not None:
+        return value != "on"
+    # Unknown after a bridge restart is not absence; only an explicit off is.
+    return (
+        getattr(status, "entity_id", None) == TESLA_BLE_BINARY_PRESENT.format(prefix=prefix)
+        and value == "off"
+    )
 
 
 def get_tesla_ble_connected_at(hass: Any, prefix: str) -> datetime | None:
@@ -330,6 +358,23 @@ def get_tesla_ble_connected_at(hass: Any, prefix: str) -> datetime | None:
     if not isinstance(connected_at, datetime):
         return None
     return connected_at if connected_at.tzinfo is not None else connected_at.replace(tzinfo=timezone.utc)
+
+
+def get_tesla_ble_nearby_since(hass: Any, prefix: str) -> datetime | None:
+    """Return since when a Present-only bridge has continuously heard the car.
+
+    Not a link time. It may only justify leaving a car alone: a car that left
+    turns Present off, so an older reading is then no longer trusted.
+    """
+    if hass.states.get(TESLA_BLE_BINARY_CONNECTION_STATUS.format(prefix=prefix)) is not None:
+        return None
+    present = hass.states.get(TESLA_BLE_BINARY_PRESENT.format(prefix=prefix))
+    if present is None or str(present.state).strip().lower() != "on":
+        return None
+    since = getattr(present, "last_changed", None)
+    if not isinstance(since, datetime):
+        return None
+    return since if since.tzinfo is not None else since.replace(tzinfo=timezone.utc)
 
 
 def tesla_ble_states_share_bridge(hass: Any, prefix: str, *states: Any) -> bool:

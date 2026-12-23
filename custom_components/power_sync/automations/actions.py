@@ -1904,8 +1904,12 @@ def _scheduled_ble_prefix(
 
 def _ble_complete_on_current_link(
     hass: HomeAssistant, prefix: str, *, after: datetime | None = None,
+    allow_nearby: bool = False,
 ) -> bool:
     """Whether the bridge reported Complete on its current link and nothing shows draw.
+
+    ``allow_nearby`` accepts continuous presence on a bridge without a link
+    entity. Use it only to decide against waking a finished car.
 
     A dropped link leaves stale readings, so Complete must have been received
     since the link came up and, when given, after ``after``. No BLE current or
@@ -1914,7 +1918,7 @@ def _ble_complete_on_current_link(
     from ..tesla_ble import (
         get_tesla_ble_charge_current_state, get_tesla_ble_charge_power_state,
         get_tesla_ble_charging_state, get_tesla_ble_connected_at,
-        get_tesla_ble_observed_at,
+        get_tesla_ble_nearby_since, get_tesla_ble_observed_at,
     )
 
     charging = get_tesla_ble_charging_state(hass, prefix)
@@ -1922,6 +1926,8 @@ def _ble_complete_on_current_link(
         return False
     observed_at = get_tesla_ble_observed_at(hass, charging)
     connected_at = get_tesla_ble_connected_at(hass, prefix)
+    if connected_at is None and allow_nearby:
+        connected_at = get_tesla_ble_nearby_since(hass, prefix)
     if connected_at is None or not _datetime_is_after(observed_at, connected_at):
         return False
     if after is not None and not _datetime_is_after(observed_at, after):
@@ -1952,7 +1958,9 @@ async def _scheduled_tesla_charge_complete(
     if vehicle_id.startswith("ble_"):
         # No other source to ask. The bridge stays quiet once a car has
         # finished, so an ageing Complete is not a reason to wake it.
-        return bool(prefix) and _ble_complete_on_current_link(hass, prefix)
+        return bool(prefix) and _ble_complete_on_current_link(
+            hass, prefix, allow_nearby=True
+        )
     # Resolve the same exact-vehicle sensor that the Scheduled release reads.
     entity_id = await _get_tesla_ev_entity(
         hass, r"sensor\..*_(charging_state|charging|charge_state)(?:_\d+)?$",
@@ -25527,6 +25535,18 @@ async def _action_stop_ev_charging_dynamic(
     else:
         # Stop all vehicles for this entry
         vehicle_ids_to_stop = list(vehicles.keys())
+        if stop_charging and params.get("stop_untracked") and not vehicle_ids_to_stop:
+            # The caller saw a car charging but names none, and no session
+            # tracks one. Reporting success here logged "Stopped" for a car
+            # that never received a command (#480).
+            _LOGGER.warning(
+                "Cannot stop the car that is charging: PowerSync could not "
+                "identify which car it is. No Stop was sent"
+            )
+            stop_outcome = params.get("_stop_outcome")
+            if isinstance(stop_outcome, dict):
+                stop_outcome["no_target"] = True
+            return False
 
     expected_state = params.get("_expected_state")
     if expected_state is not None:

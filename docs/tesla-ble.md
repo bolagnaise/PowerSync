@@ -58,7 +58,15 @@ address at runtime. PowerSync reads the bridge's connection to the car from its
 sensor on automatically if it is still disabled by the firmware's default. A
 sensor you disabled yourself is left alone.
 
-A bridge exposing neither entity gets no vehicle entry of its own, because
+The multi-car firmware (esphome-tesla-ble-multi) has neither entity per car, but
+publishes a **Present** sensor for each one (`binary_sensor.<prefix>_present`).
+PowerSync uses it to find the car and to tell whether it is nearby. When Present
+is off, the car's last plug and charging readings are treated as out of date.
+Present stays on for several minutes after the connection drops, so PowerSync
+never treats it as proof of a live connection. Do not rename it to
+`_ble_status`: PowerSync would then take it for a live connection.
+
+A bridge exposing none of these entities gets no vehicle entry of its own, because
 PowerSync cannot tell whether its readings are current. If a Tesla Wall
 Connector reports the plugged-in car's VIN and your Tesla BLE vehicle mapping
 maps that VIN to the bridge, PowerSync shows the bridge's battery level on the

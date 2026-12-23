@@ -530,3 +530,183 @@ def test_active_charging_inferred_from_fleet_device_power():
     assert asyncio.run(
         ev_planner.is_ev_actively_charging(hass, _Entry(), vehicle_vin=VIN)
     ) is True
+
+
+# --- Ticket #480: BLE-only, two bridges on one ESP32, firmware exposing only
+# ``binary_sensor.<prefix>_present`` (no node Status, no BLE Status) ---
+
+_T480_COMET = "LRW3TEST000000001"
+_T480_SNOOPY = "LRW3TEST000000002"
+
+
+@pytest.fixture
+def _t480_actions(monkeypatch):
+    """The name the planner reads from the actions module here."""
+    fake = types.ModuleType("power_sync.automations.actions")
+    fake._fresh_wall_connector_unplugged_at = lambda *_args: None
+    monkeypatch.setitem(sys.modules, "power_sync.automations.actions", fake)
+    monkeypatch.setattr(_automations, "actions", fake, raising=False)
+    return fake
+
+
+def _t480_entry(mapping: str | None = None):
+    entry = _Entry()
+    entry.options = {
+        "ev_provider": "tesla_ble",
+        "tesla_ble_entity_prefix": "comet_ble,snoopy_ble",
+        "tesla_ble_vehicle_mapping": (
+            f"{_T480_COMET}=comet_ble,{_T480_SNOOPY}=snoopy_ble"
+            if mapping is None else mapping
+        ),
+    }
+    return entry
+
+
+def _t480_hass(*, comet="off", snoopy="on", snoopy_charging="Stopped"):
+    return _Hass([
+        _State("binary_sensor.comet_ble_present", comet),
+        _State("sensor.comet_ble_charging", "Disconnected"),
+        _State("switch.comet_ble_charger", "off"),
+        _State("binary_sensor.snoopy_ble_present", snoopy),
+        _State("sensor.snoopy_ble_charging", snoopy_charging),
+        _State("switch.snoopy_ble_charger", "off"),
+    ])
+
+
+def test_ble_discovery_accepts_presence_only_bridges():
+    _install_registry_stubs()
+    vehicles = asyncio.run(
+        ev_planner.discover_all_tesla_vehicles(_t480_hass(), _t480_entry())
+    )
+    assert [vehicle["vin"] for vehicle in vehicles] == [
+        "ble_comet_ble", "ble_snoopy_ble",
+    ]
+
+
+def test_ble_presence_is_not_a_link_state():
+    """Present stays on for minutes after the link drops: it proves nearby only."""
+    hass = _t480_hass()
+    from power_sync import tesla_ble
+
+    assert tesla_ble.get_tesla_ble_status_state(hass, "snoopy_ble").state == "on"
+    assert tesla_ble.get_tesla_ble_connection_state(hass, "snoopy_ble") is None
+    assert tesla_ble.get_tesla_ble_connected_at(hass, "snoopy_ble") is None
+
+
+def test_ble_presence_never_overrides_node_or_ble_status():
+    from power_sync import tesla_ble
+
+    hass = _Hass([
+        _State("binary_sensor.car_ble_status", "off"),
+        _State("binary_sensor.car_present", "on"),
+    ])
+    assert tesla_ble.get_tesla_ble_status_state(hass, "car").state == "off"
+    hass = _Hass([
+        _State("binary_sensor.car_status", "off"),
+        _State("binary_sensor.car_present", "on"),
+    ])
+    assert tesla_ble.get_tesla_ble_status_state(hass, "car").state == "off"
+
+
+@pytest.mark.parametrize(("present", "expected"), [
+    ("on", True),
+    ("off", None),       # car gone: its last charging reading is stale
+    ("unknown", True),   # just rebooted: not evidence of absence
+])
+def test_ble_presence_gates_stale_plug_readings(present, expected):
+    hass = _t480_hass(snoopy=present)
+    assert ev_planner._tesla_ble_plugged_in_status(hass, "snoopy_ble") is expected
+    assert ev_planner._tesla_ble_presence_says_home(hass, "snoopy_ble") is (
+        expected is True
+    )
+
+
+def test_ble_only_mapped_vin_plug_check_reads_its_own_bridge(_t480_actions):
+    """Solar Only for Snoopy was dropped because Comet's bridge read unplugged."""
+    _install_registry_stubs()
+    hass = _t480_hass(comet="on")
+    entry = _t480_entry()
+    assert asyncio.run(
+        ev_planner.is_ev_plugged_in(hass, entry, vehicle_vin=_T480_SNOOPY)
+    ) is True
+    assert asyncio.run(
+        ev_planner.is_ev_plugged_in(hass, entry, vehicle_vin=_T480_COMET)
+    ) is False
+
+
+def test_ble_only_unmapped_vin_never_reads_another_cars_bridge():
+    hass = _t480_hass()
+    entry = _t480_entry(mapping="")
+    assert ev_planner._configured_ble_prefixes(entry, _T480_SNOOPY, hass=hass) == []
+    assert ev_planner._configured_ble_prefixes(entry, None, hass=hass) == [
+        "comet_ble", "snoopy_ble",
+    ]
+
+
+def test_ble_only_mapped_vin_active_charging_reads_its_own_bridge():
+    _install_registry_stubs()
+    hass = _t480_hass(comet="on", snoopy_charging="Charging")
+    hass.states._states["switch.snoopy_ble_charger"].state = "on"
+    entry = _t480_entry()
+    for vin, charging in ((_T480_SNOOPY, True), (_T480_COMET, False)):
+        assert asyncio.run(
+            ev_planner.is_ev_actively_charging(hass, entry, vehicle_vin=vin)
+        ) is charging
+
+
+def test_ble_only_saved_vin_profile_follows_its_explicit_mapping():
+    stored = {"vehicle_charging_configs": [
+        {"vehicle_id": _T480_COMET, "solar_charging_enabled": False},
+        {"vehicle_id": _T480_SNOOPY, "solar_charging_enabled": True, "max_amps": 16},
+    ]}
+    assert ev_planner.get_solar_surplus_vehicle_configs(
+        _t480_hass(), _t480_entry(), stored,
+    ) == [{"vehicle_id": "ble_snoopy_ble", "solar_charging_enabled": True, "max_amps": 16}]
+    # The bridge's own profile wins, and an unmapped VIN is still refused.
+    stored["vehicle_charging_configs"].append(
+        {"vehicle_id": "ble_snoopy_ble", "max_amps": 10}
+    )
+    assert ev_planner.get_solar_surplus_vehicle_configs(
+        _t480_hass(), _t480_entry(), stored,
+    ) == [{"vehicle_id": "ble_snoopy_ble", "max_amps": 10}]
+    assert ev_planner.get_solar_surplus_vehicle_configs(
+        _t480_hass(), _t480_entry(mapping=""),
+        {"vehicle_charging_configs": [{"vehicle_id": _T480_SNOOPY}]},
+    ) == []
+
+
+def test_solar_surplus_without_a_vehicle_profile_says_so_once(caplog):
+    ev_planner._SOLAR_SURPLUS_NO_VEHICLE_LOGGED.clear()
+    for _ in range(3):
+        assert ev_planner.get_solar_surplus_vehicle_configs(
+            _t480_hass(), _t480_entry(), {"solar_surplus_config": {"enabled": True}},
+        ) == []
+    assert sum("no car to charge" in record.message for record in caplog.records) == 1
+    caplog.clear()
+    ev_planner._SOLAR_SURPLUS_NO_VEHICLE_LOGGED.clear()
+    ev_planner.get_solar_surplus_vehicle_configs(
+        _t480_hass(), _t480_entry(), {"solar_surplus_config": {"enabled": False}},
+    )
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("no_target", [True, False])
+def test_only_an_unidentified_external_stop_is_held_back(monkeypatch, caplog, no_target):
+    """A Stop that was sent and failed is retried; one with no car is not."""
+    async def refuse(*_args, outcome=None, **_kwargs):
+        if no_target:
+            outcome["no_target"] = True
+        return False
+
+    monkeypatch.setattr(ev_planner, "_stop_coordinated_charging", refuse)
+    coordinator = ev_planner.EVChargingModeCoordinator(_t480_hass(), _t480_entry())
+    coordinator._is_charging = True
+    with caplog.at_level("INFO"):
+        assert asyncio.run(
+            coordinator._stop_external_scheduled_charging("Outside schedule")
+        ) is False
+    assert coordinator._is_charging is True
+    assert "Stopped external" not in caplog.text
+    assert coordinator._external_scheduled_stop_recent(
+        None, "Outside schedule"
+    ) is no_target

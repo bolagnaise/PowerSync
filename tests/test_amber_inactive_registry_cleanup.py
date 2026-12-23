@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from types import SimpleNamespace
 
 from conftest import load_power_sync_submodule
@@ -103,3 +104,49 @@ def test_platform_setup_wires_amber_cleanup():
     gate = switch.index('if electricity_provider != "amber":')
     assert switch.index("keys=(SWITCH_TYPE_AMBER_FORECAST_CONFIDENCE,)") > gate
     assert gate < switch.index("def _add_amber_forecast_confidence_switch")
+
+
+def _smartshift_rows():
+    return [
+        _row(f"{domain}.power_sync_{key}", f"entry-1_{key}")
+        for domain, keys in registry_compat.AMBER_SMARTSHIFT_ENTITY_KEYS.items()
+        for key in keys
+    ]
+
+
+def test_switch_from_smartshift_to_tesla_removes_only_smartshift_rows():
+    """ticket-244: leftover rows kept the Amber card on the dashboard."""
+    shared = [
+        _row("sensor.power_sync_battery_mode", "entry-1_battery_mode"),
+        _row("switch.power_sync_force_charge", "entry-1_force_charge"),
+        _row("switch.power_sync_force_discharge", "entry-1_force_discharge"),
+        _row("sensor.power_sync_amber_usage_today_cost", "entry-1_amber_usage_today_cost"),
+        _row("sensor.second_amber_override", "entry-2_amber_override", entry_id="entry-2"),
+        _row("sensor.other_amber_override", "entry-1_amber_override", platform="other"),
+    ]
+    rows = _smartshift_rows()
+    registry = _FakeEntityRegistry(rows + shared)
+    remove = registry_compat.remove_inactive_amber_smartshift_rows
+
+    removed = remove(registry, platform="power_sync", entry_id="entry-1")
+
+    assert set(removed) == {row.entity_id for row in rows}
+    assert "sensor.power_sync_amber_override" in removed
+    assert set(registry.entities) == {row.entity_id for row in shared}
+    assert remove(registry, platform="power_sync", entry_id="entry-1") == []
+
+
+def test_smartshift_cleanup_covers_every_exclusive_entity():
+    source = (COMPONENT_ROOT / "amber_smartshift" / "entities.py").read_text()
+    created = set(re.findall(r'"(amber_[a-z_]+)", "Amber ', source))
+    listed = {
+        key for keys in registry_compat.AMBER_SMARTSHIFT_ENTITY_KEYS.values() for key in keys
+    }
+    assert created == listed
+
+
+def test_entry_setup_cleans_smartshift_rows_only_when_inactive():
+    source = (COMPONENT_ROOT / "__init__.py").read_text()
+    gate = source.index("    if not is_amber_smartshift:\n        removed_smartshift = ")
+    assert source.index("    _migrate_entity_ids(hass, entry)\n") < gate
+    assert gate < source.index("async_forward_entry_setups(entry, PLATFORMS)")
