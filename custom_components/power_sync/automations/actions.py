@@ -2946,7 +2946,7 @@ async def _get_observed_ev_power_reading_kw(
                 if reading.asleep_now:
                     return 0.0, True
                 if is_current_ev_power_observation(reading.observed_at):
-                    if reading.is_stopped:
+                    if reading.is_stopped and not reading.reports_draw:
                         return 0.0, True
                     if reading.power_kw is not None:
                         return reading.power_kw, True

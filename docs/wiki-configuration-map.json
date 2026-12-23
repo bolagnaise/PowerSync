@@ -23,7 +23,7 @@
       "sensor.py": "8db6c6e4a319cf6e2d0e78096005623ac0844de95dda4385630239b0f0d1af12",
       "binary_sensor.py": "2a35b3dadb1a63f97f5ec8a1094c470d563717b87cceeb844b252894ccb049ae",
       "button.py": "69368d0dc0f8a1a9e336fed0da117103676670003db81d3360fc24bc0e6123b0",
-      "automations/actions.py": "fe680eb2ecf18fb20665b8196a81241a7cbeb2780350617b5928ef96d77c82e3",
+      "automations/actions.py": "7d212b5e10aa414c58181605e6720d338753517b83e6946ee8be0c5f40922c52",
       "licensing/presentation.py": "86c40df621ad1a3c4d892da1d3989ed7fef405408e164e8ea171eb8dd380e76f",
       "amber_smartshift/__init__.py": "979f85cb66d8ca1e88394cb74ecc275645f2c7598aac3e65f43e4180293ee032",
       "amber_smartshift/client.py": "c713ecb9e1f3ea26ddea2d0b058dc69e779192cdd3a747ee8cf30277358620ec",

@@ -115,7 +115,13 @@ class HaTeslaBleReading:
 
     @property
     def is_stopped(self) -> bool:
+        """The car's state word alone; ``stop_report`` also checks the draw."""
         return self.state_key in _STOPPED_STATES
+
+    @property
+    def reports_draw(self) -> bool:
+        """The report shows current or power, whatever its state word says."""
+        return bool(_finite(self.charge.get("charger_actual_current")) or self.power_kw)
 
     @property
     def asleep_now(self) -> bool:
@@ -571,7 +577,7 @@ def _effect_seen(reading: HaTeslaBleReading, operation: str, value: Any) -> bool
     if operation == "start":
         return reading.is_charging
     if operation == "stop":
-        return reading.is_stopped
+        return stop_report(reading) is not None
     field = "charge_current_request" if operation == "rate" else "charge_limit_soc"
     return _finite(reading.charge.get(field)) == value
 

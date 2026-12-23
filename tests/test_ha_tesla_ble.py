@@ -528,6 +528,27 @@ async def test_managed_charging_uses_the_chargers_real_limit(make_car):
     assert (limit["max_charge_amps"], limit["max_charge_amps_source"]) == (5, "safe_unplugged")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["failed (timeout); outcome unknown", "failed (denied)"])
+async def test_stop_is_not_confirmed_while_the_car_still_draws(make_car, answer):
+    """A Stopped state with 12 A and 3 kW contradicts itself."""
+    car = make_car(charging_state="Stopped", charger_actual_current=12, charger_power=3)
+    car.answer, car.applies = answer, False
+    (_, result), _ = await _run(car, "stop")
+    assert result is not True
+    if "unknown" in answer:
+        assert car.attempts() == [("stop", "sent_unknown", "ha_tesla_ble")]
+
+
+@pytest.mark.asyncio
+async def test_stopped_state_does_not_hide_a_measured_draw(make_car):
+    car = make_car(charging_state="Stopped", charger_actual_current=12, charger_power=3)
+    row, = status.status_rows(car.hass, car.entry, include_control_evidence=True)
+    assert (row["ev_power_kw"], row["power_available"]) == (3.0, True)
+    assert row["_boost_charging_state_evidence"]["known"] is False
+    assert await actions._get_observed_ev_power_reading_kw(car.hass, VIN, {}) == (3.0, True)
+
+
 def test_app_list_adds_or_merges_the_car(make_car):
     car = make_car("both")
     vehicles, merged = [], []

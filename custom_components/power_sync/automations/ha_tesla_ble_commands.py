@@ -23,6 +23,7 @@ from ..ha_tesla_ble import (
     configured_vehicle,
     entry_config,
     read_vehicle,
+    stop_report,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -127,7 +128,7 @@ async def _send(
         await async_refresh(hass, vehicle, max_age=0, timeout=10, wake=False)
         reading = read_vehicle(hass, vehicle)
         if reading is not None and reading.age_seconds <= _READING_SECONDS:
-            if reading.is_charging if operation == "start" else reading.is_stopped:
+            if reading.is_charging if operation == "start" else stop_report(reading) is not None:
                 # Refused because the car is already in the requested state.
                 return True
             if operation == "start" and reading.state_key in _CAR_REFUSAL_STATES:

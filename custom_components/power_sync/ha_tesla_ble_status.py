@@ -33,9 +33,9 @@ def _draw_kw(reading: HaTeslaBleReading) -> tuple[float, bool]:
     if reading.asleep_now:
         return 0.0, True
     current = is_current_ev_power_observation(reading.observed_at)
-    if reading.is_stopped:
+    if reading.is_stopped and not reading.reports_draw:
         return 0.0, current
-    if not reading.is_charging or reading.power_kw is None:
+    if not (reading.is_charging or reading.reports_draw) or reading.power_kw is None:
         return 0.0, False
     return (reading.power_kw, True) if current else (0.0, False)
 
@@ -91,6 +91,8 @@ def status_rows(
             row["_site_presence_observed_at"] = observed_at
         if include_control_evidence and reading.state_key:
             state = _CONTROL_STATES.get(reading.state_key)
+            if state is False and reading.reports_draw:
+                state = None  # The report contradicts itself, so it proves no stop.
             row["_boost_charging_state_evidence"] = (
                 {"known": False, "charging": None, "observed_at": observed_at}
                 if asleep and state is True else
