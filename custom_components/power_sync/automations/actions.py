@@ -17392,8 +17392,24 @@ def _resolve_battery_reservation_kw(
 
     max_rate = _coerce_positive_float(max_battery_charge_rate_kw)
     if max_rate is not None:
+        if planned_charge_kw is not None and planned_charge_kw > 0:
+            # Battery first (Ben, 2026-12-22): while the plan grid-charges the
+            # battery, protect its full charge rate, not the LP's split with
+            # the car. Live BMS taper is still released by the acceptance
+            # learner, so the car gets only import the battery cannot take.
+            reservation = max_rate
         reservation = min(reservation, max_rate)
     return max(0.0, reservation)
+
+
+def _battery_grid_charge_planned(hass, config_entry) -> bool:
+    """True while the optimizer plans to grid-charge the home battery now.
+
+    The car must not borrow the battery's charge power then: the battery
+    always takes precedence over the EV.
+    """
+    planned = _optimizer_planned_battery_charge_kw(hass, config_entry)
+    return planned is not None and planned > 0
 
 
 def _initial_smart_schedule_battery_target_amps(
@@ -18046,6 +18062,7 @@ async def _update_smart_schedule_battery_target_group(
     optimizer_ceilings: Dict[str, int] = {}
     planned_group_kw = []
     lendable_group_kw = []
+    battery_charge_planned = _battery_grid_charge_planned(hass, config_entry)
     for vehicle_id, state in sessions:
         params = state.get("params") or {}
         planned_kw = _optimizer_planned_ev_charge_kw(
@@ -18069,7 +18086,10 @@ async def _update_smart_schedule_battery_target_group(
         if ceiling_amps is not None:
             optimizer_ceilings[vehicle_id] = ceiling_amps
         planned_group_kw.append(planned_kw)
-        lendable_group_kw.append(managed_borrowable_w(hass, config_entry, vehicle_id, params)/1000)
+        lendable_group_kw.append(
+            0.0 if battery_charge_planned
+            else managed_borrowable_w(hass, config_entry, vehicle_id, params)/1000
+        )
     if (planned_group_kw and min(lendable_group_kw) > 0
             and all(value is not None for value in planned_group_kw)):
         # This is a request for the final two-phase admission, never a claim
@@ -22524,7 +22544,11 @@ async def _dynamic_ev_update(
         # other cars, or this car twice (charger meter plus vehicle), which
         # cut a car charging at plan to 0 A (ticket 478).
         commanded_ev_power_kw = current_amps * voltage * phases / 1000
-        if params.get("charger_type", "tesla") == "tesla" and not no_grid_import:
+        if (
+            params.get("charger_type", "tesla") == "tesla"
+            and not no_grid_import
+            and not _battery_grid_charge_planned(hass, config_entry)
+        ):
             lendable_kw = managed_borrowable_w(hass, config_entry, vehicle_id, params)/1000
             if lendable_kw > 0:
                 site_headroom_kw += lendable_kw

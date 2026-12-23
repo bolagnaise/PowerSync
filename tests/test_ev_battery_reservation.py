@@ -583,3 +583,19 @@ def test_battery_over_its_reserve_leaves_the_ev_the_whole_headroom():
     )
 
     assert available == pytest.approx(1.5)
+
+
+@pytest.mark.parametrize(
+    "planned, expected",
+    [(10.0, 15.7), (0.5, 15.7), (25.0, 15.7), (0.0, 0.0), (None, 11.0)],
+)
+def test_battery_first_protects_the_full_charge_rate_while_grid_charging(planned, expected):
+    # Battery first (Ben, 2026-12-22): a planned grid charge reserves the
+    # battery's full rate, not the LP's split with the car. No plan keeps the
+    # session target; a plan of 0 releases the envelope.
+    reservation = actions._resolve_battery_reservation_kw(
+        session_target_kw=11.0,
+        planned_charge_kw=planned,
+        max_battery_charge_rate_kw=15.7,
+    )
+    assert reservation == pytest.approx(expected)
