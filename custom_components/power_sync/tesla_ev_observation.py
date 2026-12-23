@@ -418,10 +418,10 @@ def _bridge_covers_vehicle(hass: Any, source: _Source) -> bool:
     """Whether the car's own BLE bridge makes a Teslemetry cloud read needless.
 
     A live Teslemetry read costs a credit even when it is not a paid refresh.
-    While a PowerSync entry maps this VIN to a BLE bridge (or an ha-tesla-ble
-    car) that is available,
-    and the car's command route is not held on a cloud entity, the bridge
-    reports the car itself, so no live Teslemetry read is made for it.
+    While a PowerSync entry maps this VIN to an available BLE bridge or
+    ha-tesla-ble car, and the car's command route is not held on a cloud
+    entity, that source reports the car itself, so no live Teslemetry read is
+    made for it.
     Cached provider data and Tesla Fleet reads are unaffected. Live 2026-12:
     these reads followed BLE charge-rate changes about every five minutes.
     """
@@ -445,19 +445,17 @@ def _bridge_covers_vehicle(hass: Any, source: _Source) -> bool:
             if entry is None:
                 continue
             config = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
+            if config.get(CONF_EV_PROVIDER) in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
+                prefix = _resolve_ble_prefix_for_vehicle(hass, entry, source.vin)
+                if prefix and _is_ble_available(hass, prefix):
+                    route = get_vehicle_route(hass, entry, source.vin, include_in_flight=False)
+                    if route is None or route.get("kind") == "ble":
+                        return True
             vehicle = configured_vehicle(hass, config, source.vin)
             if command_available(hass, vehicle, "start"):
                 route = get_vehicle_route(hass, entry, source.vin, include_in_flight=False)
                 if route is None or route.get("kind") == ROUTE_KIND:
                     return True
-            if config.get(CONF_EV_PROVIDER) not in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
-                continue
-            prefix = _resolve_ble_prefix_for_vehicle(hass, entry, source.vin)
-            if not prefix or not _is_ble_available(hass, prefix):
-                continue
-            route = get_vehicle_route(hass, entry, source.vin, include_in_flight=False)
-            if route is None or route.get("kind") == "ble":
-                return True
     except Exception:  # noqa: BLE001 - an unknown bridge state keeps the cloud read
         return False
     return False
