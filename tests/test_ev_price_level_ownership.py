@@ -13937,3 +13937,41 @@ def test_smart_schedule_does_not_retry_a_tesla_that_reports_complete_below_targe
     if not starts:
         assert state.last_decision == "complete"
         assert "reports charge complete" in state.last_decision_reason
+
+
+def test_smart_schedule_complete_check_uses_the_resolved_vin_for_numbered_schedules(monkeypatch):
+    """A schedule stored as vehicle "1" must check the car's own VIN."""
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    seen = []
+
+    async def complete(_hass, vin):
+        seen.append(vin)
+        return vin == VIN
+
+    monkeypatch.setattr(ev_planner, "_tesla_reports_charge_complete", complete)
+    hass = _FakeHass()
+    planner = SimpleNamespace(
+        should_charge_now=AsyncMock(return_value=(True, "Solar surplus (4.3kW)", "solar_surplus")),
+        _is_grid_charging_blocked_at=lambda *_args: False,
+    )
+    executor = ev_planner.AutoScheduleExecutor(hass, _FakeConfigEntry(), planner=planner)
+    executor._resolve_vehicle_vin = lambda _vehicle_id: VIN
+    executor._get_vehicle_soc = AsyncMock(return_value=69)
+    executor._start_charging = AsyncMock(return_value=True)
+    executor._stop_charging = AsyncMock()
+    settings = ev_planner.AutoScheduleSettings(vehicle_id="1", display_name="TESSY", target_soc=70)
+    state = ev_planner.AutoScheduleState(vehicle_id="1")
+    state.current_plan = SimpleNamespace(windows=[])
+    state.last_plan_update = ev_planner.datetime.now()
+    executor._state["1"] = state
+
+    asyncio.run(executor._evaluate_vehicle(
+        "1", settings,
+        {"battery_soc": 80, "solar_power": 8000, "load_power": 3000, "grid_power": 0, "ev_power": 0},
+        current_price_cents=0.0,
+    ))
+
+    assert seen == [VIN]
+    executor._start_charging.assert_not_awaited()
+    assert state.last_decision == "complete"

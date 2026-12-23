@@ -7936,7 +7936,7 @@ class AutoScheduleExecutor:
             and not state.is_charging
             and ev_soc >= settings.target_soc - TESLA_COMPLETE_SOC_TOLERANCE
             and getattr(settings, "charger_type", "tesla") == "tesla"
-            and await _tesla_reports_charge_complete(self.hass, vehicle_id)
+            and await _tesla_reports_charge_complete(self.hass, vehicle_vin or vehicle_id)
         ):
             # A Tesla a percent or two below its limit stays Complete and does
             # not restart; every start is refused before it is sent. Treat it
