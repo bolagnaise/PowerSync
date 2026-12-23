@@ -118,6 +118,7 @@ from .ev_phase_allocator import (
     required_phases,
 )
 from ..ev_load import (
+    EV_POWER_MAX_AGE,
     is_current_ev_power_observation,
     is_ev_power_contradicted_by_state,
 )
@@ -2284,8 +2285,13 @@ def _tesla_physical_charging_snapshot(
     params: Dict[str, Any],
     *,
     updated_after: Optional[datetime] = None,
+    count_repeats: bool = False,
 ) -> Dict[str, Any]:
-    """Read VIN-scoped physical charging evidence, excluding control limits."""
+    """Read VIN-scoped physical charging evidence, excluding control limits.
+
+    ``count_repeats`` lets an unchanged value the car reported again count as
+    fresh: a steady charge repeats the same amps for hours.
+    """
     charging_observations: list[tuple[Optional[datetime], str, bool]] = []
     measurements: set[str] = set()
     fresh_measurements: set[str] = set()
@@ -2339,10 +2345,10 @@ def _tesla_physical_charging_snapshot(
         if measurement is None:
             continue
         measurements.add(measurement)
-        updated_at = getattr(state, "last_updated", None) or getattr(
-            state,
-            "last_changed",
-            None,
+        updated_at = (
+            (getattr(state, "last_reported", None) if count_repeats else None)
+            or getattr(state, "last_updated", None)
+            or getattr(state, "last_changed", None)
         )
         if updated_after is not None and _datetime_is_after(
             updated_at,
@@ -23873,7 +23879,21 @@ async def _action_start_ev_charging_dynamic_locked(
         and isinstance(_lease, dict)
         and _lease.get("owner_mode") == "solar_surplus"
     )
-    price_level_switch = price_level_handover or price_level_takeover
+    # Scheduled wants the car charging, so taking it from Solar Surplus never
+    # needs a Stop first. At the window start the car's own schedule may have
+    # started it already; an unconfirmed Stop then holds the bridge, the Start
+    # is refused and the car is left not charging (ticket 480).
+    scheduled_takeover = (
+        dynamic_mode == "battery_target"
+        and owner_mode == "scheduled"
+        and allow_takeover
+        and isinstance(_lease, dict)
+        and _lease.get("owner_mode") == "solar_surplus"
+    )
+    scheduled_from_waiting = False
+    price_level_switch = (
+        price_level_handover or price_level_takeover or scheduled_takeover
+    )
     if price_level_switch:
         from ..tesla_ev_recovery import get_vehicle_route as _price_level_route
 
@@ -23882,6 +23902,13 @@ async def _action_start_ev_charging_dynamic_locked(
             _running_route.get("kind") in {"ble", "ha"}
             and not _running_route.get("cleanup_only")
         )
+        scheduled_from_waiting = (
+            scheduled_takeover
+            and price_level_switch
+            and isinstance(adoptable_state, dict)
+            and _solar_controller_settled_at_zero(adoptable_state)
+        )
+    waiting_release_state = None
     if (
         charger_type == "tesla"
         and (
@@ -23903,21 +23930,43 @@ async def _action_start_ev_charging_dynamic_locked(
         }
         and isinstance(adoptable_state, dict)
         and adoptable_state.get("active")
-        and adoptable_state.get("charging_started") is True
-        and (adoptable_state.get("current_amps") or 0) > 0
+        and (
+            scheduled_from_waiting
+            or (
+                adoptable_state.get("charging_started") is True
+                and (adoptable_state.get("current_amps") or 0) > 0
+            )
+        )
         and not adoptable_state.get("transport_recovery_pending")
         and not manual_stop_hold_reason(hass, config_entry, vehicle_id)
         and (solar_update_lock is None or not solar_update_lock.locked())
     ):
         from .ev_ownership import get_ev_quick_control_obligation
 
+        # Scheduled keeps a charge without a Stop only on a current reading; an
+        # old one would leave a stopped car registered as charging.
         adoption_snapshot = _tesla_physical_charging_snapshot(
             hass, config_entry, vehicle_id, params,
+            updated_after=(
+                datetime.now(dt_timezone.utc) - EV_POWER_MAX_AGE
+                if scheduled_takeover else None
+            ),
+            count_repeats=scheduled_takeover,
         )
-        if (
+        no_obligation = (
             get_ev_quick_control_obligation(hass, config_entry, vehicle_id) is None
+        )
+        if scheduled_from_waiting and no_obligation:
+            headroom = hass.data.get(DOMAIN, {}).get(entry_id, {}).get("solar_ev_headroom")
+            if headroom is None or not headroom.lease:
+                waiting_release_state = adoptable_state
+        if (
+            no_obligation
             and adoption_snapshot.get("charging")
-            and adoption_snapshot.get("measurements")
+            and adoption_snapshot.get(
+                "fresh_measurements" if scheduled_takeover else "measurements"
+            )
+            and (not scheduled_from_waiting or waiting_release_state is not None)
         ):
             boost_adoption_state = adoptable_state
             boost_adoption_evidence = ", ".join(
@@ -23989,11 +24038,14 @@ async def _action_start_ev_charging_dynamic_locked(
                         success=False, reason=reason,
                     )
             return False
-    elif boost_adoption_state is not None:
-        # End the old session's control only; the car keeps charging.
+    elif (
+        released_state := boost_adoption_state or waiting_release_state
+    ) is not None:
+        # End the old session's control only. A charging car keeps charging; a
+        # car Solar Surplus was not charging gets just the Start below.
         teardown_params.update(
             stop_charging=False,
-            _expected_state=boost_adoption_state, _expected_lease=_lease,
+            _expected_state=released_state, _expected_lease=_lease,
         )
         if solar_update_lock is not None:
             async with solar_update_lock:
@@ -24006,7 +24058,7 @@ async def _action_start_ev_charging_dynamic_locked(
             )
         if (
             not teardown_success
-            or boost_adoption_state.get("active")
+            or released_state.get("active")
             or get_ev_ownership(hass, config_entry, vehicle_id)[1] is not None
         ):
             reason = (
@@ -24022,13 +24074,21 @@ async def _action_start_ev_charging_dynamic_locked(
                     success=False, reason=reason,
                 )
             return False
-        _LOGGER.info(
-            "Dynamic EV: %s is taking over %s while it charges (%s); "
-            "no Stop is sent",
-            "Boost" if owner_mode == "boost" else owner_mode,
-            vehicle_id,
-            boost_adoption_evidence,
-        )
+        if boost_adoption_state is not None:
+            _LOGGER.info(
+                "Dynamic EV: %s is taking over %s while it charges (%s); "
+                "no Stop is sent",
+                "Boost" if owner_mode == "boost" else owner_mode,
+                vehicle_id,
+                boost_adoption_evidence,
+            )
+        else:
+            _LOGGER.info(
+                "Dynamic EV: %s is taking over %s from waiting Solar Surplus; "
+                "no Stop is sent",
+                owner_mode,
+                vehicle_id,
+            )
     elif handoff_observation is None:
         teardown_success = await _action_stop_ev_charging_dynamic(
             hass, config_entry, teardown_params,
@@ -25214,6 +25274,26 @@ def _solar_controller_waited_without_start(state: dict) -> bool:
             "transport_recovery_pending", "stop_outcome", "external_manual_override",
         ))
     )
+
+
+def _solar_controller_settled_at_zero(state: dict) -> bool:
+    """Return whether Solar Surplus holds no Start that could still be running.
+
+    Either it never sent one, or its own later Stop was confirmed. This says
+    nothing about a charge the car's own schedule may have started since.
+    """
+    if _solar_controller_waited_without_start(state):
+        return True
+    started_at, stopped_at = state.get("last_start_command_at"), state.get("last_stop_command_at")
+    if not (
+        isinstance(started_at, datetime) and isinstance(stopped_at, datetime)
+        and _solar_controller_waited_without_start({**state, "last_start_command_at": None})
+    ):
+        return False
+    try:
+        return stopped_at.timestamp() > started_at.timestamp()
+    except (OSError, OverflowError, ValueError):
+        return False
 
 
 def _waiting_ble_tesla_is_stopped(hass, entry, vehicle_id, state) -> bool:

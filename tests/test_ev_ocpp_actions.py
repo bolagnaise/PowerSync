@@ -23756,6 +23756,106 @@ def test_price_level_and_solar_surplus_pass_on_the_running_charge(
     assert lease["owner_mode"] == new_mode
 
 
+def _scheduled_takeover_params(vehicle_id):
+    return {"vehicle_vin": vehicle_id, "charger_type": "tesla", "dynamic_mode": "battery_target",
+            "owner_mode": "scheduled", "max_charge_amps": 32, "allow_ownership_takeover": True}
+
+
+@pytest.mark.parametrize("session,physically_charging,starts", [
+    ("waiting", True, False),   # the car's own schedule started it at 00:00
+    ("waiting", False, True),   # idle or asleep: only the Start is needed
+    ("running", True, False),   # charging on solar when the window opens
+    ("stopped", True, False),   # solar charged it earlier; now its own schedule has
+    ("stopped", False, True),   # solar charged it earlier; now asleep
+])
+def test_scheduled_takes_over_solar_surplus_without_a_stop(
+    monkeypatch, session, physically_charging, starts,
+):
+    """Ticket 480: an unconfirmed Stop holds the bridge, so the Start is refused."""
+    from power_sync.automations import ev_ownership
+
+    hass, entry, vin, old_state, stop, start, set_amps = (
+        _charging_smart_schedule_session_for_boost(
+            monkeypatch, owner_mode="solar_surplus",
+            physically_charging=physically_charging,
+            charging_started=session == "running"))
+    _stub_smart_schedule_switch_environment(monkeypatch)
+    if session == "stopped":
+        # Start is recorded without a timezone, a confirmed Stop with one.
+        old_state["last_start_command_at"] = datetime.now() - timedelta(hours=9)
+        old_state["last_stop_command_at"] = datetime.now().astimezone() - timedelta(hours=6)
+    for state in hass.states._states.values():
+        # A steady charge keeps reporting the same value.
+        state.last_updated = datetime.now(timezone.utc) - timedelta(minutes=20)
+        state.last_reported = datetime.now(timezone.utc)
+
+    async def unconfirmed_stop(*_args, **_kwargs):
+        start.return_value = False
+        return None
+
+    stop.side_effect = unconfirmed_stop
+
+    assert asyncio.run(actions._action_start_ev_charging_dynamic(
+        hass, entry, _scheduled_takeover_params(vin))) is True
+
+    stop.assert_not_awaited()
+    assert start.await_count == int(starts)
+    assert set_amps == [(vin, 32)]
+    old_state["cancel_timer"].assert_called_once_with()
+    state = actions._dynamic_ev_state[entry.entry_id][vin]
+    assert state is not old_state
+    assert state["params"]["owner_mode"] == "scheduled"
+    _, lease = ev_ownership.get_ev_ownership(hass, entry, vin)
+    assert lease["owner_mode"] == "scheduled"
+
+
+def test_scheduled_sends_start_when_a_waiting_car_only_has_an_old_charging_reading(monkeypatch):
+    hass, entry, vin, _old_state, stop, start, _set_amps = (
+        _charging_smart_schedule_session_for_boost(
+            monkeypatch, owner_mode="solar_surplus", charging_started=False))
+    _stub_smart_schedule_switch_environment(monkeypatch)
+    old = datetime.now(timezone.utc) - timedelta(hours=2)
+    for state in hass.states._states.values():
+        state.last_updated = old
+
+    assert asyncio.run(actions._action_start_ev_charging_dynamic(
+        hass, entry, _scheduled_takeover_params(vin))) is True
+
+    stop.assert_not_awaited()
+    start.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case", [
+    "stop_unconfirmed", "start_pending", "start_after_stop", "cleanup_route",
+    "running_not_charging", "running_old_reading"])
+def test_scheduled_keeps_stop_then_start_for_an_unsettled_solar_session(monkeypatch, case):
+    from power_sync import tesla_ev_recovery
+
+    hass, entry, vin, old_state, stop, _start, _set_amps = (
+        _charging_smart_schedule_session_for_boost(
+            monkeypatch, owner_mode="solar_surplus",
+            physically_charging=case == "running_old_reading",
+            charging_started=case.startswith("running")))
+    _stub_smart_schedule_switch_environment(monkeypatch)
+    if case == "stop_unconfirmed":
+        old_state["stop_outcome"] = {"status": "unconfirmed"}
+    if case == "running_old_reading":
+        for state in hass.states._states.values():
+            state.last_updated = datetime.now(timezone.utc) - timedelta(hours=2)
+    if case == "start_after_stop":
+        old_state["last_stop_command_at"] = datetime.now().astimezone() - timedelta(hours=1)
+    if case in ("start_pending", "start_after_stop"):
+        old_state["last_start_command_at"] = datetime.now().astimezone()
+    if case == "cleanup_route":
+        monkeypatch.setattr(tesla_ev_recovery, "get_vehicle_route", Mock(
+            return_value={"kind": "ble", "prefix": "car", "cleanup_only": True}))
+
+    asyncio.run(actions._action_start_ev_charging_dynamic(
+        hass, entry, _scheduled_takeover_params(vin)))
+
+    stop.assert_awaited_once()
+
+
 def test_price_level_takeover_sends_a_lower_plan_limit(monkeypatch):
     hass, entry, vin, _old_state, stop, _start, set_amps = (
         _charging_smart_schedule_session_for_boost(monkeypatch, owner_mode="solar_surplus"))
