@@ -38,7 +38,7 @@ During a free-grid Smart Schedule window, the home battery gets priority. PowerS
 
 ### Charging ownership and external starts
 
-PowerSync tracks a single controller for each physical charging session. Scheduled Charging can take over eligible Solar Surplus charging and preserves Manual, Smart Schedule and external ownership. It reconciles each car independently. A confirmed stop retires the old session so a later eligible decision can start another.
+PowerSync tracks a single controller for each physical charging session. Scheduled Charging can take over eligible Solar Surplus charging and preserves Manual, Smart Schedule and external ownership. When Scheduled takes over a Tesla from Solar Surplus, it doesn't send Stop first if the car is already charging, or if Solar Surplus wasn't charging it at the time and has no unconfirmed command to it. It reconciles each car independently. A confirmed stop retires the old session so a later eligible decision can start another.
 
 When Tesla command recovery holds a Scheduled start, PowerSync shows the vehicle as waiting and keeps control for the next eligible retry. Charging history begins once the car confirms charging. For dynamic charging, intervals with insufficient evidence to identify the energy source count toward total energy. Solar and grid energy and cost estimates exclude those intervals. If the previous command has finished and the same vehicle and charging control are still available, PowerSync can set the permitted current before retrying Start.
 

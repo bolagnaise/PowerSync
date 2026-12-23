@@ -246,3 +246,18 @@ def test_first_save_keeps_the_smart_schedule_charger_and_setup_can_be_withheld()
     assert out["alias"] == {"vehicle_id": VIN_A, "max_amps": 16, "max_charge_amps": 16}
     assert out["charger"] == 0 and out["noSmart"] == 0
     assert out["stale"] == [["ble_snoopy_ble", 1]]
+
+
+def test_generated_bluetooth_names_show_only_the_car():
+    out = _panel(r"""
+    const name = vm.runInContext('evCarName', context);
+    const fresh = make([], [ble('comet_ble'), ble('snoopy_ble')]);
+    console.log(JSON.stringify({
+      names: ['Tesla BLE (comet_ble)', 'Tesla BLE (ble_slater)', 'Tesla BLE (Model Y Ble)', 'Tesla BLE (tesla_ble)', 'My comet_ble', '', null].map(name),
+      html: fresh.panel._carSettingsHtml(),
+      label: fresh.panel._loadpointLabel({ vehicle_name: 'Tesla BLE (comet_ble)' }) }));
+""")
+    assert out["names"] == ["Comet", "Slater", "Model Y", "Tesla BLE (tesla_ble)", "My comet_ble", "", None]
+    assert ">Comet<" in out["html"] and ">Snoopy<" in out["html"]
+    assert "Tesla BLE (" not in out["html"]
+    assert out["label"] == "Comet"
