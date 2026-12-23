@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import pathlib
+import secrets
 import time
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
@@ -2136,9 +2137,8 @@ def _wall_connector_record_device_ids(device_registry: Any, record: dict) -> set
     if not keys:
         return set()
     tesla_domains = {*TESLA_INTEGRATIONS, "tesla_wall_connector"}
-    devices = getattr(device_registry, "devices", None) or {}
     try:
-        candidates = list(devices.values())
+        candidates = list(iter_device_entries(device_registry))
     except Exception:
         return set()
     matched: set[str] = set()
@@ -47126,7 +47126,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         },
     }
 
-    _hold_soc_transition_token = object()
+    # Compared by identity. A string, because Home Assistant serializes the
+    # data of every service call for the recorder and websocket clients.
+    _hold_soc_transition_token = secrets.token_hex(16)
 
     async def handle_hold_battery_soc(call: ServiceCall) -> None:
         """Hold current battery SoC for a duration.

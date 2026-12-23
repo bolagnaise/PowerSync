@@ -16317,3 +16317,99 @@ def test_tesla_optimizer_discharge_reuploads_when_tariff_ends_first(opt_module):
 
     assert len(battery.force_discharge_calls) == 2
     assert battery.force_discharge_calls[1][2] is True
+
+
+def _ending_grid_charge(
+    opt_module, *, soc=0.52, preserve=True, reserve_ok=True, restore_ok=True,
+    lp_action="self_consumption", cap=None, native_pending=False, user_force=False,
+):
+    """Tesla grid charge ending while an EV preserve request may be active."""
+    calls = []
+
+    class Battery(_FakeBattery):
+        async def restore_normal(self, *, force_restore=False, keep_reserve=False):
+            calls.append(("restore", keep_reserve))
+            return restore_ok
+
+        async def set_backup_reserve(self, percent):
+            calls.append(("reserve", percent, bool(state["active"])))
+            if user_force:
+                state.update(active=True, type="discharge", source="user")
+            return reserve_ok
+
+        async def set_tesla_idle_hold(self, reserve):
+            calls.append(("hold", reserve))
+            return True
+
+    battery = Battery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=soc)
+    coordinator._entry.entry_id = coordinator.entry_id
+    coordinator._startup_backup_reserve = 6
+    coordinator._last_executed_action = "charge"
+    state = {"active": True, "type": "charge", "source": "optimizer", "scope": "external"}
+    coordinator._force_state_getter = lambda: dict(state)
+    coordinator._force_state_clearer = lambda: state.update(active=False)
+    coordinator._scheduled_ev_preserve_active = lambda: preserve
+    if native_pending:
+        coordinator.hass.data["power_sync"] = {
+            coordinator.entry_id: {"powerwall_native_max_charge": SimpleNamespace(pending=True)}
+        }
+    if cap is not None:
+        coordinator._grid_charge_soc_cap_reached = lambda *_args: _async_value((True, soc, cap))
+    action = SimpleNamespace(
+        action=lp_action, power_w=0, timestamp=datetime.now(timezone.utc)
+    )
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    return coordinator, calls
+
+
+def test_grid_charge_end_keeps_ev_hold_reserve(opt_module):
+    """Ticket 480: the reserve fell to 6% between a grid charge and the EV hold."""
+    coordinator, calls = _ending_grid_charge(opt_module)
+
+    # The reserve is raised while the charge is still running, and stays there.
+    assert calls == [("reserve", 52, True), ("restore", True), ("hold", 52)]
+    assert coordinator._last_executed_action == "no_discharge"
+    assert coordinator._pre_idle_backup_reserve == 6
+
+
+def test_grid_charge_cap_keeps_ev_hold_reserve(opt_module):
+    coordinator, calls = _ending_grid_charge(opt_module, lp_action="charge", cap=0.52)
+
+    assert calls == [("reserve", 52, True), ("restore", True), ("hold", 52)]
+    assert coordinator._last_executed_action == "no_discharge"
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"lp_action": "charge", "cap": 0.52}])
+def test_user_force_during_reserve_write_is_not_cancelled(opt_module, kwargs):
+    _coordinator_, calls = _ending_grid_charge(opt_module, user_force=True, **kwargs)
+
+    assert calls == [("reserve", 52, True)]
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"preserve": False}, {"soc": 0.90}, {"soc": 0.06}, {"native_pending": True}]
+)
+def test_grid_charge_end_without_usable_reserve_hold_is_unchanged(opt_module, kwargs):
+    _coordinator_, calls = _ending_grid_charge(opt_module, **kwargs)
+
+    assert calls[0] == ("restore", False)
+
+
+def test_grid_charge_end_falls_back_when_reserve_write_fails(opt_module):
+    _coordinator_, calls = _ending_grid_charge(opt_module, reserve_ok=False)
+
+    assert calls[:2] == [("reserve", 52, True), ("restore", False)]
+    assert calls[-1] == ("hold", 52)
+
+
+def test_failed_charge_release_keeps_normal_reserve_as_restore_target(opt_module):
+    coordinator, calls = _ending_grid_charge(opt_module, restore_ok=False)
+
+    assert calls == [("reserve", 52, True), ("restore", True)]
+    assert coordinator._pre_idle_backup_reserve == 6
+    # The next normal restore can still lower it again.
+    assert asyncio.run(
+        coordinator._restore_pre_idle_backup_reserve(coordinator._executor.battery_controller)
+    )
+    assert calls[-1][:2] == ("reserve", 6)

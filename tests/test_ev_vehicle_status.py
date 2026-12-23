@@ -4239,6 +4239,23 @@ def test_wall_connector_record_device_ids_match_exact_tesla_serial_only():
     ) == {"local", "fleet"}
     assert power_sync._wall_connector_record_device_ids(registry, {}) == set()
 
+    class IterableView:
+        """Home Assistant's newer view, which deprecates mapping access."""
+
+        def __init__(self, devices):
+            self._items = list(devices)
+
+        def __iter__(self):
+            return iter(self._items)
+
+        def __getattr__(self, name):
+            raise AssertionError(f"deprecated devices.{name} used")
+
+    view = SimpleNamespace(devices=IterableView(registry.devices.values()))
+    assert power_sync._wall_connector_record_device_ids(
+        view, {"din": "1529455-02-D--PGT12345678"}
+    ) == {"local", "fleet"}
+
 
 def test_aggregate_ev_status_uses_generic_charger_fallback_soc():
     power_sync = _power_sync_module()
