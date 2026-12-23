@@ -5313,6 +5313,15 @@ const EV_CAR_FIELDS = {
 const EV_CAR_CARRIED = ['charger_type', 'charger_switch_entity', 'charger_amps_entity', 'charger_status_entity',
   'charger_power_entity', 'ocpp_charger_id', 'pre_charge_wake_entity', 'pre_charge_wake_duration_seconds'];
 
+// "Tesla BLE (comet_ble)" is a generated name; show the car part, "Comet".
+// Any other name, and a prefix with no car part ("tesla_ble"), stays as it is.
+function evCarName(name) {
+  const prefix = /^Tesla BLE \((.+)\)$/i.exec(String(name ?? '').trim())?.[1];
+  const words = (prefix || '').split(/[_\s-]+/).filter(word => word && !/^(ble|tesla)$/i.test(word));
+  if (!words.length) return name;
+  return words.map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+}
+
 function evCarValues(config, smart) {
   return Object.fromEntries(Object.entries(EV_CAR_FIELDS).map(([key, field]) => [key, field.saved(config, smart)]));
 }
@@ -6634,7 +6643,7 @@ class PowerSyncEVPanel extends HTMLElement {
           const summary = config
             ? `Solar Charging ${values.solar_charging_enabled ? 'on' : 'off'} · ${priorities.find(([value]) => value === values.priority)[1]} · ${values.min_amps}–${values.max_amps} A`
             : 'Not saved yet';
-          const title = shared && id === 'generic_ev' ? 'Shared charger' : name;
+          const title = shared && id === 'generic_ev' ? 'Shared charger' : evCarName(name);
           return `
             <details class="byd-vehicle" data-car="${this._escAttr(id)}" ${this._openCars.has(id) ? 'open' : ''}>
               <summary><span class="smart-name">${this._escHtml(title)}</span> <span class="smart-meta">${this._escHtml(summary)}</span></summary>
@@ -6686,7 +6695,7 @@ class PowerSyncEVPanel extends HTMLElement {
         ?? result.configs.find(item => same(item.ble_vehicle_id, vehicleId));
     };
     const values = record => evCarValues(record, row.smart);
-    return this._settingsWrite(scope, `${row.name} settings saved and confirmed by Home Assistant.`, async request => {
+    return this._settingsWrite(scope, `${evCarName(row.name)} settings saved and confirmed by Home Assistant.`, async request => {
       const edits = {};
       for (const input of this.shadowRoot.querySelectorAll('[data-car-input]')) {
         if (input.dataset.carInput !== vehicleId || !this._settingDrafts.has(input._evFieldKey)) continue;
@@ -6836,7 +6845,7 @@ class PowerSyncEVPanel extends HTMLElement {
         <div class="byd-subtitle">How each away car is treated in tonight's battery plan.</div>
         ${cars.map(([key, car]) => {
           const config = configs.find((item) => same(item.vehicle_id, key));
-          const name = config?.display_name || key;
+          const name = evCarName(config?.display_name || key);
           const facts = [
             Number.isFinite(car.distance_from_home_km) ? `${Math.round(car.distance_from_home_km)} km from home` : null,
             Number.isFinite(car.soc) ? `${Math.round(car.soc)}%` : null,
@@ -7238,7 +7247,7 @@ class PowerSyncEVPanel extends HTMLElement {
       const sharedVehicle = vehicleId === 'generic_ev' && this._data?.sharedCharger?.enabled;
       const name = sharedVehicle ? (vehicle.display_name || 'Shared charger') : loadpoint
         ? this._loadpointLabel(loadpoint)
-        : (vehicle.display_name || vehicleId);
+        : evCarName(vehicle.display_name || vehicleId);
       const next = this._nextDeparture(vehicle);
       const chargeFrom = EV_CHARGE_FROM.find(([key]) => key === vehicle.charge_from)?.[1];
       const floor = Number(vehicle.home_battery_floor) > 0 ? `${vehicle.home_battery_floor}%` : 'its backup reserve';
@@ -8118,7 +8127,7 @@ class PowerSyncEVPanel extends HTMLElement {
 
   _loadpointLabel(loadpoint, index = null) {
     const name = String(loadpoint?.vehicle_name || loadpoint?.name || '').trim();
-    if (name) return name;
+    if (name) return evCarName(name);
     const loadpoints = this._loadpoints();
     const resolvedIndex = index ?? loadpoints.findIndex((candidate) => candidate === loadpoint);
     if (resolvedIndex >= 0) return `Loadpoint ${resolvedIndex + 1}`;
