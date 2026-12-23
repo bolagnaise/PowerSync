@@ -20,7 +20,11 @@ from .settings_metadata import (
     optimizer_settings_schema,
     split_optimizer_reserve_values,
 )
-from .registry_compat import is_vehicle_location_tracker, iter_device_entries
+from .registry_compat import (
+    is_vehicle_location_tracker,
+    iter_device_entries,
+    remove_inactive_amber_smartshift_rows,
+)
 from .ev_provider_vehicles import (
     PROVIDER_PREFIX_TUPLE,
     is_provider_vehicle_id,
@@ -30637,6 +30641,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Migrate legacy entity IDs to power_sync_ prefix
     _migrate_entity_ids(hass, entry)
+
+    if not is_amber_smartshift:
+        removed_smartshift = remove_inactive_amber_smartshift_rows(
+            er.async_get(hass), platform=DOMAIN, entry_id=entry.entry_id
+        )
+        if removed_smartshift:
+            _LOGGER.info(
+                "Removed %d inactive Amber Smart Shift entities: %s",
+                len(removed_smartshift),
+                ", ".join(removed_smartshift),
+            )
 
     # Set up platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
