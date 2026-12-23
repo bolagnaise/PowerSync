@@ -7052,20 +7052,16 @@ def test_cached_ble_plug_value_keeps_its_original_age():
     assert fleet["is_plugged_in"] is True
 
 
-def test_paired_ble_row_names_its_saved_profile_and_amp_edits_replace_legacy_keys(monkeypatch):
-    """The EV panel must edit the VIN profile, and the planner must see the edit."""
+@pytest.mark.parametrize("patch", [
+    {"max_amps": 16},                          # mobile app
+    {"max_amps": 16, "max_charge_amps": 16},   # Home Assistant EV panel
+])
+def test_saved_amp_limit_replaces_older_copy_that_smart_schedule_reads_first(patch):
+    """An amp edit on an older profile must reach charging, not just the screen."""
     power_sync = _power_sync_module()
-    monkeypatch.setattr(power_sync, "_configured_sigenergy_charger_state", lambda *_args: None)
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
     vin = "5YJ3E1EA7KF000001"
-    entry = SimpleNamespace(
-        entry_id="entry-1",
-        data={},
-        options={
-            "ev_provider": power_sync.EV_PROVIDER_BOTH,
-            "tesla_ble_entity_prefix": "home_ble",
-            "tesla_ble_vehicle_mapping": f"{vin}=home_ble",
-        },
-    )
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={})
 
     class Store:
         _data = {"vehicle_charging_configs": [{
@@ -7076,29 +7072,17 @@ def test_paired_ble_row_names_its_saved_profile_and_amp_edits_replace_legacy_key
         async def async_save(self):
             pass
 
-    store = Store()
-    hass = _Hass(
-        [_State("binary_sensor.home_ble_status", "on")],
-        entry_data={"automation_store": store},
-        config_entries=[entry],
-    )
-
-    listed = json.loads(asyncio.run(power_sync.EVVehiclesView(hass).get(None)).body)
-    assert listed["success"] is True, listed
-    row = next(v for v in listed["vehicles"] if v["vehicle_id"] == "ble_home_ble")
-    assert row["vin"] is None
-    assert row["vehicle_config_id"] == vin
-
     class Request:
         async def json(self):
-            return {"vehicle_id": row["vehicle_config_id"], "max_amps": 16}
+            return {"vehicle_id": vin, **patch}
 
-    saved = json.loads(asyncio.run(power_sync.VehicleChargingConfigView(hass).post(Request())).body)
-    assert saved["success"] is True, saved
-    [profile] = store._data["vehicle_charging_configs"]
-    assert profile["vehicle_id"] == vin
-    assert profile["solar_charging_enabled"] is False
-    assert profile["max_amps"] == 16
-    assert "max_charge_amps" not in profile
-    # Only the edited limit is normalised.
-    assert profile["min_charge_amps"] == 6
+    store = Store()
+    hass = _Hass([], entry_data={"automation_store": store}, config_entries=[entry])
+    result = json.loads(asyncio.run(power_sync.VehicleChargingConfigView(hass).post(Request())).body)
+    assert result["success"] is True, result
+
+    params = planner._get_vehicle_charger_params(hass, "power_sync", entry, vin)
+    assert params["max_charge_amps"] == 16
+    # The limit that was not edited keeps its older saved value.
+    assert params["min_charge_amps"] == 6
+    assert store._data["vehicle_charging_configs"][0]["solar_charging_enabled"] is False

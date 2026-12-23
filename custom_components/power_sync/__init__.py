@@ -18339,12 +18339,6 @@ class EVVehiclesView(HomeAssistantView):
                     anonymous_loadpoint=anonymous,
                 )
                 vehicle.update(capacity.to_dict())
-                # A paired BLE row can lack its VIN while its saved charging
-                # profile is stored under it. Name the profile a save would use.
-                if str(stable_id or "").startswith("ble_"):
-                    vehicle["vehicle_config_id"] = VehicleChargingConfigView(
-                        self._hass
-                    )._canonical_vehicle_id(stable_id, vehicle_configs)
 
             return web.json_response({
                 "success": True,
@@ -20618,6 +20612,72 @@ class VehicleChargingConfigView(HomeAssistantView):
             resolve_ble_prefixes(self._hass, config),
         )
 
+    def _control_ignores_profile(self, config: dict) -> bool:
+        """Return true for a VIN profile that BLE-only control never reads.
+
+        Mirrors _safe_vehicle_charging_configs: with several bridges, a VIN
+        that is not mapped to one of them cannot be matched to a car.
+        """
+        from .tesla_ble_mapping import ble_only_mapped_prefix, configured_ble_prefixes
+
+        options = self._get_powersync_config()
+        vehicle_id = str(config.get("vehicle_id") or "")
+        return (
+            options.get(CONF_EV_PROVIDER) == EV_PROVIDER_TESLA_BLE
+            and len(configured_ble_prefixes(options)) > 1
+            and len(vehicle_id) == 17
+            and vehicle_id.isalnum()
+            and not vehicle_id.isdigit()
+            and ble_only_mapped_prefix(options, vehicle_id) is None
+        )
+
+    def _tesla_setup_available(self, configs: list[dict]) -> bool:
+        """Return false while a first Tesla profile would displace a charger.
+
+        A configured non-Tesla charger is used by automatic charging only until
+        any car is saved, so that charger's own settings must be saved first.
+        """
+        from .automations.ev_charging_planner import _configured_charger_type
+
+        return _configured_charger_type(self._get_powersync_config()) == "tesla" or any(
+            config.get("provider_only") is not True for config in configs
+        )
+
+    def _ble_vehicle_ids(self, configs: list[dict]) -> dict[str, str]:
+        """Map VIN profiles to the BLE row that is the same physical car.
+
+        The vehicle list names a bridge ``ble_<prefix>`` even when its settings
+        are saved under a VIN. Editors need the link to avoid offering the same
+        car twice.
+        """
+        from .tesla_ble_mapping import ble_only_vin_for_prefix, resolve_ble_prefixes
+
+        config = self._get_powersync_config()
+        profile_ids = {
+            str(item.get("vehicle_id") or "").upper(): item.get("vehicle_id")
+            for item in configs
+        }
+        prefixes = resolve_ble_prefixes(self._hass, config)
+        vins = [key for key in profile_ids if len(key) == 17 and key.isalnum()]
+        linked: dict[str, str] = {}
+        for prefix in prefixes:
+            ble_id = f"ble_{prefix}"
+            vin = ble_only_vin_for_prefix(config, prefix) or self._canonical_vehicle_id(
+                ble_id, configs
+            )
+            if (
+                vin == ble_id
+                and config.get(CONF_EV_PROVIDER) == EV_PROVIDER_TESLA_BLE
+                and len(prefixes) == len(vins) == 1
+            ):
+                # One bridge and one saved car: charging control already uses
+                # that profile for the bridge.
+                vin = vins[0]
+            profile_id = profile_ids.get(str(vin).upper())
+            if profile_id and profile_id != ble_id:
+                linked[profile_id] = ble_id
+        return linked
+
     def _generic_capacity_fallback(self) -> float | None:
         """Return the optional shared capacity for anonymous charger profiles."""
         from .const import CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH
@@ -20774,18 +20834,22 @@ class VehicleChargingConfigView(HomeAssistantView):
             vehicle_configs = self._canonicalize_vehicle_configs(
                 data.get("vehicle_charging_configs", [])
             )
+            ble_vehicle_ids = self._ble_vehicle_ids(vehicle_configs)
             resolved_configs = [
                 {
                     **config,
                     **self._external_policy_contract(config),
                     **self._capacity_contract(config),
+                    "ble_vehicle_id": ble_vehicle_ids.get(config.get("vehicle_id")),
+                    "control_ignored": self._control_ignores_profile(config),
                 }
                 for config in vehicle_configs
             ]
 
             return web.json_response({
                 "success": True,
-                "configs": resolved_configs
+                "configs": resolved_configs,
+                "tesla_setup_available": self._tesla_setup_available(vehicle_configs),
             })
 
         except Exception as e:
@@ -20931,8 +20995,9 @@ class VehicleChargingConfigView(HomeAssistantView):
 
             for i, config in enumerate(vehicle_configs):
                 if vehicle_ids_match(config.get("vehicle_id"), vehicle_id):
-                    # Older profiles can carry *_charge_amps, which the planner
-                    # reads first. Drop it so the newly saved limit is used.
+                    # Older profiles can also hold *_charge_amps, which Smart
+                    # Schedule reads first. Drop the copy of a newly saved
+                    # limit, unless the caller sent that name too.
                     config = {
                         key: value for key, value in config.items()
                         if not (
