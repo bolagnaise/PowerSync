@@ -123,6 +123,11 @@ class HaTeslaBleReading:
         return self.asleep is True and 0 <= _age(self.status_observed_at) <= ASLEEP_STATUS_MAX_AGE_SECONDS
 
     @property
+    def awake_now(self) -> bool:
+        """A recent status report shows the car awake; an old one proves nothing."""
+        return self.asleep is False and 0 <= _age(self.status_observed_at) <= ASLEEP_STATUS_MAX_AGE_SECONDS
+
+    @property
     def soc(self) -> float | None:
         value = _finite(self.charge.get("battery_level"))
         return value if value is not None and value <= 100 else None
@@ -497,9 +502,7 @@ async def async_refresh(
         observed = current.observed_at if current is not None else None
         return True if observed is not None and (before is None or observed > before) else None
 
-    if not wake and (
-            reading is None or reading.asleep is not False
-            or not 0 <= _age(reading.status_observed_at) <= ASLEEP_STATUS_MAX_AGE_SECONDS):
+    if not wake and (reading is None or not reading.awake_now):
         return False
     entity_id = vehicle.entities.get("button_force_update")
     state = hass.states.get(entity_id) if entity_id else None
@@ -519,9 +522,7 @@ async def async_wake(hass: Any, vehicle: HaTeslaBleVehicle, *, timeout: float = 
     """Wake the car and wait until it reports that it is awake."""
     def awake() -> bool | None:
         current = read_vehicle(hass, vehicle)
-        return True if (current is not None and current.asleep is False
-                        and 0 <= _age(current.status_observed_at)
-                        <= ASLEEP_STATUS_MAX_AGE_SECONDS) else None
+        return True if current is not None and current.awake_now else None
 
     if awake():
         return True

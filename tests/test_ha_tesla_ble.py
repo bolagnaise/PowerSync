@@ -314,9 +314,11 @@ async def test_unavailable_car_falls_through_in_both_and_fails_alone(make_car):
 
 
 @pytest.mark.asyncio
-async def test_passive_limit_sync_leaves_a_sleeping_car_alone(make_car):
+@pytest.mark.parametrize("asleep,status_age", [(True, 0), (False, 600)])
+async def test_passive_limit_sync_leaves_a_sleeping_car_alone(make_car, asleep, status_age):
     car = make_car("both")
-    car.manager.vehicle_status["asleep"] = True
+    car.manager.vehicle_status["asleep"] = asleep
+    car.age(status_age, "vehicle_status")
     assert (await _run(car, "limit", 90, _target_sync_current=80))[0] == (True, None)
     assert car.calls == []
 

@@ -196,7 +196,7 @@ async def async_run_command(
         # A passive target sync never wakes the car, and never becomes a paid
         # cloud write while this route is available.
         reading = read_vehicle(hass, vehicle)
-        if reading is None or reading.asleep is not False:
+        if reading is None or not reading.awake_now:
             return True, None
 
     async def send() -> bool | None:
