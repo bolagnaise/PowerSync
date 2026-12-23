@@ -15821,12 +15821,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         self._force_state_clearer()
                     battery = self._executor.battery_controller
                     restore_success = True
-                    if hasattr(battery, "restore_normal"):
-                        restore_success = (
-                            await battery.restore_normal(keep_reserve=True)
-                            if ev_hold_reserve_kept
-                            else await battery.restore_normal()
-                        )
+                    if ev_hold_reserve_kept:
+                        restore_success = await battery.restore_normal(keep_reserve=True)
+                    elif hasattr(battery, "restore_normal"):
+                        restore_success = await battery.restore_normal()
                     if restore_success is False:
                         if optimizer_force_snapshot is not None:
                             self._optimizer_force_state = optimizer_force_snapshot
