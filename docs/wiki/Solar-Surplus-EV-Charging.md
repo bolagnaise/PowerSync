@@ -124,8 +124,14 @@ off by default on installations without a saved Solar Surplus setting and is
 unavailable while automation storage is not ready. Configure your EVs and
 chargers before enabling it.
 
-In the mobile app, use **Solar Charging** in a vehicle's charging settings to
-include that vehicle in automatic Solar Surplus. Turning it off ends the
+On the Home Assistant EV panel, **Car charging settings** lists each car with its
+**Solar charging** switch, **Priority**, and minimum and maximum current. A Tesla
+marked **Not saved yet** needs its settings checked and saved once before Solar
+Surplus can rely on it. When cars share spare solar, the lower priority number
+goes first. The mobile app shows the same settings.
+
+Use **Solar charging** there, or **Solar Charging** in the mobile app's vehicle
+settings, to include that vehicle in automatic Solar Surplus. Turning it off ends the
 vehicle's Solar Surplus session on the next control update. Check the vehicle
 or charger power reading to confirm charging has stopped.
 
