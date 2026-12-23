@@ -2369,10 +2369,22 @@ def test_optimizer_restore_failure_retains_force_state_and_action_marker():
 
     cancel_log = "Optimizer: Restore after canceling force %s failed; "
     cancel_index = source.index(cancel_log)
-    cancel_section = source[cancel_index - 1200:cancel_index + 500]
+    # Anchor on the cancel branch itself: a fixed window broke when the
+    # restore call grew (f432653 added keep_reserve), though behaviour held.
+    cancel_start = source.rindex('"Optimizer: LP changed mind', 0, cancel_index)
+    cancel_section = source[cancel_start:cancel_index + 500]
     assert "optimizer_force_snapshot = dict(self._optimizer_force_state)" in cancel_section
-    assert "restore_success = await battery.restore_normal()" in cancel_section
+    # Plain restore, or keep_reserve when a Tesla EV hold follows (ticket 480).
+    assert "await battery.restore_normal()" in cancel_section
     assert "self._optimizer_force_state = optimizer_force_snapshot" in cancel_section
+    # The snapshot is taken before the restore, and the failure branch returns
+    # before the action marker can move on.
+    assert cancel_section.index("optimizer_force_snapshot = dict(") < cancel_section.index(
+        "restore_success = ("
+    )
+    failure = cancel_section[cancel_section.index("if restore_success is False:"):]
+    assert "return" in failure[:failure.index(cancel_log)+len(cancel_log)+200]
+    assert "self._last_executed_action" not in failure[:failure.index(cancel_log)]
 
 
 def test_sigenergy_settings_get_keeps_configured_cap_visible_during_curtailment():
