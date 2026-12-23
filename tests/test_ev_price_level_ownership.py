@@ -13885,3 +13885,55 @@ def test_price_level_only_leaves_a_charger_scheduled_controls(
     assert executor._scheduled_may_take(VIN, tesla=tesla) is False
     executor.scheduled_wants_charge = True
     assert executor._scheduled_may_take(VIN, tesla=tesla) is expected
+
+
+@pytest.mark.parametrize(
+    "soc, complete, starts",
+    [
+        (69, True, 0),   # live 2026-12-24: TESSY 69% of 70%, car Complete
+        (68, True, 0),   # within Tesla's restart hysteresis
+        (60, True, 1),   # well below target: still try (limit may be raised)
+        (69, False, 1),  # car not Complete: start as before
+    ],
+)
+def test_smart_schedule_does_not_retry_a_tesla_that_reports_complete_below_target(
+    monkeypatch, soc, complete, starts,
+):
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        ev_planner, "_tesla_reports_charge_complete", AsyncMock(return_value=complete)
+    )
+    hass = _FakeHass()
+    planner = SimpleNamespace(
+        should_charge_now=AsyncMock(return_value=(
+            True, "Solar surplus (4.3kW)", "solar_surplus",
+        )),
+        _is_grid_charging_blocked_at=lambda *_args: False,
+    )
+    executor = ev_planner.AutoScheduleExecutor(hass, _FakeConfigEntry(), planner=planner)
+    executor._get_vehicle_soc = AsyncMock(return_value=soc)
+    executor._start_charging = AsyncMock(return_value=True)
+    executor._stop_charging = AsyncMock()
+    settings = ev_planner.AutoScheduleSettings(
+        vehicle_id=VIN, display_name="TESSY", target_soc=70,
+    )
+    state = ev_planner.AutoScheduleState(vehicle_id=VIN)
+    state.current_plan = SimpleNamespace(windows=[])
+    state.last_plan_update = ev_planner.datetime.now()
+    executor._state[VIN] = state
+
+    asyncio.run(executor._evaluate_vehicle(
+        VIN,
+        settings,
+        {
+            "battery_soc": 80, "solar_power": 8000, "load_power": 3000,
+            "grid_power": 0, "ev_power": 0,
+        },
+        current_price_cents=0.0,
+    ))
+
+    assert executor._start_charging.await_count == starts
+    if not starts:
+        assert state.last_decision == "complete"
+        assert "reports charge complete" in state.last_decision_reason

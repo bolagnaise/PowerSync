@@ -123,6 +123,22 @@ class SensitiveDataFilter(logging.Filter):
 _LOGGER = logging.getLogger(__name__)
 _LOGGER.addFilter(SensitiveDataFilter())
 
+# A Tesla stays "Complete" until it drops this far below its charge limit.
+TESLA_COMPLETE_SOC_TOLERANCE = 2
+
+
+async def _tesla_reports_charge_complete(hass, vehicle_vin: str) -> bool:
+    """Whether the car itself reports a finished charge (refusal-free read)."""
+    try:
+        from .actions import DEFAULT_VEHICLE_ID, _is_vehicle_charge_complete
+
+        if not vehicle_vin or vehicle_vin == DEFAULT_VEHICLE_ID:
+            return False
+        return bool(await _is_vehicle_charge_complete(hass, vehicle_vin))
+    except Exception as err:  # noqa: BLE001 - unknown means keep planning
+        _LOGGER.debug("Charge-complete read failed for %s: %s", vehicle_vin, err)
+        return False
+
 
 def _publish_ev_preserve_state(
     entry_data: dict, *, active: bool, source: str, reason: str
@@ -7914,6 +7930,29 @@ class AutoScheduleExecutor:
                     state.last_decision_reason,
                 )
                 return
+
+        if (
+            ev_soc is not None
+            and not state.is_charging
+            and ev_soc >= settings.target_soc - TESLA_COMPLETE_SOC_TOLERANCE
+            and getattr(settings, "charger_type", "tesla") == "tesla"
+            and await _tesla_reports_charge_complete(self.hass, vehicle_id)
+        ):
+            # A Tesla a percent or two below its limit stays Complete and does
+            # not restart; every start is refused before it is sent. Treat it
+            # as complete instead of retrying a start (live 2026-12-24: TESSY
+            # at 69% of 70% retried 9 times in 17 minutes).
+            state.last_decision = "complete"
+            state.last_decision_reason = (
+                f"Car reports charge complete at {ev_soc}% (target: {settings.target_soc}%)"
+            )
+            self._sync_active_charging_preserve_intent(
+                vehicle_id,
+                effective_preserve_home_battery,
+                state,
+                state.last_decision_reason,
+            )
+            return
 
         # Every charging source shares the dynamic site-import ceiling. An
         # absent sample can still run lifecycle cleanup, but cannot authorize
