@@ -17369,6 +17369,7 @@ def _resolve_battery_reservation_kw(
     planned_charge_kw: Optional[float],
     max_battery_charge_rate_kw: Any = None,
     reserve_battery_charge: bool = True,
+    battery_grid_charge: bool = False,
 ) -> float:
     """Return the battery charge reserve to protect from EV load.
 
@@ -17392,7 +17393,7 @@ def _resolve_battery_reservation_kw(
 
     max_rate = _coerce_positive_float(max_battery_charge_rate_kw)
     if max_rate is not None:
-        if planned_charge_kw is not None and planned_charge_kw > 0:
+        if battery_grid_charge and planned_charge_kw is not None and planned_charge_kw > 0:
             # Battery first (Ben, 2026-12-22): while the plan grid-charges the
             # battery, protect its full charge rate, not the LP's split with
             # the car. Live BMS taper is still released by the acceptance
@@ -17409,7 +17410,17 @@ def _battery_grid_charge_planned(hass, config_entry) -> bool:
     always takes precedence over the EV.
     """
     planned = _optimizer_planned_battery_charge_kw(hass, config_entry)
-    return planned is not None and planned > 0
+    if planned is None or planned <= 0:
+        return False
+    # A solar-only charge (self_consumption with battery_charge_w) is not a
+    # grid charge: it must not reserve import room against the car.
+    try:
+        from ..const import DOMAIN
+        entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+        action = entry_data["optimization_coordinator"]._get_current_action()
+        return str(getattr(action, "action", "")) == "charge"
+    except Exception:
+        return False
 
 
 def _initial_smart_schedule_battery_target_amps(
@@ -17997,6 +18008,7 @@ async def _update_smart_schedule_battery_target_group(
             for params in params_list
         ),
         planned_charge_kw=_optimizer_planned_battery_charge_kw(hass, config_entry),
+        battery_grid_charge=_battery_grid_charge_planned(hass, config_entry),
         max_battery_charge_rate_kw=max(
             (
                 _coerce_positive_float(params.get("max_battery_charge_rate_kw")) or 0.0
@@ -22223,6 +22235,7 @@ async def _dynamic_ev_update(
             and params.get("reserve_battery_charge", True)
         ),
         planned_charge_kw=_optimizer_planned_battery_charge_kw(hass, config_entry),
+        battery_grid_charge=_battery_grid_charge_planned(hass, config_entry),
         max_battery_charge_rate_kw=params.get("max_battery_charge_rate_kw"),
     )
     max_grid_import_kw = await _resolve_max_grid_import_kw(hass, config_entry, params)
@@ -24306,6 +24319,9 @@ async def _action_start_ev_charging_dynamic_locked(
                 planned_charge_kw=_optimizer_planned_battery_charge_kw(
                     hass,
                     config_entry,
+                ),
+                battery_grid_charge=_battery_grid_charge_planned(
+                    hass, config_entry
                 ),
                 max_battery_charge_rate_kw=params.get(
                     "max_battery_charge_rate_kw"

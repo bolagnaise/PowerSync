@@ -418,6 +418,8 @@ def test_managed_ev_requests_planned_rate_from_battery_only_with_coordinated_adm
             (4.0, 10000, False, []), (15.7, 10000, False, [0])):
         monkeypatch.setattr(actions, '_optimizer_planned_battery_charge_kw',
                             lambda *args, kw=planned_battery: kw)
+        monkeypatch.setattr(actions, '_battery_grid_charge_planned',
+                            lambda *args, kw=planned_battery: kw > 0)
         monkeypatch.setattr(actions, 'managed_borrowable_w', lambda *args: lendable)
         setter = AsyncMock(return_value=True)
         monkeypatch.setattr(actions, '_set_vehicle_amps', setter)
@@ -1733,6 +1735,7 @@ def test_free_window_car_raise_never_takes_the_batterys_charge(monkeypatch):
         'battery_power': -15860, 'grid_power': 13520, 'ev_power': 2300, 'battery_soc': 38}))
     monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *args: 5.0)
     monkeypatch.setattr(actions, '_optimizer_planned_battery_charge_kw', lambda *args: 10.0)
+    monkeypatch.setattr(actions, '_battery_grid_charge_planned', lambda *args: True)
     monkeypatch.setattr(actions, 'managed_borrowable_w', lambda *args: 15860)
     setter = AsyncMock(return_value=True)
     monkeypatch.setattr(actions, '_set_vehicle_amps', setter)
@@ -1756,6 +1759,7 @@ def test_deadline_session_still_borrows_while_the_battery_grid_charges(monkeypat
         'battery_power':-10000, 'grid_power':14900, 'ev_power':2400, 'battery_soc':50}))
     monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *args: 5.5)
     monkeypatch.setattr(actions, '_optimizer_planned_battery_charge_kw', lambda *args: 4.0)
+    monkeypatch.setattr(actions, '_battery_grid_charge_planned', lambda *args: True)
     monkeypatch.setattr(actions, 'managed_borrowable_w', lambda *args: 10000)
     setter = AsyncMock(return_value=True)
     monkeypatch.setattr(actions, '_set_vehicle_amps', setter)
