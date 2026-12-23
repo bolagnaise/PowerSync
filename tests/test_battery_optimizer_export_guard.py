@@ -6923,3 +6923,56 @@ def test_manual_discharge_above_site_export_limit_stays_feasible(
     if with_command:
         # Re-projected at the executable rate, the timer runs to the floor.
         assert socs[72] == pytest.approx(0.1, abs=0.005)
+
+
+@pytest.mark.parametrize("terminal_weight", [1.0, 0.3])
+def test_grid_charge_slot_does_not_hide_solar_refill_from_priority_export(
+    battery_optimizer_module, terminal_weight,
+):
+    """A planned grid charge must not cancel solar-backed overnight export.
+
+    Ticket 244: Export Boost makes the night a priority window. The first pass
+    backed that export with the next day's solar. Later passes label solar
+    charging ``self_use``; once the plan also held one grid-charge slot (here
+    from a Controlled Calibration refill target), only that slot counted as
+    refill and most of the night's export was dropped.
+    """
+    hours = 24
+    night = range(0, 6)
+    solar = [0.0] * 6 + [6.0] * 6 + [0.0] * 12
+    refill_floor: list[float | None] = [None] * hours
+    refill_floor[20] = 1.0
+
+    def solve(soc_floor_slots):
+        return battery_optimizer_module.BatteryOptimizer(
+            capacity_wh=20000, max_charge_w=5000, max_discharge_w=5000,
+            max_grid_import_w=10000, max_grid_export_w=3000,
+            backup_reserve=0.10, hardware_reserve=0.0,
+            interval_minutes=60, horizon_hours=hours,
+            terminal_weight=terminal_weight,
+        ).optimize(
+            import_prices=[0.25] * 6 + [0.05] * 6 + [0.30] * 8 + [0.05] + [0.30] * 3,
+            export_prices=[0.15] * 6 + [0.0] * 18,
+            solar_forecast=solar,
+            load_forecast=[0.5] * hours,
+            current_soc=0.80,
+            acquisition_cost_kwh=0.24,
+            allow_battery_export=[slot in night for slot in range(hours)],
+            allow_grid_charge=True,
+            priority_export_slots=[slot in night for slot in range(hours)],
+            priority_export_enabled=True,
+            soc_floor_slots=soc_floor_slots,
+        )
+
+    without_charge = solve(None)
+    with_charge = solve(refill_floor)
+
+    assert with_charge.solver_used == "highs"
+    assert any(a.action == "charge" for a in with_charge.schedule.actions)
+    expected_kwh = sum(without_charge.battery_to_grid_w[slot] for slot in night) / 1000
+    actual_kwh = sum(with_charge.battery_to_grid_w[slot] for slot in night) / 1000
+    assert expected_kwh > 8.0
+    assert actual_kwh == pytest.approx(expected_kwh, abs=0.2)
+    assert with_charge.schedule.actions[5].soc == pytest.approx(
+        without_charge.schedule.actions[5].soc, abs=0.01
+    )
