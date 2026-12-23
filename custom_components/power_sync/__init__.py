@@ -20995,6 +20995,16 @@ class VehicleChargingConfigView(HomeAssistantView):
 
             for i, config in enumerate(vehicle_configs):
                 if vehicle_ids_match(config.get("vehicle_id"), vehicle_id):
+                    # Older profiles can also hold *_charge_amps, which Smart
+                    # Schedule reads first. Drop the copy of a newly saved
+                    # limit, unless the caller sent that name too.
+                    config = {
+                        key: value for key, value in config.items()
+                        if not (
+                            (key == "min_charge_amps" and "min_amps" in data)
+                            or (key == "max_charge_amps" and "max_amps" in data)
+                        )
+                    }
                     # Update existing config
                     vehicle_configs[i] = {
                         **config,

@@ -7050,3 +7050,39 @@ def test_cached_ble_plug_value_keeps_its_original_age():
     power_sync.EVVehiclesView._supplement_fleet_with_ble(fleet, ble)
 
     assert fleet["is_plugged_in"] is True
+
+
+@pytest.mark.parametrize("patch", [
+    {"max_amps": 16},                          # mobile app
+    {"max_amps": 16, "max_charge_amps": 16},   # Home Assistant EV panel
+])
+def test_saved_amp_limit_replaces_older_copy_that_smart_schedule_reads_first(patch):
+    """An amp edit on an older profile must reach charging, not just the screen."""
+    power_sync = _power_sync_module()
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+    vin = "5YJ3E1EA7KF000001"
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={})
+
+    class Store:
+        _data = {"vehicle_charging_configs": [{
+            "vehicle_id": vin, "charger_type": "tesla", "solar_charging_enabled": False,
+            "min_charge_amps": 6, "max_charge_amps": 32,
+        }]}
+
+        async def async_save(self):
+            pass
+
+    class Request:
+        async def json(self):
+            return {"vehicle_id": vin, **patch}
+
+    store = Store()
+    hass = _Hass([], entry_data={"automation_store": store}, config_entries=[entry])
+    result = json.loads(asyncio.run(power_sync.VehicleChargingConfigView(hass).post(Request())).body)
+    assert result["success"] is True, result
+
+    params = planner._get_vehicle_charger_params(hass, "power_sync", entry, vin)
+    assert params["max_charge_amps"] == 16
+    # The limit that was not edited keeps its older saved value.
+    assert params["min_charge_amps"] == 6
+    assert store._data["vehicle_charging_configs"][0]["solar_charging_enabled"] is False
