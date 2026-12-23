@@ -4415,6 +4415,8 @@ def test_car_settings_list_saved_cars_and_unsaved_teslas_only():
           vehicles: [
             {vehicle_id: VIN.toLowerCase(), brand: 'tesla'},
             {vehicle_id: 'device-1', vin: VIN, brand: 'tesla'},
+            // Paired BLE row while Fleet is quiet: no VIN, but its profile is saved.
+            {vehicle_id: 'ble_one', vin: null, vehicle_config_id: VIN, brand: 'tesla'},
             {vehicle_id: 'ble_two', brand: 'tesla', display_name: 'Tesla BLE (two)'},
             {vehicle_id: 'byd_1', brand: 'byd'},
             {vehicle_id: 'zaptec_standalone', brand: 'zaptec'},

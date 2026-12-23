@@ -5642,7 +5642,8 @@ class PowerSyncEVPanel extends HTMLElement {
       id: config.vehicle_id, name: config.display_name || config.vehicle_id, saved: true, values: this._carValues(config),
     }));
     for (const vehicle of this._data?.vehicles || []) {
-      const id = vehicle?.vehicle_id;
+      // A paired BLE row names the VIN its profile is saved under.
+      const id = vehicle?.vehicle_config_id || vehicle?.vehicle_id;
       if (!id || key(vehicle.brand) !== 'tesla' || saved.has(key(id)) || (vehicle.vin && saved.has(key(vehicle.vin)))) continue;
       rows.push({
         id, name: vehicle.display_name || id, saved: false,

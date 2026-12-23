@@ -18339,6 +18339,12 @@ class EVVehiclesView(HomeAssistantView):
                     anonymous_loadpoint=anonymous,
                 )
                 vehicle.update(capacity.to_dict())
+                # A paired BLE row can lack its VIN while its saved charging
+                # profile is stored under it. Name the profile a save would use.
+                if str(stable_id or "").startswith("ble_"):
+                    vehicle["vehicle_config_id"] = VehicleChargingConfigView(
+                        self._hass
+                    )._canonical_vehicle_id(stable_id, vehicle_configs)
 
             return web.json_response({
                 "success": True,
@@ -20925,6 +20931,15 @@ class VehicleChargingConfigView(HomeAssistantView):
 
             for i, config in enumerate(vehicle_configs):
                 if vehicle_ids_match(config.get("vehicle_id"), vehicle_id):
+                    # Older profiles can carry *_charge_amps, which the planner
+                    # reads first. Drop it so the newly saved limit is used.
+                    config = {
+                        key: value for key, value in config.items()
+                        if not (
+                            (key == "min_charge_amps" and "min_amps" in data)
+                            or (key == "max_charge_amps" and "max_amps" in data)
+                        )
+                    }
                     # Update existing config
                     vehicle_configs[i] = {
                         **config,
