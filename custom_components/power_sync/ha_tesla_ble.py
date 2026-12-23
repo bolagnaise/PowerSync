@@ -389,6 +389,35 @@ def charge_document(reading: HaTeslaBleReading | None) -> dict[str, Any] | None:
     }
 
 
+def charger_capability(
+    hass: Any, entry: Any, vin: Any,
+) -> tuple[bool, float, dict[str, Any]] | None:
+    """Return plug state, report time and the attached charger's limits.
+
+    None when the car's plug state is unknown. The current limit is the one the
+    car reports for the charger it is connected to.
+    """
+    plugged = plugged_in(hass, entry, vin)
+    document = charge_document(entry_reading(hass, entry, vin))
+    if plugged is None or document is None:
+        return None
+    stamp = document["timestamp"]
+    limit = document["charge_current_request_max"]
+    voltage = document["charger_voltage"]
+    capability: dict[str, Any] = {
+        "max_amps": int(limit) if limit is not None and limit >= 1 else None,
+        "voltage": int(voltage) if voltage is not None and 100 <= voltage <= 500 else None,
+        "phases": document["charger_phases"] if document["charger_phases"] in (1, 3) else None,
+        "capability_observed_at": stamp,
+        "measured_current": document["charger_actual_current"],
+        "measured_current_observed_at": stamp,
+    }
+    if document["charger_power"] is not None:
+        capability["measured_power_kw"] = document["charger_power"]
+        capability["measured_power_observed_at"] = stamp
+    return plugged, stamp, capability
+
+
 def stop_report(reading: HaTeslaBleReading | None) -> dict[str, Any] | None:
     """Return the car's own report that it draws nothing, or None.
 
@@ -468,7 +497,9 @@ async def async_refresh(
         observed = current.observed_at if current is not None else None
         return True if observed is not None and (before is None or observed > before) else None
 
-    if not wake and (reading is None or reading.asleep is not False):
+    if not wake and (
+            reading is None or reading.asleep is not False
+            or not 0 <= _age(reading.status_observed_at) <= ASLEEP_STATUS_MAX_AGE_SECONDS):
         return False
     entity_id = vehicle.entities.get("button_force_update")
     state = hass.states.get(entity_id) if entity_id else None

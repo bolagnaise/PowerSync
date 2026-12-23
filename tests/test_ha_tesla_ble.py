@@ -495,6 +495,37 @@ def test_physical_snapshot_ignores_a_retained_charging_report(make_car, asleep, 
     assert bool(snapshot["measurements"]) is charging
 
 
+@pytest.mark.asyncio
+async def test_no_wake_refresh_needs_a_recent_awake_report(make_car):
+    """An old "awake" may be from before the car fell asleep."""
+    car = make_car()
+    vehicle = ble.resolve_vehicle(car.hass, VIN)
+    car.age(600, "vehicle_status")
+    assert await ble.async_refresh(car.hass, vehicle, max_age=0, timeout=1, wake=False) is False
+    assert car.calls == []
+    car.age(30, "vehicle_status")
+    assert await ble.async_refresh(car.hass, vehicle, max_age=0, timeout=1, wake=False) is True
+
+
+@pytest.mark.asyncio
+async def test_managed_charging_uses_the_chargers_real_limit(make_car):
+    car = make_car()
+    limit = await actions._resolve_tesla_active_charger_capability(
+        car.hass, car.entry, VIN, configured_max_amps=32)
+    assert (limit["max_charge_amps"], limit["capability_known"]) == (32, True)
+    assert (limit["voltage"], limit["phases"]) == (240, 1)
+
+    car.manager.charge_state["charge_current_request_max"] = 10
+    limit = await actions._resolve_tesla_active_charger_capability(
+        car.hass, car.entry, VIN, configured_max_amps=32)
+    assert limit["max_charge_amps"] == 10
+
+    car.manager.charge_state["charging_state"] = "Disconnected"
+    limit = await actions._resolve_tesla_active_charger_capability(
+        car.hass, car.entry, VIN, configured_max_amps=32)
+    assert (limit["max_charge_amps"], limit["max_charge_amps_source"]) == (5, "safe_unplugged")
+
+
 def test_app_list_adds_or_merges_the_car(make_car):
     car = make_car("both")
     vehicles, merged = [], []

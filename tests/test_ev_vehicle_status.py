@@ -3804,6 +3804,35 @@ def test_ev_vehicle_status_uses_wall_connector_power_without_vehicle_sensors():
     assert power_sync._get_external_tesla_ev_power_kw(hass, _Entry()) == 3.4
 
 
+@pytest.mark.parametrize("ha_tesla_ble_age,expected", [(50, 7.0), (0, 0.0)])
+def test_newest_bluetooth_source_supplies_the_cars_power(
+        monkeypatch, ha_tesla_ble_age, expected):
+    """An older ha-tesla-ble report never replaces the same car's bridge reading."""
+    power_sync = _power_sync_module()
+    from power_sync import ha_tesla_ble, ha_tesla_ble_status
+
+    vin = "5YJTEST0000000001"
+    now = datetime.now(timezone.utc)
+    bridge_at = now - timedelta(seconds=10)
+    hass = _Hass([
+        _State("binary_sensor.home_ble_status", "on", last_updated=bridge_at),
+        _State("sensor.home_ble_charging_state", "Charging", last_updated=bridge_at),
+        _State("sensor.home_ble_charge_power", "7.0", {"unit_of_measurement": "kW"},
+               last_updated=bridge_at),
+    ])
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={
+        "ev_provider": power_sync.EV_PROVIDER_BOTH,
+        "tesla_ble_entity_prefix": "home_ble",
+        "tesla_ble_vehicle_mapping": f"{vin}=home_ble",
+    })
+    monkeypatch.setattr(ha_tesla_ble, "configured_vins", lambda *_args: [vin])
+    monkeypatch.setattr(
+        ha_tesla_ble_status, "power_by_vin",
+        lambda *_args: {vin: (0.0, now - timedelta(seconds=ha_tesla_ble_age))})
+
+    assert power_sync._get_ev_vehicle_status(hass, entry)["ev_power_kw"] == expected
+
+
 def test_aggregate_ev_status_ignores_teslemetry_bt_power_when_not_charging():
     power_sync = _power_sync_module()
     vin = "5YJTEST0000000001"

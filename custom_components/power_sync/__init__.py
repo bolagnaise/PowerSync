@@ -2533,10 +2533,16 @@ def _get_ev_vehicle_status(hass, entry) -> dict:
 
     ble_prefixes = _resolve_ble_prefixes(hass, config)
     ev_provider = config.get(CONF_EV_PROVIDER, EV_PROVIDER_FLEET_API)
+    from .ha_tesla_ble import battery_level, configured_vins
+    from .ha_tesla_ble_status import power_by_vin
+
+    ha_tesla_ble_vins = configured_vins(hass, config)
+    listed_vins = {str(vin).upper() for vin in fleet_vehicle_ids}
     paired_ble_prefixes = (
         ble_prefix_vehicle_pairs(
             config,
-            fleet_vehicle_ids,
+            # A car known only to ha-tesla-ble can own a bridge too.
+            [*fleet_vehicle_ids, *(vin for vin in ha_tesla_ble_vins if vin not in listed_vins)],
             ble_prefixes,
         )
         if ev_provider == EV_PROVIDER_BOTH
@@ -2600,13 +2606,15 @@ def _get_ev_vehicle_status(hass, entry) -> dict:
                 vehicle_key = _vehicle_identity_key(paired_ble_prefixes.get(prefix)) or f"ble_{prefix}"
                 ble_power_by_vehicle_id[vehicle_key] = (val, ble_presence_observed_at)
 
-    from .ha_tesla_ble import battery_level, configured_vins
-    from .ha_tesla_ble_status import power_by_vin
-
     for vin, reading in power_by_vin(hass, entry).items():
-        ble_power_by_vehicle_id[_vehicle_identity_key(vin)] = reading
+        vehicle_key = _vehicle_identity_key(vin)
+        bridge = ble_power_by_vehicle_id.get(vehicle_key)
+        # Keep an ESPHome bridge's reading of the same car unless this is newer.
+        if (bridge is None or bridge[1] is None
+                or (reading[1] is not None and reading[1] > bridge[1])):
+            ble_power_by_vehicle_id[vehicle_key] = reading
     if ev_soc is None:
-        for vin in configured_vins(hass, config):
+        for vin in ha_tesla_ble_vins:
             level = battery_level(hass, entry, vin)
             if level is not None:
                 ev_soc = int(level)

@@ -21776,6 +21776,13 @@ async def _resolve_tesla_active_charger_capability(
             )
         )
 
+    from ..ha_tesla_ble import charger_capability
+
+    # The car itself, by VIN and with its own report time.
+    ble_report = charger_capability(hass, config_entry, vehicle_vin)
+    if ble_report is not None:
+        connection_observations.append((*ble_report, "vin"))
+
     connection_state, _observed_at = _reconcile_tesla_connection_observations(
         [
             (source_state, source_observed_at)
