@@ -360,6 +360,23 @@ def get_tesla_ble_connected_at(hass: Any, prefix: str) -> datetime | None:
     return connected_at if connected_at.tzinfo is not None else connected_at.replace(tzinfo=timezone.utc)
 
 
+def get_tesla_ble_nearby_since(hass: Any, prefix: str) -> datetime | None:
+    """Return since when a Present-only bridge has continuously heard the car.
+
+    Not a link time. It may only justify leaving a car alone: a car that left
+    turns Present off, so an older reading is then no longer trusted.
+    """
+    if hass.states.get(TESLA_BLE_BINARY_CONNECTION_STATUS.format(prefix=prefix)) is not None:
+        return None
+    present = hass.states.get(TESLA_BLE_BINARY_PRESENT.format(prefix=prefix))
+    if present is None or str(present.state).strip().lower() != "on":
+        return None
+    since = getattr(present, "last_changed", None)
+    if not isinstance(since, datetime):
+        return None
+    return since if since.tzinfo is not None else since.replace(tzinfo=timezone.utc)
+
+
 def tesla_ble_states_share_bridge(hass: Any, prefix: str, *states: Any) -> bool:
     """Whether the states (and their companion entities) come from the car's own bridge.
 

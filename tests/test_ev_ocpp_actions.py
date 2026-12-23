@@ -15322,8 +15322,9 @@ def test_scheduled_charge_complete_prefers_a_current_paired_ble_report(
         ("Stopped", 3600, "0", False),
     ],
 )
+@pytest.mark.parametrize("link_entity", ["ble_status", "present"])
 def test_scheduled_ble_only_car_stays_complete_on_the_same_link(
-    monkeypatch, ble_state, linked_ago, amps, complete,
+    monkeypatch, ble_state, linked_ago, amps, complete, link_entity,
 ):
     now = datetime.now(timezone.utc)
     reported = now - timedelta(seconds=900)
@@ -15331,7 +15332,7 @@ def test_scheduled_ble_only_car_stays_complete_on_the_same_link(
         _State("sensor.car_charging_state", ble_state, last_reported=reported),
         _State("sensor.car_charge_current", amps, {"unit_of_measurement": "A"}, last_reported=reported),
         _State(
-            "binary_sensor.car_ble_status",
+            f"binary_sensor.car_{link_entity}",
             "off" if linked_ago is None else "on",
             last_changed=now - timedelta(seconds=linked_ago or 60),
         ),
