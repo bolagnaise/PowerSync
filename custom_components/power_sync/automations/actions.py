@@ -25478,6 +25478,18 @@ async def _action_stop_ev_charging_dynamic(
     else:
         # Stop all vehicles for this entry
         vehicle_ids_to_stop = list(vehicles.keys())
+        if stop_charging and params.get("stop_untracked") and not vehicle_ids_to_stop:
+            # The caller saw a car charging but names none, and no session
+            # tracks one. Reporting success here logged "Stopped" for a car
+            # that never received a command (#480).
+            _LOGGER.warning(
+                "Cannot stop the car that is charging: PowerSync could not "
+                "identify which car it is. No Stop was sent"
+            )
+            stop_outcome = params.get("_stop_outcome")
+            if isinstance(stop_outcome, dict):
+                stop_outcome["no_target"] = True
+            return False
 
     expected_state = params.get("_expected_state")
     if expected_state is not None:
