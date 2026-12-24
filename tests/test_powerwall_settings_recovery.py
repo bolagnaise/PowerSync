@@ -468,3 +468,54 @@ async def test_repaired_gateway_accepts_each_retained_incident_separately():
     assert result["incident_id"] == "second" and result["local_settings_resumed"]
     assert ns["_native_limits_block_reason"](True) is None
     assert {item["id"] for item in saved["tesla_settings_history"]} == {"incident", "second"}
+
+
+async def retained_incident_behind_newer_write(newer):
+    """An accepted incident plus a newer durable write, then a re-pair and restart."""
+    ns, _, saved, _, _, call = integrated_fixture()
+    await call(accept(await call({"operation": "inspect"})))
+    await ns["_record_tesla_settings_submission"](newer)
+    runtime = await repair_pairing(ns, "replacement key")
+    assert runtime["powerwall_settings_pending"]["id"] == newer["id"]
+    return ns, runtime, saved
+
+
+def assert_retained_incident_blocks(ns, runtime, saved):
+    assert not saved["tesla_settings_pending"]  # The newer write itself is finished.
+    pending = runtime["powerwall_settings_pending"]
+    assert pending["id"] == "incident" and pending["recovery_binding_changed"]
+    assert runtime["powerwall_settings_cloud_handoff"] == "incident"  # Its cloud access stays open.
+    assert ns["_native_limits_block_reason"](True) == "settings_pending"
+    assert ns["_sync_powerwall_settings_issue"].call_args.args[2]["id"] == "incident"
+
+
+@pytest.mark.asyncio
+async def test_native_limit_clear_keeps_incident_retained_for_another_pairing():
+    from test_tesla_local_settings import load_function, ROOT
+    ns, runtime, saved = await retained_incident_behind_newer_write(
+        {"id": "native", "site_id": "site", "expires_at": 1, "kind": "native_site_limits", "updates": {}})
+    load_function(ROOT / "__init__.py", "_save_native_limits", ns, strip_imports=True)
+    await ns["_save_native_limits"]({"rebaseline_previous_operation_id": "native"}, None)
+    assert_retained_incident_blocks(ns, runtime, saved)
+
+
+@pytest.mark.asyncio
+async def test_terminal_receipt_keeps_incident_retained_for_another_pairing():
+    import time
+    ns, runtime, saved, _, _, call = integrated_fixture()
+    await call(accept(await call({"operation": "inspect"})))
+
+    async def write_config(din, updates, *, before_submit, before_write):
+        await before_submit(1)
+        before_write()
+        # The gateway is re-paired while this request is still in flight.
+        ns["entry"].data["powerwall_local_public_key_der"] = "replacement key"
+        return True
+
+    ns["get_local_transport"] = lambda *_: NS(
+        write_config=write_config, read_config=AsyncMock(return_value={"default_real_mode": "backup"}))
+    await ns["dispatch_powerwall_setting"](
+        ns["hass"], ns["entry"], site_id="site", updates={"default_real_mode": "backup"},
+        cloud_call=AsyncMock(return_value=False), is_current=lambda: True,
+        deadline=time.monotonic() + 5, before_submit=ns["_record_tesla_settings_submission"], label="mode")
+    assert_retained_incident_blocks(ns, runtime, saved)

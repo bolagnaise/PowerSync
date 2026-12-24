@@ -263,6 +263,10 @@ async def dispatch_powerwall_setting(
                     latest = active_runtime.get("powerwall_settings_pending")
                     if latest and latest.get("id") == record["id"]:
                         active_runtime["powerwall_settings_pending"] = saved
+                        # An older retained incident can take over the block;
+                        # keep the cloud access its operator already granted.
+                        if saved and saved.get("id") != record["id"] and saved.get("resume_cloud") is True:
+                            active_runtime["powerwall_settings_cloud_handoff"] = saved["id"]
                 else:
                     _LOGGER.warning("%s signed update outcome unresolved; recovery retained", label)
 

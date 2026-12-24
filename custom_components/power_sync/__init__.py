@@ -37908,7 +37908,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                   and pending.get("site_id") == previous.get("site_id")):
                 # A real terminal receipt is independent of foreground owner
                 # currency. Keep the operator decision and original basis.
-                saved = {**pending, "terminal": True} if pending.get("resume_cloud") is True else None
+                if pending.get("resume_cloud") is not True:
+                    # This write is finished, but an incident accepted under an
+                    # older pairing still blocks, exactly as it would on restart.
+                    saved = settings_recovery_store_state(
+                        {**data, "tesla_settings_pending": None}, settings_recovery_identity(entry))["pending"]
+                    return {"tesla_settings_pending": None}
+                saved = {**pending, "terminal": True}
             else:
                 # A receipt for an explicitly adopted incident is historical
                 # evidence only; it cannot clear a newer incident or owner.
@@ -40469,7 +40475,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return saved.get("native_site_limits", {})
 
     async def _save_native_limits(value, pending):
+        remaining = pending
         def transition(data):
+            nonlocal remaining
             if not _local_powerwall_generation_current():
                 held = data.get("tesla_settings_pending") or {}
                 native = data.get("native_site_limits") or {}
@@ -40485,6 +40493,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 return None
             if current and pending is None and current.get("id") != ((value.get("transaction") or {}).get("operation_id") or value.get("rebaseline_previous_operation_id")):
                 return None
+            if pending is None:
+                # An incident accepted under an older pairing still blocks.
+                remaining = settings_recovery_store_state(
+                    {**data, "tesla_settings_pending": None}, settings_recovery_identity(entry))["pending"]
             return {"native_site_limits": value, "tesla_settings_pending": pending}
         if not await _update_powerwall_store(store, transition, verify=True):
             raise HomeAssistantError("Native site limit journal owner changed")
@@ -40492,8 +40504,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             return  # A late receipt belongs in storage, not a replacement runtime.
         _local_powerwall_runtime["native_site_limits_state"] = value
         if pending != "preserve":
-            _local_powerwall_runtime["powerwall_settings_pending"] = pending
-            _sync_powerwall_settings_issue(hass, entry.entry_id, pending)
+            _local_powerwall_runtime["powerwall_settings_pending"] = remaining
+            if remaining and remaining.get("resume_cloud") is True:
+                _local_powerwall_runtime["powerwall_settings_cloud_handoff"] = remaining["id"]
+            _sync_powerwall_settings_issue(hass, entry.entry_id, remaining)
 
     async def _read_native_limits_document():
         from .powerwall_local.views import ensure_client
