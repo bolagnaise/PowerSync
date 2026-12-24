@@ -18991,7 +18991,9 @@ class EVVehicleCommandView(HomeAssistantView):
             from .automations.ev_charging_planner import _ha_tesla_ble_plugged_in
 
             # A car in range that has not sent a charge report yet may be plugged in.
-            if _ha_tesla_ble_plugged_in(self._hass, entry, vehicle_vin):
+            if _ha_tesla_ble_plugged_in(
+                self._hass, self._get_powersync_entry(), vehicle_vin
+            ):
                 return True
 
         _LOGGER.warning("Could not determine if vehicle is plugged in")
