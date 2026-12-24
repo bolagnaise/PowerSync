@@ -338,9 +338,10 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict,
         imported = math.inf
     if imported is None or imported < 0:
         raise ValueError("Fixed battery output requires a known site import limit")
-    # Up-to discharge never exceeds home demand after solar, and charging takes
-    # energy in, so neither adds battery export: any export is solar's own.
-    no_battery_export = output_mode == "up_to" or (mode == "charge" and target_w != 0)
+    # Up-to discharge never exceeds home demand after solar, charging takes
+    # energy in and a 0 W hold moves none, so none of them adds battery export:
+    # any export is solar's own (ticket 480: an idle hold refused at sunrise).
+    no_battery_export = output_mode == "up_to" or mode == "charge" or target_w == 0
     software_export = config.get("optimization_max_grid_export_w")
     if software_export is not None:
         value = _number(software_export, "site export limit")
@@ -350,8 +351,7 @@ def fixed_battery_watts(mode: str, target_w: float, snapshot: Any, config: dict,
             exported = value if exported is None else min(exported, value)
     if no_battery_export:
         # Battery-export permission and PowerSync's export setting do not
-        # apply. Only an explicit gateway site limit is still enforced,
-        # exactly as it is for an idle hold.
+        # apply. Only an explicit gateway site limit is still enforced.
         exported = math.inf if exported is None else exported
     else:
         # An unrecognised/unset native bound never grants permission to export.
