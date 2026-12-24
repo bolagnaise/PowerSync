@@ -327,6 +327,33 @@ async def test_repair_requires_admin_readback_and_discards_old_approval_without_
 
 
 @pytest.mark.asyncio
+async def test_blocked_pairing_confirmation_names_the_active_control():
+    """Ticket 244: an active control was reported as a missing administrator."""
+    control, request, _, writes, behaviour, load, _ = fixture()
+    await control.execute(await request(export_limit_w=2000))
+    control.identity()["pairing"] = "replacement-key"
+    before = await load()
+    behaviour["owned"] = True
+    control.block_reason = lambda *_: "force_charge_active"
+    capabilities = (await control.read())["capabilities"]
+    assert capabilities["block_reason"] == "pairing_changed"
+    assert capabilities["rebaseline_block_reason"] == "force_charge_active"
+    data = await request(operation="rebaseline", confirm_pairing_change=True)
+    with pytest.raises(m.SiteLimitError) as refused:
+        await control.execute(data, actor="admin")
+    assert refused.value.code == "force_charge_active"
+    assert await load() == before
+    with pytest.raises(m.SiteLimitError) as refused:
+        await control.execute(data)
+    assert refused.value.code == "administrator_pairing_confirmation_required"
+    behaviour["owned"] = False
+    assert (await control.read())["capabilities"]["rebaseline_block_reason"] is None
+    result = await control.execute(data, actor="admin")
+    assert result["capabilities"]["identity_rebaseline_required"] is False
+    assert len(writes) == 1
+
+
+@pytest.mark.asyncio
 async def test_offline_status_exposes_authority_for_revocation_without_fabricated_readback():
     control, request, gateway, writes, behaviour, load, changes = fixture()
     await control.execute(await request(operation="approve", import_limit_w=10000,
