@@ -73,7 +73,6 @@ class LocalSettingsRecovery:
         identity = deepcopy(self.identity())
         if (not isinstance(incident, dict) or not incident.get("id")
                 or incident.get("kind") is not None
-                or incident.get("recovery_binding_changed")
                 or incident.get("site_id") != identity.get("site_id")
                 or not identity.get("gateway") or not identity.get("pairing")):
             raise SettingsRecoveryError("legacy_settings_incident_required")
@@ -138,9 +137,23 @@ class LocalSettingsRecovery:
             if data.get("expected_recovery_revision") != revision:
                 raise SettingsRecoveryError("settings_recovery_revision_conflict")
             history = deepcopy(state.get("history", []))
-            if not isinstance(history, list) or len(history) >= MAX_HISTORY:
+            if not isinstance(history, list):
                 raise SettingsRecoveryError("settings_recovery_history_full")
-            accepted = {**deepcopy(incident), "supervised_local_recovery": {
+            # A re-paired gateway needs its own acceptance of the same incident.
+            # Replace that incident's record, keeping who accepted it before.
+            same = [item for item in history if item.get("id") == incident["id"]
+                    and item.get("site_id") == incident["site_id"]]
+            history = [item for item in history if item not in same]
+            if len(history) >= MAX_HISTORY:
+                raise SettingsRecoveryError("settings_recovery_history_full")
+            superseded = [previous for item in same for previous in (
+                *item.get("superseded_recoveries", []),
+                {key: value for key, value in (item.get("supervised_local_recovery") or {}).items()
+                 if key != "baseline"})]
+            accepted = {**{key: deepcopy(value) for key, value in incident.items()
+                           if key != "recovery_binding_changed"},
+                        **({"superseded_recoveries": superseded[-MAX_HISTORY:]} if superseded else {}),
+                        "supervised_local_recovery": {
                 "policy": POLICY, "confirmed_by": actor, "confirmed_at": self.clock(),
                 "identity": binding["identity"], "recovery_revision": revision,
                 "baseline": binding["document"], "old_outcome": result["old_outcome"],
@@ -150,5 +163,9 @@ class LocalSettingsRecovery:
             self._check(binding["identity"], incident)
             owner = asyncio.current_task()
             await self.save(state, history, lambda: self._check(binding["identity"], incident, owner=owner))
+            # Each incident accepted under an older pairing needs its own decision.
+            remaining = store_state({"tesla_settings_history": history}, binding["identity"])["pending"]
+            if remaining:
+                return {**result, "remaining_incident_id": remaining.get("id")}
             return {**result, "local_settings_resumed": True,
                     "verification": "current_configuration_adopted_under_supervision"}

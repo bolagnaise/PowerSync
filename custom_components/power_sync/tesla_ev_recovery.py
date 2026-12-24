@@ -4640,7 +4640,105 @@ def _ble_attempt_bridge_reading(
     if now < settle_at:
         return "settling", None
     accepted = _BLE_START_SETTLED_STATES if operation == "start" else _BLE_STOPPED_STATES
-    return _bridge_charging_reading(hass, str(prefix), settle_at, accepted)
+    reason, reading = _bridge_charging_reading(hass, str(prefix), settle_at, accepted)
+    if reason is None:
+        return None, reading
+    return _change_only_bridge_reading(
+        hass, str(prefix), recorded, settle_at, accepted, fallback_reason=reason)
+
+
+# Values the car sends in the same reply as its charging state.
+_CHANGE_ONLY_EVIDENCE = (
+    "sensor.{prefix}_battery",
+    "sensor.{prefix}_usable_battery", "sensor.{prefix}_range",
+    "sensor.{prefix}_charger_voltage", "sensor.{prefix}_charger_current",
+    "sensor.{prefix}_charger_power", "sensor.{prefix}_energy_added",
+)
+# Values replayed together when a bridge reconnects land within this window.
+_CHANGE_ONLY_REPLAY_SECONDS = 30
+
+
+def _change_only_bridge_reading(
+    hass: Any, prefix: str, recorded: Mapping[str, Any], settle_at: float,
+    accepted: frozenset[str], *, fallback_reason: str,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Settle an attempt from a bridge that publishes only changed values.
+
+    Such firmware has a per-car Present sensor and no receipt sensors, so a
+    car that stays Stopped never gets a newer charging state and a lost Start
+    or Stop was held forever (Discord #480). It publishes every changed field
+    of a reply, so a later change to another value from the same car and
+    bridge shows that the unchanged charging state is still the car's own.
+    A reconnect replays all values at once, which is not a new reply: the
+    evidence must be newer than the charging state itself.
+    """
+    from .const import TESLA_BLE_BINARY_CONNECTION_STATUS, TESLA_BLE_BINARY_PRESENT
+    from .tesla_ble import (
+        get_tesla_ble_charge_current_state, get_tesla_ble_charge_power_state,
+        get_tesla_ble_charging_state, get_tesla_ble_companion_state,
+    )
+
+    present_id = TESLA_BLE_BINARY_PRESENT.format(prefix=prefix)
+    present = hass.states.get(present_id)
+    charging = get_tesla_ble_charging_state(hass, prefix)
+    if (present is None or charging is None
+            or hass.states.get(TESLA_BLE_BINARY_CONNECTION_STATUS.format(prefix=prefix)) is not None
+            or any(get_tesla_ble_companion_state(hass, charging.entity_id, suffix) is not None
+                   for suffix in ("_sample", "_received"))):
+        return fallback_reason, None
+
+    def same_bridge(entity_id: str) -> bool:
+        identity = _identity(hass, entity_id)
+        return identity is not None and identity.get("disabled_by") is None and all(
+            identity.get(key) and identity.get(key) == recorded.get(key)
+            for key in ("platform", "config_entry_id", "device_id"))
+
+    def changed_at(state: Any) -> float | None:
+        value = getattr(state, "last_changed", None)
+        if not isinstance(value, datetime):
+            return None
+        return (value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)).timestamp()
+
+    if not same_bridge(present_id) or not same_bridge(charging.entity_id):
+        return "the charging state is not from the car's own bridge", None
+    state = str(getattr(charging, "state", "") or "").strip().lower().replace(" ", "").replace("_", "")
+    # A Start can land after its confirmation window, because cars share the
+    # bridge's Bluetooth link in turns. A settled Charging report is the car's
+    # real state, as it is from the cloud; it never counts as proof of a stop.
+    charging_now = state == "charging"
+    if state not in accepted and not charging_now:
+        return f"the bridge reads the car as {state or 'unknown'}", None
+    for measured, limit in () if charging_now else ((get_tesla_ble_charge_current_state(hass, prefix), 0.5),
+                            (get_tesla_ble_charge_power_state(hass, prefix), 0.05)):
+        if measured is not None and same_bridge(measured.entity_id):
+            unit = str((getattr(measured, "attributes", None) or {}).get("unit_of_measurement", "")).lower()
+            if float(measured.state) > (limit * 1000 if unit == "w" else limit):
+                return "the bridge still reads the car drawing power", None
+    state_at = changed_at(charging)
+    if state_at is None:
+        return fallback_reason, None
+    now = time.time()
+    after = max(settle_at, state_at + _CHANGE_ONLY_REPLAY_SECONDS)
+    candidates = [item.format(prefix=prefix) for item in _CHANGE_ONLY_EVIDENCE]
+    asleep_id = f"binary_sensor.{prefix}_asleep"
+    if (not charging_now
+            and str(getattr(hass.states.get(asleep_id), "state", "")).strip().lower() == "on"):
+        # A sleeping car cannot be charging. Waking proves nothing: that report
+        # comes separately from the charging state.
+        candidates.append(asleep_id)
+    if state == "disconnected" and str(present.state).strip().lower() == "off":
+        # An unplugged car that has since left cannot be charging here.
+        candidates.append(present_id)
+    for entity_id in candidates:
+        evidence = hass.states.get(entity_id)
+        value = str(getattr(evidence, "state", "") or "").strip().lower()
+        if value in {"", "unknown", "unavailable", "none"} or not same_bridge(entity_id):
+            continue
+        stamp = changed_at(evidence)
+        if stamp is not None and after < stamp <= now:
+            return None, {"prefix": prefix, "charging_state": state,
+                          "receipt_entity": entity_id, "received_at": stamp}
+    return "no newer value from the car since the command settled", None
 
 
 def ble_attempt_expiry_needs_report(hass: Any, entry: Any, vehicle_id: Any) -> bool:

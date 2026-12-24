@@ -549,3 +549,28 @@ def test_queued_price_replan_defers_to_a_queued_settings_replan(opt_module):
         assert solves == ["price_update"]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("car_w, command_w", [(7200.0, 2400.0), (0.0, 8000.0)])
+def test_charge_command_records_when_live_import_room_holds_it_below_plan(
+    opt_module, car_w, command_w
+):
+    # EV control reads this record so a battery PowerSync commanded down beside
+    # a charging car is not mistaken for one that cannot take more (ticket 478).
+    coordinator = object.__new__(opt_module.OptimizationCoordinator)
+    coordinator._config = SimpleNamespace(max_charge_w=21000.0)
+    coordinator._supports_target_charge_power = lambda: True
+    coordinator._should_spread_import_schedule = lambda: True
+    coordinator._current_import_price_is_free = lambda: True
+    coordinator._home_power_mains_charge_limit_w = lambda: None
+    coordinator._effective_charge_and_import_limits = lambda: (21000.0, 12100.0)
+    coordinator.energy_coordinator = object()
+    coordinator._get_energy_data = lambda: {
+        "solar_power": 1.0, "load_power": 3.5 + car_w / 1000,
+    }
+
+    assert coordinator._charge_command_power_w(
+        SimpleNamespace(power_w=8000.0)
+    ) == pytest.approx(command_w)
+    _commanded_at, planned, commanded = coordinator._charge_command_import_limit
+    assert (planned, commanded) == (8000.0, pytest.approx(command_w))

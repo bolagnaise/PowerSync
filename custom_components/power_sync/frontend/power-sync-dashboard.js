@@ -3334,7 +3334,7 @@ function psUntilPreview(value, timeZone, now = Date.now()) {
 
 /** Advanced controls have independent drafts and never send legacy Force. */
 class PsAdvancedBatteryControls extends HTMLElement {
-  _siteLimitBlockMessage(capabilities) {
+  _siteLimitReasonText(code) {
     const messages = {
       configuration_unavailable: 'Fresh gateway configuration unavailable. Retry the read.',
       pairing_changed: 'Pairing changed. Confirm the new gateway before changing limits.',
@@ -3344,7 +3344,7 @@ class PsAdvancedBatteryControls extends HTMLElement {
       monitoring_handoff_active: 'The Monitoring Mode handoff is still in progress.',
       generation_replaced: 'The integration was reloaded. Refresh control state.',
       monitoring_only_profile: 'The selected battery connection is monitoring only and does not permit writes.',
-      settings_pending: 'A Powerwall settings change is unresolved. Check its recovery status before changing limits.',
+      settings_pending: 'A Powerwall settings change is unresolved. In Developer tools > Actions, run PowerSync: Recover Powerwall local settings under supervision, then try again.',
       foreign_site_owner: 'Another PowerSync entry has an active control or recovery obligation for this site.',
       force_charge_active: 'A force-charge control is active. Site limits remain blocked until it finishes.',
       force_discharge_active: 'A force-discharge control is active. Site limits remain blocked until it finishes.',
@@ -3361,9 +3361,12 @@ class PsAdvancedBatteryControls extends HTMLElement {
       battery_dispatch_pending: 'A local battery dispatch still has a pending release or recovery.',
       native_max_charge_pending: 'Full-rate charging still has a pending release or recovery.',
     };
-    return Object.hasOwn(messages, capabilities.block_reason) ? messages[capabilities.block_reason]
-      : capabilities.readable === false ? messages.configuration_unavailable
-      : 'Site-limit writes are unavailable. Refresh control state; if this persists, share the control status with support.';
+    return Object.hasOwn(messages, code) ? messages[code] : '';
+  }
+  _siteLimitBlockMessage(capabilities) {
+    return this._siteLimitReasonText(capabilities.block_reason)
+      || (capabilities.readable === false ? this._siteLimitReasonText('configuration_unavailable') : '')
+      || 'Site-limit writes are unavailable. Refresh control state; if this persists, share the control status with support.';
   }
   constructor() {
     super();
@@ -3457,6 +3460,7 @@ class PsAdvancedBatteryControls extends HTMLElement {
       try { await this._refresh(generation); } finally { if (isCurrent()) { this._busy = false; this._render(); } }
       return;
     }
+    this._messageAction = action;
     const d = this._draft, output = this._output, limits = this._limits;
     let resource, body;
     const integer = (s, signed = false) => (signed ? /^-?[0-9]+$/ : /^[0-9]+$/).test(s.trim()) ? Number(s.trim()) : NaN;
@@ -3525,9 +3529,9 @@ class PsAdvancedBatteryControls extends HTMLElement {
             target_soc: body.target_soc,
           });
         }
-        this._message = 'Control updated.';
+        this._message = action === 'rebaseline' ? 'New gateway confirmed.' : 'Control updated.';
       }
-    } catch (error) { if (isCurrent()) this._message = `${psApiErrorText(error) || 'Request unconfirmed'}. Refresh state before another request.`; }
+    } catch (error) { if (isCurrent()) this._message = `${((action === 'rebaseline' && this._siteLimitReasonText(error?.body?.error)) || psApiErrorText(error) || 'Request unconfirmed').replace(/\.$/, '')}. Refresh state before another request.`; }
     finally {
       if (isCurrent() && this._busy) await this._refresh(generation);
       if (isCurrent()) { this._busy = false; this._render(); }
@@ -3542,6 +3546,10 @@ class PsAdvancedBatteryControls extends HTMLElement {
     const btn = (key, label, blocked = false) => `<button type="button" class="btn quiet" data-advanced-action="${key}" ${disabled || (blocked ? 'disabled' : '')}>${this._confirm === key ? 'Confirm: ' : ''}${label}</button>`;
     const notice = Object.keys(this._errors).map(path => `<p class="hint" role="alert">${psEsc(path.replace(/_/g, ' '))}: ${psEsc(this._errors[path])}. Use Refresh control state to retry.</p>`).join('');
     const max = Math.min(10000, o?.capabilities?.battery_output?.max_power_w ?? 10000);
+    const message = this._message ? `<p class="hint" role="status">${psEsc(this._message)}</p>` : '';
+    // Keep the gateway confirmation's result beside its button, not below every section.
+    const gatewayMessage = n && this._messageAction === 'rebaseline' ? message : '';
+    const confirmBlock = n?.capabilities.rebaseline_block_reason;
     this.innerHTML = `<section aria-label="Battery controls">${this._loading.size ? '<p class="hint" role="status">Loading control state…</p>' : ''}${notice}
       ${o?.capabilities?.battery_output?.supported || o?.operation?.active ? `<details class="control-group" data-advanced-section="battery"><summary>Advanced battery controls<small>Exact power, idle and battery-level targets</small></summary><div class="control-group-body"><h4>Battery power and targets</h4><p class="hint">Positive battery watts discharge; negative watts charge; zero holds idle. Total battery power, not per battery or phase: −${max} to ${max} whole W (1000 W = 1 kW). Lower inverter/gateway limits and current solar/load can make an exact target too high or too low, including zero.${o?.capabilities?.battery_output?.up_to_supported ? ' Discharge up to covers only what the home needs after solar, never more than the watts you set, so the battery does not export. When solar covers the home it idles and does not charge from the extra solar. It adjusts about every 10 seconds, so brief import or export can still occur.' : ''} With grid charging off, charging uses spare solar only, up to the watts you set. Reserve and charging limits still apply.</p>
       <label class="field"><span class="lab">Battery control</span><select style="width:100%;min-height:44px" data-advanced-field="mode" ${disabled}>${[['power','Fixed power'], ...(o.capabilities.battery_output.up_to_supported ? [['up_to','Discharge up to']] : []), ...(o.capabilities.battery_output.zero_hold_supported ? [['idle','Idle']] : []), ...(o.capabilities.battery_output.target_soc_supported ? [['charge','Charge to %'],['discharge','Discharge to %']] : [])].map(([value,label]) => `<option value="${value}" ${d.mode === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
@@ -3550,7 +3558,7 @@ class PsAdvancedBatteryControls extends HTMLElement {
       </div></details>` : ''}
       ${o?.operation ? `<p class="hint">Battery target: ${o.operation.output_mode === 'up_to' ? 'up to ' : ''}${psEsc(o.operation.power_w)} W${o.operation.target_soc === undefined ? '' : ` · ${psEsc(o.operation.target_soc)}%`} · ${psEsc(o.operation.phase.replace(/_/g, ' '))}</p>${o.operation.active ? btn('stop', 'Stop this battery target') : ''}` : ''}
       ${n ? `<details class="control-group" data-advanced-section="limits" ${n.transaction && ['prepared','submitted','recovery_required'].includes(n.transaction.phase) ? 'open' : ''}><summary>Site limits<small>Advanced · persistent grid import and export limits</small></summary><div class="control-group-body"><p class="hint">Current import ${psEsc(n.limits.import_limit_w.value_w ?? 'unknown')} W · export ${psEsc(n.limits.export_limit_w.value_w ?? 'unknown')} W. Zero is a hard limit. Blank fields stay unchanged. These limits persist. Whole-site net watts at the gateway meter, not per battery or phase. Each accepts 0–1,000,000 whole W (5000 W = 5 kW); hardware and connection limits can be lower. Import and export are independent ceilings.</p>
-      ${n.capabilities.identity_rebaseline_required ? `<p class="hint">Pairing changed. Controls are blocked. Confirm the new gateway to use these controls.</p>${btn('rebaseline', 'Confirm new gateway')}` : ''}${field('import_limit_w', 'Import limit (W)')}${field('export_limit_w', 'Export limit (W)')}${btn('set', 'Apply persistent limits', !n.capabilities.writable || !!this._errors.native_site_limits || this._loading.has('native_site_limits'))}
+      ${n.capabilities.identity_rebaseline_required ? `<p class="hint">Pairing changed. Controls are blocked, and PowerSync plans with 0 W grid import and export until you confirm the new gateway.</p>${confirmBlock ? `<p class="hint" role="status">Cannot confirm yet: ${psEsc(this._siteLimitReasonText(confirmBlock) || 'another control is active.')}</p>` : ''}${btn('rebaseline', 'Confirm new gateway')}` : ''}${gatewayMessage}${field('import_limit_w', 'Import limit (W)')}${field('export_limit_w', 'Export limit (W)')}${btn('set', 'Apply persistent limits', !n.capabilities.writable || !!this._errors.native_site_limits || this._loading.has('native_site_limits'))}
       ${!n.capabilities.writable ? `<p class="hint" role="status">${psEsc(this._siteLimitBlockMessage(n.capabilities))}</p>` : ''}
       ${(n.snapshots || []).slice(-1).map(s => btn(`restore:${s.snapshot_id}`, 'Restore previous site limits', !n.capabilities.writable)).join('')}
       ${n.transaction ? `<p class="hint">${['prepared','submitted','recovery_required'].includes(n.transaction.phase) ? 'Check the previous change before applying another limit.' : 'Site limits updated.'}</p>${['prepared', 'submitted', 'recovery_required'].includes(n.transaction.phase) ? btn('reconcile', 'Check unresolved write') : ''}` : ''}
@@ -3560,7 +3568,7 @@ class PsAdvancedBatteryControls extends HTMLElement {
       </div></details>` : ''}
       ${this._backup?.operation ? `<p class="hint">Backup ${psEsc(this._backup.operation.phase)} · ends ${psEsc(new Date(this._backup.operation.ends_at * 1000).toLocaleString())}</p>${this._backup.operation.active ? btn('backup_cancel', 'End this backup window', !this._backup.operation.can_cancel) : ''}` : ''}
       ${this._backup?.recovery_required || this._backup?.operation?.phase === 'recovery_required' ? btn('backup_reconcile', 'Check backup status') : ''}
-      ${btn('refresh', 'Refresh control state')}${this._message ? `<p class="hint" role="status">${psEsc(this._message)}</p>` : ''}</section>`;
+      ${btn('refresh', 'Refresh control state')}${gatewayMessage ? '' : message}</section>`;
     for (const key of expanded) { const section = this.querySelector(`[data-advanced-section="${key}"]`); if (section) section.open = true; }
     if (focus) { const input = this.querySelector(`[data-advanced-field="${focus.key}"]`); input?.focus({ preventScroll: true }); if (input?.type === 'text' && focus.start != null) input.setSelectionRange(focus.start, focus.end); }
   }

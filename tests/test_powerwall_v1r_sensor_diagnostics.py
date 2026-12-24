@@ -1,4 +1,4 @@
-"""Common API failures must remain inspectable in HA's unavailable state."""
+"""Common API failures must remain inspectable without entity registry writes."""
 
 from __future__ import annotations
 
@@ -125,7 +125,7 @@ def test_v1r_components_sensor_rate_limits_recorder_writes_from_two_second_polls
     ("PowerwallV1rInternetSensor", "internet"),
 ])
 @pytest.mark.parametrize("whole_refresh_failure", [False, True])
-def test_failed_endpoint_publishes_attempt_and_error_while_unavailable(sensor_name, key, whole_refresh_failure):
+def test_failed_endpoint_publishes_attempt_and_error_as_unknown(sensor_name, key, whole_refresh_failure):
     diagnostics = {
         "system_info": None, "networking": None, "internet": None,
         "last_attempt_ts": 200.0, "last_success_ts": 100.0,
@@ -136,10 +136,42 @@ def test_failed_endpoint_publishes_attempt_and_error_while_unavailable(sensor_na
 
     state, attrs = _ha_state(sensor)
 
-    assert state == "unavailable"
+    assert state is None
     assert attrs == {
         "last_attempt_ts": 200.0, "last_success_ts": 100.0, "error": "gateway busy",
     }
+
+
+@pytest.mark.parametrize("sensor_name", [
+    "PowerwallV1rDeviceSensor", "PowerwallV1rFirmwareSensor",
+    "PowerwallV1rNetworkSensor", "PowerwallV1rInternetSensor",
+])
+def test_diagnostic_refreshes_never_change_registry_capabilities(sensor_name):
+    """Ticket 267: HA rewrites the entity registry when capabilities change."""
+    coord = SimpleNamespace(_v1r_diagnostics={}, last_update_success=True)
+    sensor = SENSORS[sensor_name](coord, SimpleNamespace(entry_id="entry"))
+    capabilities = [sensor.capability_attributes]
+    published = []
+    for cycle in range(1, 7):
+        at = 300.0 * cycle
+        ok = cycle % 3 != 0
+        payload = {} if ok else None
+        coord._v1r_diagnostics = {
+            "system_info": payload, "networking": payload, "internet": payload,
+            "last_attempt_ts": at, "last_success_ts": at if ok else at - 300.0,
+            "errors": {} if ok else {"diagnostics": f"timeout {cycle}"},
+        }
+        capabilities.append(sensor.capability_attributes)
+        published.append(_ha_state(sensor)[1])
+
+    assert capabilities == [None] * 7
+    # The refresh evidence still reaches the state, including failed attempts.
+    assert [attrs["last_attempt_ts"] for attrs in published] == [
+        300.0 * cycle for cycle in range(1, 7)
+    ]
+    assert [attrs.get("error") for attrs in published] == [
+        None, None, "timeout 3", None, None, "timeout 6",
+    ]
 
 
 def test_diagnostic_recovery_and_partial_failure_do_not_depend_on_dcq():
@@ -165,7 +197,7 @@ def test_diagnostic_recovery_and_partial_failure_do_not_depend_on_dcq():
         "last_attempt_ts": 500.0, "last_success_ts": 500.0,
         "interfaces": {"wifi": {"active_route": True}},
     })
-    assert _ha_state(device)[0] == "unavailable"
+    assert _ha_state(device)[0] is None
     assert "error" not in _ha_state(device)[1]
 
 
@@ -183,8 +215,8 @@ def test_failed_endpoint_preserves_inherited_sensor_capabilities():
         },
     )
     sensor = SENSORS["PowerwallV1rDeviceSensor"](coord, SimpleNamespace(entry_id="entry"))
-    assert _ha_state(sensor) == ("unavailable", {
+    assert _ha_state(sensor) == (None, {
         "inherited_capability": "retained", "last_attempt_ts": 200.0,
         "error": "empty reply",
     })
-    assert coord.sensor_capabilities == {"inherited_capability": "retained"}
+    assert sensor.capability_attributes == {"inherited_capability": "retained"}

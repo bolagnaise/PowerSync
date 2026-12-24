@@ -63,7 +63,7 @@ The same reserve, permission, monitoring and safety checks apply as for the dash
 
 **Site limits** contains import and export limits in watts. Enter either or both; blank leaves that direction unchanged. Zero is a hard limit. These are persistent gateway settings and remain after timed battery controls stop. The form requires no document reference, approval date or saved attestation.
 
-PowerSync reads the current gateway settings, preserves other fields, applies the requested change and independently reads it back. Restore previous site limits restores the last owned snapshot only while the configuration still matches that change. A stale or uncertain change must be checked before another write. Re-pairing requires confirming the new gateway baseline. Legacy saved maxima remain restrictive until an explicit edit to that direction is confirmed.
+PowerSync reads the current gateway settings, preserves other fields, applies the requested change and independently reads it back. Restore previous site limits restores the last owned snapshot only while the configuration still matches that change. A stale or uncertain change must be checked before another write. Re-pairing requires confirming the new gateway baseline. Until then, PowerSync plans with 0 W grid import and export. An active battery control or unresolved settings change can hold up the confirmation; the reason appears beside **Confirm new gateway**. Legacy saved maxima remain restrictive until an explicit edit to that direction is confirmed.
 
 ### Loading and a disabled Apply button
 

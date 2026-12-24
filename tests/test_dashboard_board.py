@@ -2860,6 +2860,37 @@ def test_advanced_target_refusal_shows_the_backend_reason():
     assert out["limitsError"] == "Native site limits are unavailable"
 
 
+def test_gateway_confirmation_result_shows_beside_its_button():
+    """Ticket 244: a refused confirmation looked like a button that did nothing."""
+    out = _run_board(r'''
+(async () => {
+  const c=new (registry.get('power-sync-advanced-controls'))();c.entryId='entry';
+  let markup='';Object.defineProperty(c,'innerHTML',{get:()=>markup,set:v=>{markup=v;}});
+  let blocked='force_charge_active',changed=true;
+  c.hass={callApi:async(method,path)=>{
+    if(method==='POST'){
+      if(blocked)throw {error:'Response error: 409',status_code:409,body:{success:false,error:blocked,message:'force charge active'}};
+      changed=false;return {success:true};
+    }
+    if(path.includes('battery_dispatch'))return {schema_version:1,capabilities:{battery_output:{supported:false}}};
+    if(path.includes('native_site_limits'))return {schema_version:1,configuration_revision:'cfg',approval_revision:'a',snapshots:[],
+      limits:{import_limit_w:{value_w:14000},export_limit_w:{value_w:5000}},
+      capabilities:{readable:true,writable:!changed,block_reason:changed?'pairing_changed':null,identity_rebaseline_required:changed,rebaseline_block_reason:changed?blocked:null}};
+    return {schema_version:1,capabilities:{writable:true}};
+  }};
+  const beside=text=>markup.split(text).length===2&&markup.indexOf(text)<markup.indexOf('data-advanced-field="import_limit_w"');
+  await c._act('refresh');
+  const reason=beside('Cannot confirm yet: A force-charge control is active.')&&markup.includes('0 W grid import and export');
+  await c._act('rebaseline');const prompt=beside('Tap the same button again to confirm.');
+  await c._act('rebaseline');const refused=beside('until it finishes. Refresh state before another request.')&&markup.includes('Confirm new gateway');
+  blocked=null;await c._act('refresh');await c._act('rebaseline');await c._act('rebaseline');
+  const done=beside('New gateway confirmed.')&&!markup.includes('Confirm new gateway');
+  console.log(JSON.stringify({reason,prompt,refused,done}));
+})().catch(e=>{console.error(e);process.exitCode=1});
+''')
+    assert all(out.values()), out
+
+
 def test_advanced_controls_start_independent_reads_once_per_entry_on_connection():
     out = _run_board(r'''
 (async () => {

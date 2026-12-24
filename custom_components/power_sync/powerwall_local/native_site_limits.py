@@ -165,7 +165,7 @@ def plan_changes(config, requested, approval, identity):
 class NativeSiteLimits:
     """One persistent limits journal behind the existing site route lock."""
 
-    def __init__(self, *, identity, load, save, read, write, guard, lock, changed, clock=time.time, approval_guard=lambda: True, automatic_guard=lambda: True, block_reason=lambda: "control_unavailable"):
+    def __init__(self, *, identity, load, save, read, write, guard, lock, changed, clock=time.time, approval_guard=lambda: True, automatic_guard=lambda: True, block_reason=lambda *_: "control_unavailable"):
         self.approval_guard = approval_guard
         self.automatic_guard = automatic_guard
         self.identity, self.load, self._save = identity, load, save
@@ -191,6 +191,9 @@ class NativeSiteLimits:
         writable = document is not None and same_identity and self.guard(False)
         reason = (None if writable else "configuration_unavailable" if document is None
                   else "pairing_changed" if not same_identity else self.block_reason() or "control_unavailable")
+        # "pairing_changed" hides whatever would also refuse the confirmation itself.
+        rebaseline_reason = (None if same_identity or self.approval_guard() and self.guard(True)
+                             else self.block_reason(True) or "control_unavailable")
         return {"schema_version": 1, "configuration_revision": configuration_revision(document, self.identity()) if document else "",
                 "approval_revision": approval_revision(state), "read_at": self.clock(), "source": "local" if document else "stored_authority",
                 "limits": fields, "approval": state.get("approval", {}),
@@ -198,7 +201,8 @@ class NativeSiteLimits:
                 "capabilities": {"readable": document is not None, "writable": writable, "block_reason": reason,
                     "zero_is_a_limit": True, "unlimited_supported": False,
                     "absent_field_restore_supported": False, "physical_enforcement_verified": False,
-                    "identity_rebaseline_required": not same_identity}}
+                    "identity_rebaseline_required": not same_identity,
+                    "rebaseline_block_reason": rebaseline_reason}}
 
     async def execute(self, data, *, actor=None, automatic=False):
         # Recheck at every write boundary, including after asynchronous reads.
@@ -223,8 +227,11 @@ class NativeSiteLimits:
                 return {"success": seen["phase"] == "readback_confirmed", "replayed": True,
                         "operation_id": seen["operation_id"]}
             if operation == "rebaseline":
-                if actor is None or data.get("confirm_pairing_change") is not True or not self.approval_guard() or not guard(True):
+                if actor is None or data.get("confirm_pairing_change") is not True:
                     raise SiteLimitError("administrator_pairing_confirmation_required")
+                if not self.approval_guard() or not guard(True):
+                    # Name the control in the way, not the administrator check that passed.
+                    raise SiteLimitError(self.block_reason(True) or "control_unavailable")
                 prior = state.get("transaction") or {}
                 if prior.get("phase") in ("submitted", "outcome_unknown", "recovery_required") and (
                         not prior.get("acceptance_until") or self.clock() <= prior["acceptance_until"] + 30):

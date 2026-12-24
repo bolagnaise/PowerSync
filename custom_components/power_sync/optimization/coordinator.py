@@ -14012,6 +14012,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 mains_w,
             )
             command_w = mains_w
+        try:
+            planned_w = max(0.0, float(getattr(action, "power_w", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            planned_w = 0.0
+        # EV control must not mistake this lower command for battery taper.
+        self._charge_command_import_limit = (
+            time.monotonic(),
+            planned_w,
+            command_w,
+        )
         return command_w
 
     def _scheduled_charge_command_power_w(self, action: Any) -> float:

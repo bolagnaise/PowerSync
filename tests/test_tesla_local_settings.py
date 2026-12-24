@@ -580,9 +580,16 @@ def recovery_context(saved=None, *, paired=True):
               _cancel_all_force_timers=Mock(), _sync_powerwall_settings_issue=Mock())
     ns["hass"].config_entries = SimpleNamespace(async_get_entry=lambda _: ns["entry"])
     load_function(ROOT / "__init__.py", "_update_powerwall_store", ns)
-    load_function(ROOT / "__init__.py", "_record_tesla_settings_submission", ns)
+    load_submission_recorder(ns)
     load_function(ROOT / "__init__.py", "handle_resume_powerwall_settings", ns)
     return ns, runtime, saved
+
+
+def load_submission_recorder(ns):
+    recovery = load_power_sync_submodule("powerwall_local.settings_recovery", "settings_receipt_recovery_probe")
+    ns.update(settings_recovery_store_state=recovery.store_state,
+              settings_recovery_identity=recovery.identity_for_entry)
+    load_function(ROOT / "__init__.py", "_record_tesla_settings_submission", ns)
 
 
 def add_store_reader(ns, store):
@@ -2067,7 +2074,7 @@ async def test_real_transport_negative_receipt_distinguishes_rejection_from_unkn
     ns, runtime, saved, call = restore_context()
     use_wire_exception_types(ns, mod)
     ns["get_local_transport"] = lambda *args: transport
-    load_function(ROOT / "__init__.py", "_record_tesla_settings_submission", ns)
+    load_submission_recorder(ns)
     cloud = AsyncMock(return_value=True)
     assert await ns["dispatch_powerwall_setting"](ns["hass"], ns["entry"], site_id="site",
         updates={"default_real_mode": "autonomous"}, cloud_call=cloud,
@@ -2092,7 +2099,7 @@ async def test_actual_expiry_rejection_before_http_does_not_retain_submission(mo
     ns, runtime, saved, call = restore_context()
     use_wire_exception_types(ns, mod)
     ns["get_local_transport"] = lambda *args: transport
-    load_function(ROOT / "__init__.py", "_record_tesla_settings_submission", ns)
+    load_submission_recorder(ns)
     clock = [100.0]
     monkeypatch.setattr(mod.time, "time", lambda: clock[0])
     async def persist(record, *, previous=None):

@@ -34,7 +34,7 @@ With every option, spare solar starts the car whenever there is enough of it (at
 
 Smart Schedule uses the actual length of each price interval. For example, a 6 kW charger can draw 0.5 kWh during a five-minute cheap period. Clearing all departure times clears the saved deadline. Vehicle availability, target SOC, charger limits, demand restrictions and site limits still apply.
 
-During a free-grid Smart Schedule window, the home battery gets priority. PowerSync learns a usable battery acceptance level from fresh measurements with proven headroom, then reserves room for household changes. It discards the estimate after the charging session. Tesla BLE and Teslemetry Bluetooth normally refresh allocation every 10 seconds. Cloud-only sessions normally refresh every 30 seconds.
+During a free-grid Smart Schedule window, the home battery gets priority. PowerSync learns a usable battery acceptance level from fresh measurements with proven headroom, then reserves room for household changes. It discards the estimate after the charging session. If PowerSync has lowered the battery's own charge rate to stay within the import limit beside a charging car, it doesn't treat that lower rate as all the battery can take: the car slows down or pauses, and the battery returns to its planned rate at its next charge command, normally within five minutes. Tesla BLE and Teslemetry Bluetooth normally refresh allocation every 10 seconds. Cloud-only sessions normally refresh every 30 seconds.
 
 ### Charging ownership and external starts
 
@@ -119,6 +119,8 @@ From v2.12.1854, Boost takes over a Tesla that Smart Schedule, Solar Surplus or 
 From v2.12.1983, an automatic mode's Stop no longer ends a Boost that started while that Stop was waiting its turn. Smart Schedule, Price-Level and the other automatic modes now check again, just before the Stop is sent, that they still control the car; if Boost has taken over, nothing is sent. Before this, a Smart Schedule "Waiting for …" Stop could stop the car a few seconds after Boost started it. The same release stops Boost and other charging-rate increases being refused as "Waiting for shared site charging headroom" on Bluetooth-connected Teslas with Tesla rate management. The bridge reports the car's charging only every 10 to 20 seconds, and PowerSync needed a car reading within 5 seconds of the Powerwall meter reading. When the car's reading is older, PowerSync now counts the full requested rate on top of the metered grid import instead of refusing, so the import limit still applies.
 
 For a Tesla still waiting to start, Solar Surplus treats draw below one amp as standby when charging telemetry supplies no charging indication and there is no unresolved Start. Standby draw alone does not trigger repeated Stop commands.
+
+From v2.12.2202, multi-car Tesla Bluetooth bridges that send a reading only when it changes no longer hold a car indefinitely after one unconfirmed Start or Stop. PowerSync releases the car once the bridge shows it stopped or charging and a later reading from the same car confirms it, at least three minutes after the command. Start also works on a car that is already awake but idle; its Wake step takes about 80 seconds on these bridges.
 
 From PowerSync v2.12.1801, when Smart Schedule ends its own Tesla BLE session while the car is waiting for solar, it skips Stop if fresh readings from the paired bridge confirm the car is stopped and drawing no power. If charging is active or the readings are uncertain, the normal Stop and confirmation checks still apply.
 
