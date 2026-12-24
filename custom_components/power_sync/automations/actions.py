@@ -13673,6 +13673,8 @@ _BATTERY_ACCEPTANCE_MATCH_KW = 0.5
 _BATTERY_ACCEPTANCE_MARGIN_KW = 0.3
 _BATTERY_ACCEPTANCE_STABLE_SAMPLES = 2
 _BATTERY_ACCEPTANCE_EMA_ALPHA = 0.35
+# The optimizer re-sends its charge command every five minutes.
+_BATTERY_IMPORT_LIMIT_MAX_AGE_SECONDS = 660.0
 _ACTIVE_EV_POWER_EPSILON_KW = 0.05
 _BATTERY_FLOOR_STOP_RETRY_SECONDS = 30
 _NO_GRID_BATTERY_RETRY_SECONDS = 300
@@ -17589,6 +17591,37 @@ def _battery_grid_charge_planned(hass, config_entry) -> bool:
         return False
 
 
+def _import_limited_battery_charge_plan_kw(hass, config_entry) -> Optional[float]:
+    """Return the planned battery rate while its command is held below it.
+
+    A battery that takes a target power is commanded down to the live import
+    headroom, which counts the car's draw. Its lower intake then says nothing
+    about what it can accept. Learned as taper, it left the battery at
+    2.4 kW of a planned 8 kW while the car kept 7 kW (ticket 478).
+    """
+    if not _battery_grid_charge_planned(hass, config_entry):
+        return None
+    try:
+        from ..const import DOMAIN
+        coordinator = hass.data[DOMAIN][config_entry.entry_id][
+            "optimization_coordinator"
+        ]
+        commanded_at, planned_w, command_w = coordinator._charge_command_import_limit
+        age_seconds = time.monotonic() - commanded_at
+        planned_kw = float(planned_w) / 1000.0
+        command_kw = float(command_w) / 1000.0
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    if (
+        not 0 <= age_seconds <= _BATTERY_IMPORT_LIMIT_MAX_AGE_SECONDS
+        or not math.isfinite(planned_kw)
+        or not math.isfinite(command_kw)
+        or command_kw >= planned_kw - _BATTERY_TARGET_SHORTFALL_KW
+    ):
+        return None
+    return planned_kw
+
+
 def _initial_smart_schedule_battery_target_amps(
     live_status: dict,
     *,
@@ -17599,6 +17632,7 @@ def _initial_smart_schedule_battery_target_amps(
     voltage: float,
     phases: int,
     acceptance_learner: Optional[Dict[str, Any]] = None,
+    import_limited_plan_kw: Optional[float] = None,
 ) -> Optional[int]:
     """Return a safe first Tesla rate from one usable live site sample."""
     if not isinstance(live_status, dict):
@@ -17659,6 +17693,7 @@ def _initial_smart_schedule_battery_target_amps(
             target_battery_charge_kw=target_battery_charge_kw,
             grid_headroom_kw=site_budget_kw,
             allow_provisional=True,
+            import_limited_plan_kw=import_limited_plan_kw,
         )
     )
     budget_kw = site_budget_kw
@@ -17691,6 +17726,7 @@ def _effective_battery_charge_reserve_kw(
     target_battery_charge_kw: float,
     grid_headroom_kw: float,
     allow_provisional: bool = False,
+    import_limited_plan_kw: Optional[float] = None,
 ) -> tuple[float, bool]:
     """Learn the battery's live acceptance and return its protected reserve.
 
@@ -17764,6 +17800,13 @@ def _effective_battery_charge_reserve_kw(
         learner.pop("candidate_kw", None)
         learner.pop("candidate_samples", None)
         return min(target_battery_charge_kw, actual_charge_kw), True
+
+    if import_limited_plan_kw is not None:
+        # PowerSync itself is holding the battery down: protect the plan and
+        # learn nothing until the next command can use the room.
+        learner.pop("candidate_kw", None)
+        learner.pop("candidate_samples", None)
+        return min(target_battery_charge_kw, import_limited_plan_kw), False
 
     learned_kw = learner.get("learned_kw")
     if learned_kw is not None:
@@ -18200,6 +18243,9 @@ async def _update_smart_schedule_battery_target_group(
             battery_soc=battery_soc,
             target_battery_charge_kw=target_battery_charge_kw,
             grid_headroom_kw=grid_headroom_kw,
+            import_limited_plan_kw=_import_limited_battery_charge_plan_kw(
+                hass, config_entry
+            ),
         )
     )
 
@@ -22606,6 +22652,9 @@ async def _dynamic_ev_update(
             battery_soc=battery_soc,
             target_battery_charge_kw=target_battery_charge_kw,
             grid_headroom_kw=grid_headroom_kw,
+            import_limited_plan_kw=_import_limited_battery_charge_plan_kw(
+                hass, config_entry
+            ),
         )
     )
 
@@ -24552,6 +24601,9 @@ async def _action_start_ev_charging_dynamic_locked(
             voltage=voltage,
             phases=resolved_phases,
             acceptance_learner=initial_battery_acceptance_learner,
+            import_limited_plan_kw=_import_limited_battery_charge_plan_kw(
+                hass, config_entry
+            ),
         )
         if initial_amps is not None and optimizer_start_ceiling_amps is not None:
             initial_amps = min(initial_amps, optimizer_start_ceiling_amps)

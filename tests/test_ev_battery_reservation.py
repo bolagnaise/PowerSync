@@ -618,3 +618,83 @@ def test_a_solar_only_battery_charge_keeps_the_planned_reservation():
 def test_battery_grid_charge_planned_reads_the_action_type(action, expected):
     coordinator = _coordinator(battery_charge_w=5000.0, action=action)
     assert actions._battery_grid_charge_planned(_hass(coordinator), _Entry()) is expected
+
+
+# ---------------------------------------------------------------------------
+# A battery PowerSync itself holds below its plan (ticket 478)
+# ---------------------------------------------------------------------------
+
+
+def _import_limited_coordinator(*, planned_w, command_w, age_s=0.0, action="charge"):
+    coordinator = _coordinator(battery_charge_w=planned_w, power_w=planned_w, action=action)
+    coordinator._charge_command_import_limit = (
+        actions.time.monotonic() - age_s, planned_w, command_w,
+    )
+    return coordinator
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({"planned_w": 8000.0, "command_w": 2400.0}, 8.0),
+        ({"planned_w": 8000.0, "command_w": 8000.0}, None),
+        # Free import without Spread Import raises the command above the plan.
+        ({"planned_w": 8000.0, "command_w": 11000.0}, None),
+        ({"planned_w": 8000.0, "command_w": 2400.0, "age_s": 900.0}, None),
+        ({"planned_w": 8000.0, "command_w": 2400.0, "action": "self_consumption"}, None),
+    ],
+)
+def test_import_limited_battery_plan_needs_a_recent_lowered_charge_command(kwargs, expected):
+    hass = _hass(_import_limited_coordinator(**kwargs))
+    assert actions._import_limited_battery_charge_plan_kw(hass, _Entry()) == expected
+
+
+def test_import_limited_battery_plan_is_unknown_without_a_command():
+    hass = _hass(_coordinator(battery_charge_w=8000.0))
+    assert actions._import_limited_battery_charge_plan_kw(hass, _Entry()) is None
+    assert actions._import_limited_battery_charge_plan_kw(_hass(), _Entry()) is None
+
+
+def test_car_gives_room_back_when_the_battery_plan_rises_in_a_free_window():
+    # 12.1 kW import limit, 2.5 kW of house load after solar. The plan charges
+    # the battery at 2 kW, then 8 kW. The battery's command is cut to the room
+    # beside the car; that must not be learned as taper, or the car keeps 7 kW.
+    limit_kw, house_kw, hardware_kw, amp_kw = 12.1, 2.5, 21.0, 0.24
+    learner: dict = {}
+    amps = 5
+    battery_kw = 0.0
+    history = []
+    for tick in range(60):  # 30 s EV updates, 5 min battery commands
+        planned_kw = 2.0 if tick < 10 else 8.0
+        car_kw = amps * amp_kw
+        if tick % 10 == 0:
+            battery_kw = max(0.0, min(planned_kw, limit_kw - house_kw - car_kw))
+            coordinator = _import_limited_coordinator(
+                planned_w=planned_kw * 1000, command_w=battery_kw * 1000
+            )
+        headroom_kw = limit_kw - house_kw - car_kw - battery_kw
+        reserve_kw, learned = actions._effective_battery_charge_reserve_kw(
+            learner,
+            battery_power_kw=-battery_kw,
+            battery_soc=40.0,
+            target_battery_charge_kw=actions._resolve_battery_reservation_kw(
+                session_target_kw=hardware_kw,
+                planned_charge_kw=planned_kw,
+                max_battery_charge_rate_kw=hardware_kw,
+                battery_grid_charge=True,
+            ),
+            grid_headroom_kw=headroom_kw,
+            import_limited_plan_kw=actions._import_limited_battery_charge_plan_kw(
+                _hass(coordinator), _Entry()
+            ),
+        )
+        available_kw = min(headroom_kw, actions._battery_target_available_kw(
+            headroom_kw, reserve_kw, battery_kw, acceptance_learned=learned,
+        ))
+        new_amps = amps + available_kw / amp_kw
+        amps = 0 if new_amps + 1e-9 < 5 else round(min(32, new_amps))
+        history.append((battery_kw, amps * amp_kw))
+
+    assert history[9][1] > 6.5  # the car may use the room while the plan is low
+    assert history[-1][0] == pytest.approx(8.0, abs=0.2)
+    assert history[-1][1] < 2.0
