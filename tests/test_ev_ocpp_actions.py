@@ -25496,3 +25496,114 @@ def test_change_only_bridge_recovered_start_sees_the_steady_charge(
         datetime.now(timezone.utc) - timedelta(seconds=30), timeout_seconds=0))
 
     assert confirmed is expected
+
+
+def _change_only_idle_bridge(*, asleep="off", present="on", charging="Stopped", amps="16", extra=()):
+    """The multi-car firmware from Discord #480: values are sent only on change."""
+    old = datetime.now(timezone.utc) - timedelta(hours=5)
+    return _Hass([
+        _State("switch.car_charger", "off", last_changed=old),
+        _State("number.car_charging_amps", amps, {"min": 1, "max": 32}, last_changed=old),
+        _State("button.car_wake_up", "unknown", last_changed=old),
+        _State("button.car_force_data_update", "unknown", last_changed=old),
+        _State("binary_sensor.car_asleep", asleep, last_changed=old),
+        _State("binary_sensor.car_present", present, last_changed=old),
+        _State("sensor.car_charging", charging, last_changed=old),
+        _State("sensor.car_charger_current", "0", {"unit_of_measurement": "A"}, last_changed=old),
+        _State("sensor.car_charger_power", "0", {"unit_of_measurement": "kW"}, last_changed=old),
+        *(_State(item, "on", last_changed=old) for item in extra),
+    ])
+
+
+def _fake_ble_clock(monkeypatch, on_advance=None):
+    elapsed = [0.0]
+
+    async def advance(seconds):
+        elapsed[0] += seconds
+        if on_advance is not None:
+            on_advance(elapsed[0])
+
+    monkeypatch.setattr(actions.asyncio, "get_running_loop",
+                        lambda: SimpleNamespace(time=lambda: elapsed[0]))
+    monkeypatch.setattr(actions.asyncio, "sleep", advance)
+    return elapsed
+
+
+def test_ble_wake_accepts_an_awake_car_whose_bridge_reports_only_changes(monkeypatch):
+    """Snoopy was awake for five hours, yet Wake timed out after 120 s (#480)."""
+    hass = _change_only_idle_bridge()
+    elapsed = _fake_ble_clock(monkeypatch)
+
+    assert asyncio.run(actions._wake_tesla_ble(hass, "car")) is True
+    # Longer than one 60 s turn on the shared link, shorter than the timeout.
+    assert 60 < elapsed[0] < 100
+    assert hass.services.calls == [("button", "press", {"entity_id": "button.car_wake_up"})]
+
+
+@pytest.mark.parametrize("case", ["asleep", "away", "connection_sensor", "falls_asleep", "other_device"])
+def test_ble_wake_still_times_out_without_that_evidence(monkeypatch, case):
+    hass = _change_only_idle_bridge(
+        asleep="on" if case == "asleep" else "off",
+        present="off" if case == "away" else "on",
+        extra=("binary_sensor.car_ble_status",) if case == "connection_sensor" else (),
+    )
+    if case == "other_device":
+        hass.entity_registry.entities["binary_sensor.car_present"].device_id = "other-car"
+
+    def on_advance(now):
+        if case == "falls_asleep" and now >= 62:
+            hass.states.get("binary_sensor.car_asleep").state = "on"
+
+    elapsed = _fake_ble_clock(monkeypatch, on_advance)
+
+    assert asyncio.run(actions._wake_tesla_ble(hass, "car")) is False
+    assert elapsed[0] == 120
+
+
+def _run_change_only(monkeypatch, hass, command):
+    original = hass.services.async_call
+
+    async def call(domain, service, data, **kwargs):
+        await original(domain, service, data, **kwargs)
+        now = datetime.now(timezone.utc)
+        if domain == "switch" and service == "turn_on":
+            for entity_id, value in (("sensor.car_charging", "Charging"),
+                                     ("sensor.car_charger_current", "16")):
+                state = hass.states.get(entity_id)
+                state.state, state.last_changed, state.last_updated = value, now, now
+
+    hass.services.async_call = call
+    monkeypatch.setattr(actions, "prepare_ev_submission", AsyncMock(return_value=True))
+    _fake_ble_clock(monkeypatch)
+    return asyncio.run(command())
+
+
+def test_ble_start_reaches_an_awake_idle_car_whose_bridge_reports_only_changes(monkeypatch):
+    hass = _change_only_idle_bridge()
+
+    assert _run_change_only(monkeypatch, hass, lambda: actions._start_ev_charging_ble(hass, "car")) is True
+    assert ("switch", "turn_on", {"entity_id": "switch.car_charger"}) in hass.services.calls
+
+
+@pytest.mark.parametrize("bridge", [{"charging": "Complete"}, {"charging": "Disconnected"}, {"present": "off"}])
+def test_ble_start_is_not_sent_without_an_idle_plugged_in_car(monkeypatch, bridge):
+    hass = _change_only_idle_bridge(**bridge)
+
+    assert _run_change_only(monkeypatch, hass, lambda: actions._start_ev_charging_ble(hass, "car")) is False
+    assert not any(domain == "switch" for domain, _service, _data in hass.services.calls)
+
+
+def test_ble_stop_is_not_sent_on_an_unchanged_idle_reading(monkeypatch):
+    """That Stop could not be confirmed and would hold the car again."""
+    hass = _change_only_idle_bridge()
+
+    assert _run_change_only(monkeypatch, hass, lambda: actions._stop_ev_charging_ble(hass, "car")) is False
+    assert not any(domain == "switch" for domain, _service, _data in hass.services.calls)
+
+
+def test_ble_rate_an_idle_car_already_has_is_not_resent(monkeypatch):
+    hass = _change_only_idle_bridge(amps="16")
+
+    assert _run_change_only(
+        monkeypatch, hass, lambda: actions._set_ev_charging_amps_ble(hass, "car", 16)) is True
+    assert hass.services.calls == []

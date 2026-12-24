@@ -296,6 +296,20 @@ An unconfirmed command no longer holds the car indefinitely on its own:
 
 A bridge quarantine, non-BLE uncertainty or an incident that covers another vehicle still needs the supported whole-inventory recovery action below.
 
+Some multi-car bridges publish a value only when it changes, and have a
+`Present` sensor for each car but no connection or receipt sensors. On these, a
+car that stays stopped never sends a newer charging state. PowerSync releases an
+unconfirmed Start or Stop at least three minutes after it was sent, once the
+bridge shows the car stopped with no draw, or charging, and a later value such as
+battery, range or energy added arrives with the same car's charging data. A
+stopped car falling asleep also counts. Values that all return
+together when the bridge reconnects do not count.
+
+For the same bridges, Wake and Start accept a car that is in range, already
+awake, plugged in and stopped, although nothing new is published. Wake then takes
+about 80 seconds, because the cars share the bridge's Bluetooth link. The Start is
+still confirmed only when the car reports charging.
+
 ### Inspect a hold without commands
 
 Call `power_sync.get_ble_recovery_status` with response data enabled and, when
