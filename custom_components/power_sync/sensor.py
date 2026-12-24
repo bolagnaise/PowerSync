@@ -3616,18 +3616,21 @@ class _PowerwallV1rSensorBase(_PowerwallLocalSensorBase):
     diagnostic_key = ""
 
     @property
-    def capability_attributes(self) -> dict[str, Any]:
-        # HA omits extra_state_attributes for unavailable entities. Keep the
-        # attempt/error evidence visible without presenting a failed endpoint
-        # as healthy or retaining its old readings.
-        return (super().capability_attributes or {}) | self._diagnostic_attributes()
-
-    @property
     def available(self) -> bool:
         # Common API diagnostics are refreshed independently of the live DCQ
         # snapshot, so a DCQ polling failure must not hide a successful
         # identity/network/internet response.
-        return isinstance(self._v1r_diagnostics.get(self.diagnostic_key), dict)
+        #
+        # HA omits extra_state_attributes for unavailable entities, so a failed
+        # endpoint reads "unknown" to keep its attempt/error evidence visible.
+        # Never publish that evidence through capability_attributes: HA saves
+        # those in the entity registry, and every changed timestamp rewrites
+        # the whole registry file.
+        diagnostics = self._v1r_diagnostics
+        return (
+            isinstance(diagnostics.get(self.diagnostic_key), dict)
+            or diagnostics.get("last_attempt_ts") is not None
+        )
 
     def _diagnostic_attributes(self) -> dict[str, Any]:
         diagnostics = self._v1r_diagnostics
