@@ -120,6 +120,8 @@ From v2.12.1983, an automatic mode's Stop no longer ends a Boost that started wh
 
 For a Tesla still waiting to start, Solar Surplus treats draw below one amp as standby when charging telemetry supplies no charging indication and there is no unresolved Start. Standby draw alone does not trigger repeated Stop commands.
 
+From v2.12.2202, multi-car Tesla Bluetooth bridges that send a reading only when it changes no longer hold a car indefinitely after one unconfirmed Start or Stop. PowerSync releases the car once the bridge shows it stopped or charging and a later reading from the same car confirms it, at least three minutes after the command. Start also works on a car that is already awake but idle; its Wake step takes about 80 seconds on these bridges.
+
 From PowerSync v2.12.1801, when Smart Schedule ends its own Tesla BLE session while the car is waiting for solar, it skips Stop if fresh readings from the paired bridge confirm the car is stopped and drawing no power. If charging is active or the readings are uncertain, the normal Stop and confirmation checks still apply.
 
 When Price Level takes over from Solar Surplus, PowerSync can keep an already charging Tesla running through Tessie. A fresh report for that car must confirm that both its measured and requested current fit the incoming plan. If the plan prohibits grid imports or PowerSync cannot verify the vehicle state, the normal start checks apply.
