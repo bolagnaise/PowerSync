@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 
 INIT_PATH = (
@@ -23,11 +23,14 @@ def _manual_plugged_in_method():
         node for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == "EVVehicleCommandView"
     )
-    method = next(
+    methods = [
         node for node in command_view.body
-        if isinstance(node, ast.AsyncFunctionDef)
-        and node.name == "_is_vehicle_plugged_in"
-    )
+        if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+        and node.name in (
+            "_is_vehicle_plugged_in", "_normalized_status_says_plugged_in",
+        )
+    ]
+    assert len(methods) == 2
     namespace = {
         "DOMAIN": "power_sync",
         "CONF_EV_PROVIDER": "ev_provider",
@@ -41,7 +44,7 @@ def _manual_plugged_in_method():
         "_LOGGER": SimpleNamespace(debug=lambda *_args: None, warning=lambda *_args: None),
     }
     exec(
-        compile(ast.Module(body=[method], type_ignores=[]), str(INIT_PATH), "exec"),
+        compile(ast.Module(body=methods, type_ignores=[]), str(INIT_PATH), "exec"),
         namespace,
     )
     return namespace["_is_vehicle_plugged_in"], namespace
@@ -60,6 +63,9 @@ def _view(status):
         _get_tesla_ev_entity=no_entity,
         _get_powersync_config=lambda: {},
         _get_powersync_entry=lambda: object(),
+    )
+    view._normalized_status_says_plugged_in = MethodType(
+        namespace["_normalized_status_says_plugged_in"], view
     )
     return method, view
 

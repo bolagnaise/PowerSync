@@ -119,6 +119,7 @@ from .ev_phase_allocator import (
     required_phases,
 )
 from ..ev_load import (
+    EV_POWER_MAX_AGE,
     is_current_ev_power_observation,
     is_ev_power_contradicted_by_state,
 )
@@ -1937,8 +1938,12 @@ def _scheduled_ble_prefix(
 
 def _ble_complete_on_current_link(
     hass: HomeAssistant, prefix: str, *, after: datetime | None = None,
+    allow_nearby: bool = False,
 ) -> bool:
     """Whether the bridge reported Complete on its current link and nothing shows draw.
+
+    ``allow_nearby`` accepts continuous presence on a bridge without a link
+    entity. Use it only to decide against waking a finished car.
 
     A dropped link leaves stale readings, so Complete must have been received
     since the link came up and, when given, after ``after``. No BLE current or
@@ -1947,7 +1952,7 @@ def _ble_complete_on_current_link(
     from ..tesla_ble import (
         get_tesla_ble_charge_current_state, get_tesla_ble_charge_power_state,
         get_tesla_ble_charging_state, get_tesla_ble_connected_at,
-        get_tesla_ble_observed_at,
+        get_tesla_ble_nearby_since, get_tesla_ble_observed_at,
     )
 
     charging = get_tesla_ble_charging_state(hass, prefix)
@@ -1955,6 +1960,8 @@ def _ble_complete_on_current_link(
         return False
     observed_at = get_tesla_ble_observed_at(hass, charging)
     connected_at = get_tesla_ble_connected_at(hass, prefix)
+    if connected_at is None and allow_nearby:
+        connected_at = get_tesla_ble_nearby_since(hass, prefix)
     if connected_at is None or not _datetime_is_after(observed_at, connected_at):
         return False
     if after is not None and not _datetime_is_after(observed_at, after):
@@ -1985,7 +1992,9 @@ async def _scheduled_tesla_charge_complete(
     if vehicle_id.startswith("ble_"):
         # No other source to ask. The bridge stays quiet once a car has
         # finished, so an ageing Complete is not a reason to wake it.
-        return bool(prefix) and _ble_complete_on_current_link(hass, prefix)
+        return bool(prefix) and _ble_complete_on_current_link(
+            hass, prefix, allow_nearby=True
+        )
     # Resolve the same exact-vehicle sensor that the Scheduled release reads.
     entity_id = await _get_tesla_ev_entity(
         hass, r"sensor\..*_(charging_state|charging|charge_state)(?:_\d+)?$",
@@ -2309,8 +2318,13 @@ def _tesla_physical_charging_snapshot(
     params: Dict[str, Any],
     *,
     updated_after: Optional[datetime] = None,
+    count_repeats: bool = False,
 ) -> Dict[str, Any]:
-    """Read VIN-scoped physical charging evidence, excluding control limits."""
+    """Read VIN-scoped physical charging evidence, excluding control limits.
+
+    ``count_repeats`` lets an unchanged value the car reported again count as
+    fresh: a steady charge repeats the same amps for hours.
+    """
     charging_observations: list[tuple[Optional[datetime], str, bool]] = []
     measurements: set[str] = set()
     fresh_measurements: set[str] = set()
@@ -2364,10 +2378,10 @@ def _tesla_physical_charging_snapshot(
         if measurement is None:
             continue
         measurements.add(measurement)
-        updated_at = getattr(state, "last_updated", None) or getattr(
-            state,
-            "last_changed",
-            None,
+        updated_at = (
+            (getattr(state, "last_reported", None) if count_repeats else None)
+            or getattr(state, "last_updated", None)
+            or getattr(state, "last_changed", None)
         )
         if updated_after is not None and _datetime_is_after(
             updated_at,
@@ -2523,6 +2537,13 @@ async def _wait_for_tesla_physical_start(
     from ..tesla_ev_observation import TeslaVehicleObservation, get_tesla_vehicle_observation
     config = {**config_entry.data, **config_entry.options}
     canonical = canonical_tesla_vehicle_id(config, str(vehicle_vin or ""))
+    # Without BLE control the resolver falls back to a default bridge, which may
+    # belong to another car.
+    ble_prefix = (
+        _resolve_ble_prefix_for_vehicle(hass, config_entry, vehicle_vin)
+        if config.get(CONF_EV_PROVIDER) in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH)
+        else ""
+    )
     while True:
         direct = params.get("_tesla_start_observation")
         cached = get_tesla_vehicle_observation(hass, canonical,
@@ -2565,6 +2586,11 @@ async def _wait_for_tesla_physical_start(
                 and (
                     measurement_appeared
                     or measurement_refreshed
+                    or bool(ble_prefix) and _tesla_ble_charging_reply_after(
+                        hass, ble_prefix,
+                        TESLA_BLE_SWITCH_CHARGER.format(prefix=ble_prefix),
+                        command_started_at,
+                    )
                 )
             )
         ):
@@ -4599,7 +4625,7 @@ async def _wait_for_ble_command_readback(
             if state is None:
                 continue
             fresh = _ble_state_observed_after(state, command_started_at, hass=hass)
-            if not fresh and not idle_power_proof:
+            if not fresh and not idle_power_proof and charging_prefix is None:
                 continue
             value = str(state.state).strip().lower()
             if isinstance(expected, str):
@@ -4612,6 +4638,19 @@ async def _wait_for_ble_command_readback(
                 except (TypeError, ValueError):
                     matches = False
             if not matches:
+                continue
+            if not fresh and charging_prefix is not None:
+                # The car was already charging, so its state did not change.
+                # A later reply from it while it draws current confirms that.
+                measured = get_tesla_ble_charge_current_state(hass, charging_prefix)
+                try:
+                    drawing = measured is not None and float(measured.state) >= 0.1
+                except (TypeError, ValueError):
+                    drawing = False
+                if drawing and _tesla_ble_charging_reply_after(
+                    hass, charging_prefix, charge_binding_target, command_started_at
+                ):
+                    return True
                 continue
             if not fresh:
                 # An unchanged stopped state is suppressed by HA's ESPHome
@@ -5156,6 +5195,85 @@ def _tesla_ble_has_fresh_charge_snapshot(
     # latest one the bridge published.
     if _tesla_ble_native_power_sample_after(hass, ble_prefix, cutoff) is not None:
         return True
+    return _tesla_ble_charging_reply_after(hass, ble_prefix, target_entity, cutoff)
+
+
+# Values a car sends in the same reply as its charging state.
+_TESLA_BLE_CHARGE_REPLY_SENSORS = (
+    "charge_current", "charger_current", "charge_power", "charger_power",
+    "charger_voltage", "charger_power_estimated", "energy_added",
+    "charge_energy_added",
+)
+
+
+def _tesla_ble_charging_reply_after(
+    hass: HomeAssistant, ble_prefix: str, target_entity: str | None, cutoff: datetime
+) -> bool:
+    """Whether a charging car's reply changed a charge value after ``cutoff``.
+
+    Bridges without receipt sensors publish a value only when it changes, so
+    during a steady charge the "Charging" state and the amps keep an old time
+    for hours (Discord #480). Voltage and energy added keep changing, and the
+    car sends them in the same reply as its charging state. Only a changed
+    value from the target's own ESPHome device counts. As with the older
+    timestamp checks, a bridge reconnecting to Home Assistant also counts.
+    """
+    from ..tesla_ble import get_tesla_ble_charging_state, get_tesla_ble_companion_state
+
+    if not target_entity:
+        return False
+    charging = get_tesla_ble_charging_state(hass, ble_prefix)
+    if charging is None or str(charging.state).strip().lower() != "charging":
+        return False
+    if any(
+        get_tesla_ble_companion_state(hass, charging.entity_id, suffix) is not None
+        for suffix in ("_sample", "_received")
+    ):
+        return False  # This bridge stamps its replies; those decide.
+    asleep = hass.states.get(TESLA_BLE_BINARY_ASLEEP.format(prefix=ble_prefix))
+    if asleep is not None and str(asleep.state).strip().lower() == "on":
+        return False
+    try:
+        registry = er.async_get(hass)
+        target = registry.async_get(target_entity)
+    except Exception:
+        return False
+    if (
+        target is None
+        or str(getattr(target, "platform", "")).lower() != "esphome"
+        or not getattr(target, "config_entry_id", None)
+        or not getattr(target, "device_id", None)
+    ):
+        return False
+
+    def same_bridge(entity_id: str) -> bool:
+        registration = registry.async_get(entity_id)
+        return registration is not None and all(
+            getattr(registration, field, None) == getattr(target, field, None)
+            for field in ("platform", "config_entry_id", "device_id")
+        )
+
+    if not same_bridge(charging.entity_id):
+        return False
+    now = datetime.now(dt_timezone.utc)
+    for name in _TESLA_BLE_CHARGE_REPLY_SENSORS:
+        entity_id = f"sensor.{ble_prefix}_{name}"
+        state = hass.states.get(entity_id)
+        changed_at = getattr(state, "last_changed", None)
+        if not isinstance(changed_at, datetime):
+            continue
+        if changed_at.tzinfo is None:
+            changed_at = changed_at.replace(tzinfo=dt_timezone.utc)
+        try:
+            value = float(state.state)
+        except (TypeError, ValueError):
+            continue
+        if (
+            math.isfinite(value) and value >= 0
+            and cutoff <= changed_at <= now
+            and same_bridge(entity_id)
+        ):
+            return True
     return False
 
 
@@ -6787,6 +6905,50 @@ async def _set_ev_charging_amps_ble(
 _TESLA_BLE_LIVE_POLL_SECONDS = 120
 
 
+def _tesla_ble_reported_setting_satisfied(
+    hass: HomeAssistant, ble_prefix: str, amps_entity: str, number: Any, target_amps: int,
+) -> bool:
+    """Whether a charging car already runs at ``target_amps``, by its own reply.
+
+    For bridges with neither a current-limit nor a last-update sensor. Their
+    amps number follows the car's requested current, but shows a new request
+    before the car accepts it, so a recent change does not count.
+    """
+    from ..tesla_ble import get_tesla_ble_charge_current_state
+
+    now = datetime.now(dt_timezone.utc)
+    changed_at = getattr(number, "last_changed", None)
+    if not isinstance(changed_at, datetime):
+        return False
+    if changed_at.tzinfo is None:
+        changed_at = changed_at.replace(tzinfo=dt_timezone.utc)
+    if (now - changed_at).total_seconds() <= _TESLA_BLE_COMMAND_CONFIRMATION_SECONDS:
+        return False
+    measured = get_tesla_ble_charge_current_state(hass, ble_prefix)
+    try:
+        if (
+            abs(float(number.state) - target_amps) >= 0.1
+            or abs(float(measured.state) - target_amps) > 1
+        ):
+            return False
+    except (AttributeError, TypeError, ValueError):
+        return False
+    # The reply must be later than the setting. A bridge that reconnects to Home
+    # Assistant replays all its values together, which is not a new reply.
+    if not _tesla_ble_charging_reply_after(
+        hass, ble_prefix, amps_entity, max(
+            now - timedelta(seconds=_TESLA_BLE_LIVE_POLL_SECONDS),
+            changed_at + timedelta(seconds=5),
+        )
+    ):
+        return False
+    _LOGGER.debug(
+        "Tesla BLE %s already charges at %sA; the current write was not sent",
+        ble_prefix, target_amps,
+    )
+    return True
+
+
 def _tesla_ble_bridge_current_satisfied(
     hass: HomeAssistant,
     ble_prefix: str,
@@ -6806,6 +6968,10 @@ def _tesla_ble_bridge_current_satisfied(
     limit = hass.states.get(f"sensor.{ble_prefix}_current_limit")
     number = hass.states.get(amps_entity)
     poll = hass.states.get(_TESLA_BLE_SENSOR_LAST_UPDATE.format(prefix=ble_prefix))
+    if limit is None and poll is None and number is not None:
+        return _tesla_ble_reported_setting_satisfied(
+            hass, ble_prefix, amps_entity, number, target_amps
+        )
     if limit is None or number is None or poll is None:
         return False
     try:
@@ -17575,6 +17741,7 @@ def _resolve_battery_reservation_kw(
     planned_charge_kw: Optional[float],
     max_battery_charge_rate_kw: Any = None,
     reserve_battery_charge: bool = True,
+    battery_grid_charge: bool = False,
 ) -> float:
     """Return the battery charge reserve to protect from EV load.
 
@@ -17598,8 +17765,34 @@ def _resolve_battery_reservation_kw(
 
     max_rate = _coerce_positive_float(max_battery_charge_rate_kw)
     if max_rate is not None:
+        if battery_grid_charge and planned_charge_kw is not None and planned_charge_kw > 0:
+            # Battery first (Ben, 2026-12-22): while the plan grid-charges the
+            # battery, protect its full charge rate, not the LP's split with
+            # the car. Live BMS taper is still released by the acceptance
+            # learner, so the car gets only import the battery cannot take.
+            reservation = max_rate
         reservation = min(reservation, max_rate)
     return max(0.0, reservation)
+
+
+def _battery_grid_charge_planned(hass, config_entry) -> bool:
+    """True while the optimizer plans to grid-charge the home battery now.
+
+    The car must not borrow the battery's charge power then: the battery
+    always takes precedence over the EV.
+    """
+    planned = _optimizer_planned_battery_charge_kw(hass, config_entry)
+    if planned is None or planned <= 0:
+        return False
+    # A solar-only charge (self_consumption with battery_charge_w) is not a
+    # grid charge: it must not reserve import room against the car.
+    try:
+        from ..const import DOMAIN
+        entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+        action = entry_data["optimization_coordinator"]._get_current_action()
+        return str(getattr(action, "action", "")) == "charge"
+    except Exception:
+        return False
 
 
 def _initial_smart_schedule_battery_target_amps(
@@ -18187,6 +18380,7 @@ async def _update_smart_schedule_battery_target_group(
             for params in params_list
         ),
         planned_charge_kw=_optimizer_planned_battery_charge_kw(hass, config_entry),
+        battery_grid_charge=_battery_grid_charge_planned(hass, config_entry),
         max_battery_charge_rate_kw=max(
             (
                 _coerce_positive_float(params.get("max_battery_charge_rate_kw")) or 0.0
@@ -18252,6 +18446,11 @@ async def _update_smart_schedule_battery_target_group(
     optimizer_ceilings: Dict[str, int] = {}
     planned_group_kw = []
     lendable_group_kw = []
+    # Deadline sessions (no battery reservation) may still borrow.
+    battery_charge_planned = (
+        target_battery_charge_kw > 0
+        and _battery_grid_charge_planned(hass, config_entry)
+    )
     for vehicle_id, state in sessions:
         params = state.get("params") or {}
         planned_kw = _optimizer_planned_ev_charge_kw(
@@ -18275,7 +18474,10 @@ async def _update_smart_schedule_battery_target_group(
         if ceiling_amps is not None:
             optimizer_ceilings[vehicle_id] = ceiling_amps
         planned_group_kw.append(planned_kw)
-        lendable_group_kw.append(managed_borrowable_w(hass, config_entry, vehicle_id, params)/1000)
+        lendable_group_kw.append(
+            0.0 if battery_charge_planned
+            else managed_borrowable_w(hass, config_entry, vehicle_id, params)/1000
+        )
     if (planned_group_kw and min(lendable_group_kw) > 0
             and all(value is not None for value in planned_group_kw)):
         # This is a request for the final two-phase admission, never a claim
@@ -22412,6 +22614,7 @@ async def _dynamic_ev_update(
             and params.get("reserve_battery_charge", True)
         ),
         planned_charge_kw=_optimizer_planned_battery_charge_kw(hass, config_entry),
+        battery_grid_charge=_battery_grid_charge_planned(hass, config_entry),
         max_battery_charge_rate_kw=params.get("max_battery_charge_rate_kw"),
     )
     max_grid_import_kw = await _resolve_max_grid_import_kw(hass, config_entry, params)
@@ -22737,7 +22940,16 @@ async def _dynamic_ev_update(
         # other cars, or this car twice (charger meter plus vehicle), which
         # cut a car charging at plan to 0 A (ticket 478).
         commanded_ev_power_kw = current_amps * voltage * phases / 1000
-        if params.get("charger_type", "tesla") == "tesla" and not no_grid_import:
+        if (
+            params.get("charger_type", "tesla") == "tesla"
+            and not no_grid_import
+            # Battery first only for sessions that reserve the battery's
+            # charge; deadline (prioritise-EV) sessions may still borrow.
+            and not (
+                target_battery_charge_kw > 0
+                and _battery_grid_charge_planned(hass, config_entry)
+            )
+        ):
             lendable_kw = managed_borrowable_w(hass, config_entry, vehicle_id, params)/1000
             if lendable_kw > 0:
                 site_headroom_kw += lendable_kw
@@ -24032,7 +24244,21 @@ async def _action_start_ev_charging_dynamic_locked(
         and isinstance(_lease, dict)
         and _lease.get("owner_mode") == "solar_surplus"
     )
-    price_level_switch = price_level_handover or price_level_takeover
+    # Scheduled wants the car charging, so taking it from Solar Surplus never
+    # needs a Stop first. At the window start the car's own schedule may have
+    # started it already; an unconfirmed Stop then holds the bridge, the Start
+    # is refused and the car is left not charging (ticket 480).
+    scheduled_takeover = (
+        dynamic_mode == "battery_target"
+        and owner_mode == "scheduled"
+        and allow_takeover
+        and isinstance(_lease, dict)
+        and _lease.get("owner_mode") == "solar_surplus"
+    )
+    scheduled_from_waiting = False
+    price_level_switch = (
+        price_level_handover or price_level_takeover or scheduled_takeover
+    )
     if price_level_switch:
         from ..tesla_ev_recovery import get_vehicle_route as _price_level_route
 
@@ -24041,6 +24267,13 @@ async def _action_start_ev_charging_dynamic_locked(
             _running_route.get("kind") in {"ble", "ha_tesla_ble", "ha"}
             and not _running_route.get("cleanup_only")
         )
+        scheduled_from_waiting = (
+            scheduled_takeover
+            and price_level_switch
+            and isinstance(adoptable_state, dict)
+            and _solar_controller_settled_at_zero(adoptable_state)
+        )
+    waiting_release_state = None
     if (
         charger_type == "tesla"
         and (
@@ -24062,21 +24295,43 @@ async def _action_start_ev_charging_dynamic_locked(
         }
         and isinstance(adoptable_state, dict)
         and adoptable_state.get("active")
-        and adoptable_state.get("charging_started") is True
-        and (adoptable_state.get("current_amps") or 0) > 0
+        and (
+            scheduled_from_waiting
+            or (
+                adoptable_state.get("charging_started") is True
+                and (adoptable_state.get("current_amps") or 0) > 0
+            )
+        )
         and not adoptable_state.get("transport_recovery_pending")
         and not manual_stop_hold_reason(hass, config_entry, vehicle_id)
         and (solar_update_lock is None or not solar_update_lock.locked())
     ):
         from .ev_ownership import get_ev_quick_control_obligation
 
+        # Scheduled keeps a charge without a Stop only on a current reading; an
+        # old one would leave a stopped car registered as charging.
         adoption_snapshot = _tesla_physical_charging_snapshot(
             hass, config_entry, vehicle_id, params,
+            updated_after=(
+                datetime.now(dt_timezone.utc) - EV_POWER_MAX_AGE
+                if scheduled_takeover else None
+            ),
+            count_repeats=scheduled_takeover,
         )
-        if (
+        no_obligation = (
             get_ev_quick_control_obligation(hass, config_entry, vehicle_id) is None
+        )
+        if scheduled_from_waiting and no_obligation:
+            headroom = hass.data.get(DOMAIN, {}).get(entry_id, {}).get("solar_ev_headroom")
+            if headroom is None or not headroom.lease:
+                waiting_release_state = adoptable_state
+        if (
+            no_obligation
             and adoption_snapshot.get("charging")
-            and adoption_snapshot.get("measurements")
+            and adoption_snapshot.get(
+                "fresh_measurements" if scheduled_takeover else "measurements"
+            )
+            and (not scheduled_from_waiting or waiting_release_state is not None)
         ):
             boost_adoption_state = adoptable_state
             boost_adoption_evidence = ", ".join(
@@ -24148,11 +24403,14 @@ async def _action_start_ev_charging_dynamic_locked(
                         success=False, reason=reason,
                     )
             return False
-    elif boost_adoption_state is not None:
-        # End the old session's control only; the car keeps charging.
+    elif (
+        released_state := boost_adoption_state or waiting_release_state
+    ) is not None:
+        # End the old session's control only. A charging car keeps charging; a
+        # car Solar Surplus was not charging gets just the Start below.
         teardown_params.update(
             stop_charging=False,
-            _expected_state=boost_adoption_state, _expected_lease=_lease,
+            _expected_state=released_state, _expected_lease=_lease,
         )
         if solar_update_lock is not None:
             async with solar_update_lock:
@@ -24165,7 +24423,7 @@ async def _action_start_ev_charging_dynamic_locked(
             )
         if (
             not teardown_success
-            or boost_adoption_state.get("active")
+            or released_state.get("active")
             or get_ev_ownership(hass, config_entry, vehicle_id)[1] is not None
         ):
             reason = (
@@ -24181,13 +24439,21 @@ async def _action_start_ev_charging_dynamic_locked(
                     success=False, reason=reason,
                 )
             return False
-        _LOGGER.info(
-            "Dynamic EV: %s is taking over %s while it charges (%s); "
-            "no Stop is sent",
-            "Boost" if owner_mode == "boost" else owner_mode,
-            vehicle_id,
-            boost_adoption_evidence,
-        )
+        if boost_adoption_state is not None:
+            _LOGGER.info(
+                "Dynamic EV: %s is taking over %s while it charges (%s); "
+                "no Stop is sent",
+                "Boost" if owner_mode == "boost" else owner_mode,
+                vehicle_id,
+                boost_adoption_evidence,
+            )
+        else:
+            _LOGGER.info(
+                "Dynamic EV: %s is taking over %s from waiting Solar Surplus; "
+                "no Stop is sent",
+                owner_mode,
+                vehicle_id,
+            )
     elif handoff_observation is None:
         teardown_success = await _action_stop_ev_charging_dynamic(
             hass, config_entry, teardown_params,
@@ -24486,6 +24752,9 @@ async def _action_start_ev_charging_dynamic_locked(
                 planned_charge_kw=_optimizer_planned_battery_charge_kw(
                     hass,
                     config_entry,
+                ),
+                battery_grid_charge=_battery_grid_charge_planned(
+                    hass, config_entry
                 ),
                 max_battery_charge_rate_kw=params.get(
                     "max_battery_charge_rate_kw"
@@ -25372,6 +25641,26 @@ def _solar_controller_waited_without_start(state: dict) -> bool:
     )
 
 
+def _solar_controller_settled_at_zero(state: dict) -> bool:
+    """Return whether Solar Surplus holds no Start that could still be running.
+
+    Either it never sent one, or its own later Stop was confirmed. This says
+    nothing about a charge the car's own schedule may have started since.
+    """
+    if _solar_controller_waited_without_start(state):
+        return True
+    started_at, stopped_at = state.get("last_start_command_at"), state.get("last_stop_command_at")
+    if not (
+        isinstance(started_at, datetime) and isinstance(stopped_at, datetime)
+        and _solar_controller_waited_without_start({**state, "last_start_command_at": None})
+    ):
+        return False
+    try:
+        return stopped_at.timestamp() > started_at.timestamp()
+    except (OSError, OverflowError, ValueError):
+        return False
+
+
 def _waiting_ble_tesla_is_stopped(hass, entry, vehicle_id, state) -> bool:
     """Prove that a waiting BLE-only solar controller needs no BLE Stop.
 
@@ -25702,6 +25991,18 @@ async def _action_stop_ev_charging_dynamic(
     else:
         # Stop all vehicles for this entry
         vehicle_ids_to_stop = list(vehicles.keys())
+        if stop_charging and params.get("stop_untracked") and not vehicle_ids_to_stop:
+            # The caller saw a car charging but names none, and no session
+            # tracks one. Reporting success here logged "Stopped" for a car
+            # that never received a command (#480).
+            _LOGGER.warning(
+                "Cannot stop the car that is charging: PowerSync could not "
+                "identify which car it is. No Stop was sent"
+            )
+            stop_outcome = params.get("_stop_outcome")
+            if isinstance(stop_outcome, dict):
+                stop_outcome["no_target"] = True
+            return False
 
     expected_state = params.get("_expected_state")
     if expected_state is not None:

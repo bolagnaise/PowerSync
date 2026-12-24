@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import pathlib
+import secrets
 import time
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
@@ -20,7 +21,11 @@ from .settings_metadata import (
     optimizer_settings_schema,
     split_optimizer_reserve_values,
 )
-from .registry_compat import is_vehicle_location_tracker, iter_device_entries
+from .registry_compat import (
+    is_vehicle_location_tracker,
+    iter_device_entries,
+    remove_inactive_amber_smartshift_rows,
+)
 from .ev_provider_vehicles import (
     PROVIDER_PREFIX_TUPLE,
     is_provider_vehicle_id,
@@ -2133,9 +2138,8 @@ def _wall_connector_record_device_ids(device_registry: Any, record: dict) -> set
     if not keys:
         return set()
     tesla_domains = {*TESLA_INTEGRATIONS, "tesla_wall_connector"}
-    devices = getattr(device_registry, "devices", None) or {}
     try:
-        candidates = list(devices.values())
+        candidates = list(iter_device_entries(device_registry))
     except Exception:
         return set()
     matched: set[str] = set()
@@ -18598,7 +18602,14 @@ class EVVehicleCommandView(HomeAssistantView):
                 _LOGGER.debug(
                     "Wall Connector loadpoint %s reports VIN %s", vehicle_id, connector_vin
                 )
-                return connector_vin
+                # BLE-only cars are tracked by bridge everywhere else. Use the
+                # same id, so one car cannot hold two sessions (#480).
+                from .tesla_ble_mapping import ble_only_mapped_prefix
+
+                mapped_prefix = ble_only_mapped_prefix(
+                    self._get_powersync_config(), connector_vin
+                )
+                return f"ble_{mapped_prefix}" if mapped_prefix else connector_vin
 
         config = self._get_powersync_config()
         ev_provider = config.get(CONF_EV_PROVIDER, EV_PROVIDER_FLEET_API)
@@ -18824,6 +18835,51 @@ class EVVehicleCommandView(HomeAssistantView):
         _LOGGER.warning("Could not determine vehicle location - no location entity found")
         return True  # Default to True to not block commands if we can't check
 
+    def _normalized_status_says_plugged_in(self, vehicle_vin: str | None) -> bool:
+        """Whether the status the dashboard shows has this exact car connected.
+
+        The dashboard derives `is_connected` from the normalized vehicle
+        status, which includes identity-safe Wall Connector observations.
+        Reuse that same current resolution before rejecting a manual start,
+        otherwise a card can say CONNECTED while a narrower provider-only
+        check returns "Vehicle is not plugged in". `_get_ev_vehicles_status`
+        already fences away vehicles, ambiguous connectors, and older direct
+        observations, so this does not weaken the command safety boundary.
+        """
+        entry = self._get_powersync_entry()
+        if not entry or not vehicle_vin:
+            return False
+        connector_vin = vehicle_vin.strip().upper()
+        if vehicle_vin.startswith("ble_"):
+            from .tesla_ble_mapping import ble_only_vin_for_prefix
+
+            connector_vin = ble_only_vin_for_prefix(
+                self._get_powersync_config(), vehicle_vin[4:]
+            )
+        for vehicle in _get_ev_vehicles_status(self._hass, entry):
+            # An unmatched Wall Connector row names its car only through
+            # the exact VIN the connector currently reports.
+            if vehicle.get("_wall_connector_vehicle_unmatched"):
+                matches = connector_vin is not None and _wall_connector_loadpoint_vin(
+                    self._hass, entry, vehicle.get("vehicle_id")
+                ) == connector_vin
+            elif vehicle_vin.startswith("ble_"):
+                # One prefix can contain another: exact bridge only.
+                matches = _vehicle_has_exact_identifier(vehicle, vehicle_vin)
+            else:
+                matches = _vehicle_matches_identifier(vehicle, vehicle_vin)
+            if (
+                matches
+                and vehicle.get("site_presence") != "away"
+                and vehicle.get("is_connected") is True
+            ):
+                _LOGGER.debug(
+                    "Vehicle plugged in from normalized current status for %s",
+                    vehicle_vin,
+                )
+                return True
+        return False
+
     async def _is_vehicle_plugged_in(self, vehicle_vin: str | None = None) -> bool:
         """Check if vehicle is plugged in."""
         # Check BLE charge_flap sensor for BLE vehicles
@@ -18833,13 +18889,16 @@ class EVVehicleCommandView(HomeAssistantView):
             if state and state.state == "on":
                 return True
             if state and state.state == "off":
-                return False
+                return self._normalized_status_says_plugged_in(vehicle_vin)
             # unavailable/unknown — check cache
             ble_plug_cache_key = f"ev_ble_plug_cache_{ble_prefix}"
             cached = self._hass.data.get(DOMAIN, {}).get("_ev_cache", {}).get(ble_plug_cache_key)
             if cached:
                 if (dt_util.utcnow() - cached["cached_at"]).total_seconds() < 7200:
-                    return cached["is_plugged_in"]
+                    return bool(
+                        cached["is_plugged_in"]
+                        or self._normalized_status_says_plugged_in(vehicle_vin)
+                    )
             _LOGGER.debug(f"BLE vehicle {ble_prefix}: cannot determine plug state")
             return True  # Default True to not block commands
 
@@ -18918,35 +18977,8 @@ class EVVehicleCommandView(HomeAssistantView):
                     # the Wall Connector names this car as plugged in (#480).
                     negative_binary_evidence = charging_state_entity
 
-        # The dashboard derives `is_connected` from the normalized vehicle
-        # status, which includes identity-safe Wall Connector observations.
-        # Reuse that same current resolution before rejecting a manual start,
-        # otherwise a card can say CONNECTED while this narrower provider-only
-        # check returns "Vehicle is not plugged in". `_get_ev_vehicles_status`
-        # already fences away vehicles, ambiguous connectors, and older direct
-        # observations, so this does not weaken the command safety boundary.
-        entry = self._get_powersync_entry()
-        if entry and vehicle_vin:
-            for vehicle in _get_ev_vehicles_status(self._hass, entry):
-                # An unmatched Wall Connector row names its car only through
-                # the exact VIN the connector currently reports.
-                matches = (
-                    _wall_connector_loadpoint_vin(
-                        self._hass, entry, vehicle.get("vehicle_id")
-                    ) == vehicle_vin.strip().upper()
-                    if vehicle.get("_wall_connector_vehicle_unmatched")
-                    else _vehicle_matches_identifier(vehicle, vehicle_vin)
-                )
-                if (
-                    matches
-                    and vehicle.get("site_presence") != "away"
-                    and vehicle.get("is_connected") is True
-                ):
-                    _LOGGER.debug(
-                        "Vehicle plugged in from normalized current status for %s",
-                        vehicle_vin,
-                    )
-                    return True
+        if self._normalized_status_says_plugged_in(vehicle_vin):
+            return True
 
         if negative_binary_evidence:
             _LOGGER.debug(
@@ -20679,6 +20711,72 @@ class VehicleChargingConfigView(HomeAssistantView):
             resolve_ble_prefixes(self._hass, config),
         )
 
+    def _control_ignores_profile(self, config: dict) -> bool:
+        """Return true for a VIN profile that BLE-only control never reads.
+
+        Mirrors _safe_vehicle_charging_configs: with several bridges, a VIN
+        that is not mapped to one of them cannot be matched to a car.
+        """
+        from .tesla_ble_mapping import ble_only_mapped_prefix, configured_ble_prefixes
+
+        options = self._get_powersync_config()
+        vehicle_id = str(config.get("vehicle_id") or "")
+        return (
+            options.get(CONF_EV_PROVIDER) == EV_PROVIDER_TESLA_BLE
+            and len(configured_ble_prefixes(options)) > 1
+            and len(vehicle_id) == 17
+            and vehicle_id.isalnum()
+            and not vehicle_id.isdigit()
+            and ble_only_mapped_prefix(options, vehicle_id) is None
+        )
+
+    def _tesla_setup_available(self, configs: list[dict]) -> bool:
+        """Return false while a first Tesla profile would displace a charger.
+
+        A configured non-Tesla charger is used by automatic charging only until
+        any car is saved, so that charger's own settings must be saved first.
+        """
+        from .automations.ev_charging_planner import _configured_charger_type
+
+        return _configured_charger_type(self._get_powersync_config()) == "tesla" or any(
+            config.get("provider_only") is not True for config in configs
+        )
+
+    def _ble_vehicle_ids(self, configs: list[dict]) -> dict[str, str]:
+        """Map VIN profiles to the BLE row that is the same physical car.
+
+        The vehicle list names a bridge ``ble_<prefix>`` even when its settings
+        are saved under a VIN. Editors need the link to avoid offering the same
+        car twice.
+        """
+        from .tesla_ble_mapping import ble_only_vin_for_prefix, resolve_ble_prefixes
+
+        config = self._get_powersync_config()
+        profile_ids = {
+            str(item.get("vehicle_id") or "").upper(): item.get("vehicle_id")
+            for item in configs
+        }
+        prefixes = resolve_ble_prefixes(self._hass, config)
+        vins = [key for key in profile_ids if len(key) == 17 and key.isalnum()]
+        linked: dict[str, str] = {}
+        for prefix in prefixes:
+            ble_id = f"ble_{prefix}"
+            vin = ble_only_vin_for_prefix(config, prefix) or self._canonical_vehicle_id(
+                ble_id, configs
+            )
+            if (
+                vin == ble_id
+                and config.get(CONF_EV_PROVIDER) == EV_PROVIDER_TESLA_BLE
+                and len(prefixes) == len(vins) == 1
+            ):
+                # One bridge and one saved car: charging control already uses
+                # that profile for the bridge.
+                vin = vins[0]
+            profile_id = profile_ids.get(str(vin).upper())
+            if profile_id and profile_id != ble_id:
+                linked[profile_id] = ble_id
+        return linked
+
     def _generic_capacity_fallback(self) -> float | None:
         """Return the optional shared capacity for anonymous charger profiles."""
         from .const import CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH
@@ -20835,18 +20933,22 @@ class VehicleChargingConfigView(HomeAssistantView):
             vehicle_configs = self._canonicalize_vehicle_configs(
                 data.get("vehicle_charging_configs", [])
             )
+            ble_vehicle_ids = self._ble_vehicle_ids(vehicle_configs)
             resolved_configs = [
                 {
                     **config,
                     **self._external_policy_contract(config),
                     **self._capacity_contract(config),
+                    "ble_vehicle_id": ble_vehicle_ids.get(config.get("vehicle_id")),
+                    "control_ignored": self._control_ignores_profile(config),
                 }
                 for config in vehicle_configs
             ]
 
             return web.json_response({
                 "success": True,
-                "configs": resolved_configs
+                "configs": resolved_configs,
+                "tesla_setup_available": self._tesla_setup_available(vehicle_configs),
             })
 
         except Exception as e:
@@ -20992,6 +21094,16 @@ class VehicleChargingConfigView(HomeAssistantView):
 
             for i, config in enumerate(vehicle_configs):
                 if vehicle_ids_match(config.get("vehicle_id"), vehicle_id):
+                    # Older profiles can also hold *_charge_amps, which Smart
+                    # Schedule reads first. Drop the copy of a newly saved
+                    # limit, unless the caller sent that name too.
+                    config = {
+                        key: value for key, value in config.items()
+                        if not (
+                            (key == "min_charge_amps" and "min_amps" in data)
+                            or (key == "max_charge_amps" and "max_amps" in data)
+                        )
+                    }
                     # Update existing config
                     vehicle_configs[i] = {
                         **config,
@@ -30715,6 +30827,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Migrate legacy entity IDs to power_sync_ prefix
     _migrate_entity_ids(hass, entry)
+
+    if not is_amber_smartshift:
+        removed_smartshift = remove_inactive_amber_smartshift_rows(
+            er.async_get(hass), platform=DOMAIN, entry_id=entry.entry_id
+        )
+        if removed_smartshift:
+            _LOGGER.info(
+                "Removed %d inactive Amber Smart Shift entities: %s",
+                len(removed_smartshift),
+                ", ".join(removed_smartshift),
+            )
 
     # Set up platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -47109,7 +47232,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         },
     }
 
-    _hold_soc_transition_token = object()
+    # Compared by identity. A string, because Home Assistant serializes the
+    # data of every service call for the recorder and websocket clients.
+    _hold_soc_transition_token = secrets.token_hex(16)
 
     async def handle_hold_battery_soc(call: ServiceCall) -> None:
         """Hold current battery SoC for a duration.

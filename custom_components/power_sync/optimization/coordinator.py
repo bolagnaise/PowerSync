@@ -1275,6 +1275,54 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         return manual_ev_preserve_active(self.entry_id)
 
+    async def _raise_reserve_before_charge_release(self, battery) -> bool:
+        """Hold a Tesla battery at its SOC before a finished grid charge is released.
+
+        Releasing the charge first left the battery on its normal reserve until
+        the EV hold was written, so it fed the car for about a minute (ticket 480).
+        The normal reserve stays the restore target for when the EV hold ends.
+        """
+        target = (
+            self._pre_idle_backup_reserve
+            if self._pre_idle_backup_reserve is not None
+            else self._startup_backup_reserve
+        )
+        if target is None or not hasattr(battery, "set_backup_reserve"):
+            return False
+        native = self._powerwall_runtime().get("powerwall_native_max_charge")
+        if getattr(native, "pending", False):
+            # A reserve write ends a native charge, which restores its own reserve.
+            return False
+        soc, _ = await self._get_battery_state()
+        # Tesla accepts no reserve from 81 to 99%.
+        if soc is None or soc > 0.80:
+            return False
+        reserve = int(soc * 100)
+        if reserve <= target:
+            return False
+        self._idle_reserve_adjustment = True
+        try:
+            result = await fenced_call(
+                self, lambda: battery.set_backup_reserve(reserve), "set_backup_reserve"
+            )
+        finally:
+            self._idle_reserve_adjustment = False
+        if result is False:
+            return False
+        self._pre_idle_backup_reserve = target
+        self._idle_hold_reserve = reserve
+        _LOGGER.info(
+            "Scheduled EV preserve: backup reserve=%d%% set before the grid charge "
+            "is released",
+            reserve,
+        )
+        return True
+
+    def _user_force_replaced_charge(self) -> bool:
+        """Whether a user's force command started while a reserve write ran."""
+        state = self._get_active_force_state() or {}
+        return bool(state.get("active")) and state.get("source", "user") != "optimizer"
+
     def request_ev_preservation_refresh(self) -> None:
         """Apply an EV preserve transition without waiting for the next LP slot."""
         if not getattr(self, "_enabled", False) or getattr(
@@ -14993,6 +15041,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 charge_soc_now * 100,
                                 charge_soc_cap * 100,
                             )
+                        cap_hold_reserve_kept = bool(
+                            self.battery_system == "tesla"
+                            and preserve_active_for_force
+                            and not demand_protected
+                            and charge_soc_now is not None
+                            and action.action not in ("discharge", "export")
+                            and hasattr(battery, "restore_normal")
+                            and await self._raise_reserve_before_charge_release(battery)
+                        )
+                        if self._user_force_replaced_charge():
+                            return
                         optimizer_force_snapshot = None
                         if force_state.get("scope") == "optimizer":
                             optimizer_force_snapshot = dict(self._optimizer_force_state)
@@ -15003,7 +15062,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         try:
                             restore_success = True
                             if hasattr(battery, "restore_normal"):
-                                restore_success = await battery.restore_normal()
+                                restore_success = (
+                                    await battery.restore_normal(keep_reserve=True)
+                                    if cap_hold_reserve_kept
+                                    else await battery.restore_normal()
+                                )
                             elif hasattr(battery, "set_self_consumption_mode"):
                                 restore_success = await fenced_call(self, lambda: battery.set_self_consumption_mode(), 'set_self_consumption_mode')
                         finally:
@@ -15724,6 +15787,24 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             )
                             return
 
+                    # The EV hold below follows this release; keep its reserve in
+                    # place throughout instead of dropping to the normal one.
+                    ev_hold_reserve_kept = bool(
+                        force_type == "charge"
+                        and self.battery_system == "tesla"
+                        and preserve_active_for_force
+                        and not (negative_import_hold or demand_protected)
+                        and runtime_action in (
+                            "discharge", "export", "consume", "self_consumption", "idle",
+                        )
+                        and hasattr(self._executor.battery_controller, "restore_normal")
+                        and await self._raise_reserve_before_charge_release(
+                            self._executor.battery_controller
+                        )
+                    )
+                    if force_type == "charge" and self._user_force_replaced_charge():
+                        return
+
                     # Clear force state BEFORE calling restore_normal so that
                     # TOU sync (triggered inside restore_normal) doesn't skip
                     # due to seeing force_charge_state["active"]=True.
@@ -15740,7 +15821,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         self._force_state_clearer()
                     battery = self._executor.battery_controller
                     restore_success = True
-                    if hasattr(battery, "restore_normal"):
+                    if ev_hold_reserve_kept:
+                        restore_success = await battery.restore_normal(keep_reserve=True)
+                    elif hasattr(battery, "restore_normal"):
                         restore_success = await battery.restore_normal()
                     if restore_success is False:
                         if optimizer_force_snapshot is not None:
@@ -15758,10 +15841,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 force_type,
                             )
                         return
-                    await self._restore_pre_idle_backup_reserve(
-                        battery,
-                        f"after canceling force {force_type}",
-                    )
+                    if not ev_hold_reserve_kept:
+                        await self._restore_pre_idle_backup_reserve(
+                            battery,
+                            f"after canceling force {force_type}",
+                        )
 
         try:
             # During demand charge windows, override IDLE → self_consumption.

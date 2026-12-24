@@ -186,6 +186,7 @@ def test_explicit_external_session_actions_reach_non_tesla_runtime_boundary():
             return None
 
         executor = NS(
+            _scheduled_may_take=lambda *_args, **_kwargs: False,
             hass=hass,
             config_entry=_Entry(),
             _domain="power_sync",

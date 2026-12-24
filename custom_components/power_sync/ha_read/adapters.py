@@ -6,6 +6,7 @@ Optional components and missing cached data are reported explicitly.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -161,6 +162,9 @@ class LocalReaders:
             if registry is None:
                 return unavailable("registry_cache_unavailable")
             values = getattr(registry, {"entity": "entities", "device": "devices", "area": "areas", "floor": "floors", "label": "labels"}[kind])
+            if not isinstance(values, Mapping):
+                # Newer Home Assistant deprecates mapping access to devices.
+                values = {str(value.id): value for value in values}
             if len(values) > 20000:
                 raise ReadError("result_limit")
             rows = [stored(value, REGISTRY_FIELDS) for _, value in sorted(values.items())]

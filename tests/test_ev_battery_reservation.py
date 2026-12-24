@@ -583,3 +583,38 @@ def test_battery_over_its_reserve_leaves_the_ev_the_whole_headroom():
     )
 
     assert available == pytest.approx(1.5)
+
+
+@pytest.mark.parametrize(
+    "planned, expected",
+    [(10.0, 15.7), (0.5, 15.7), (25.0, 15.7), (0.0, 0.0), (None, 11.0)],
+)
+def test_battery_first_protects_the_full_charge_rate_while_grid_charging(planned, expected):
+    # Battery first (Ben, 2026-12-22): a planned grid charge reserves the
+    # battery's full rate, not the LP's split with the car. No plan keeps the
+    # session target; a plan of 0 releases the envelope.
+    reservation = actions._resolve_battery_reservation_kw(
+        session_target_kw=11.0,
+        planned_charge_kw=planned,
+        max_battery_charge_rate_kw=15.7,
+        battery_grid_charge=True,
+    )
+    assert reservation == pytest.approx(expected)
+
+
+def test_a_solar_only_battery_charge_keeps_the_planned_reservation():
+    # A self_consumption action can carry battery_charge_w from solar; that is
+    # not a grid charge and must not reserve the full rate against the car.
+    reservation = actions._resolve_battery_reservation_kw(
+        session_target_kw=11.0,
+        planned_charge_kw=2.0,
+        max_battery_charge_rate_kw=15.7,
+        battery_grid_charge=False,
+    )
+    assert reservation == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("action, expected", [("charge", True), ("self_consumption", False), ("idle", False)])
+def test_battery_grid_charge_planned_reads_the_action_type(action, expected):
+    coordinator = _coordinator(battery_charge_w=5000.0, action=action)
+    assert actions._battery_grid_charge_planned(_hass(coordinator), _Entry()) is expected

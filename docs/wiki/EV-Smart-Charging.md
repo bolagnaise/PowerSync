@@ -38,7 +38,7 @@ During a free-grid Smart Schedule window, the home battery gets priority. PowerS
 
 ### Charging ownership and external starts
 
-PowerSync tracks a single controller for each physical charging session. Scheduled Charging can take over eligible Solar Surplus charging and preserves Manual, Smart Schedule and external ownership. It reconciles each car independently. A confirmed stop retires the old session so a later eligible decision can start another.
+PowerSync tracks a single controller for each physical charging session. Scheduled Charging can take over eligible Solar Surplus charging and preserves Manual, Smart Schedule and external ownership. When Scheduled takes over a Tesla from Solar Surplus, it doesn't send Stop first if the car is already charging, or if Solar Surplus wasn't charging it at the time and has no unconfirmed command to it. It reconciles each car independently. A confirmed stop retires the old session so a later eligible decision can start another.
 
 When Tesla command recovery holds a Scheduled start, PowerSync shows the vehicle as waiting and keeps control for the next eligible retry. Charging history begins once the car confirms charging. For dynamic charging, intervals with insufficient evidence to identify the energy source count toward total energy. Solar and grid energy and cost estimates exclude those intervals. If the previous command has finished and the same vehicle and charging control are still available, PowerSync can set the permitted current before retrying Start.
 
@@ -52,7 +52,7 @@ Price-Level Charging uses fresh status or measured power from the configured cha
 
 ### Configure Solar Surplus
 
-Enable **Solar Charging** for eligible vehicles under **Your EVs & Chargers**. Turning it off requests cleanup of that vehicle’s active Solar Surplus session on the next control update. A fresh stationary Tesla Fleet reading of zero current and power can release a waiting session that PowerSync never started without sending a Stop.
+Enable **Solar Charging** for eligible vehicles under **Your EVs & Chargers** in the mobile app, or under **Car settings** on the Home Assistant EV panel. Turning it off requests cleanup of that vehicle’s active Solar Surplus session on the next control update. A fresh stationary Tesla Fleet reading of zero current and power can release a waiting session that PowerSync never started without sending a Stop.
 
 If Smart Schedule is enabled for a vehicle, standalone Solar Surplus stops at its Smart Schedule target. For a Tesla, the lower of that target and the charge limit reported by the car applies. Turning Smart Schedule off leaves the Tesla charge limit in effect. Solar Surplus skips cars at their ceiling when choosing the next vehicle.
 
@@ -343,6 +343,10 @@ Only used with the Tesla BLE (ESPHome) or Both control method. Teslemetry Blueto
 | --- | --- | --- |
 | Tesla BLE entity prefix | Only used for ESPHome bridges (Tesla BLE (ESPHome) or Both). Must match your ESPHome device name(s). For multiple vehicles: my_tesla, wifes_tesla. Default: tesla_ble. Not needed for Teslemetry Bluetooth. | Saved/detected value or the form’s shown fallback |
 | Tesla VIN to BLE bridge mapping | Needed when PowerSync controls more than one Tesla: in Both mode, or with Tesla BLE (ESPHome) and several entity prefixes. Enter VIN=prefix pairs separated by commas, for example 5YJTEST0000000001=tesla_bridge_a,5YJTEST0000000002=tesla_bridge_b. In Both mode, cars without a mapping use Fleet API commands only. With Tesla BLE (ESPHome), a Wall Connector start for an unmapped VIN is not sent to any car. | Saved/detected value or the form’s shown fallback |
+
+Multi-car firmware (esphome-tesla-ble-multi) works without a **Status** or **BLE Status** entity: PowerSync finds each car by its **Present** sensor. Keep the entity's original name. Renaming it to `_ble_status` makes PowerSync treat "nearby" as a live connection.
+
+With several cars, Solar Surplus only charges cars that have saved EV charging settings. If it is on and no car matches, PowerSync logs one warning saying so.
 
 #### OCPP charger
 

@@ -59,6 +59,7 @@ from ..solar_surplus_config import (
     solar_surplus_price_allows_charging,
 )
 from ..tesla_ble_mapping import (
+    ble_only_mapped_prefix,
     canonical_tesla_vehicle_id,
     coalesce_paired_vehicle_configs,
     configured_ble_prefixes,
@@ -121,6 +122,22 @@ class SensitiveDataFilter(logging.Filter):
 
 _LOGGER = logging.getLogger(__name__)
 _LOGGER.addFilter(SensitiveDataFilter())
+
+# A Tesla stays "Complete" until it drops this far below its charge limit.
+TESLA_COMPLETE_SOC_TOLERANCE = 2
+
+
+async def _tesla_reports_charge_complete(hass, vehicle_vin: str) -> bool:
+    """Whether the car itself reports a finished charge (refusal-free read)."""
+    try:
+        from .actions import DEFAULT_VEHICLE_ID, _is_vehicle_charge_complete
+
+        if not vehicle_vin or vehicle_vin == DEFAULT_VEHICLE_ID:
+            return False
+        return bool(await _is_vehicle_charge_complete(hass, vehicle_vin))
+    except Exception as err:  # noqa: BLE001 - unknown means keep planning
+        _LOGGER.debug("Charge-complete read failed for %s: %s", vehicle_vin, err)
+        return False
 
 
 def _publish_ev_preserve_state(
@@ -633,6 +650,7 @@ def _configured_ble_prefixes(
         CONF_TESLA_BLE_ENTITY_PREFIX,
         DEFAULT_TESLA_BLE_ENTITY_PREFIX,
         EV_PROVIDER_BOTH,
+        EV_PROVIDER_TESLA_BLE,
     )
 
     if vehicle_vin and vehicle_vin.startswith("ble_"):
@@ -677,6 +695,17 @@ def _configured_ble_prefixes(
             fleet_vins,
             prefixes,
         )
+        return [prefix] if prefix else []
+
+    if (
+        vehicle_vin
+        and len(vehicle_vin) == 17
+        and vehicle_vin.isalnum()
+        and opts.get(CONF_EV_PROVIDER) == EV_PROVIDER_TESLA_BLE
+        and len(prefixes) > 1
+    ):
+        # One car's bridge must never answer for another car (#480).
+        prefix = ble_only_mapped_prefix(opts, vehicle_vin)
         return [prefix] if prefix else []
 
     return prefixes
@@ -828,11 +857,9 @@ def _tesla_ble_plugged_in_status(
         TESLA_BLE_SWITCH_CHARGER,
     )
     from .loadpoint_status import charging_state_plugged_status
-    from ..tesla_ble import get_tesla_ble_status_state, tesla_ble_status_entity_ids
+    from ..tesla_ble import tesla_ble_vehicle_out_of_reach
 
-    status = get_tesla_ble_status_state(hass, prefix)
-    connection = hass.states.get(tesla_ble_status_entity_ids(prefix)[1])
-    if connection is not None and status is not None and str(status.state).strip().lower() != "on":
+    if tesla_ble_vehicle_out_of_reach(hass, prefix):
         return None
 
     if _tesla_ble_charge_power_kw(hass, prefix) > 0.05:
@@ -1469,7 +1496,8 @@ async def discover_all_tesla_vehicles(
                 node_status, connection_status = tesla_ble_status_entity_ids(prefix)
                 _LOGGER.debug(
                     f"Tesla BLE discovery: skipping prefix '{prefix}' — "
-                    f"neither {node_status} nor {connection_status} found"
+                    f"none of {node_status}, {connection_status} or "
+                    f"binary_sensor.{prefix}_present found"
                 )
                 continue
             display_name = f"Tesla BLE ({prefix})"
@@ -1981,8 +2009,8 @@ async def is_ev_actively_charging(
         ble_prefixes = [vehicle_vin[4:]]
     elif vehicle_vin:
         # A real Fleet VIN can use a BLE fallback only when the configured
-        # provider is BOTH, and then only through an identity-safe VIN/prefix
-        # association. Fleet-only (or an unknown VIN) must not probe stale
+        # provider is BOTH, or BLE-only with an explicit VIN mapping, and then
+        # only through an identity-safe VIN/prefix association. Fleet-only (or an unknown VIN) must not probe stale
         # BLE switches belonging to another vehicle.
         ble_prefixes = (
             _configured_ble_prefixes(config_entry, vehicle_vin, hass=hass)
@@ -1991,6 +2019,7 @@ async def is_ev_actively_charging(
                 and len(vehicle_vin) == 17
                 and vehicle_vin.isalnum()
             )
+            or ble_only_mapped_prefix(config, vehicle_vin)
             else []
         )
     else:
@@ -8010,6 +8039,29 @@ class AutoScheduleExecutor:
                 )
                 return
 
+        if (
+            ev_soc is not None
+            and not state.is_charging
+            and ev_soc >= settings.target_soc - TESLA_COMPLETE_SOC_TOLERANCE
+            and getattr(settings, "charger_type", "tesla") == "tesla"
+            and await _tesla_reports_charge_complete(self.hass, vehicle_vin or vehicle_id)
+        ):
+            # A Tesla a percent or two below its limit stays Complete and does
+            # not restart; every start is refused before it is sent. Treat it
+            # as complete instead of retrying a start (live 2026-12-24: TESSY
+            # at 69% of 70% retried 9 times in 17 minutes).
+            state.last_decision = "complete"
+            state.last_decision_reason = (
+                f"Car reports charge complete at {ev_soc}% (target: {settings.target_soc}%)"
+            )
+            self._sync_active_charging_preserve_intent(
+                vehicle_id,
+                effective_preserve_home_battery,
+                state,
+                state.last_decision_reason,
+            )
+            return
+
         # Every charging source shares the dynamic site-import ceiling. An
         # absent sample can still run lifecycle cleanup, but cannot authorize
         # a positive start or be synthesized into zero measured site load.
@@ -11168,6 +11220,7 @@ def _safe_vehicle_charging_configs(
 
     safe_configs: list[dict[str, Any]] = []
     rejected_ids: list[str] = []
+    profile_ids = {str(config.get("vehicle_id") or "") for config in configs}
     for config in configs:
         vehicle_id = str(config.get("vehicle_id") or "")
         is_stale_vin = (
@@ -11175,6 +11228,13 @@ def _safe_vehicle_charging_configs(
             and vehicle_id.isalnum()
             and not vehicle_id.isdigit()
         )
+        mapped_prefix = ble_only_mapped_prefix(opts, vehicle_id) if is_stale_vin else None
+        if mapped_prefix:
+            # The owner mapped this VIN to a bridge, so its saved settings are
+            # that bridge's. The bridge's own profile wins when both exist.
+            if f"ble_{mapped_prefix}" not in profile_ids:
+                safe_configs.append({**config, "vehicle_id": f"ble_{mapped_prefix}"})
+            continue
         if is_stale_vin:
             rejected_ids.append(vehicle_id)
             continue
@@ -11186,6 +11246,30 @@ def _safe_vehicle_charging_configs(
             rejected_ids,
         )
     return safe_configs
+
+
+# Entries already told that Solar Surplus is on without a car to charge.
+_SOLAR_SURPLUS_NO_VEHICLE_LOGGED: set[str] = set()
+
+
+def _warn_solar_surplus_without_vehicle(
+    config_entry: "ConfigEntry", stored: Mapping[str, Any],
+) -> None:
+    """Say once why an enabled Solar Surplus never starts a car."""
+    solar = stored.get("solar_surplus_config")
+    entry_id = str(getattr(config_entry, "entry_id", ""))
+    if (
+        not isinstance(solar, Mapping)
+        or not solar.get("enabled")
+        or entry_id in _SOLAR_SURPLUS_NO_VEHICLE_LOGGED
+    ):
+        return
+    _SOLAR_SURPLUS_NO_VEHICLE_LOGGED.add(entry_id)
+    _LOGGER.warning(
+        "Solar Surplus is on but has no car to charge: no saved EV charging "
+        "settings match a configured Tesla. Save each car's EV charging settings "
+        "in PowerSync"
+    )
 
 
 def get_solar_surplus_vehicle_configs(
@@ -11252,6 +11336,7 @@ def get_solar_surplus_vehicle_configs(
                     "display_name": "Tesla BLE charger",
                     "charger_type": "tesla",
                 }]
+        _warn_solar_surplus_without_vehicle(config_entry, stored)
         return []
 
     params = _with_configured_charger_entities(
@@ -11771,8 +11856,12 @@ async def _stop_coordinated_charging(
     zaptec_pending_start: bool = False,
     cooldown_state: Optional[Any] = None,
     log_prefix: str = "EV charging",
+    outcome: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """Stop charging through the configured dynamic charger action."""
+    """Stop charging through the configured dynamic charger action.
+
+    ``outcome["no_target"]`` is set when no car could be identified to stop.
+    """
     opts = {**config_entry.data, **config_entry.options}
     params = _build_dynamic_stop_params(
         hass,
@@ -11820,6 +11909,8 @@ async def _stop_coordinated_charging(
     # Smart Schedule stop passed this check before a Boost claimed W3RT1E,
     # then ran after it and ended the Boost three seconds after it started.
     params["_ownership_recheck"] = _ownership_still_allows_stop
+    if outcome is not None:
+        params["_stop_outcome"] = outcome
 
     from .actions import _action_stop_ev_charging_dynamic
 
@@ -12289,6 +12380,9 @@ class PriceLevelChargingExecutor:
         self._vehicle_states: Dict[str, PriceLevelChargingState] = {}  # Per-VIN state tracking
         self._preserve_home_battery_active = False
         # Site reading for the current evaluation, set by the coordinator.
+        # Set by the coordinator for one evaluation: Scheduled wants to charge
+        # now, so a charge nobody owns is Scheduled's to take, not ours to stop.
+        self.scheduled_wants_charge = False
         self.live_status: dict = {}
 
     def _try_solar_handover(self, vehicle_vin: str) -> bool:
@@ -13195,6 +13289,21 @@ class PriceLevelChargingExecutor:
         )
         return True
 
+    def _scheduled_may_take(self, loadpoint_id: str, *, tesla: bool = False) -> bool:
+        """Whether a charge nobody owns should be left for Scheduled to take.
+
+        A demand window, or a car set to stop outside charges, still stops it.
+        """
+        if not self.scheduled_wants_charge or self._is_grid_charging_blocked_now():
+            return False
+        if tesla and _configured_charger_type(
+            {**self.config_entry.data, **self.config_entry.options}
+        ) != "tesla":
+            return False  # Scheduled controls the other charger, not this car.
+        return _external_session_policy(
+            self.hass, self.config_entry, loadpoint_id, "price_level"
+        ) != "abort"
+
     async def _stop_charging(self, reason: str, vehicle_vin: Optional[str] = None) -> bool:
         """Stop EV charging.
 
@@ -13547,6 +13656,11 @@ class PriceLevelChargingExecutor:
                 await self._start_charging(mode, reason, vehicle_vin=loadpoint_id)
             elif not should_charge and state.is_charging:
                 await self._stop_charging(reason, vehicle_vin=loadpoint_id)
+            elif not should_charge and untracked_charge and self._scheduled_may_take(loadpoint_id):
+                state.last_decision = "waiting"
+                state.last_decision_reason = (
+                    f"{reason}; Scheduled charging allows this charge now"
+                )
             elif not should_charge and (pending or (enabled and untracked_charge)):
                 # The action seam rechecks ownership before dispatch. A pending
                 # start belongs to PowerSync and must be cancellable even before
@@ -13885,6 +13999,17 @@ class PriceLevelChargingExecutor:
                 vehicle_state.last_decision = "external"
                 vehicle_state.last_decision_reason = (
                     f"{reason}; external charging controls this session"
+                )
+                await self.apply_preserve_home_battery(False, reason)
+                return decision
+            if (
+                external_action != "abort"
+                and not should_charge
+                and self._scheduled_may_take(pseudo_vin)
+            ):
+                vehicle_state.last_decision = "waiting"
+                vehicle_state.last_decision_reason = (
+                    f"{reason}; Scheduled charging allows this charge now"
                 )
                 await self.apply_preserve_home_battery(False, reason)
                 return decision
@@ -14311,6 +14436,17 @@ class PriceLevelChargingExecutor:
                                 )
                                 _LOGGER.info(
                                     "%s (%s) is externally charging; Price-Level is yielding",
+                                    name,
+                                    vin,
+                                )
+                            elif self._scheduled_may_take(vin, tesla=True):
+                                vehicle_state.last_decision = "waiting"
+                                vehicle_state.last_decision_reason = (
+                                    f"{reason}; Scheduled charging allows this charge now"
+                                )
+                                _LOGGER.info(
+                                    "Price-level charging leaving %s (%s) alone: Scheduled "
+                                    "charging allows it now",
                                     name,
                                     vin,
                                 )
@@ -15370,6 +15506,7 @@ class EVChargingModeCoordinator:
         vehicle_vin: Optional[str] = None,
     ) -> bool:
         """Stop an externally-started session that violates Scheduled Charging."""
+        outcome: Dict[str, Any] = {}
         success = await _stop_coordinated_charging(
             self.hass,
             self._domain,
@@ -15380,8 +15517,13 @@ class EVChargingModeCoordinator:
             command="stop_scheduled_external",
             stop_untracked=True,
             log_prefix="Scheduled charging",
+            outcome=outcome,
         )
         if not success:
+            if outcome.get("no_target"):
+                # Nothing to retry until a car can be identified. A Stop that
+                # was sent and failed is still retried on the next evaluation.
+                self._record_external_scheduled_stop(vehicle_vin, reason)
             return False
 
         self._is_charging = False
@@ -15456,7 +15598,23 @@ class EVChargingModeCoordinator:
         # This handles per-vehicle start/stop directly
         if price_level_exec:
             price_level_exec.live_status = live_status or {}
-            vehicle_results = await price_level_exec.evaluate_all_vehicles(current_price_cents)
+            # Scheduled runs after Price Level. Ask it first, so Price Level
+            # does not stop a car Scheduled is about to take (Discord #480).
+            price_level_exec.scheduled_wants_charge = False
+            if scheduled_exec:
+                try:
+                    wanted, _reason, _source = await scheduled_exec.get_charging_decision(
+                        current_price_cents
+                    )
+                    price_level_exec.scheduled_wants_charge = bool(
+                        wanted and not scheduled_exec._state.price_gap_hold
+                    )
+                except Exception as err:
+                    _LOGGER.debug("Scheduled decision unavailable: %s", err)
+            try:
+                vehicle_results = await price_level_exec.evaluate_all_vehicles(current_price_cents)
+            finally:
+                price_level_exec.scheduled_wants_charge = False
 
             # Log per-vehicle decisions
             for vin, (should_charge, reason, mode) in vehicle_results.items():

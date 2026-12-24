@@ -6497,7 +6497,11 @@ class BatteryOptimizer:
                     not allow_grid_charge
                     or not p_grid_charge_allowed[future_idx]
                     or p_block_charge[future_idx]
-                    or p_mode[future_idx] not in (None, "charge")
+                    # Later passes label solar charging self_use. The first
+                    # pass counted it as refill, so these must too, or a few
+                    # grid-charge slots become the only backing for a whole
+                    # night of planned export (ticket 244).
+                    or p_mode[future_idx] not in (None, "charge", "self_use")
                 ):
                     continue
                 net_import_price = max(

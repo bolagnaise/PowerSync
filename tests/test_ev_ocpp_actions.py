@@ -15322,8 +15322,9 @@ def test_scheduled_charge_complete_prefers_a_current_paired_ble_report(
         ("Stopped", 3600, "0", False),
     ],
 )
+@pytest.mark.parametrize("link_entity", ["ble_status", "present"])
 def test_scheduled_ble_only_car_stays_complete_on_the_same_link(
-    monkeypatch, ble_state, linked_ago, amps, complete,
+    monkeypatch, ble_state, linked_ago, amps, complete, link_entity,
 ):
     now = datetime.now(timezone.utc)
     reported = now - timedelta(seconds=900)
@@ -15331,7 +15332,7 @@ def test_scheduled_ble_only_car_stays_complete_on_the_same_link(
         _State("sensor.car_charging_state", ble_state, last_reported=reported),
         _State("sensor.car_charge_current", amps, {"unit_of_measurement": "A"}, last_reported=reported),
         _State(
-            "binary_sensor.car_ble_status",
+            f"binary_sensor.car_{link_entity}",
             "off" if linked_ago is None else "on",
             last_changed=now - timedelta(seconds=linked_ago or 60),
         ),
@@ -23755,6 +23756,106 @@ def test_price_level_and_solar_surplus_pass_on_the_running_charge(
     assert lease["owner_mode"] == new_mode
 
 
+def _scheduled_takeover_params(vehicle_id):
+    return {"vehicle_vin": vehicle_id, "charger_type": "tesla", "dynamic_mode": "battery_target",
+            "owner_mode": "scheduled", "max_charge_amps": 32, "allow_ownership_takeover": True}
+
+
+@pytest.mark.parametrize("session,physically_charging,starts", [
+    ("waiting", True, False),   # the car's own schedule started it at 00:00
+    ("waiting", False, True),   # idle or asleep: only the Start is needed
+    ("running", True, False),   # charging on solar when the window opens
+    ("stopped", True, False),   # solar charged it earlier; now its own schedule has
+    ("stopped", False, True),   # solar charged it earlier; now asleep
+])
+def test_scheduled_takes_over_solar_surplus_without_a_stop(
+    monkeypatch, session, physically_charging, starts,
+):
+    """Ticket 480: an unconfirmed Stop holds the bridge, so the Start is refused."""
+    from power_sync.automations import ev_ownership
+
+    hass, entry, vin, old_state, stop, start, set_amps = (
+        _charging_smart_schedule_session_for_boost(
+            monkeypatch, owner_mode="solar_surplus",
+            physically_charging=physically_charging,
+            charging_started=session == "running"))
+    _stub_smart_schedule_switch_environment(monkeypatch)
+    if session == "stopped":
+        # Start is recorded without a timezone, a confirmed Stop with one.
+        old_state["last_start_command_at"] = datetime.now() - timedelta(hours=9)
+        old_state["last_stop_command_at"] = datetime.now().astimezone() - timedelta(hours=6)
+    for state in hass.states._states.values():
+        # A steady charge keeps reporting the same value.
+        state.last_updated = datetime.now(timezone.utc) - timedelta(minutes=20)
+        state.last_reported = datetime.now(timezone.utc)
+
+    async def unconfirmed_stop(*_args, **_kwargs):
+        start.return_value = False
+        return None
+
+    stop.side_effect = unconfirmed_stop
+
+    assert asyncio.run(actions._action_start_ev_charging_dynamic(
+        hass, entry, _scheduled_takeover_params(vin))) is True
+
+    stop.assert_not_awaited()
+    assert start.await_count == int(starts)
+    assert set_amps == [(vin, 32)]
+    old_state["cancel_timer"].assert_called_once_with()
+    state = actions._dynamic_ev_state[entry.entry_id][vin]
+    assert state is not old_state
+    assert state["params"]["owner_mode"] == "scheduled"
+    _, lease = ev_ownership.get_ev_ownership(hass, entry, vin)
+    assert lease["owner_mode"] == "scheduled"
+
+
+def test_scheduled_sends_start_when_a_waiting_car_only_has_an_old_charging_reading(monkeypatch):
+    hass, entry, vin, _old_state, stop, start, _set_amps = (
+        _charging_smart_schedule_session_for_boost(
+            monkeypatch, owner_mode="solar_surplus", charging_started=False))
+    _stub_smart_schedule_switch_environment(monkeypatch)
+    old = datetime.now(timezone.utc) - timedelta(hours=2)
+    for state in hass.states._states.values():
+        state.last_updated = old
+
+    assert asyncio.run(actions._action_start_ev_charging_dynamic(
+        hass, entry, _scheduled_takeover_params(vin))) is True
+
+    stop.assert_not_awaited()
+    start.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case", [
+    "stop_unconfirmed", "start_pending", "start_after_stop", "cleanup_route",
+    "running_not_charging", "running_old_reading"])
+def test_scheduled_keeps_stop_then_start_for_an_unsettled_solar_session(monkeypatch, case):
+    from power_sync import tesla_ev_recovery
+
+    hass, entry, vin, old_state, stop, _start, _set_amps = (
+        _charging_smart_schedule_session_for_boost(
+            monkeypatch, owner_mode="solar_surplus",
+            physically_charging=case == "running_old_reading",
+            charging_started=case.startswith("running")))
+    _stub_smart_schedule_switch_environment(monkeypatch)
+    if case == "stop_unconfirmed":
+        old_state["stop_outcome"] = {"status": "unconfirmed"}
+    if case == "running_old_reading":
+        for state in hass.states._states.values():
+            state.last_updated = datetime.now(timezone.utc) - timedelta(hours=2)
+    if case == "start_after_stop":
+        old_state["last_stop_command_at"] = datetime.now().astimezone() - timedelta(hours=1)
+    if case in ("start_pending", "start_after_stop"):
+        old_state["last_start_command_at"] = datetime.now().astimezone()
+    if case == "cleanup_route":
+        monkeypatch.setattr(tesla_ev_recovery, "get_vehicle_route", Mock(
+            return_value={"kind": "ble", "prefix": "car", "cleanup_only": True}))
+
+    asyncio.run(actions._action_start_ev_charging_dynamic(
+        hass, entry, _scheduled_takeover_params(vin)))
+
+    stop.assert_awaited_once()
+
+
 def test_price_level_takeover_sends_a_lower_plan_limit(monkeypatch):
     hass, entry, vin, _old_state, stop, _start, set_amps = (
         _charging_smart_schedule_session_for_boost(monkeypatch, owner_mode="solar_surplus"))
@@ -25201,3 +25302,197 @@ def test_ble_rate_waits_for_a_woken_car_reading_then_retries_admission(monkeypat
     reasons[:] = ["Waiting for shared site charging headroom"]
     assert asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 16)) is False
     assert calls == ["prepare"]
+
+
+def test_untracked_stop_that_names_no_car_reports_failure(monkeypatch, caplog):
+    """Ticket #480: "Stopped" was logged although no car received a Stop."""
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
+    stop = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_action_stop_ev_charging", stop)
+    entry = _Entry()
+    params = {"charger_type": "tesla", "vehicle_vin": None, "vehicle_id": None}
+    outcome: dict = {}
+
+    assert asyncio.run(actions._action_stop_ev_charging_dynamic(
+        _Hass([]), entry, {**params, "stop_untracked": True, "_stop_outcome": outcome},
+    )) is False
+    assert "No Stop was sent" in caplog.text
+    assert outcome == {"no_target": True}
+    # Ending tracked sessions when there are none stays a harmless no-op.
+    assert asyncio.run(actions._action_stop_ev_charging_dynamic(
+        _Hass([]), entry, dict(params),
+    )) is True
+    stop.assert_not_awaited()
+
+
+def _change_only_bridge_hass(*, charging="Charging", current="32", setting="32", voltage_age=20):
+    """A bridge with no receipt sensors that publishes only changed values (#480)."""
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(minutes=30)
+
+    def state(entity_id, value, attributes=None, changed=old):
+        return _State(entity_id, value, attributes, last_changed=changed)
+
+    hass = _Hass([
+        state("switch.car_charger", "on"),
+        state("number.car_charging_amps", setting, {"min": 0, "max": 32}),
+        state("sensor.car_charging", charging),
+        state("sensor.car_charger_current", current, {"unit_of_measurement": "A"}),
+        state("sensor.car_charger_power", "7", {"unit_of_measurement": "kW"}),
+        state("binary_sensor.car_asleep", "off"),
+        state("sensor.car_charger_voltage", "241", {"unit_of_measurement": "V"},
+              now - timedelta(seconds=voltage_age)),
+    ])
+    _add_ble_charge_registry(hass)
+    anchor = hass.entity_registry.entities["switch.car_charger"]
+    hass.entity_registry.entities["sensor.car_charger_voltage"] = SimpleNamespace(
+        entity_id="sensor.car_charger_voltage", platform=anchor.platform,
+        config_entry_id=anchor.config_entry_id, device_id=anchor.device_id,
+        unique_id="sensor.car_charger_voltage", disabled_by=None,
+    )
+    return hass
+
+
+def _change_only_bridge_fresh(hass):
+    return actions._tesla_ble_has_fresh_charge_snapshot(
+        hass, "car", target_entity="switch.car_charger")
+
+
+def test_change_only_bridge_steady_charge_is_a_live_session():
+    assert _change_only_bridge_fresh(_change_only_bridge_hass()) is True
+
+
+@pytest.mark.parametrize("case", [
+    "quiet", "stopped", "asleep", "other_device", "repeated", "receipts", "no_target",
+])
+def test_change_only_bridge_without_a_new_reply_stays_unproven(case):
+    hass = _change_only_bridge_hass(
+        charging="Stopped" if case == "stopped" else "Charging",
+        voltage_age=600 if case in ("quiet", "repeated") else 20,
+    )
+    if case == "asleep":
+        hass.states.get("binary_sensor.car_asleep").state = "on"
+    elif case == "other_device":
+        hass.entity_registry.entities["sensor.car_charger_voltage"].device_id = "other"
+    elif case == "repeated":
+        # Home Assistant saw the same value again; nothing changed.
+        hass.states.get("sensor.car_charger_voltage").last_reported = datetime.now(timezone.utc)
+    elif case == "receipts":
+        hass.states._states["sensor.car_charging_received"] = _State(
+            "sensor.car_charging_received",
+            (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat())
+    if case == "no_target":
+        assert actions._tesla_ble_has_fresh_charge_snapshot(hass, "car") is False
+    else:
+        assert _change_only_bridge_fresh(hass) is False
+
+
+def _no_ble_waits(monkeypatch):
+    monkeypatch.setattr(actions, "_TESLA_BLE_SESSION_PROBE_SECONDS", 0)
+    monkeypatch.setattr(actions, "_wake_tesla_ble", AsyncMock(return_value=True))
+
+
+def test_change_only_bridge_does_not_resend_the_rate_the_car_uses(monkeypatch):
+    _no_ble_waits(monkeypatch)
+    hass = _change_only_bridge_hass()
+
+    assert asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 32)) is True
+    assert hass.services.calls == []
+
+
+@pytest.mark.parametrize("case", [
+    "new_request", "drawing_less", "quiet", "replayed", "reply_before_setting",
+])
+def test_change_only_bridge_setting_needs_the_cars_own_reply(case):
+    hass = _change_only_bridge_hass(
+        current="16" if case == "drawing_less" else "32",
+        voltage_age=600 if case == "quiet" else 20,
+    )
+    if case == "new_request":
+        # The number shows a request before the car accepts it.
+        hass.states.get("number.car_charging_amps").last_changed = datetime.now(timezone.utc)
+    elif case in ("replayed", "reply_before_setting"):
+        at = datetime.now(timezone.utc) - timedelta(seconds=50)
+        hass.states.get("number.car_charging_amps").last_changed = at
+        hass.states.get("sensor.car_charger_voltage").last_changed = (
+            at if case == "replayed" else at - timedelta(seconds=10))
+    assert actions._tesla_ble_bridge_current_satisfied(
+        hass, "car", "number.car_charging_amps", 32) is False
+
+
+def test_change_only_bridge_sends_a_new_rate_during_a_steady_charge(monkeypatch):
+    _no_ble_waits(monkeypatch)
+    monkeypatch.setattr(actions, "_TESLA_BLE_COMMAND_CONFIRMATION_SECONDS", 0)
+    hass = _change_only_bridge_hass()
+
+    async def write(domain, service, data, **kwargs):
+        hass.services.calls.append((domain, service, data))
+        state = hass.states.get(data["entity_id"])
+        state.state = str(data["value"])
+        state.last_changed = state.last_updated = datetime.now(timezone.utc)
+
+    hass.services.async_call = write
+    assert asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 29)) is True
+    assert hass.services.calls == [
+        ("number", "set_value", {"entity_id": "number.car_charging_amps", "value": 29})]
+
+
+def test_change_only_bridge_sends_stop_during_a_steady_charge(monkeypatch):
+    _no_ble_waits(monkeypatch)
+    monkeypatch.setattr(actions, "_TESLA_BLE_COMMAND_CONFIRMATION_SECONDS", 0)
+    hass = _change_only_bridge_hass()
+
+    async def stop(domain, service, data, **kwargs):
+        hass.services.calls.append((domain, service, data))
+        state = hass.states.get("sensor.car_charging")
+        state.state = "Stopped"
+        state.last_changed = state.last_updated = datetime.now(timezone.utc)
+
+    hass.services.async_call = stop
+    assert asyncio.run(actions._stop_ev_charging_ble(hass, "car")) is True
+    assert ("switch", "turn_off", {"entity_id": "switch.car_charger"}) in hass.services.calls
+
+
+@pytest.mark.parametrize("current,reply,confirmed", [
+    ("32", True, True), ("32", False, False), ("0", True, False),
+])
+def test_change_only_bridge_confirms_start_of_a_car_already_charging(
+    monkeypatch, current, reply, confirmed
+):
+    _no_ble_waits(monkeypatch)
+    monkeypatch.setattr(actions, "_TESLA_BLE_COMMAND_CONFIRMATION_SECONDS", 0)
+    hass = _change_only_bridge_hass(current=current)
+
+    async def start(domain, service, data, **kwargs):
+        hass.services.calls.append((domain, service, data))
+        if reply:
+            voltage = hass.states.get("sensor.car_charger_voltage")
+            voltage.state = "242"
+            voltage.last_changed = voltage.last_updated = datetime.now(timezone.utc)
+
+    hass.services.async_call = start
+    result = asyncio.run(actions._start_ev_charging_ble(hass, "car"))
+    assert result is (True if confirmed else None)
+
+
+@pytest.mark.parametrize("reply,provider,expected", [
+    (True, actions.EV_PROVIDER_TESLA_BLE, True),
+    (False, actions.EV_PROVIDER_TESLA_BLE, False),
+    (True, "fleet_api", False),
+])
+def test_change_only_bridge_recovered_start_sees_the_steady_charge(
+    monkeypatch, reply, provider, expected
+):
+    hass = _change_only_bridge_hass(voltage_age=5 if reply else 600)
+    monkeypatch.setattr(actions, "_tesla_start_confirmation_entity_ids", lambda *_a: [
+        "sensor.car_charging", "sensor.car_charger_current"])
+    entry = SimpleNamespace(
+        entry_id="entry-1", data={}, options={actions.CONF_EV_PROVIDER: provider})
+    params = {}
+    baseline = actions._tesla_physical_charging_snapshot(hass, entry, "ble_car", params)
+
+    confirmed, _evidence = asyncio.run(actions._wait_for_tesla_physical_start(
+        hass, entry, "ble_car", params, baseline,
+        datetime.now(timezone.utc) - timedelta(seconds=30), timeout_seconds=0))
+
+    assert confirmed is expected

@@ -116,6 +116,38 @@ def parse_tesla_ble_vehicle_mapping(raw_mapping: Any) -> dict[str, str]:
     return mapping
 
 
+def ble_only_mapped_prefix(config: Mapping[str, Any], vehicle_vin: Any) -> str | None:
+    """Return the bridge explicitly mapped to a VIN in BLE-only mode.
+
+    An explicit ``VIN=prefix`` entry is the owner's statement of which bridge
+    is which car, so it is not a borrowed Fleet identity (#480).
+    """
+    if config.get(CONF_EV_PROVIDER) != EV_PROVIDER_TESLA_BLE:
+        return None
+    try:
+        prefix = parse_tesla_ble_vehicle_mapping(
+            config.get(CONF_TESLA_BLE_VEHICLE_MAPPING)
+        ).get(str(vehicle_vin or "").strip().upper())
+    except TeslaBleMappingError:
+        return None
+    return prefix if prefix in configured_ble_prefixes(config) else None
+
+
+def ble_only_vin_for_prefix(config: Mapping[str, Any], prefix: str) -> str | None:
+    """Return the VIN explicitly mapped to a bridge in BLE-only mode."""
+    try:
+        mapping = parse_tesla_ble_vehicle_mapping(
+            config.get(CONF_TESLA_BLE_VEHICLE_MAPPING)
+        )
+    except TeslaBleMappingError:
+        return None
+    return next(
+        (vin for vin in mapping if mapping[vin] == prefix
+         and ble_only_mapped_prefix(config, vin) == prefix),
+        None,
+    )
+
+
 def vehicle_ble_prefix(
     config: Mapping[str, Any],
     vehicle_vin: str | None,

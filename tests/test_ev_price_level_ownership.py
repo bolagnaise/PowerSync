@@ -13768,3 +13768,210 @@ def test_ocpp_and_sigenergy_chargers_never_share_the_global_ev_soc_sensor():
     )}
     assert resolve_ocpp_charger_soc(hass, entry, "ocpp_beny") is None
     assert ev_planner._sigenergy_charger_soc(hass, entry, "sigenergy_charger") is None
+
+
+@pytest.mark.parametrize(
+    "hour,price,policy,expected_stop",
+    [
+        (5, 5, "override", False),   # inside the Scheduled window: ticket #480
+        (7, 5, "override", True),    # window over
+        (5, 20, "override", True),   # above Scheduled's max price
+        (5, None, "override", True), # price unknown: Scheduled has not agreed
+        (5, 5, "yield", False),      # external charges stay external
+        (5, 5, "abort", True),       # set to stop outside charges
+        (5, 5, "demand", True),      # demand window blocks grid charging
+    ],
+)
+def test_price_level_leaves_a_charge_scheduled_allows(
+    monkeypatch, fake_actions, hour, price, policy, expected_stop
+):
+    """Price Level's battery minimum stopped a car inside the Scheduled window."""
+    fake_actions._dynamic_ev_state = {}
+    fake_actions._scheduled_tesla_charge_complete = AsyncMock(return_value=False)
+    fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
+    fake_actions._action_stop_ev_charging_dynamic = AsyncMock(return_value=True)
+    hass = _FakeHass(price_settings={
+        "home_battery_minimum": 90, "opportunity_price_cents": 10,
+    })
+    runtime = hass.data["power_sync"]["entry-1"]
+    runtime["battery_energy_coordinator"] = SimpleNamespace(data={"battery_level": 71})
+    runtime["automation_store"]._data["scheduled_charging"] = {
+        "enabled": True, "start_time": "00:00", "end_time": "06:00", "max_price_cents": 8,
+    }
+    _set_external_policy(hass, VIN, policy="yield" if policy == "yield" else "override")
+    entry = _FakeConfigEntry()
+    if policy == "abort":
+        runtime["automation_store"]._data["vehicle_charging_configs"][0][
+            "external_session_policy"] = "abort"
+    elif policy == "demand":
+        monkeypatch.setattr(
+            ev_planner.PriceLevelChargingExecutor, "_is_grid_charging_blocked_now",
+            lambda self: True)
+    monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", _one_vehicle)
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    monkeypatch.setattr(ev_planner, "is_ev_actively_charging", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        ev_planner.PriceLevelChargingExecutor, "_get_ev_soc", AsyncMock(return_value=50))
+    monkeypatch.setattr(
+        ev_planner.dt_util, "now",
+        lambda: datetime(2026, 12, 24, hour, 49, tzinfo=timezone.utc))
+    price_level = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    scheduled = ev_planner.ScheduledChargingExecutor(hass, entry)
+    monkeypatch.setattr(ev_planner, "_price_level_executor", price_level)
+    monkeypatch.setattr(ev_planner, "_scheduled_charging_executor", scheduled)
+    coordinator = ev_planner.EVChargingModeCoordinator(hass, entry)
+
+    asyncio.run(coordinator.evaluate({}, price))
+
+    stops = fake_actions._action_stop_ev_charging_dynamic.await_count
+    starts = fake_actions._action_start_ev_charging_dynamic.await_count
+    assert bool(stops) is expected_stop
+    if policy == "override":
+        # Scheduled takes the running charge in the same evaluation.
+        assert starts == (0 if expected_stop else 1)
+    assert price_level.scheduled_wants_charge is False
+
+
+@pytest.mark.parametrize("wants,expected_stop", [(True, False), (False, True)])
+@pytest.mark.parametrize("charger_type", ["generic", "zaptec"])
+def test_price_level_leaves_other_chargers_scheduled_allows(
+    monkeypatch, fake_actions, charger_type, wants, expected_stop
+):
+    hass = _FakeHass()
+    if charger_type == "generic":
+        options = {
+            "generic_charger_enabled": True,
+            "generic_charger_switch_entity": "switch.zeekr_charge",
+            "generic_charger_status_entity": "sensor.zeekr_status",
+        }
+        hass.states._states["sensor.zeekr_status"] = SimpleNamespace(
+            entity_id="sensor.zeekr_status", state="Charging", attributes={},
+            last_reported=datetime.now(timezone.utc))
+    else:
+        options = {
+            "zaptec_standalone_enabled": True, "zaptec_username": "synthetic",
+            "zaptec_charger_id": "charger-1",
+        }
+        runtime = hass.data["power_sync"]["entry-1"]
+        runtime["zaptec_cached_state"] = {
+            "charger_operation_mode": "charging", "total_charge_power_w": 10700,
+        }
+        runtime["zaptec_state_poll"] = {
+            "started_at": ev_planner.time.monotonic() - 1,
+            "completed_at": ev_planner.time.monotonic(),
+        }
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options=options)
+    monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", _no_vehicles)
+    executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    executor.get_charging_decision = AsyncMock(return_value=(False, "Home battery 71% < 90% minimum", ""))
+    executor._stop_charging = AsyncMock(return_value=True)
+    executor.apply_preserve_home_battery = AsyncMock()
+    executor.scheduled_wants_charge = wants
+
+    asyncio.run(executor.evaluate_all_vehicles(5))
+
+    assert bool(executor._stop_charging.await_count) is expected_stop
+
+
+@pytest.mark.parametrize("configured,tesla,expected", [
+    ("tesla", True, True), ("zaptec", True, False), ("zaptec", False, True),
+])
+def test_price_level_only_leaves_a_charger_scheduled_controls(
+    monkeypatch, configured, tesla, expected
+):
+    monkeypatch.setattr(ev_planner, "_configured_charger_type", lambda _opts: configured)
+    executor = ev_planner.PriceLevelChargingExecutor(_FakeHass(), _FakeConfigEntry())
+    assert executor._scheduled_may_take(VIN, tesla=tesla) is False
+    executor.scheduled_wants_charge = True
+    assert executor._scheduled_may_take(VIN, tesla=tesla) is expected
+
+
+@pytest.mark.parametrize(
+    "soc, complete, starts",
+    [
+        (69, True, 0),   # live 2026-12-24: TESSY 69% of 70%, car Complete
+        (68, True, 0),   # within Tesla's restart hysteresis
+        (60, True, 1),   # well below target: still try (limit may be raised)
+        (69, False, 1),  # car not Complete: start as before
+    ],
+)
+def test_smart_schedule_does_not_retry_a_tesla_that_reports_complete_below_target(
+    monkeypatch, soc, complete, starts,
+):
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        ev_planner, "_tesla_reports_charge_complete", AsyncMock(return_value=complete)
+    )
+    hass = _FakeHass()
+    planner = SimpleNamespace(
+        should_charge_now=AsyncMock(return_value=(
+            True, "Solar surplus (4.3kW)", "solar_surplus",
+        )),
+        _is_grid_charging_blocked_at=lambda *_args: False,
+    )
+    executor = ev_planner.AutoScheduleExecutor(hass, _FakeConfigEntry(), planner=planner)
+    executor._get_vehicle_soc = AsyncMock(return_value=soc)
+    executor._start_charging = AsyncMock(return_value=True)
+    executor._stop_charging = AsyncMock()
+    settings = ev_planner.AutoScheduleSettings(
+        vehicle_id=VIN, display_name="TESSY", target_soc=70,
+    )
+    state = ev_planner.AutoScheduleState(vehicle_id=VIN)
+    state.current_plan = SimpleNamespace(windows=[])
+    state.last_plan_update = ev_planner.datetime.now()
+    executor._state[VIN] = state
+
+    asyncio.run(executor._evaluate_vehicle(
+        VIN,
+        settings,
+        {
+            "battery_soc": 80, "solar_power": 8000, "load_power": 3000,
+            "grid_power": 0, "ev_power": 0,
+        },
+        current_price_cents=0.0,
+    ))
+
+    assert executor._start_charging.await_count == starts
+    if not starts:
+        assert state.last_decision == "complete"
+        assert "reports charge complete" in state.last_decision_reason
+
+
+def test_smart_schedule_complete_check_uses_the_resolved_vin_for_numbered_schedules(monkeypatch):
+    """A schedule stored as vehicle "1" must check the car's own VIN."""
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    seen = []
+
+    async def complete(_hass, vin):
+        seen.append(vin)
+        return vin == VIN
+
+    monkeypatch.setattr(ev_planner, "_tesla_reports_charge_complete", complete)
+    hass = _FakeHass()
+    planner = SimpleNamespace(
+        should_charge_now=AsyncMock(return_value=(True, "Solar surplus (4.3kW)", "solar_surplus")),
+        _is_grid_charging_blocked_at=lambda *_args: False,
+    )
+    executor = ev_planner.AutoScheduleExecutor(hass, _FakeConfigEntry(), planner=planner)
+    executor._resolve_vehicle_vin = lambda _vehicle_id: VIN
+    executor._get_vehicle_soc = AsyncMock(return_value=69)
+    executor._start_charging = AsyncMock(return_value=True)
+    executor._stop_charging = AsyncMock()
+    settings = ev_planner.AutoScheduleSettings(vehicle_id="1", display_name="TESSY", target_soc=70)
+    state = ev_planner.AutoScheduleState(vehicle_id="1")
+    state.current_plan = SimpleNamespace(windows=[])
+    state.last_plan_update = ev_planner.datetime.now()
+    executor._state["1"] = state
+
+    asyncio.run(executor._evaluate_vehicle(
+        "1", settings,
+        {"battery_soc": 80, "solar_power": 8000, "load_power": 3000, "grid_power": 0, "ev_power": 0},
+        current_price_cents=0.0,
+    ))
+
+    assert seen == [VIN]
+    executor._start_charging.assert_not_awaited()
+    assert state.last_decision == "complete"

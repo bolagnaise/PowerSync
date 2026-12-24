@@ -2070,8 +2070,11 @@ def test_ble_only_mapped_connector_keeps_quarantined_control_evidence(monkeypatc
 _T480_DIN = "1529455-02-F--PGT24103031634"
 
 
-def _t480_statusless_bridges(*, wc_vin, comet_battery="77"):
-    """Reporter's v2.12.1933 shapes: bridges expose no node/BLE Status entity."""
+def _t480_statusless_bridges(*, wc_vin, comet_battery="77", present=False):
+    """Reporter's v2.12.1933 shapes: bridges expose no node/BLE Status entity.
+
+    ``present`` adds the per-car Present entity the multi-car firmware has.
+    """
     power_sync = _power_sync_module()
     now = datetime.now(timezone.utc)
     states = []
@@ -2083,11 +2086,14 @@ def _t480_statusless_bridges(*, wc_vin, comet_battery="77"):
                    last_updated=now),
             _State(f"sensor.{prefix}_charging",
                    "Charging" if plugged else "Disconnected", last_updated=now),
-            _State(f"binary_sensor.{prefix}_present", "on" if plugged else "off",
-                   last_updated=now),
             _State(f"sensor.{prefix}_battery", battery,
                    last_updated=now - timedelta(minutes=20)),
         ]
+        if present:
+            states.append(_State(
+                f"binary_sensor.{prefix}_present", "on" if plugged else "off",
+                last_updated=now,
+            ))
     hass = _Hass(states)
     connector = {
         "din": _T480_DIN, "wall_connector_state": 11, "wall_connector_power": 7000,
@@ -2183,6 +2189,63 @@ def test_ble_only_statusless_bridge_soc_needs_single_plugged_connector():
     }]
     unplugged = power_sync._get_ev_vehicles_status(hass, entry)
     assert all(vehicle.get("ev_soc") is None for vehicle in unplugged)
+
+
+def test_ble_only_presence_bridges_get_their_own_vehicle_rows():
+    """Ticket #480: Present alone is enough for a bridge to be a vehicle, and
+    the mapped connector then joins that row instead of standing alone."""
+    power_sync, hass, entry = _t480_statusless_bridges(
+        wc_vin=_T480_COMET, present=True,
+    )
+    vehicles = {
+        vehicle["vehicle_id"]: vehicle
+        for vehicle in power_sync._get_ev_vehicles_status(hass, entry)
+    }
+    assert set(vehicles) == {"ble_comet_ble", "ble_snoopy_ble"}
+    assert vehicles["ble_comet_ble"]["ev_soc"] == 77
+    assert vehicles["ble_comet_ble"]["ev_power_kw"] == 7.0
+    assert vehicles["ble_comet_ble"]["is_charging"] is True
+    assert vehicles["ble_snoopy_ble"]["is_charging"] is False
+
+
+@pytest.mark.parametrize(("provider", "expected"), [
+    ("tesla_ble", "ble_comet_ble"), ("both", "LRW3TEST000000001"),
+])
+def test_wall_connector_command_uses_the_id_other_modes_track(provider, expected):
+    """BLE-only sessions are keyed by bridge; a VIN key would allow two."""
+    # A real VIN has no I, O or Q, unlike this file's readable placeholders.
+    vin = "LRW3TEST000000001"
+    power_sync, hass, entry = _t480_statusless_bridges(wc_vin=vin, present=True)
+    entry.options["ev_provider"] = provider
+    entry.options["tesla_ble_vehicle_mapping"] = f"{vin}=comet_ble"
+    view = power_sync.EVVehicleCommandView(hass)
+    view._get_powersync_config = lambda: entry.options
+    view._get_powersync_entry = lambda: entry
+    assert view._get_vin_from_vehicle_id(f"wall_connector_{_T480_DIN}") == expected
+
+
+@pytest.mark.parametrize("present", [True, False])
+@pytest.mark.parametrize("cached", [True, False])
+def test_connector_overrides_a_mapped_bridges_old_unplugged_reading(present, cached):
+    """A car the connector names as plugged in must not be refused a Start."""
+    vin = "LRW3TEST000000001"
+    power_sync, hass, entry = _t480_statusless_bridges(wc_vin=vin, present=present)
+    entry.options["tesla_ble_vehicle_mapping"] = (
+        f"{vin}=comet_ble,LRW3TEST000000002=snoopy_ble"
+    )
+    now = datetime.now(timezone.utc)
+    plug = hass.states.get("binary_sensor.comet_ble_charger")
+    plug.state = "unavailable" if cached else "off"
+    if cached:
+        hass.data["power_sync"]["_ev_cache"] = {"ev_ble_plug_cache_comet_ble": {
+            "is_plugged_in": False, "cached_at": now - timedelta(hours=1),
+        }}
+    view = power_sync.EVVehicleCommandView(hass)
+    view._get_powersync_config = lambda: entry.options
+    view._get_powersync_entry = lambda: entry
+    assert asyncio.run(view._is_vehicle_plugged_in("ble_comet_ble")) is True
+    # The connector says nothing about the other car.
+    assert asyncio.run(view._is_vehicle_plugged_in("ble_snoopy_ble")) is False
 
 
 def test_ble_metadata_does_not_refresh_stale_power_measurement():
@@ -4204,6 +4267,23 @@ def test_wall_connector_record_device_ids_match_exact_tesla_serial_only():
         registry, {"din": "1529455-02-D--PGT12345678"}
     ) == {"local", "fleet"}
     assert power_sync._wall_connector_record_device_ids(registry, {}) == set()
+
+    class IterableView:
+        """Home Assistant's newer view, which deprecates mapping access."""
+
+        def __init__(self, devices):
+            self._items = list(devices)
+
+        def __iter__(self):
+            return iter(self._items)
+
+        def __getattr__(self, name):
+            raise AssertionError(f"deprecated devices.{name} used")
+
+    view = SimpleNamespace(devices=IterableView(registry.devices.values()))
+    assert power_sync._wall_connector_record_device_ids(
+        view, {"din": "1529455-02-D--PGT12345678"}
+    ) == {"local", "fleet"}
 
 
 def test_aggregate_ev_status_uses_generic_charger_fallback_soc():
@@ -7016,3 +7096,39 @@ def test_cached_ble_plug_value_keeps_its_original_age():
     power_sync.EVVehiclesView._supplement_fleet_with_ble(fleet, ble)
 
     assert fleet["is_plugged_in"] is True
+
+
+@pytest.mark.parametrize("patch", [
+    {"max_amps": 16},                          # mobile app
+    {"max_amps": 16, "max_charge_amps": 16},   # Home Assistant EV panel
+])
+def test_saved_amp_limit_replaces_older_copy_that_smart_schedule_reads_first(patch):
+    """An amp edit on an older profile must reach charging, not just the screen."""
+    power_sync = _power_sync_module()
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+    vin = "5YJ3E1EA7KF000001"
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={})
+
+    class Store:
+        _data = {"vehicle_charging_configs": [{
+            "vehicle_id": vin, "charger_type": "tesla", "solar_charging_enabled": False,
+            "min_charge_amps": 6, "max_charge_amps": 32,
+        }]}
+
+        async def async_save(self):
+            pass
+
+    class Request:
+        async def json(self):
+            return {"vehicle_id": vin, **patch}
+
+    store = Store()
+    hass = _Hass([], entry_data={"automation_store": store}, config_entries=[entry])
+    result = json.loads(asyncio.run(power_sync.VehicleChargingConfigView(hass).post(Request())).body)
+    assert result["success"] is True, result
+
+    params = planner._get_vehicle_charger_params(hass, "power_sync", entry, vin)
+    assert params["max_charge_amps"] == 16
+    # The limit that was not edited keeps its older saved value.
+    assert params["min_charge_amps"] == 6
+    assert store._data["vehicle_charging_configs"][0]["solar_charging_enabled"] is False

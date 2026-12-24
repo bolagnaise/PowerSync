@@ -186,6 +186,17 @@ async def test_registry_cursor_rejects_changed_inventory_and_other_clients(insta
 
 
 @pytest.mark.asyncio
+async def test_device_registry_view_is_iterated_not_mapped(installation):
+    """Ticket 480: Home Assistant 2027.9 removes mapping access to devices."""
+    module = installation.modules["homeassistant.helpers.device_registry"]
+    registry = installation.hass.data[module.DATA_REGISTRY]
+    registry.devices = (NS(id="b", name="second"), NS(id="a", name="first"))
+    answer = await installation.backend.read(
+        installation.context, "ha_get_registry", {"registry": "device"})
+    assert [row["name"] for row in answer["result"]["records"]] == ["first", "second"]
+
+
+@pytest.mark.asyncio
 async def test_secondary_registry_supervisor_dashboard_and_system_log_views(installation):
     for kind in ["device", "area", "floor", "label"]:
         answer = await installation.backend.read(installation.context, "ha_get_registry", {"registry": kind})

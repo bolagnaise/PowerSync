@@ -13,6 +13,7 @@ from ..licensing.guard import optimizer_command, optimizer_service_data
 import collections
 import enum
 import logging
+import secrets
 import time
 from typing import Any
 
@@ -24,7 +25,9 @@ from ..powerwall_local.native_max_charge import NativeMaxRestorePending
 _LOGGER = logging.getLogger(__name__)
 
 TESLA_SITE_INFO_MAX_AGE_SECONDS = 900
-_TESLA_IDLE_RESERVE_TOKEN = object()
+# Compared by identity, so a copy read from the event bus is not accepted. It
+# must be a string: Home Assistant serializes the data of every service call.
+_TESLA_IDLE_RESERVE_TOKEN = secrets.token_hex(16)
 
 
 COMMAND_FAILURE_MAX_AGE_SECONDS = 900
@@ -343,12 +346,17 @@ class BatteryControllerWrapper:
                 record("force_discharge", str(e) or type(e).__name__)
             return False
 
-    async def restore_normal(self, *, force_restore: bool = False) -> bool:
+    async def restore_normal(
+        self, *, force_restore: bool = False, keep_reserve: bool = False
+    ) -> bool:
         """
         Restore battery to normal autonomous operation.
 
         For Tesla: Uploads original TOU tariff and sets self-consumption mode
         For Sigenergy/Sungrow: Restores normal operating mode via Modbus
+
+        ``keep_reserve`` leaves the Tesla backup reserve as it is, for a hold
+        that was written before this release.
 
         Returns:
             True if command was sent successfully
@@ -361,6 +369,8 @@ class BatteryControllerWrapper:
                 "source": "optimizer",
                 "_allow_monitoring_restore": True,
             }
+            if keep_reserve:
+                service_data["_skip_backup_reserve_restore"] = True
             if force_restore:
                 # A retained Tesla dispatch can outlive its force-state
                 # metadata.  Ask the handler to run the no-state cleanup path

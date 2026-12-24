@@ -2369,7 +2369,8 @@ def test_optimizer_restore_failure_retains_force_state_and_action_marker():
 
     cancel_log = "Optimizer: Restore after canceling force %s failed; "
     cancel_index = source.index(cancel_log)
-    cancel_section = source[cancel_index - 1200:cancel_index + 500]
+    cancel_start = source.rindex("Optimizer: LP changed mind", 0, cancel_index)
+    cancel_section = source[cancel_start:cancel_index + 500]
     assert "optimizer_force_snapshot = dict(self._optimizer_force_state)" in cancel_section
     assert "restore_success = await battery.restore_normal()" in cancel_section
     assert "self._optimizer_force_state = optimizer_force_snapshot" in cancel_section
