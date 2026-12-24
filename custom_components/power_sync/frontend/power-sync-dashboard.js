@@ -3344,7 +3344,7 @@ class PsAdvancedBatteryControls extends HTMLElement {
       monitoring_handoff_active: 'The Monitoring Mode handoff is still in progress.',
       generation_replaced: 'The integration was reloaded. Refresh control state.',
       monitoring_only_profile: 'The selected battery connection is monitoring only and does not permit writes.',
-      settings_pending: 'A Powerwall settings change is unresolved. Check its recovery status before changing limits.',
+      settings_pending: 'A Powerwall settings change is unresolved. In Developer tools > Actions, run PowerSync: Recover Powerwall local settings under supervision, then try again.',
       foreign_site_owner: 'Another PowerSync entry has an active control or recovery obligation for this site.',
       force_charge_active: 'A force-charge control is active. Site limits remain blocked until it finishes.',
       force_discharge_active: 'A force-discharge control is active. Site limits remain blocked until it finishes.',

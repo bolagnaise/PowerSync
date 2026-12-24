@@ -404,3 +404,67 @@ async def test_shared_gate_serializes_real_mutations_and_records_no_effect():
     release.set()
     await asyncio.gather(recovery, write)
     assert mutated.is_set() and len(site._effects) == 1
+
+
+async def repair_pairing(ns, key):
+    """Re-pair the gateway, then restart from the durable journal."""
+    from test_tesla_local_settings import load_settings_startup
+    ns.update(STORAGE_VERSION=1, STORAGE_KEY="settings")
+    ns["entry"].data["powerwall_local_public_key_der"] = key
+    await load_settings_startup(ns)()
+    restored = ns["hass"].data["power_sync"]["entry"]
+    ns["_local_powerwall_runtime"] = restored
+    restored.pop("native_max_startup_pending", None)  # Cleared by later startup, not modelled here.
+    return restored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud_first", [False, True])
+async def test_repaired_gateway_can_accept_its_retained_incident_again(cloud_first):
+    # Ticket 244: re-pairing revived an accepted incident that every recovery then refused.
+    ns, _, saved, site, _, call = integrated_fixture()
+    await call(accept(await call({"operation": "inspect"})))
+    first = deepcopy(saved["tesla_settings_history"][0]["supervised_local_recovery"])
+    runtime = await repair_pairing(ns, "replacement key")
+    assert ns["_native_limits_block_reason"](True) == "settings_pending"
+    if cloud_first:
+        resumed = {**runtime["powerwall_settings_pending"], "resume_cloud": True}
+        runtime["powerwall_settings_pending"] = resumed
+        saved["tesla_settings_pending"] = deepcopy(resumed)
+    # Without both acknowledgements the new pairing inherits nothing.
+    prepared = await call({"operation": "inspect"})
+    with pytest.raises(ns["HomeAssistantError"]):
+        await call({**accept(prepared), "acknowledge": False})
+    assert ns["_native_limits_block_reason"](True) == "settings_pending"
+    result = await call(accept(prepared))
+    assert result["local_settings_resumed"] and not result["hardware_command_sent"]
+    assert ns["_native_limits_block_reason"](True) is None
+    assert not saved["tesla_settings_pending"] and len(saved["tesla_settings_history"]) == 1
+    record = saved["tesla_settings_history"][0]
+    assert "recovery_binding_changed" not in record and not record.get("terminal")
+    assert record["supervised_local_recovery"]["identity"] != first["identity"]
+    assert record["superseded_recoveries"] == [{k: v for k, v in first.items() if k != "baseline"}]
+    assert not site._effects
+    # The new acceptance survives restart for this pairing only.
+    assert (await repair_pairing(ns, "replacement key"))["powerwall_settings_pending"] is None
+    assert (await repair_pairing(ns, "third key"))["powerwall_settings_pending"]
+
+
+@pytest.mark.asyncio
+async def test_repaired_gateway_accepts_each_retained_incident_separately():
+    ns, runtime, saved, _, _, call = integrated_fixture()
+    await call(accept(await call({"operation": "inspect"})))
+    newer = {"id": "second", "site_id": "site", "expires_at": 1, "updates": {"flag": False}, "resume_cloud": True}
+    await ns["_record_tesla_settings_submission"](newer)
+    runtime["powerwall_settings_pending"] = deepcopy(saved["tesla_settings_pending"])
+    await call(accept(await call({"operation": "inspect"})))
+    runtime = await repair_pairing(ns, "replacement key")
+    result = await call(accept(await call({"operation": "inspect"})))
+    assert result["incident_id"] == "incident" and result["remaining_incident_id"] == "second"
+    assert not result["local_settings_resumed"]
+    assert ns["_native_limits_block_reason"](True) == "settings_pending"
+    assert runtime["powerwall_settings_cloud_handoff"] == "second"  # Its cloud access stays open.
+    result = await call(accept(await call({"operation": "inspect"})))
+    assert result["incident_id"] == "second" and result["local_settings_resumed"]
+    assert ns["_native_limits_block_reason"](True) is None
+    assert {item["id"] for item in saved["tesla_settings_history"]} == {"incident", "second"}

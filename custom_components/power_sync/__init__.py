@@ -40415,8 +40415,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         pending_blocked = bool(pending and not (allow_own_pending and isinstance(pending, dict)
                                                and pending.get("kind") == "native_site_limits"))
         if (recovery_incident is not None and isinstance(pending, dict)
-                and pending == recovery_incident and pending.get("kind") is None
-                and not pending.get("recovery_binding_changed")):
+                and pending == recovery_incident and pending.get("kind") is None):
             pending_blocked = False
         if active_battery_system != BATTERY_SYSTEM_TESLA:
             return "battery_system_unsupported"
@@ -40598,10 +40597,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise SettingsRecoveryError("settings_recovery_authority_changed")
         _command_generation[0] += 1
         _local_powerwall_runtime["powerwall_settings_epoch"] = _local_powerwall_runtime.get("powerwall_settings_epoch", 0) + 1
-        _local_powerwall_runtime["powerwall_settings_pending"] = None
+        # An incident accepted under an older pairing still blocks until accepted itself.
+        remaining = settings_recovery_store_state(
+            {"tesla_settings_history": history}, settings_recovery_identity(entry))["pending"]
+        _local_powerwall_runtime["powerwall_settings_pending"] = remaining
         _local_powerwall_runtime["powerwall_settings_history"] = history
         _local_powerwall_runtime.pop("powerwall_settings_cloud_handoff", None)
-        _sync_powerwall_settings_issue(hass, entry.entry_id, history[-1])
+        if remaining and remaining.get("resume_cloud") is True:
+            _local_powerwall_runtime["powerwall_settings_cloud_handoff"] = remaining["id"]
+        _sync_powerwall_settings_issue(hass, entry.entry_id, remaining or history[-1])
 
     _settings_recovery_control = LocalSettingsRecovery(identity=lambda: settings_recovery_identity(entry),
         load=_load_settings_recovery, save=_save_settings_recovery, read=_read_native_limits_document,
