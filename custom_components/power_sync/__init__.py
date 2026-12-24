@@ -47121,6 +47121,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "Strict lock mode pending hardware testing."
             ),
         },
+        "fronius_reserva":  {
+            "supported": True,
+            "warning": (
+                "Fronius Hold SoC blocks battery discharge. "
+                "Solar may still charge the battery."
+            ),
+        },
         "neovolt":  {
             "supported": True,
             "warning": (

@@ -1825,8 +1825,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return True
 
-        # Fronius IDLE already holds SOC with temporary 0 W PV-charge and
-        # discharge limits. Raising the persistent minimum-SOC entity as well
+        # Fronius IDLE already holds SOC with its temporary Block Discharging
+        # mode. Raising the persistent minimum-SOC entity as well
         # is redundant and can strand the inverter at the current SOC after
         # Auto mode is restored.
         if self.battery_system == "fronius_reserva":
@@ -1834,13 +1834,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.energy_coordinator, "set_backup_mode"
             ):
                 _LOGGER.warning(
-                    "Optimizer: Fronius IDLE power-limit control is unavailable"
+                    "Optimizer: Fronius IDLE storage control is unavailable"
                 )
                 return False
             if await fenced_call(self, lambda: self.energy_coordinator.set_backup_mode(), 'set_backup_mode') is False:
                 return False
             _LOGGER.info(
-                "Optimizer: IDLE — Fronius power-limit hold at %d%% SOC "
+                "Optimizer: IDLE — Fronius discharge-block hold at %d%% SOC "
                 "(minimum SOC unchanged)",
                 soc_pct,
             )
