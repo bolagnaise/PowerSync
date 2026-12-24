@@ -36,6 +36,7 @@ from .curtailment_config import (
     get_curtailment_price_thresholds,
     get_effective_solar_curtailment_configuration,
 )
+from .ha_tesla_ble import configured_vins as configured_ha_tesla_ble_vins
 from .registry_compat import (
     amber_source_active,
     iter_device_entries,
@@ -2327,6 +2328,7 @@ async def async_setup_entry(
         or sigenergy_charger_enabled
         or generic_charger_enabled
         or _has_tesla_ev_device(hass)
+        or bool(configured_ha_tesla_ble_vins(hass, {**entry.data, **entry.options}))
         or (is_solaredge and _has_solaredge_ev_power(hass))
     )
     if has_ev:

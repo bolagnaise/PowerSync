@@ -13,6 +13,7 @@ import time
 from contextvars import ContextVar
 from functools import wraps
 
+from .const import HA_TESLA_BLE_DOMAIN
 from .native_rate_budget import RUNTIME_KEY, native_max_ev_coexistence, site_identity, vin_label
 from .native_battery_flexibility import native_battery_flexibility
 from .teslemetry_solar import _EV_SUBMISSION_CONTEXT, ev_owner_snapshot
@@ -248,6 +249,12 @@ def _setting_fresh_at(hass, registry, state):
     """
     at = _fresh_at(state)
     entity_id = str(getattr(state, "entity_id", ""))
+    from .ha_tesla_ble import setting_observed_at
+    observed_at = setting_observed_at(hass, registry.async_get(entity_id))
+    if observed_at is not None:
+        # ha-tesla-ble rewrites every entity on any update, so HA's own
+        # timestamps would make an old setting look current.
+        return observed_at
     match = re.fullmatch(r"number\.(.+)_charging_amps", entity_id)
     registration = registry.async_get(entity_id) if match else None
     if getattr(registration, "platform", None) != "esphome":
@@ -297,7 +304,9 @@ def _current_setting(hass, registry, registration, entity_id, operation, *, max_
                     and candidate.config_entry_id == registration.config_entry_id
                     and candidate.platform == registration.platform
                     and not getattr(candidate, "disabled_by", None)
-                    and re.search(r"^number\..*(charging_amps|charge_current)(?:_\d+)?$", candidate.entity_id)):
+                    and (re.search(r"^number\..*(charging_amps|charge_current)(?:_\d+)?$", candidate.entity_id)
+                         or (candidate.platform == HA_TESLA_BLE_DOMAIN
+                             and str(candidate.unique_id).endswith("_number_charge_amps")))):
                 state = hass.states.get(candidate.entity_id)
                 value = _number(getattr(state, "state", None))
                 if math.isfinite(value) and 0 <= value <= 80 and (max_age is None or 0 <= time.time()-_setting_fresh_at(hass, registry, state) <= max_age):
@@ -461,7 +470,7 @@ def _managed_native_entity(hass, entry, runtime, vin, record, registration):
     if getattr(registration, "platform", None) in {"tesla_fleet", "teslemetry"}:
         return record.get("entity_id")
     if getattr(registration, "platform", None) not in {
-            "esphome", "tesla_bluetooth", "teslemetry_bluetooth"}:
+            "esphome", HA_TESLA_BLE_DOMAIN, "tesla_bluetooth", "teslemetry_bluetooth"}:
         return None
     cleanup_registration = None
     if route is not None and route.get("kind") == "ha" and route.get("cleanup_only") is True:
@@ -476,7 +485,8 @@ def _managed_native_entity(hass, entry, runtime, vin, record, registration):
             getattr(candidate, field, None) == getattr(cleanup_registration, field, None)
             for field in ("platform", "config_entry_id", "device_id"))
 
-    if route is None or route.get("kind") == "ble" or cleanup_registration is not None:
+    if (route is None or route.get("kind") in ("ble", "ha_tesla_ble")
+            or cleanup_registration is not None):
         # Cleanup may release its route or keep BLE selected with an old
         # setting sample. Durable demand still remembers its exact former
         # native producer; that identity supplies read-only proof, never new

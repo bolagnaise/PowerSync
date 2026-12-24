@@ -1149,6 +1149,14 @@ class AutomationEngine:
                     _LOGGER.debug("EV state from Zaptec standalone: %s", ev_state)
                     return ev_state
 
+        from ..ha_tesla_ble_status import trigger_state
+        from .ha_tesla_ble_commands import is_sole_route
+
+        config_entry = getattr(self, "_config_entry", None)
+        if is_sole_route(config_entry):
+            ev_state.update(trigger_state(self._hass, config_entry) or {})
+            return ev_state
+
         # Look for Tesla Fleet entities
         # First, find Tesla EV by looking for _charging_state sensor (unique to Tesla Fleet)
         # Then use the same prefix to find related sensors
@@ -1278,6 +1286,14 @@ class AutomationEngine:
 
         if not vehicle_prefix:
             _LOGGER.debug("No Tesla EV charging sensor found (sensor.*_charging or sensor.*_charging_state)")
+            return ev_state
+
+        # A sensor from ha-tesla-ble: its tracker says "not_home" whenever the
+        # car is out of Bluetooth range, so read the car through its own module.
+        local_state = trigger_state(
+            self._hass, config_entry, f"sensor.{vehicle_prefix}_charging_state")
+        if local_state is not None:
+            ev_state.update(local_state)
             return ev_state
 
         # Check if this is a BLE integration. ESPHome prefixes are user-defined,
