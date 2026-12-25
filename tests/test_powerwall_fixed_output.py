@@ -362,7 +362,7 @@ def test_up_to_output_idles_through_solar_surplus_without_export_permission(rule
     options = fixed_config(optimization_max_grid_export_w=0, optimization_allow_battery_export=False)
     assert module.battery_watts("discharge", 1800, sample, options,
                                 target_basis="battery_output", output_mode="up_to") == 0
-    # Fixed power and the idle hold keep their existing whole-site check.
+    # Fixed discharge keeps its existing whole-site check.
     with pytest.raises(ValueError, match="export"):
         module.battery_watts("discharge", 1800, sample, options, target_basis="battery_output")
 
@@ -484,3 +484,41 @@ def test_zero_hold_treats_a_missing_gateway_import_field_as_unknown(site_info):
     options = config(optimization_max_grid_import_w=None)
     with pytest.raises(ValueError, match="known site import limit"):
         module.battery_watts("charge", 0, sample, options, target_basis="battery_output")
+
+
+@pytest.mark.parametrize("mode", ["charge", "discharge"])
+@pytest.mark.parametrize("rule", ["never", "pv_only", "battery_ok", None])
+def test_zero_hold_continues_through_solar_surplus_without_battery_export_permission(mode, rule):
+    # Ticket 480: at 05:55 solar passed the home load, and the optimizer's idle
+    # hold was refused for "export" although a 0 W battery exports nothing.
+    sample = snapshot(load_w=700, solar_w=1500, grid_w=-800, raw={"config": {"site_info": {
+        "max_site_meter_power_ac": 14.9, "min_site_meter_power_ac": -1e9,
+        "customer_preferred_export_rule": rule}}})
+    options = fixed_config(optimization_max_grid_export_w=0, optimization_allow_battery_export=False)
+    assert module.battery_watts(mode, 0, sample, options, target_basis="battery_output") == 0
+
+
+@pytest.mark.parametrize("mode", ["charge", "discharge"])
+def test_zero_hold_still_enforces_an_explicit_gateway_export_limit(mode):
+    with pytest.raises(ValueError, match="export"):
+        module.battery_watts(mode, 0, fixed_snapshot(load=1000, solar=5000, exported=1),
+                             fixed_config(), target_basis="battery_output")
+    with pytest.raises(ValueError, match="export"):
+        module.battery_watts(mode, 0, fixed_snapshot(load=1000, solar=5000),
+                             fixed_config(native_site_export_cap_w=1000), target_basis="battery_output")
+
+
+@pytest.mark.asyncio
+async def test_zero_hold_starts_and_renews_as_solar_rises_above_home_load():
+    client = SimpleNamespace(
+        get_snapshot=AsyncMock(return_value=fixed_snapshot(load=1000, solar=500, export_rule="pv_only")),
+        dispatch_battery_power=AsyncMock(return_value=True), resume_battery_operation=AsyncMock(return_value=True))
+    controller = module.LocalBatteryDispatch(client, fixed_config, lambda mode: True, AsyncMock(), AsyncMock())
+    try:
+        await controller.start("charge", 0, 600, target_basis="battery_output")
+        client.get_snapshot.return_value = fixed_snapshot(load=700, solar=1500, export_rule="pv_only")
+        assert await controller._write() == 0
+        assert {call.args[0] for call in client.dispatch_battery_power.await_args_list} == {0}
+        client.resume_battery_operation.assert_not_awaited()
+    finally:
+        await controller.stop()
