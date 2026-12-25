@@ -4683,6 +4683,64 @@ def test_dynamic_battery_target_learns_early_powerwall_taper(monkeypatch):
     assert state["_battery_acceptance_learner"]["learned_kw"] == 10.0
 
 
+# Ticket 478, 2026-12-25: a Sigenergy battery charged past its commanded rate
+# until import sat at the 12.1 kW limit, and the car was stepped down to 0 A.
+@pytest.mark.parametrize("battery_kw,grid_kw,reserve_kw,expected", [
+    (-6.2, 12.12, 1.4, 24),   # over its reserve, noise past the limit: hold
+    (-1.5, 12.12, 1.4, 23),   # battery at its reserve: the car yields
+    (-6.2, 12.8, 1.4, 21),    # real overshoot: the car yields
+    (-6.2, 12.12, 8.0, 16),   # battery short of its reserve: the car yields
+])
+@pytest.mark.parametrize("group", [False, True])
+def test_battery_past_its_reserve_does_not_walk_the_car_down(
+    monkeypatch, battery_kw, grid_kw, reserve_kw, expected, group,
+):
+    sent = []
+
+    async def not_unplugged(*args, **kwargs):
+        return False
+
+    async def live_status(*args, **kwargs):
+        return {"battery_power": battery_kw * 1000, "grid_power": grid_kw * 1000,
+                "battery_soc": 34.0}
+
+    async def set_amps(hass, config_entry, vehicle_id, amps, params):
+        sent.append(amps)
+        return True
+
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", not_unplugged)
+    monkeypatch.setattr(actions, "_get_tesla_live_status", live_status)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+    params = {
+        "dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
+        "charger_type": "tesla", "target_battery_charge_kw": reserve_kw,
+        "max_grid_import_kw": 12.1, "min_charge_amps": 5, "max_charge_amps": 32,
+        "voltage": 240, "phases": 1,
+    }
+    state = {"active": True, "current_amps": 24, "target_amps": 24,
+             "charging_started": True, "params": params}
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {"VIN123": state}
+    if group:
+        budgets = []
+        monkeypatch.setattr(actions, "_smart_schedule_battery_target_states",
+                            lambda entry_id: [("VIN123", state)])
+        allocate = actions._allocate_dynamic_ev_site_budget
+        monkeypatch.setattr(actions, "_allocate_dynamic_ev_site_budget",
+                            lambda sessions, budget, **kw: budgets.append(budget)
+                            or allocate(sessions, budget, **kw))
+        asyncio.run(actions._update_smart_schedule_battery_target_group(
+            _Hass([]), _Entry(), "entry-1", [("VIN123", state)]))
+        held = budgets[0] >= 24 * 0.24 - 1e-6
+        assert held is (expected == 24)
+        return
+    for _ in range(3 if expected == 24 else 1):
+        asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "VIN123"))
+
+    assert state["current_amps"] == expected
+    assert sent == ([] if expected == 24 else [expected])
+
+
 def test_dynamic_battery_target_uses_immediate_near_full_taper(monkeypatch):
     set_amps_calls: list[int] = []
 
@@ -24053,6 +24111,27 @@ def test_ble_stop_skipped_only_for_fresh_idle_bridge_reading(scenario, expected)
         ev_ownership.get_ev_last_commands(hass, entry)[
             ev_ownership._ownership_loadpoint_id(hass, entry, "VIN")] = {
                 "command": "start", "at": at.isoformat(), "success": True}
+    assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") == expected
+
+
+@pytest.mark.parametrize("sent,expected", [(True, None), (None, None), (False, "stopped")])
+def test_ble_stop_is_not_skipped_on_a_reading_from_before_a_controller_restart(
+    monkeypatch, sent, expected,
+):
+    """Ticket 478: a restart leaves no command record, so its Stop was skipped."""
+    async def start(*args, **kwargs):
+        return sent
+
+    monkeypatch.setattr(actions, "_action_start_ev_charging", start)
+    monkeypatch.setattr(actions, "_tesla_physical_charging_snapshot", lambda *a, **k: None)
+    hass, entry = _idle_bridge_hass(), _Entry()
+    state = {"active": True, "ownership": None, "params": {}}
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state[entry.entry_id] = {"VIN": state}
+    assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") == "stopped"
+
+    asyncio.run(actions._restart_owned_tesla(hass, entry, "VIN", state, 6))
+
     assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") == expected
 
 

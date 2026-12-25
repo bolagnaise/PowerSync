@@ -1770,6 +1770,18 @@ async def _track_recovered_scheduled_start(hass, entry, vehicle_id, state, curre
             state["session_id"] = session.id
 
 
+_TESLA_RESTART_SENT_KEY = "ev_last_tesla_restart"
+
+
+def _note_tesla_restart_sent(hass, entry, vehicle_id) -> None:
+    """Remember a controller restart, which leaves no EV command record."""
+    from .ev_ownership import _entry_data, _ownership_loadpoint_id
+
+    _entry_data(hass, entry.entry_id).setdefault(_TESLA_RESTART_SENT_KEY, {})[
+        _ownership_loadpoint_id(hass, entry, vehicle_id)
+    ] = datetime.now(dt_timezone.utc)
+
+
 async def _restart_owned_tesla(hass, entry, vehicle_id, state, amps):
     """Retry a current plan without renewing its deadline or replaying saved intent."""
     params = dict(state.get("params") or {})
@@ -1794,6 +1806,8 @@ async def _restart_owned_tesla(hass, entry, vehicle_id, state, amps):
     if not current():
         return False
     success = await _action_start_ev_charging(hass, entry, params, context=None)
+    if success is not False:
+        _note_tesla_restart_sent(hass, entry, vehicle_id)
     if not current():
         return False
     if success and (scheduled_recovery or params.get("_tesla_start_live_read_required")):
@@ -12851,7 +12865,7 @@ def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | Non
         get_tesla_ble_charge_power_state, get_tesla_ble_charging_state,
         get_tesla_ble_native_sample_time, tesla_ble_states_share_bridge,
     )
-    from .ev_ownership import _ownership_loadpoint_id, get_ev_last_commands
+    from .ev_ownership import _entry_data, _ownership_loadpoint_id, get_ev_last_commands
 
     charging = get_tesla_ble_charging_state(hass, prefix)
     power = get_tesla_ble_charge_power_state(hass, prefix)
@@ -12869,8 +12883,12 @@ def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | Non
     sampled = [get_tesla_ble_native_sample_time(hass, item) for item in (charging, power)]
     if any(at is None or (now - at).total_seconds() > _BLE_STOP_SKIP_MAX_AGE_SECONDS for at in sampled):
         return None
-    last = get_ev_last_commands(hass, config_entry).get(
-        _ownership_loadpoint_id(hass, config_entry, vehicle_id)) or {}
+    loadpoint_id = _ownership_loadpoint_id(hass, config_entry, vehicle_id)
+    settle = timedelta(seconds=_BLE_STOP_SKIP_SETTLE_SECONDS)
+    restarted = (_entry_data(hass, config_entry.entry_id).get(_TESLA_RESTART_SENT_KEY) or {}).get(loadpoint_id)
+    if restarted is not None and any(at <= restarted + settle for at in sampled):
+        return None
+    last = get_ev_last_commands(hass, config_entry).get(loadpoint_id) or {}
     if last.get("at"):
         try:
             commanded = datetime.fromisoformat(str(last["at"]).replace("Z", "+00:00"))
@@ -12878,7 +12896,7 @@ def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | Non
                 commanded = commanded.replace(tzinfo=dt_timezone.utc)
         except (TypeError, ValueError):
             return None
-        if any(at <= commanded + timedelta(seconds=_BLE_STOP_SKIP_SETTLE_SECONDS) for at in sampled):
+        if any(at <= commanded + settle for at in sampled):
             return None
     return state
 
@@ -17683,6 +17701,29 @@ def _optimizer_ev_ceiling_amps(
     return min(max(0, int(max_amps)), ceiling_amps)
 
 
+def _site_headroom_beside_battery_kw(
+    grid_headroom_kw: float,
+    battery_reserve_kw: float,
+    battery_charging_kw: float,
+) -> float:
+    """Return import headroom, reading a battery-filled limit as balanced.
+
+    Some batteries charge past their commanded rate until site import sits at
+    its limit. Every amp the EV then sheds goes to the battery, so the meter
+    never moves and metering noise just below zero walks the car to 0 A
+    (ticket 478). While the battery has more than its reserve, a limit
+    exceeded only by noise holds the EV's rate. It never raises it, and a real
+    overshoot still cuts it.
+    """
+    if (
+        -_SITE_HEADROOM_EPSILON_KW <= grid_headroom_kw < 0.0
+        and battery_reserve_kw > 0
+        and battery_charging_kw > battery_reserve_kw + _BATTERY_TARGET_SHORTFALL_KW
+    ):
+        return 0.0
+    return grid_headroom_kw
+
+
 def _battery_target_available_kw(
     grid_headroom_kw: float,
     effective_battery_target_kw: float,
@@ -18435,6 +18476,11 @@ async def _update_smart_schedule_battery_target_group(
 
     if effective_battery_target_kw > 0:
         actual_battery_charge_kw = max(0.0, -battery_power_kw)
+        held_headroom_kw = _site_headroom_beside_battery_kw(
+            grid_headroom_kw, effective_battery_target_kw, actual_battery_charge_kw
+        )
+        site_budget_kw += held_headroom_kw - grid_headroom_kw
+        grid_headroom_kw = held_headroom_kw
         effective_group_ev_kw = max(
             0.0,
             effective_site_ev_kw - other_commanded_kw,
@@ -22849,6 +22895,10 @@ async def _dynamic_ev_update(
     #   branch computed the budget
     battery_charging_kw = max(0.0, -battery_power_kw)  # positive when battery is charging
     ev_relevant_grid_kw = grid_power_kw - battery_charging_kw
+    if not prioritise_ev and not no_grid_import:
+        grid_headroom_kw = _site_headroom_beside_battery_kw(
+            grid_headroom_kw, effective_battery_target_kw, battery_charging_kw
+        )
     if prioritise_ev:
         # Leave battery taper to the inverter and budget only measured grid headroom.
         available_power_kw = grid_headroom_kw
