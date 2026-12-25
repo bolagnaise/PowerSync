@@ -389,3 +389,102 @@ async def test_automatic_limits_recheck_monitoring_before_write():
     with pytest.raises(Exception):
         await control.execute(await request(export_limit_w=2000), automatic=True)
     assert not writes
+
+
+@pytest.mark.asyncio
+async def test_clearing_limits_writes_teslas_explicit_no_limit_value_and_can_be_restored():
+    """Ticket 244: remove a site limit without deleting the gateway field."""
+    control, request, gateway, writes, behaviour, load, changes = fixture()
+    result = await control.execute(await request(clear_import_limit=True, clear_export_limit=True))
+    assert result["success"] and result["capabilities"]["unlimited_supported"] is True
+    assert writes == [{"site_info.max_site_meter_power_ac": 1_000_000_000,
+                       "site_info.min_site_meter_power_ac": -1_000_000_000}]
+    assert all(result["limits"][key]["unlimited"] and result["limits"][key]["value_w"] is None for key in m.FIELDS)
+    assert gateway["site_info"]["on_grid_solar_curtailment_enabled"] is False
+    state = await load()
+    # A cleared limit must not be planned as 0 W.
+    assert m.recorded_limits_w(state, state["identity"]) == (None, None)
+    snapshot = (await control.read())["snapshots"][-1]["snapshot_id"]
+    await control.execute(await request(operation="restore", snapshot_id=snapshot))
+    assert gateway["site_info"]["max_site_meter_power_ac"] == 12
+    assert gateway["site_info"]["min_site_meter_power_ac"] == -5
+    # The previous "no limit" value is itself restorable.
+    snapshot = (await control.read())["snapshots"][-1]["snapshot_id"]
+    await control.execute(await request(operation="restore", snapshot_id=snapshot))
+    assert gateway["site_info"]["min_site_meter_power_ac"] == -1_000_000_000
+
+
+@pytest.mark.asyncio
+async def test_clearing_one_limit_leaves_the_other_and_repeating_it_writes_nothing():
+    control, request, gateway, writes, _, load, _ = fixture()
+    await control.execute(await request(clear_export_limit=True, import_limit_w=9000))
+    assert writes == [{"site_info.max_site_meter_power_ac": 9, "site_info.min_site_meter_power_ac": -1_000_000_000}]
+    assert (await control.execute(await request(clear_export_limit=True)))["no_op"]
+    assert len(writes) == 1
+    state = await load()
+    assert m.recorded_limits_w(state, state["identity"]) == (9000, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("values", [
+    {"clear_export_limit": 1}, {"clear_export_limit": "true"}, {"clear_export_limit": None},
+    {"clear_export_limit": True, "export_limit_w": 5000}, {"clear_export_limit": False},
+    {"operation": "restore", "snapshot_id": "x", "clear_export_limit": True},
+    {"operation": "reconcile", "clear_import_limit": True},
+])
+async def test_ambiguous_clear_requests_never_reach_the_gateway(values):
+    control, request, _, writes, *_ = fixture()
+    with pytest.raises(ValueError):
+        await control.execute(await request(**values))
+    assert writes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("apply", [True, False])
+async def test_uncertain_clear_keeps_the_old_limit_until_reconciled(apply):
+    control, request, gateway, writes, behaviour, load, _ = fixture()
+    behaviour.update(ack=False, apply=apply)
+    with pytest.raises(ValueError):
+        await control.execute(await request(clear_export_limit=True))
+    state = await load()
+    assert m.recorded_limits_w(state, state["identity"])[1] == 5000
+    behaviour["now"] += 60
+    await control.execute(await request(operation="reconcile"))
+    state = await load()
+    assert state["transaction"]["phase"] == ("readback_confirmed" if apply else "rejected")
+    assert m.recorded_limits_w(state, state["identity"])[1] == (None if apply else 5000)
+    assert len(writes) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("readback", ["absent", "old"])
+async def test_clear_is_not_confirmed_by_a_missing_or_unchanged_field(readback):
+    control, request, gateway, writes, behaviour, load, _ = fixture()
+    behaviour["apply"] = False
+    original = control.write_document
+
+    async def write(*args):
+        result = await original(*args)
+        if readback == "absent":
+            gateway["site_info"].pop("min_site_meter_power_ac")
+        return result
+    control.write_document = write
+    with pytest.raises(ValueError, match="readback unconfirmed"):
+        await control.execute(await request(clear_export_limit=True))
+    assert (await load())["transaction"]["phase"] == "recovery_required"
+
+
+@pytest.mark.asyncio
+async def test_confirming_a_gateway_without_limits_does_not_plan_zero_watts():
+    control, request, gateway, _, _, load, _ = fixture()
+    await control.execute(await request(export_limit_w=2000))
+    gateway["site_info"].update(max_site_meter_power_ac=1_000_000_000, min_site_meter_power_ac=-1_000_000_000)
+    control.identity()["pairing"] = "replacement-key"
+    await control.execute(await request(operation="rebaseline", confirm_pairing_change=True), actor="admin")
+    assert m.recorded_limits_w(await load(), control.identity()) == (None, None)
+
+
+@pytest.mark.parametrize("raw,unlimited", [(-1e9, True), (1e9, False), (None, False), (-5, False), (-999_999, False)])
+def test_only_teslas_correctly_signed_value_means_no_limit(raw, unlimited):
+    config = {"site_info": {} if raw is None else {"min_site_meter_power_ac": raw}}
+    assert m.native_fields(config)["export_limit_w"]["unlimited"] is unlimited

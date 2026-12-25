@@ -281,6 +281,14 @@ set_native_site_limits:
           max: 1000000
           step: 1
           unit_of_measurement: W
+    clear_import_limit:
+      description: Remove the gateway's import limit. Use only with the set operation and without import_limit_w.
+      selector:
+        boolean:
+    clear_export_limit:
+      description: Remove the gateway's export limit. Use only if your network approval allows it, with the set operation and without export_limit_w.
+      selector:
+        boolean:
     request_id:
       required: true
       selector:

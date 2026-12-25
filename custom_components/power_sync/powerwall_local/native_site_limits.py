@@ -19,7 +19,11 @@ from .battery_output import digest, request_identity
 
 FIELDS = {"import_limit_w": ("max_site_meter_power_ac", 1),
           "export_limit_w": ("min_site_meter_power_ac", -1)}
+CLEAR_FIELDS = {"clear_import_limit": "import_limit_w", "clear_export_limit": "export_limit_w"}
 MAX_LIMIT_W = 1_000_000
+# Tesla gateways store this signed kW value to mean "no site limit". Writing it
+# keeps the field present, so a cleared limit is never confused with a failed read.
+UNLIMITED_KW = 1_000_000_000
 
 
 class SiteLimitError(ValueError):
@@ -56,6 +60,12 @@ def parse_config_json(blob):
     return result
 
 
+def is_unlimited(public, raw):
+    """Only Tesla's explicit, correctly signed value; never a missing field."""
+    return (type(raw) in (int, float) and math.isfinite(raw)
+            and raw * FIELDS[public][1] >= UNLIMITED_KW)
+
+
 def native_fields(config):
     info = config.get("site_info") if isinstance(config, dict) else None
     if not isinstance(info, dict):
@@ -67,8 +77,13 @@ def native_fields(config):
         supported = watts is not None and watts == watts.to_integral() and 0 <= watts <= MAX_LIMIT_W
         result[public] = {"present": key in info, "raw": raw,
                           "value_w": int(watts) if supported else None,
-                          "supported": supported}
+                          "supported": supported, "unlimited": is_unlimited(public, raw)}
     return result
+
+
+def selected_limit(field):
+    """Journal value: watts, None for an explicit no-limit, 0 when unusable."""
+    return field["value_w"] if field["supported"] else None if field["unlimited"] else 0
 
 
 def configuration_revision(document, identity):
@@ -110,7 +125,7 @@ def recorded_limits_w(state, identity):
         transaction = state.get("transaction") or {}
         if transaction.get("phase") in ("prepared", "submitted", "outcome_unknown", "recovery_required"):
             original = transaction.get("baseline", {}).get(public)
-            if original is not None:
+            if original is not None and not is_unlimited(public, original.get("raw")):
                 values.append(original.get("value_w") if original.get("supported") else 0)
             desired = transaction.get("updates", {}).get(f"site_info.{native}")
             if desired is not None:
@@ -146,19 +161,21 @@ def approved_envelope(data, state, identity, actor, now):
 
 
 def plan_changes(config, requested, approval, identity):
+    """Plan exact native writes. A requested value of None clears that limit."""
     current = native_fields(config)
     updates, baseline = {}, {}
     for public, watts in requested.items():
-        if public not in FIELDS or type(watts) is not int or not 0 <= watts <= MAX_LIMIT_W:
+        if public not in FIELDS or watts is not None and (
+                type(watts) is not int or not 0 <= watts <= MAX_LIMIT_W):
             raise SiteLimitError("invalid_site_limit")
         held = current[public]
         # A deliberate authenticated edit is authority for this limit. Legacy
         # approval records remain enforced until the new value is read back.
-        if held["supported"] and held["value_w"] == watts:
+        if held["unlimited"] if watts is None else held["supported"] and held["value_w"] == watts:
             continue
         key, sign = FIELDS[public]
         baseline[public] = held
-        updates[f"site_info.{key}"] = sign * watts / 1000
+        updates[f"site_info.{key}"] = sign * UNLIMITED_KW if watts is None else sign * watts / 1000
     return updates, baseline
 
 
@@ -199,7 +216,7 @@ class NativeSiteLimits:
                 "limits": fields, "approval": state.get("approval", {}),
                 "transaction": state.get("transaction"), "snapshots": state.get("snapshots", []),
                 "capabilities": {"readable": document is not None, "writable": writable, "block_reason": reason,
-                    "zero_is_a_limit": True, "unlimited_supported": False,
+                    "zero_is_a_limit": True, "unlimited_supported": True,
                     "absent_field_restore_supported": False, "physical_enforcement_verified": False,
                     "identity_rebaseline_required": not same_identity,
                     "rebaseline_block_reason": rebaseline_reason}}
@@ -209,7 +226,7 @@ class NativeSiteLimits:
         guard = lambda own: self.guard(own) and (not automatic or self.automatic_guard())
         if not isinstance(data, dict) or set(data) - {
             "operation", "request_id", "expected_config_revision", "expected_approval_revision",
-            "import_limit_w", "export_limit_w", "snapshot_id", "confirm_installation_limits",
+            "import_limit_w", "export_limit_w", *CLEAR_FIELDS, "snapshot_id", "confirm_installation_limits",
             "document_reference", "approval_date", "entry_id", "confirm_pairing_change",
         }:
             raise SiteLimitError("invalid_site_limit_request")
@@ -217,6 +234,11 @@ class NativeSiteLimits:
         operation = data.get("operation", "set")
         if operation not in ("set", "restore", "approve", "reconcile", "rebaseline"):
             raise SiteLimitError("invalid_site_limit_operation")
+        clearing = [public for flag, public in CLEAR_FIELDS.items() if data.get(flag) is True]
+        # Removing a limit must be deliberate: no truthy values, no mixed intent.
+        if (any(type(data[flag]) is not bool for flag in CLEAR_FIELDS if flag in data)
+                or clearing and (operation != "set" or any(data.get(key) is not None for key in clearing))):
+            raise SiteLimitError("invalid_site_limit_clear")
         async with self.lock:
             state = await self.load() or {}
             identity = self.identity()
@@ -247,7 +269,7 @@ class NativeSiteLimits:
                 archived = {key: value for key, value in state.items() if key != "archives"}
                 fields = native_fields(document["config"])
                 replacement = {"identity": identity, "approval": {},
-                    "operational": {key: item["value_w"] if item["supported"] else 0 for key, item in fields.items()},
+                    "operational": {key: selected_limit(item) for key, item in fields.items()},
                     "archives": (state.get("archives", []) + [archived])[-8:],
                     "requests": state.get("requests", {}),
                     "rebaseline_previous_operation_id": prior.get("operation_id"),
@@ -309,8 +331,7 @@ class NativeSiteLimits:
                 for key in keys:
                     if desired:
                         state.get("approval", {}).pop(key, None)
-                    watts = fields[key]["value_w"]
-                    state.setdefault("operational", {})[key] = int(watts) if fields[key]["supported"] and float(watts).is_integer() else 0
+                    state.setdefault("operational", {})[key] = selected_limit(fields[key])
                 if desired and not any(item["snapshot_id"] == previous["operation_id"] for item in state.get("snapshots", [])):
                     state["snapshots"] = (state.get("snapshots", []) + [{"snapshot_id": previous["operation_id"], "identity": identity,
                         "baseline": previous["baseline"], "desired": {key: fields[key]["raw"] for key in keys}}])[-16:]
@@ -323,6 +344,7 @@ class NativeSiteLimits:
             if data.get("expected_config_revision") != configuration_revision(document, identity):
                 raise SiteLimitError("configuration_revision_conflict")
             requested = {key: data[key] for key in FIELDS if data.get(key) is not None}
+            requested.update(dict.fromkeys(clearing))
             if operation == "restore":
                 saved = next((item for item in state.get("snapshots", []) if item["snapshot_id"] == data.get("snapshot_id")), None)
                 if saved is None or saved.get("identity") != identity:
@@ -332,6 +354,9 @@ class NativeSiteLimits:
                 for public, held in saved["baseline"].items():
                     if fields[public]["raw"] != saved["desired"][public] or not fields[public]["present"]:
                         raise SiteLimitError("saved_limit_externally_modified")
+                    if held["present"] and is_unlimited(public, held["raw"]):
+                        requested[public] = None
+                        continue
                     if not held["present"] or not held["supported"] or not float(held["value_w"]).is_integer():
                         raise SiteLimitError("saved_limit_restoration_unsupported")
                     requested[public] = int(held["value_w"])
@@ -387,7 +412,8 @@ class NativeSiteLimits:
                     raise SiteLimitError("site_limit_outcome_unknown")
                 observed = await self.read_document()
                 fields = native_fields(observed["config"])
-                if any(fields[key]["value_w"] != value for key, value in requested.items()):
+                if any(not fields[key]["unlimited"] if value is None else fields[key]["value_w"] != value
+                       for key, value in requested.items()):
                     raise SiteLimitError("site_limit_readback_unconfirmed")
                 transaction["phase"] = "readback_confirmed"
                 transaction["readback_hash"] = observed["hash"]
