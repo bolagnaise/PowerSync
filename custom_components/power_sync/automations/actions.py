@@ -77,6 +77,7 @@ from ..const import (
     TESLA_BLE_NUMBER_CHARGING_LIMIT,
     TESLA_BLE_BUTTON_WAKE_UP,
     TESLA_BLE_BINARY_ASLEEP,
+    TESLA_BLE_BINARY_PRESENT,
     TESLA_BLE_SENSOR_CHARGING_STATE,
     TESLA_BLE_SENSOR_COMMAND_RESULT,
     TESLA_BLE_SENSOR_CHARGING,
@@ -4025,6 +4026,9 @@ def _is_ble_available(hass: HomeAssistant, ble_prefix: str) -> bool:
 # completing a command. Keep the pre-write health probe separate and short.
 _TESLA_BLE_COMMAND_CONFIRMATION_SECONDS = 35
 _TESLA_BLE_SESSION_PROBE_SECONDS = 10
+# Cars share a multi-car bridge's Bluetooth link in turns of up to 60 s, and a
+# request waits for its car's turn. Wait longer than one full turn.
+_TESLA_BLE_CHANGE_ONLY_AWAKE_SECONDS = 80
 _TESLA_BLE_READBACK_REFRESH_AT = (2.0, 12.0, 24.0)
 _TESLA_BLE_WAKE_FRESHNESS_SECONDS = 120
 # The generic ESPHome Tesla BLE package exposes this as a button.  Keep this
@@ -4994,6 +4998,23 @@ async def _wake_tesla_ble(
                     return True
                 return False
 
+            # This firmware answers Wake for an awake car with a status poll,
+            # and publishes nothing when the answer is unchanged. A car that
+            # was really asleep changes ``asleep`` to on within this time.
+            if (
+                asyncio.get_running_loop().time() - start_time
+                >= _TESLA_BLE_CHANGE_ONLY_AWAKE_SECONDS
+                and _tesla_ble_change_only_awake(hass, ble_prefix, charge_target)
+            ):
+                _LOGGER.info(
+                    "Tesla BLE %s: car was already awake; its bridge reports only changes",
+                    ble_prefix,
+                )
+                if await current():
+                    retry_after.pop(ble_prefix, None)
+                    return True
+                return False
+
             if not retried_after_asleep and fresh_same_bridge_asleep():
                 if not await current():
                     return False
@@ -5277,6 +5298,77 @@ def _tesla_ble_charging_reply_after(
     return False
 
 
+def _tesla_ble_change_only_awake(
+    hass: HomeAssistant, ble_prefix: str, target_entity: str | None
+) -> bool:
+    """Whether a bridge that publishes only changes currently reads its car awake.
+
+    Limited to bridges with a per-car Present sensor and no connection or
+    receipt sensors. They publish ``asleep`` when it changes, so an unchanged
+    "off" is the current state while the car stays in range (Discord #480).
+    """
+    from ..tesla_ble import get_tesla_ble_companion_state, get_tesla_ble_nearby_since
+
+    if not target_entity or get_tesla_ble_nearby_since(hass, ble_prefix) is None:
+        return False
+    asleep_entity = TESLA_BLE_BINARY_ASLEEP.format(prefix=ble_prefix)
+    asleep = hass.states.get(asleep_entity)
+    if asleep is None or str(asleep.state).strip().lower() != "off":
+        return False
+    if any(
+        get_tesla_ble_companion_state(hass, asleep_entity, suffix) is not None
+        for suffix in ("_sample", "_received")
+    ):
+        return False
+    return _tesla_ble_same_esphome_device(
+        hass, target_entity,
+        asleep_entity, TESLA_BLE_BINARY_PRESENT.format(prefix=ble_prefix),
+    )
+
+
+def _tesla_ble_same_esphome_device(
+    hass: HomeAssistant, target_entity: str, *entity_ids: str
+) -> bool:
+    """Whether every entity is enabled on the target's own ESPHome device."""
+    try:
+        registry = er.async_get(hass)
+        rows = [registry.async_get(item) for item in (target_entity, *entity_ids)]
+    except Exception:
+        return False
+    if any(
+        row is None or getattr(row, "disabled_by", None) is not None
+        or str(getattr(row, "platform", "")).lower() != "esphome"
+        or not getattr(row, "config_entry_id", None) or not getattr(row, "device_id", None)
+        for row in rows
+    ):
+        return False
+    return len({(row.config_entry_id, row.device_id) for row in rows}) == 1
+
+
+def _tesla_ble_change_only_idle(
+    hass: HomeAssistant, ble_prefix: str, target_entity: str | None
+) -> bool:
+    """Whether such a bridge reads its awake car plugged in and stopped.
+
+    Nothing changes on an idle car, so no newer charging value can ever arrive
+    before a Start. The Start itself is still confirmed by a real change.
+    """
+    from ..tesla_ble import get_tesla_ble_charging_state, get_tesla_ble_companion_state
+
+    charging = get_tesla_ble_charging_state(hass, ble_prefix)
+    if charging is None or str(charging.state).strip().lower() != "stopped":
+        return False
+    if any(
+        get_tesla_ble_companion_state(hass, charging.entity_id, suffix) is not None
+        for suffix in ("_sample", "_received")
+    ):
+        return False
+    return (
+        _tesla_ble_change_only_awake(hass, ble_prefix, target_entity)
+        and _tesla_ble_same_esphome_device(hass, target_entity, charging.entity_id)
+    )
+
+
 def _tesla_ble_probe_cutoff(started_at: datetime) -> datetime:
     """Return the freshness cutoff for a vehicle reply to a BLE probe.
 
@@ -5400,6 +5492,7 @@ async def _tesla_ble_prepare_mutation(
     stock_token: tuple[Any, Any, Any, Any, Any, tuple[str, str, str], Any, bool]
     | None
     | object = _TESLA_BLE_STOCK_TOKEN_UNSET,
+    accept_unchanged_idle: bool = False,
 ) -> bool:
     """Establish a fresh vehicle session before any BLE mutation.
 
@@ -5574,6 +5667,14 @@ async def _tesla_ble_prepare_mutation(
         ):
             return True
         remaining = deadline - asyncio.get_running_loop().time()
+        if (
+            remaining <= 0
+            and accept_unchanged_idle
+            and _tesla_ble_change_only_idle(hass, ble_prefix, target_entity)
+        ):
+            # The refresh was requested and an idle car had nothing new to
+            # publish. Never used for Stop, which could not be confirmed.
+            return True
         if remaining <= 0:
             _LOGGER.warning(
                 "Tesla BLE %s: force-data-update produced no fresh charge "
@@ -6212,6 +6313,7 @@ async def _start_ev_charging_ble(
             wake_first=True,
             expected_identity=expected_identity,
             charge_binding_holder=charge_binding_holder,
+            accept_unchanged_idle=True,
             stock_token=stock_token,
         ):
             _tesla_ble_start_withheld(hass, ble_prefix, "no confirmed vehicle session")
@@ -6692,6 +6794,7 @@ async def _set_ev_charging_amps_ble(
             wake_first=False,
             expected_identity=expected_identity,
             charge_binding_holder=charge_binding_holder,
+            accept_unchanged_idle=True,
             stock_token=stock_token,
         ):
             return False
@@ -6924,6 +7027,13 @@ def _tesla_ble_reported_setting_satisfied(
         changed_at = changed_at.replace(tzinfo=dt_timezone.utc)
     if (now - changed_at).total_seconds() <= _TESLA_BLE_COMMAND_CONFIRMATION_SECONDS:
         return False
+    if _tesla_ble_change_only_idle(hass, ble_prefix, amps_entity):
+        # An idle car that already has this setting would publish nothing, so
+        # the write could never be confirmed and would delay the Start.
+        try:
+            return abs(float(number.state) - target_amps) < 0.1
+        except (TypeError, ValueError):
+            return False
     measured = get_tesla_ble_charge_current_state(hass, ble_prefix)
     try:
         if (
