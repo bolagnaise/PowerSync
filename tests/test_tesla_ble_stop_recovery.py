@@ -1219,6 +1219,198 @@ async def test_readded_ble_stop_rejects_previous_challenge_after_preparing_a_new
     assert len(stop._live_refs(case.runtime)) == 2
 
 
+def _replace_esphome_entry(case, entry_id):
+    """Remove and re-add the board in ESPHome, as a re-flash does."""
+    old = case.active.entry_id
+    case.config_entries.pop(old)
+    case.active.entry_id = entry_id
+    case.config_entries[entry_id] = case.active
+    for registration in case.registrations.values():
+        if registration.config_entry_id == old:
+            registration.config_entry_id = entry_id
+
+
+async def _hold_stop(case, *, quarantine=False):
+    route = {"kind": "ble", "prefix": "bridge_a", "entity_id": "switch.bridge_a_charger"}
+    ticket = await recovery.async_begin_attempt(
+        case.hass, case.entry, case.aliases["bridge_a"], route, "stop", route["entity_id"])
+    assert ticket and await recovery.async_finish_attempt(ticket, "sent_unknown")
+    if quarantine:
+        await _seed_legacy_quarantine(ticket)
+
+
+@pytest_asyncio.fixture
+async def reflashed_bridge(readded_bridge):
+    """Ticket 264: many Stops under a bridge alias, a new key and changed settings."""
+    import base64
+
+    case = readded_bridge
+    # Clear the single VIN-keyed Stop left by the re-added fixture.
+    assert (await reflash_action(case))["success"]
+    case.calls.clear()
+    case.auth_calls.clear()
+    case.receipts["bridge_a"]["b"] = "e" * 16
+    for quarantine in (True, True, False):
+        await _hold_stop(case, quarantine=quarantine)
+    assert len(stop._live_refs(case.runtime)) == 5
+    case.saved_identity = recovery._identity(case.hass, "switch.bridge_a_charger")
+    _replace_esphome_entry(case, "reflashed-bridge")
+    case.active_key = case.active.data["noise_psk"] = base64.b64encode(bytes(range(32, 64))).decode()
+    case.entry.data["tesla_ble_vehicle_mapping"] = f"{VIN_A}:bridge_a"
+    return case
+
+
+async def reflash_action(case, **changes):
+    return await stop.async_recover_readded_ble_stop(
+        case.hass, case.entry, case.declared,
+        **{"confirm_complete_history": True, "step": "recover_reflashed", **changes})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ("encrypted", "unencrypted", "older_unique_id"))
+async def test_reflashed_bridge_clears_every_held_stop_on_its_hardware_address(reflashed_bridge, variant):
+    from power_sync.tesla_ble_recovery_status import ble_recovery_status
+
+    case = reflashed_bridge
+    if variant == "unencrypted":
+        case.active.data.pop("noise_psk")
+        case.active_key = None
+    status = ble_recovery_status(case.hass, case.entry)["recovery"]
+    assert status["binding_blockers"] == ["esphome_entry_changed", "pairing_settings_changed"]
+    assert status["candidate_service"] == "power_sync.recover_readded_ble_stop"
+    assert status["candidate_step"] == "recover_reflashed"
+    if variant == "older_unique_id":
+        old_id = "AA:BB:CC:DD:EE:FF-switch-charger"
+        for root in (case.runtime[recovery.RECOVERY_KEY],
+                     case.runtime[recovery._SIDECAR_STATE_KEY]["recovery"]):
+            changed = json.loads(json.dumps(root["vehicles"]).replace(case.saved_identity["unique_id"], old_id))
+            root["vehicles"].clear()
+            root["vehicles"].update(changed)
+        case.registrations["switch.bridge_a_charger"].unique_id = old_id
+    with pytest.raises(stop.StopRecoveryRefused, match="non_stop_or_unproven_history"):
+        await recover(case)
+    attempts = case.runtime[recovery.RECOVERY_KEY]["vehicles"][case.aliases["bridge_a"]]["attempts"]
+    held = [aid for aid, row in attempts.items() if not row.get("recovery_retired")]
+    assert len(held) == 3
+
+    result = await reflash_action(case)
+
+    assert result["success"]
+    assert case.auth_calls == ["connect", "device_info", "disconnect"]
+    assert [action for _, action, _ in case.calls] == ["prepare", "commit"]
+    assert not stop._live_refs(case.runtime)
+    incident = case.store.value["incidents"][result["incident_id"]]
+    assert incident["historical_outcome"] == "unknown" and incident["activation_pending"] is False
+    proof = incident["scope_basis"]["producer_continuity"]
+    assert proof["method"] == "hardware_address" and proof["mac"] == case.mac
+    assert [item["config_entry_id"] for item in proof["originals"]] == ["readded-bridge"]
+    saved = case.store.value["recovery"]["vehicles"][case.aliases["bridge_a"]]["attempts"]
+    assert all(saved[aid]["outcome"] == "sent_unknown" and saved[aid]["recovery_retired"] for aid in held)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant,reason", (
+    ("wrong_live_mac", "authenticated_bridge_mismatch"),
+    ("other_board", "original_bridge_registry_mismatch"),
+    ("other_entry_mac", "current_bridge_registry_mismatch"),
+    ("old_entry_present", "original_bridge_registry_mismatch"),
+    ("start", "non_stop_or_unproven_history"),
+    ("wrong_vin", "vehicle_identity_or_generation_mismatch"),
+    ("unconfirmed", "complete_historical_inventory_confirmation_required"),
+    ("response", "invalid_bridge_continuity_step"),
+    ("not_replaced", "bridge_was_not_replaced"),
+    ("charging", "fresh_stopped_vehicle_proof_unavailable"),
+))
+async def test_reflashed_bridge_keeps_stops_held_without_matching_evidence(reflashed_bridge, variant, reason):
+    case = reflashed_bridge
+    changes = {}
+    if variant == "wrong_live_mac":
+        case.reported_mac = "aabbccddee01"
+    elif variant == "other_board":
+        case.registrations["switch.bridge_a_charger"].unique_id = "AA:BB:CC:DD:EE:01/0/switch/Charger"
+    elif variant == "other_entry_mac":
+        case.active.unique_id = "aabbccddee01"
+    elif variant == "old_entry_present":
+        case.config_entries["readded-bridge"] = types.SimpleNamespace(domain="esphome", data={})
+    elif variant == "start":
+        for root in (case.runtime[recovery.RECOVERY_KEY], case.runtime[recovery._SIDECAR_STATE_KEY]["recovery"]):
+            rows = root["vehicles"][case.aliases["bridge_a"]]["attempts"].values()
+            next(row for row in rows if not row.get("recovery_retired"))["operation"] = "start"
+    elif variant == "wrong_vin":
+        case.declared[0] = {**case.declared[0], "vin": VIN_B}
+    elif variant == "unconfirmed":
+        changes["confirm_complete_history"] = False
+    elif variant == "response":
+        changes["response"] = "0" * 64
+    elif variant == "not_replaced":
+        _replace_esphome_entry(case, "readded-bridge")
+    elif variant == "charging":
+        def charging(_, receipt):
+            if receipt["m"] in {"q", "v"}:
+                receipt.update(m="v", s=receipt["s"] + 1, t=receipt["t"] + 1500, a=16, w=3600, c="C")
+        case.hook["read"] = charging
+        case.frozen.add("bridge_a")
+    with pytest.raises(stop.StopRecoveryRefused, match=reason):
+        await reflash_action(case, **changes)
+    assert [action for _, action, _ in case.calls] == (["prepare"] if variant == "charging" else [])
+    assert len(stop._live_refs(case.runtime)) == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", (None, "added_stop", "reflashed_again"))
+async def test_reflashed_recovery_can_be_retried_after_a_failed_attempt(reflashed_bridge, change):
+    case = reflashed_bridge
+    case.frozen.add("bridge_a")
+    with pytest.raises(stop.StopRecoveryRefused, match="fresh_stopped_vehicle_proof_unavailable"):
+        await reflash_action(case)
+    case.frozen.clear()
+    if change == "added_stop":
+        await _hold_stop(case)
+    elif change == "reflashed_again":
+        _replace_esphome_entry(case, "reflashed-twice")
+    result = await reflash_action(case)
+    assert result["success"] and not stop._live_refs(case.runtime)
+    assert [action for _, action, _ in case.calls] == ["prepare", "prepare", "commit"]
+
+
+@pytest.mark.asyncio
+async def test_recovery_interrupted_before_the_reflash_continues_afterwards(reflashed_bridge):
+    """Re-flashing is a likely reaction to a failed recovery; it must not strand the hold."""
+    case = reflashed_bridge
+    del case.entry.data["tesla_ble_vehicle_mapping"]
+    _replace_esphome_entry(case, "readded-bridge")
+    case.frozen.add("bridge_a")
+    with pytest.raises(stop.StopRecoveryRefused, match="fresh_stopped_vehicle_proof_unavailable"):
+        await recover(case)
+    case.frozen.clear()
+    _replace_esphome_entry(case, "reflashed-bridge")
+    assert (await reflash_action(case))["success"]
+    assert not stop._live_refs(case.runtime)
+
+
+@pytest.mark.asyncio
+async def test_reflashed_release_finishes_an_interrupted_unlock_on_the_same_board_only(reflashed_bridge):
+    case = reflashed_bridge
+
+    async def interrupt_commit(prefix, action):
+        if action == "commit":
+            raise stop.StopRecoveryRefused("connection_lost")
+
+    case.hook["call"] = interrupt_commit
+    with pytest.raises(stop.StopRecoveryRefused, match="connection_lost"):
+        await reflash_action(case)
+    case.runtime.pop(recovery.RECOVERY_KEY)
+    case.runtime.pop(recovery._SIDECAR_LOADED_KEY)
+    assert await recovery.async_load_recovery_state(case.hass, case.entry)
+    case.hook["call"] = None
+    case.active.unique_id = "aabbccddee01"
+    with pytest.raises(stop.StopRecoveryRefused, match="completed_recovery_scope_changed"):
+        await reflash_action(case)
+    case.active.unique_id = case.mac
+    assert (await reflash_action(case))["success"]
+    assert [action for _, action, _ in case.calls] == ["prepare", "commit", "commit"]
+
+
 @pytest.mark.asyncio
 async def test_fleet_command_history_does_not_refuse_bridge_recovery(inventory):
     """Live 2026-11-30: a second car's unknown Fleet Stop (no bridge prefix)
