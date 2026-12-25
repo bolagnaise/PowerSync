@@ -456,6 +456,8 @@ def _targets_tesla_ble_connection(hass: HomeAssistant, target: Any) -> bool:
 # The Generic Charger form accepts a switch or an input_boolean helper that the
 # operator's own automation maps to the charger; both expose turn_on/turn_off.
 _GENERIC_CHARGER_SWITCH_DOMAINS = ("switch", "input_boolean")
+# hass.data key: switch entity_id -> time PowerSync last asked it to turn off.
+_GENERIC_SWITCH_STOPS_KEY = "power_sync_generic_switch_stops"
 
 
 def _generic_charger_switch_domain(entity_id: Any) -> str | None:
@@ -472,10 +474,26 @@ async def _stop_generic_charger_switch(hass: HomeAssistant, entity_id: str) -> b
     domain = _generic_charger_switch_domain(entity_id)
     if domain is None or _targets_tesla_ble_connection(hass, entity_id):
         return False
+    # Recorded before the call: a failed or slow stop may still take effect.
+    hass.data.setdefault(_GENERIC_SWITCH_STOPS_KEY, {})[
+        str(entity_id).strip()
+    ] = datetime.now(dt_timezone.utc)
     await hass.services.async_call(
         domain, "turn_off", {"entity_id": str(entity_id).strip()}, blocking=True
     )
     return True
+
+
+def _generic_charger_needs_reset(hass: HomeAssistant, entity_id: str) -> bool:
+    """Return whether the paired connector needs an off/on cycle to restart."""
+    if not entity_id.endswith("_charge_control"):
+        return False
+    charger_id = entity_id.removeprefix("switch.").removesuffix("_charge_control")
+    connector_state = hass.states.get(f"sensor.{charger_id}_status_connector")
+    return (
+        connector_state is not None
+        and str(connector_state.state).lower() == "finishing"
+    )
 
 
 @generic_entity_command
@@ -509,14 +527,7 @@ async def _start_generic_charger_switch(
             manual_failure, "switch_unavailable", entity_id
         )
         return False
-    connector_state = None
-    if entity_id.endswith("_charge_control"):
-        charger_id = entity_id.removeprefix("switch.").removesuffix("_charge_control")
-        connector_state = hass.states.get(f"sensor.{charger_id}_status_connector")
-    needs_reset = (
-        connector_state is not None
-        and str(connector_state.state).lower() == "finishing"
-    )
+    needs_reset = _generic_charger_needs_reset(hass, entity_id)
 
     if (
         switch_state is not None
@@ -558,6 +569,14 @@ async def _start_generic_charger_switch(
 _GENERIC_START_CONFIRMATION_TIMEOUT_SECONDS = DEFAULT_GENERIC_CHARGER_START_CONFIRMATION_TIMEOUT
 _GENERIC_START_CONFIRMATION_POLL_SECONDS = 1
 _GENERIC_ACTIVE_POWER_EPSILON_KW = 0.05
+# Vehicle clouds commonly report every 15-30 minutes. Older readings do not show
+# that a charger whose switch is already on is still charging.
+_GENERIC_ADOPTION_MAX_READING_AGE = timedelta(minutes=60)
+_GENERIC_NOT_CHARGING_STATUSES = frozenset({
+    "available", "preparing", "finishing", "faulted", "idle", "stopped",
+    "suspendedev", "suspendedevse", "suspended_ev", "suspended_evse",
+    "disconnected", "unplugged", "not_plugged_in", "not_charging",
+})
 
 
 def _generic_start_cleanup_is_current(
@@ -644,6 +663,49 @@ def _generic_start_confirmation_evidence(
             evidence.append(f"{power_entity}={power_kw:.2f}kW")
 
     return evidence
+
+
+def _generic_already_charging_evidence(
+    hass: HomeAssistant,
+    params: Dict[str, Any],
+) -> list[str]:
+    """Return evidence that an already-on Generic charger is charging.
+
+    No start command is sent to a switch that is already on, so nothing prompts
+    a slow cloud integration to report again. Its current readings are used
+    instead, unless they may be the aftermath of a stop PowerSync requested.
+    """
+    if (params.get("_generic_pending_start") or {}).get("cancelled"):
+        return []
+    switch_entity = str(params.get("charger_switch_entity") or "").strip()
+    switch = hass.states.get(switch_entity) if switch_entity else None
+    if (
+        switch is None
+        or str(switch.state).lower() != "on"
+        or _generic_charger_needs_reset(hass, switch_entity)
+    ):
+        return []
+    stopped_at = hass.data.get(_GENERIC_SWITCH_STOPS_KEY, {}).get(switch_entity)
+    if stopped_at is not None and not _datetime_is_after(
+        getattr(switch, "last_changed", None), stopped_at
+    ):
+        # The switch has not been seen to turn off and on again since our stop.
+        return []
+
+    status = hass.states.get(str(params.get("charger_status_entity") or "").strip())
+    if str(getattr(status, "state", "") or "").strip().lower() in (
+        _GENERIC_NOT_CHARGING_STATUSES
+    ):
+        return []
+    power = hass.states.get(str(params.get("charger_power_entity") or "").strip())
+    power_kw, power_available = _power_state_kw_reading(power)
+    if power_available and power_kw <= _GENERIC_ACTIVE_POWER_EPSILON_KW:
+        return []
+    return _generic_start_confirmation_evidence(
+        hass,
+        params,
+        datetime.now(dt_timezone.utc) - _GENERIC_ADOPTION_MAX_READING_AGE,
+    )
 
 
 async def _wait_for_generic_physical_start(
@@ -16834,11 +16896,23 @@ async def _set_vehicle_amps_unchecked(
 
                     before_turn_on = admit_switch_start
 
+                already_charging = (
+                    _generic_already_charging_evidence(hass, params)
+                    if confirmation_started_at is not None
+                    else []
+                )
                 if switch_entity and not await _start_generic_charger_switch(
                     hass, switch_entity, manual_failure, before_turn_on=before_turn_on
                 ):
                     return False
-                if confirmation_started_at is not None:
+                if already_charging:
+                    _LOGGER.info(
+                        "Generic charger %s was already charging (%s); taking over "
+                        "without a new start",
+                        switch_entity,
+                        ", ".join(sorted(already_charging)),
+                    )
+                elif confirmation_started_at is not None:
                     confirmed = False
                     confirmation_params = dict(params)
                     entry_options = getattr(config_entry, "options", {}) or {}

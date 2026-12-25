@@ -154,7 +154,7 @@ Ambiguous vehicle discovery blocks starts. A shared price rejection can still st
 
 Select the switch that can start and stop charging. Add confirmed status or measured power so PowerSync can verify starts. Select an amps entity for variable current and optional plug and SOC readings to enforce vehicle-specific conditions. A fallback SOC sensor is used only when the primary one is invalid or unavailable.
 
-Generic starts wait up to **150 seconds** by default for fresh status or measured positive power. Set **Generic charger start confirmation timeout** to **30–300 seconds** to suit your reporting interval. If confirmation is missing, PowerSync attempts a compensating stop unless a different owner has taken over. Later charging feedback is reconciled under the current ownership and external-start policy.
+Generic starts wait up to **150 seconds** by default for fresh status or measured positive power. Set **Generic charger start confirmation timeout** to **30–300 seconds** to suit your reporting interval. If the switch is already on and the latest reading, up to 60 minutes old, shows the car charging, Price Level takes over straight away without a new start. This suits vehicle integrations that report every 15 to 30 minutes. After PowerSync has asked the charger to stop, it waits until the switch has been seen off and on again before relying on that reading. If confirmation is missing, PowerSync attempts a compensating stop unless a different owner has taken over. Later charging feedback is reconciled under the current ownership and external-start policy.
 
 <a id="generic-chargers-with-onoff-control"></a>
 

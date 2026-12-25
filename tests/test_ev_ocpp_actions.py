@@ -7034,12 +7034,78 @@ def test_price_level_switch_only_initial_admission(
     assert hass.services.calls == expected_calls
     assert started is may_start
     if may_start:
-        assert elapsed == 90
+        # A car already charging is adopted from its current reading; only a real
+        # switch-on has to wait for the next cloud report.
+        assert elapsed == (0 if already_on else 90)
         assert actions._dynamic_ev_state[entry.entry_id]["generic_ev"]["current_amps"] == 32
     else:
         assert elapsed == 0
         assert not actions._dynamic_ev_state
         assert not entry_data.get("ev_ownership")
+
+
+@pytest.mark.parametrize(
+    ("case", "adopted"),
+    [
+        ("slow_cloud", True),
+        ("status_only", True),
+        ("restarted_after_our_stop", True),
+        ("after_our_stop", False),
+        ("reported_again_after_our_stop", False),
+        ("expired_reading", False),
+        ("zero_power", False),
+        ("suspended", False),
+        ("no_reading", False),
+    ],
+)
+def test_price_level_adopts_generic_car_that_is_already_charging(case, adopted):
+    """A 30-minute vehicle cloud cannot answer a start that sends no command."""
+    now = datetime.now(timezone.utc)
+    reported = now - timedelta(minutes=90 if case == "expired_reading" else 25)
+    if case == "reported_again_after_our_stop":
+        reported = now - timedelta(minutes=2)
+    switch = _State("switch.kona_ev_charging", "on", last_changed=(
+        now - timedelta(minutes=1) if case == "restarted_after_our_stop"
+        else now - timedelta(minutes=25)
+    ))
+    status = _State("sensor.kona_status", {
+        "status_only": "Charging", "suspended": "SuspendedEV",
+        "zero_power": "Charging",
+    }.get(case, "on"), last_updated=reported)
+    power = _State("sensor.kona_power", {
+        "status_only": "unavailable", "zero_power": "0", "no_reading": "unknown",
+    }.get(case, "3.4"), {"unit_of_measurement": "kW"}, last_updated=reported)
+    hass = _Hass([switch, status, power])
+    if case.endswith("after_our_stop"):
+        async def stop():
+            await actions._stop_generic_charger_switch(hass, switch.entity_id)
+        asyncio.run(stop())
+        stops = hass.data[actions._GENERIC_SWITCH_STOPS_KEY]
+        assert list(stops) == [switch.entity_id]
+        stops[switch.entity_id] = now - timedelta(minutes=3)
+        hass.services.calls.clear()
+
+    result = asyncio.run(actions._action_start_ev_charging_dynamic(hass, _Entry(), {
+        "dynamic_mode": "battery_target",
+        "owner_mode": "price_level_opportunity",
+        "vehicle_id": "generic_ev",
+        "charger_type": "generic",
+        "charger_switch_entity": switch.entity_id,
+        "charger_status_entity": status.entity_id,
+        "charger_power_entity": power.entity_id,
+        "require_physical_start_confirmation": True,
+        "_generic_start_confirmation_timeout_seconds": 0,
+    }))
+
+    assert result is adopted
+    if adopted:
+        assert hass.services.calls == []
+        assert actions._dynamic_ev_state["entry-1"]["generic_ev"]["active"] is True
+    else:
+        assert actions._dynamic_ev_state == {}
+        assert hass.services.calls == [
+            ("switch", "turn_off", {"entity_id": switch.entity_id}),
+        ]
 
 
 def test_price_level_switch_only_rechecks_import_after_wake(monkeypatch):
