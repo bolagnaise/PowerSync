@@ -21,7 +21,7 @@
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
       "number.py": "40580ccd7a21f43aa78d46c101c83f1da6a6eaf2f178d2ea8e2ecd299da14263",
       "sensor.py": "73a250ef7110b8b058bf78ca64d19165abd9d12e8455d5d681b511052db7dcc0",
-      "binary_sensor.py": "2a35b3dadb1a63f97f5ec8a1094c470d563717b87cceeb844b252894ccb049ae",
+      "binary_sensor.py": "9e30f56fc60218abd07f5b946961aef4531eb00e3dd2d73793ec0992fc4e3b64",
       "button.py": "69368d0dc0f8a1a9e336fed0da117103676670003db81d3360fc24bc0e6123b0",
       "automations/actions.py": "ea5b0fdf414de80f4c52b6209849fbe5e0900c62937ea490097d8cffc35e486c",
       "licensing/presentation.py": "86c40df621ad1a3c4d892da1d3989ed7fef405408e164e8ea171eb8dd380e76f",

@@ -99,6 +99,13 @@ battery, so there is no visible surplus. While the sensor is on, Solar Surplus
 can start an idle car at its minimum current to reveal the withheld solar, and
 it checks the result against fresh telemetry.
 
+From v2.12.2213, a grid export rule of **never**, including one set by
+PowerSync's curtailment, counts as zero export whatever the site limit is, as
+long as the grid is actually near 0. Solar Surplus can use this without a paired
+local gateway, although the sensor still needs one. While export is blocked
+there is no measured surplus above what the car already uses, so the car may
+stay near its minimum current.
+
 The sensor turns off once the car absorbs the withheld solar. If you build
 your own automation on it, use it to start charging and adjust the current
 from grid export. Keying the charger to the sensor's state makes it cycle on
