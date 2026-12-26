@@ -24403,6 +24403,11 @@ def test_ble_stop_is_not_sent_to_a_sleeping_stopped_car(asleep, state, command_a
                 "command": "start", "at": at.isoformat(), "success": True}
     assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") == expected
 
+    # A bridge that lost the car only remembers that it was asleep.
+    hass.states._states["binary_sensor.car_ble_status"] = _State(
+        "binary_sensor.car_ble_status", "off")
+    assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") is None
+
 
 @pytest.mark.parametrize("sent,expected", [(True, None), (None, None), (False, "stopped")])
 def test_ble_stop_is_not_skipped_on_a_reading_from_before_a_controller_restart(

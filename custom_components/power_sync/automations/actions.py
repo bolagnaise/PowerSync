@@ -12889,7 +12889,8 @@ def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | Non
         return None
     from ..tesla_ble import (
         get_tesla_ble_charge_power_state, get_tesla_ble_charging_state,
-        get_tesla_ble_native_sample_time, tesla_ble_states_share_bridge,
+        get_tesla_ble_connection_state, get_tesla_ble_native_sample_time,
+        tesla_ble_states_share_bridge,
     )
     from .ev_ownership import _entry_data, _ownership_loadpoint_id, get_ev_last_commands
 
@@ -12912,8 +12913,11 @@ def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | Non
     if any((now - at).total_seconds() > _BLE_STOP_SKIP_MAX_AGE_SECONDS for at in sampled):
         asleep = hass.states.get(TESLA_BLE_BINARY_ASLEEP.format(prefix=prefix))
         asleep_since = getattr(asleep, "last_changed", None)
+        # Without a live link to the car, asleep is only the last known state.
+        link = get_tesla_ble_connection_state(hass, prefix)
         if (
-            asleep is None or str(asleep.state).strip().lower() != "on"
+            link is None or str(link.state).strip().lower() != "on"
+            or asleep is None or str(asleep.state).strip().lower() != "on"
             or asleep_since is None
             or not tesla_ble_states_share_bridge(hass, prefix, asleep)
         ):
@@ -16006,6 +16010,8 @@ def _shared_circuit_boost_reason(
             owner_family(params.get("owner_mode")) in {"boost", "manual"}
             and params.get("dynamic_mode") != "solar_surplus"
             and _shared_circuit_int(state.get("current_amps")) > 0
+            # A full car keeps its session and amps but draws nothing.
+            and "charge_complete_hold" not in state
         ):
             return "Waiting for another car's Boost or timed charge on the shared circuit"
     return None

@@ -883,6 +883,10 @@ def test_only_another_cars_running_boost_holds_spare_solar(
     assert bool(reason) is waits
     assert actions._shared_circuit_boost_reason(hass, _Entry(), "car_a") is None
 
+    # A boosted car that is already full keeps its session but draws nothing.
+    actions._dynamic_ev_state["entry-1"]["car_a"]["charge_complete_hold"] = {}
+    assert actions._shared_circuit_boost_reason(hass, _Entry(), "car_b") is None
+
 
 @pytest.mark.parametrize("owner_mode, dynamic_mode, waits", [
     ("smart_schedule_solar_surplus", "solar_surplus", True),
