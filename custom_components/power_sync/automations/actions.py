@@ -6270,6 +6270,21 @@ def _tesla_ble_start_refusal_backoff(hass: HomeAssistant, ble_prefix: str | None
     return str(record.get("reason") or "unspecified")
 
 
+# The config entry whose car is being started, for the writers below.
+_sigenergy_backup_release_entry: ContextVar[Any] = ContextVar(
+    "sigenergy_backup_release_entry", default=None
+)
+
+
+async def _release_sigenergy_backup_stop(hass: HomeAssistant) -> None:
+    """Let the charger supply the car again, once its Start is about to be sent."""
+    entry = _sigenergy_backup_release_entry.get()
+    if entry is not None:
+        from ..sigenergy_backup_stop import async_release_backup_stop
+
+        await async_release_backup_stop(hass, entry)
+
+
 async def _start_ev_charging_ble(
     hass: HomeAssistant,
     ble_prefix: str,
@@ -6364,6 +6379,7 @@ async def _start_ev_charging_ble(
                 f"{last_ev_submission_refusal() or 'no reason given'}",
             )
             return False
+        await _release_sigenergy_backup_stop(hass)
         if not await _tesla_ble_scope_current(
             hass, charger_entity, expected_identity, authorize, stock_token
         ):
@@ -7371,6 +7387,7 @@ async def _start_ev_charging_teslemetry_bt(
             return False
         if not await prepare_ev_submission(hass, entity_id, operation="start"):
             return False
+        await _release_sigenergy_backup_stop(hass)
         if not await _tesla_legacy_transport_authorized(authorize):
             return False
         await _tesla_call_service(
@@ -9461,6 +9478,8 @@ async def _run_modern_teslemetry_bluetooth(hass, entry, params, operation, value
 
     async def track_submission(submit):
         async def _tracked_submit():
+            if operation == "start":
+                await _release_sigenergy_backup_stop(hass)
             if not await _tesla_native_authority_current(authority):
                 raise RecoverySubmissionDenied(
                     "Tesla Bluetooth authority changed before provider handover"
@@ -12441,6 +12460,7 @@ async def _action_start_ev_charging(
     ev_provider = ev_config["ev_provider"]
     vehicle_vin = params.get("vehicle_vin")
     ble_prefix = _resolve_ble_prefix_for_vehicle(hass, config_entry, vehicle_vin)
+    _sigenergy_backup_release_entry.set(config_entry)
     stop_outside_window = params.get("stop_outside_window", False)
     # Reconciliation advances the producer generation. Capture this new
     # request's authority afterwards; an older closure must stay revoked.
@@ -12701,6 +12721,7 @@ async def _action_start_ev_charging(
                 return False
             if not admitted:
                 return False
+            await _release_sigenergy_backup_stop(hass)
             if not request_authority():
                 return None
             mutation = await _run_native_tesla_service_command(
@@ -13104,6 +13125,8 @@ async def _action_stop_ev_charging(
         )
         if (charging_entity and route is None and not force_tesla_stop_request
                 and not user_initiated and not bridge_first):
+            from ..sigenergy_backup_stop import unreachable_car_charging
+
             charging_state = hass.states.get(charging_entity)
             if charging_state and charging_state.state not in ("unavailable", "unknown"):
                 state_lower = charging_state.state.lower()
@@ -13113,6 +13136,12 @@ async def _action_stop_ev_charging(
                             "EV charging state is %s, but independent charging "
                             "detection requested an untracked stop; sending the "
                             "stop command",
+                            state_lower,
+                        )
+                    elif await unreachable_car_charging(hass, config_entry, vehicle_vin):
+                        _LOGGER.info(
+                            "EV charging state is %s, but the car cannot be reached "
+                            "and its charger measures it charging",
                             state_lower,
                         )
                     else:
@@ -13265,7 +13294,13 @@ async def _action_stop_ev_charging(
 
         return False
     try:
-        return await _dispatch_post_native_handoff()
+        stopped = await _dispatch_post_native_handoff()
+        if not stopped:
+            from ..sigenergy_backup_stop import async_backup_stop
+
+            if await async_backup_stop(hass, config_entry, params):
+                return True
+        return stopped
     finally:
         if native_cleanup_handoff:
             _tesla_release_native_cleanup_handoff(

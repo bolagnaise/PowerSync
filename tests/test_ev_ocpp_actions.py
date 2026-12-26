@@ -25952,3 +25952,187 @@ def test_ble_rate_an_idle_car_already_has_is_not_resent(monkeypatch):
     assert _run_change_only(
         monkeypatch, hass, lambda: actions._set_ev_charging_amps_ble(hass, "car", 16)) is True
     assert hass.services.calls == []
+
+
+class _FakeEvac:
+    """An EVAC with a car on it that draws whenever the charger is enabled."""
+
+    def __init__(self, *, charging=True, connected=True, obeys=True):
+        self.charging, self.connected, self.obeys = charging, connected, obeys
+        self.commands: list[str] = []
+        self.reads = 0
+
+    async def read_state(self):
+        self.reads += 1
+        return SimpleNamespace(
+            is_connected=self.connected,
+            is_charging=self.charging,
+            power_kw=6.9 if self.charging else 0.0,
+            raw_state=0x05 if self.charging else 0x02 if self.connected else 0x01,
+        )
+
+    async def stop_charging(self):
+        self.commands.append("stop")
+        if self.obeys:
+            self.charging = False
+        return True
+
+    async def start_charging(self, amps=None):
+        self.commands.append("start")
+        self.charging = True
+        return True
+
+    async def disconnect(self):
+        return None
+
+
+def _backup_stop_setup(monkeypatch, *, evac=None, link="off", prefixes="car",
+                       enabled=True, charger_type="evac"):
+    # Load only the planner, not the whole optimizer package.
+    optimization = types.ModuleType("power_sync.optimization")
+    optimization.__path__ = [str(ROOT / "optimization")]
+    monkeypatch.setitem(sys.modules, "power_sync.optimization", optimization)
+    importlib.import_module("power_sync.automations.ev_charging_planner")
+    backup = importlib.import_module("power_sync.sigenergy_backup_stop")
+    evac = evac or _FakeEvac()
+    saved: dict[str, object] = {}
+
+    class _Store:
+        def __init__(self, _hass, _version, key, **_kwargs):
+            self.key = key
+
+        async def async_load(self):
+            return saved.get(self.key)
+
+        async def async_save(self, data):
+            saved[self.key] = data
+
+    monkeypatch.setattr(sys.modules["homeassistant.helpers.storage"], "Store", _Store)
+    monkeypatch.setattr(backup, "_controller", lambda _connection: evac)
+    monkeypatch.setattr(backup, "_CONFIRM_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(backup, "_EXCHANGE_SECONDS", 0.2)
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={
+        "ev_provider": actions.EV_PROVIDER_TESLA_BLE,
+        "tesla_ble_entity_prefix": prefixes,
+        "sigenergy_backup_stop_enabled": enabled,
+        "sigenergy_charger_host": "192.0.2.10",
+        "sigenergy_charger_slave_id": 2,
+        "sigenergy_charger_type": charger_type,
+    })
+    hass = _Hass([
+        state for prefix in prefixes.split(",") for state in (
+            _State(f"switch.{prefix}_charger", "unavailable" if link == "off" else "off"),
+            _State(f"binary_sensor.{prefix}_ble_status", link),
+        )
+    ])
+    return backup, evac, entry, hass, saved
+
+
+def _backup_params():
+    return {"vehicle_vin": "ble_car", "vehicle_id": "ble_car", "stop_untracked": True}
+
+
+def test_unreachable_tesla_charging_on_evac_is_detected_and_stopped(monkeypatch):
+    """Live 2026-12-26: the car started on plug-in while its Bluetooth was down."""
+    backup, evac, entry, hass, saved = _backup_stop_setup(monkeypatch)
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+
+    async def scenario():
+        assert await planner.get_ev_location(hass, entry, "ble_car") == "home"
+        assert await planner.is_ev_plugged_in(hass, entry, "ble_car") is True
+        assert await planner.is_ev_actively_charging(hass, entry, "ble_car") is True
+        # The three questions share one Modbus read.
+        assert evac.reads == 1
+        assert await actions._action_stop_ev_charging(hass, entry, _backup_params()) is True
+        assert await planner.is_ev_actively_charging(hass, entry, "ble_car") is False
+        # A repeated Stop sees the held charger and sends nothing more.
+        assert await actions._action_stop_ev_charging(hass, entry, _backup_params()) is True
+
+    asyncio.run(scenario())
+    assert evac.commands == ["stop"]
+    assert saved[backup.store_key("entry-1")]["slave_id"] == 2
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"enabled": False},
+    {"link": "on"},
+    {"prefixes": "car,other"},
+    {"charger_type": "evdc"},
+    {"evac": _FakeEvac(charging=False)},
+], ids=["off", "reachable", "two-cars", "evdc", "not-charging"])
+def test_backup_stop_leaves_the_charger_alone(monkeypatch, kwargs):
+    _backup, evac, entry, hass, saved = _backup_stop_setup(monkeypatch, **kwargs)
+    monkeypatch.setattr(actions, "_stop_ev_charging_ble", AsyncMock(return_value=False))
+
+    result = asyncio.run(actions._action_stop_ev_charging(hass, entry, _backup_params()))
+
+    assert not result
+    assert evac.commands == []
+    assert not any(saved.values())
+
+
+def test_backup_stop_without_readback_is_not_reported_as_stopped(monkeypatch):
+    backup, evac, entry, hass, saved = _backup_stop_setup(
+        monkeypatch, evac=_FakeEvac(obeys=False))
+
+    assert not asyncio.run(actions._action_stop_ev_charging(hass, entry, _backup_params()))
+    assert evac.commands == ["stop"]
+    # The command may still take effect, so it stays recorded for release.
+    assert saved[backup.store_key("entry-1")]["host"] == "192.0.2.10"
+
+
+def test_backup_stop_is_not_used_when_the_tesla_was_last_seen_away(monkeypatch):
+    """The car on the charger is then somebody else's."""
+    _backup, evac, entry, hass, _saved = _backup_stop_setup(monkeypatch)
+    hass.data["power_sync"]["_ev_location_cache"] = {"ble_car": "not_home"}
+    planner = sys.modules["power_sync.automations.ev_charging_planner"]
+
+    assert asyncio.run(planner.is_ev_actively_charging(hass, entry, "ble_car")) is False
+    assert asyncio.run(planner.get_ev_location(hass, entry, "ble_car")) == "not_home"
+    assert (evac.reads, evac.commands) == (0, [])
+
+
+@pytest.mark.parametrize("connected,admitted,expected", [
+    (True, True, ["stop", "start", "car"]),
+    (False, True, ["stop", "car"]),
+    (True, False, ["stop"]),
+], ids=["same-plug-in", "unplugged-since", "start-refused"])
+def test_backup_stop_is_undone_only_as_the_car_start_is_sent(
+    monkeypatch, connected, admitted, expected
+):
+    """The hold survives a restart and a turned-off setting, and is used once."""
+    backup, evac, entry, hass, saved = _backup_stop_setup(monkeypatch)
+
+    async def prepared(*_args, charge_binding_holder, **_kwargs):
+        charge_binding_holder.append(())
+        return True
+
+    async def sent(*_args, **_kwargs):
+        evac.commands.append("car")
+
+    yes = AsyncMock(return_value=True)
+    start = {"vehicle_vin": "ble_car", "vehicle_id": "ble_car", "_user_initiated": True}
+
+    async def scenario():
+        assert await actions._action_stop_ev_charging(hass, entry, _backup_params()) is True
+        # Still unreachable: PowerSync must not start the car at the charger.
+        assert not await actions._action_start_ev_charging(hass, entry, dict(start))
+        assert evac.commands == ["stop"]
+
+        hass.data.pop(backup._RUNTIME_KEY)
+        entry.options["sigenergy_backup_stop_enabled"] = False
+        hass.states._states["switch.car_charger"].state = "off"
+        hass.states._states["binary_sensor.car_ble_status"].state = "on"
+        evac.connected = connected
+        monkeypatch.setattr(actions, "_tesla_ble_prepare_mutation", prepared)
+        monkeypatch.setattr(actions, "_tesla_ble_scope_current", yes)
+        monkeypatch.setattr(actions, "_tesla_ble_charge_data_binding", lambda *_a, **_k: ())
+        monkeypatch.setattr(actions, "prepare_ev_submission", AsyncMock(return_value=admitted))
+        monkeypatch.setattr(actions, "_tesla_call_service", sent)
+        monkeypatch.setattr(actions, "_wait_for_ble_command_readback", yes)
+        result = await actions._action_start_ev_charging(hass, entry, dict(start))
+        assert bool(result) is admitted
+
+    asyncio.run(scenario())
+    assert evac.commands == expected
+    assert bool(saved[backup.store_key("entry-1")]) is not admitted
