@@ -20376,7 +20376,9 @@ async def _dynamic_ev_update_surplus(
         and headroom.lease is None and not headroom.saved.get("pending")
     )
     if legacy_probe_allowed and optimizer_ceiling_amps != 0:
-        from ..never_export_ramp import slow_charge_hides_solar
+        from ..never_export_ramp import (
+            early_start_allowed, record_early_start, slow_charge_hides_solar,
+        )
         from ..solar_ev_headroom import idle_load_probe
 
         def _schedule_load_probe(record, seconds):
@@ -20391,19 +20393,27 @@ async def _dynamic_ev_update_surplus(
                 hass, expired, datetime.now(dt_timezone.utc) + timedelta(seconds=seconds)
             )
 
+        early_start = (
+            current_ev_kw <= _ACTIVE_EV_POWER_EPSILON_KW
+            and slow_charge_hides_solar(live_status, early_search_soc)
+            and early_start_allowed(entry_data.get("solar_ev_early_starts"), time.monotonic())
+        )
         load_probe_amps = idle_load_probe(
             entry_data, vehicle_id, state, live_status,
             eligible=_curtailed_full_battery_idle_ev_probe_kw(
                 live_status, current_ev_kw, params, hass
-            ) > 0 or (
-                current_ev_kw <= _ACTIVE_EV_POWER_EPSILON_KW
-                and slow_charge_hides_solar(live_status, early_search_soc)
-            ),
+            ) > 0 or early_start,
             min_amps=min_amps, power_kw=observed_current_power_kw,
             power_available=current_vehicle_power_available,
             clock=time.monotonic, utcnow=lambda: datetime.now(dt_timezone.utc),
             schedule=_schedule_load_probe,
         )
+        probe = entry_data.get("solar_ev_load_probe") or {}
+        if early_start and probe.get("phase") == "trial" and not probe.get("early"):
+            probe["early"] = True
+            entry_data["solar_ev_early_starts"] = record_early_start(
+                entry_data.get("solar_ev_early_starts"), time.monotonic()
+            )
         if load_probe_amps:
             # This is explicitly a finite experiment, never measured surplus.
             executable_available_amps = max(executable_available_amps, min(load_probe_amps, max_amps))

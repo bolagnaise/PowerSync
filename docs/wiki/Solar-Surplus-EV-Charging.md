@@ -134,7 +134,8 @@ Powerwall charges faster than 1 kW, ordinary Solar Surplus control already
 offers that power to the car.
 
 Slow charging does not prove that solar is hidden, so some trials will find
-nothing extra. After a trial, the rate drops far enough to leave the Powerwall
+nothing extra. Those are spaced further apart: up to 80 minutes for a charging
+car, and 1, 2, 4 hours and so on for starting an idle one. After a trial, the rate drops far enough to leave the Powerwall
 charging slowly. With **Charge the car and home battery together** on, the search still waits for 99%,
 because that setting reserves solar for the battery.
 

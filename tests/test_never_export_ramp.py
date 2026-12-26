@@ -244,3 +244,11 @@ def test_early_start_stays_clear_of_the_battery_minimum():
 
     assert early_start_soc(80) == 90
     assert early_start_soc(95) == 97
+
+
+def test_early_search_forgets_what_it_saw_before_a_stop():
+    memory = {"battery_floor_w": 500.0, "recovery_step": 0, "stepped_back_at": NOW}
+    assert _early(memory, amps=20, battery_power=-100.0) == 19
+    # An hour later the car is back at its minimum.
+    assert _early(memory, 3600, amps=5, battery_power=-450.0) == 5
+    assert _early(memory, 3665, amps=5, battery_power=-450.0) == 32

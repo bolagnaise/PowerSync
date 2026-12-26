@@ -50,6 +50,12 @@ EARLY_START_SOC = 90.0
 SLOW_CHARGE_MIN_W = 50.0
 SLOW_CHARGE_MAX_W = 1000.0
 SLOW_CHARGE_CONFIRM_SECONDS = 60.0
+# Slow charging can also just mean little sun, so tries that find nothing are
+# spaced further apart: the cooldown at most quadruples while charging, and an
+# idle car is started after 1, 2, 4... hours until half a day has passed.
+MAX_FRUITLESS_DOUBLINGS = 2
+EARLY_START_RETRY_SECONDS = 3600.0
+EARLY_START_FORGET_SECONDS = 12 * 3600.0
 _GRID_BALANCED_W = 100.0
 
 
@@ -77,6 +83,21 @@ def slow_charge_hides_solar(status: Mapping[str, Any], early_soc: float | None) 
         and SLOW_CHARGE_MIN_W <= -battery_w <= SLOW_CHARGE_MAX_W
         and solar_w > SLOW_CHARGE_MIN_W
     )
+
+
+def early_start_allowed(attempts: Mapping[str, float] | None, now: float) -> bool:
+    """Return True when an idle car may be started again before the battery is full."""
+    if not attempts:
+        return True
+    wait = EARLY_START_RETRY_SECONDS * 2 ** (attempts["count"] - 1)
+    return now - attempts["at"] >= min(wait, EARLY_START_FORGET_SECONDS)
+
+
+def record_early_start(attempts: Mapping[str, float] | None, now: float) -> dict[str, float]:
+    """Return the attempts to remember after starting an idle car early."""
+    if not attempts or now - attempts["at"] >= EARLY_START_FORGET_SECONDS:
+        return {"count": 1, "at": now}
+    return {"count": attempts["count"] + 1, "at": now}
 
 
 def never_export_rate(
@@ -109,8 +130,10 @@ def never_export_rate(
     ``early_soc`` is the level from which a search may start before the battery
     is full, or None to wait until it is. ``battery_keep_w`` is the charging that
     ordinary control would leave to the battery. Below full, ``battery_floor_w``
-    holds the charging to protect, and ``charge_lost`` the rate and charging at
-    the last drop made only because charging fell.
+    holds the charging to protect, and ``charge_lost`` the rate, charging and
+    time of the last drop made only because charging fell. ``trial_base`` is the
+    rate before the last such trial, ``trial_best`` the best rate covered since
+    and ``fruitless`` how many in a row found nothing. A search begun at full keeps its own rules until it ends.
     """
     grid_w, battery_w = _number(status.get("grid_power")), _number(status.get("battery_power"))
     soc = _number(status.get("battery_soc"))
@@ -120,13 +143,16 @@ def never_export_rate(
         memory.pop("trial_from")
         memory["stepped_back_at"] = now
     searching = "ceiling" in memory
-    early = early_soc is not None and soc is not None and soc < BATTERY_FULL_RESERVE_BYPASS_SOC
-    engaged = searching or "battery_floor_w" in memory
+    engaged = "battery_floor_w" in memory
+    early = (
+        early_soc is not None and soc is not None and soc < BATTERY_FULL_RESERVE_BYPASS_SOC
+        and (engaged or not searching)
+    )
     if early:
         soc_floor = early_soc - (SEARCH_SOC_MARGIN if engaged else 0.0)
     else:
         soc_floor = BATTERY_FULL_RESERVE_BYPASS_SOC - (SEARCH_SOC_MARGIN if searching else 0.0)
-        for key in ("battery_floor_w", "charge_lost", "slow_at"):
+        for key in ("battery_floor_w", "charge_lost", "slow_at", "trial_base", "trial_best", "fruitless"):
             memory.pop(key, None)
     if (
         status.get("tesla_export_blocked") is not True
@@ -163,10 +189,13 @@ def never_export_rate(
             memory.pop("deficit_at", None)
             return None
         covered = slow_charge_hides_solar(status, soc_floor)
-        slow = covered and (
-            sampled_at - memory.setdefault("slow_at", sampled_at)
-        ).total_seconds() >= SLOW_CHARGE_CONFIRM_SECONDS
-        if not covered:
+        if covered:
+            slow_from, seen_at = memory.get("slow_at", (sampled_at, sampled_at))
+            if (sampled_at - seen_at).total_seconds() > SAMPLE_MAX_AGE_SECONDS:
+                slow_from = sampled_at  # Not watched in between, such as after a stop.
+            memory["slow_at"] = (slow_from, sampled_at)
+            slow = (sampled_at - slow_from).total_seconds() >= SLOW_CHARGE_CONFIRM_SECONDS
+        else:
             memory.pop("slow_at", None)
         if not engaged and not slow:
             return None
@@ -186,9 +215,10 @@ def never_export_rate(
     settled = changed_at is None or (now - changed_at).total_seconds() >= SETTLE_SECONDS
 
     if early and settled and "charge_lost" in memory:
-        lost_rate, lost_charge_w = memory.pop("charge_lost")
+        lost_rate, lost_charge_w, lost_at = memory.pop("charge_lost")
         if (
             covered
+            and (now - lost_at).total_seconds() <= SETTLE_SECONDS + SAMPLE_MAX_AGE_SECONDS
             and min_amps <= current_amps < lost_rate
             and -battery_w < lost_charge_w + 0.5 * amp_watts
         ):
@@ -224,7 +254,7 @@ def never_export_rate(
                 return hold
         memory.pop("deficit_at", None)
         if covered and early:
-            memory["charge_lost"] = (current_amps, -battery_w)
+            memory["charge_lost"] = (current_amps, -battery_w, now)
         memory["stepped_back_at"] = now
         if "recovery_step" not in memory:
             memory["recovery_step"] = 1
@@ -237,6 +267,8 @@ def never_export_rate(
         step = max(1, math.ceil((deficit_w - tolerated_w) / amp_watts))
         return min(max(current_amps - step, min_amps), max_amps)
     memory.pop("deficit_at", None)
+    if settled and "trial_base" in memory:
+        memory["trial_best"] = max(current_amps, memory.get("trial_best", 0))
 
     stepped_back_at = memory.get("stepped_back_at")
     cooled_down = (
@@ -260,6 +292,16 @@ def never_export_rate(
         if early:
             if not slow:
                 return hold
+            if "trial_base" in memory:
+                found = memory.pop("trial_best", 0) > memory.pop("trial_base") + 1
+                memory["fruitless"] = 0 if found else memory.get("fruitless", 0) + 1
+            waits = 2 ** min(memory.get("fruitless", 0), MAX_FRUITLESS_DOUBLINGS)
+            if (
+                stepped_back_at is not None
+                and (now - stepped_back_at).total_seconds() < ROLLBACK_COOLDOWN_SECONDS * waits
+            ):
+                return hold
+            memory["trial_base"] = current_amps
             memory["battery_floor_w"] = min(battery_keep_w, -battery_w)
         memory.pop("recovery_step", None)
         memory.pop("target", None)

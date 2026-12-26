@@ -3972,10 +3972,11 @@ def _run_blocked_export_plant(
         # Solar follows the load up to what the panels can make; the Powerwall
         # is full, so it covers any shortfall by discharging.
         load_kw = 2.3 + plant["ev_kw"]
+        level = soc(plant["seconds"]) if callable(soc) else soc
         accepts = accepts_kw(plant["seconds"]) if callable(accepts_kw) else accepts_kw
         solar_kw = min(solar_at(plant["seconds"]), load_kw + accepts)
         data = {
-            "battery_level": soc, "solar_power": solar_kw, "grid_power": 0.0,
+            "battery_level": level, "solar_power": solar_kw, "grid_power": 0.0,
             "battery_power": load_kw - solar_kw + (extra_battery_kw if plant["ev_kw"] else 0.0), "load_power": 2.3,
             "home_load_basis": "excludes_ev", "ev_power": plant["ev_kw"],
             "last_update": utcnow(),
@@ -3983,7 +3984,7 @@ def _run_blocked_export_plant(
         data.update(export_limit_fields(
             SimpleNamespace(raw={"config": {"site_info": {"min_site_meter_power_ac": -16.0}}}),
             grid_kw=0.0, battery_kw=data["battery_power"], solar_kw=solar_kw,
-            soc_pct=soc, grid_connected=True, export_rule=export_rule,
+            soc_pct=level, grid_connected=True, export_rule=export_rule,
         ))
         return coordinator_data_to_ev_live_status(data)
 
@@ -4104,6 +4105,36 @@ def test_blocked_export_search_does_not_start_early(monkeypatch, options):
         "raise_rate": True, "soc": 95.0, "accepts_kw": 0.4, **options,
     })
     assert rates == []
+
+
+@pytest.mark.parametrize("options", [{"accepts_kw": 0.0}, {"accepts_kw": 0.3, "home_battery_minimum": 99}])
+def test_blocked_export_search_begun_at_full_survives_a_small_dip(monkeypatch, options):
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 14.0, minutes=60, raise_rate=True,
+        soc=lambda s: 99.5 if s < 900 else 98.9, **options,
+    )
+    assert rates[-1][1] == 32
+
+
+def test_blocked_export_early_start_backs_off_when_there_is_little_sun(monkeypatch):
+    """Only 0.5 kW reaches the battery because that is all the sun gives."""
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 2.8, minutes=360,
+        raise_rate=True, soc=92.0, accepts_kw=5.0,
+    )
+    stops = [at for at, value in rates if value == 0]
+    assert 1 <= len(stops) <= 3
+    assert all(b - a >= 3600 for a, b in zip(stops, stops[1:]))
+
+
+def test_blocked_export_early_trials_back_off_when_they_find_nothing(monkeypatch):
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 6.0, minutes=240,
+        raise_rate=True, soc=92.0, accepts_kw=5.0,
+    )
+    trials = [at for at, value in rates if value == 32]
+    assert 2 <= len(trials) <= 5
+    assert trials[-1] - trials[-2] >= 75 * 60
 
 
 @pytest.mark.parametrize("seconds_per_kw", [900, 2400])
