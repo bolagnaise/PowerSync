@@ -12292,6 +12292,27 @@ def _record_tesla_manual_key_failure(params: Dict[str, Any], error: Exception) -
         failure.update(provider="tesla", code="key_not_paired")
 
 
+def _outage_refuses_start(
+    hass: HomeAssistant, config_entry: ConfigEntry, params: Dict[str, Any], command: str,
+) -> bool:
+    """Refuse and record a start while an outage stops all car charging."""
+    from .ev_grid_outage import GRID_OUTAGE_REASON, ev_outage_stops_all_charging
+
+    if not ev_outage_stops_all_charging(hass, config_entry):
+        return False
+    from .ev_ownership import record_ev_refusal
+
+    record_ev_refusal(
+        hass, config_entry,
+        params.get("vehicle_vin") or params.get("vehicle_id") or DEFAULT_VEHICLE_ID,
+        command=command, reason=GRID_OUTAGE_REASON,
+    )
+    # Nothing was sent, so a refused Boost must not block the next one.
+    if isinstance(result := params.get("_boost_start_result"), dict):
+        result.setdefault("not_submitted", GRID_OUTAGE_REASON)
+    return True
+
+
 @guard_ev_control
 async def _action_start_ev_charging(
     hass: HomeAssistant,
@@ -12315,6 +12336,8 @@ async def _action_start_ev_charging(
     params.pop("_tesla_stock_recovery_attempted", None)
     charger_type = params.get("charger_type", "tesla")
 
+    if _outage_refuses_start(hass, config_entry, params, "start"):
+        return False
     from .shared_generic_charger import start_allowed
     if not start_allowed(hass, config_entry, params):
         return False
@@ -20425,6 +20448,25 @@ async def _dynamic_ev_update_surplus(
                     state["reason"] = "Discovering solar headroom under a bounded export-limit lease"
                 return
 
+    # With the export rule at never the meter cannot show spare solar, so the
+    # rate is found by trial instead. One car at a time: two would each read the
+    # other's step as their own result.
+    export_blocked_search = (
+        params.get("raise_rate_when_export_blocked") is True
+        and optimizer_ceiling_amps != 0
+        and not any(
+            other_id != vehicle_id and other.get("active") and (other.get("current_amps") or 0) > 0
+            for other_id, other in _dynamic_ev_state.get(entry_id, {}).items()
+        )
+    )
+    early_search_soc = None
+    if export_blocked_search and not allow_parallel and not calibration_drain:
+        # Parallel charging reserves solar for the battery, and a calibration
+        # moves it regardless, so neither shows whether solar is hidden.
+        from ..never_export_ramp import early_start_soc
+
+        early_search_soc = early_start_soc(min_soc)
+
     load_probe_amps = None
     from ..solar_surplus_config import get_stored_solar_surplus_config
     legacy_probe_allowed = headroom is None or (
@@ -20432,6 +20474,9 @@ async def _dynamic_ev_update_surplus(
         and headroom.lease is None and not headroom.saved.get("pending")
     )
     if legacy_probe_allowed and optimizer_ceiling_amps != 0:
+        from ..never_export_ramp import (
+            early_start_allowed, record_failed_early_start, slow_charge_hides_solar,
+        )
         from ..solar_ev_headroom import idle_load_probe
 
         def _schedule_load_probe(record, seconds):
@@ -20446,36 +20491,45 @@ async def _dynamic_ev_update_surplus(
                 hass, expired, datetime.now(dt_timezone.utc) + timedelta(seconds=seconds)
             )
 
+        early_start = (
+            current_ev_kw <= _ACTIVE_EV_POWER_EPSILON_KW
+            and slow_charge_hides_solar(live_status, early_search_soc)
+            and early_start_allowed(entry_data.get("solar_ev_early_starts"), time.monotonic())
+        )
         load_probe_amps = idle_load_probe(
             entry_data, vehicle_id, state, live_status,
             eligible=_curtailed_full_battery_idle_ev_probe_kw(
                 live_status, current_ev_kw, params, hass
-            ) > 0,
+            ) > 0 or early_start,
             min_amps=min_amps, power_kw=observed_current_power_kw,
             power_available=current_vehicle_power_available,
             clock=time.monotonic, utcnow=lambda: datetime.now(dt_timezone.utc),
             schedule=_schedule_load_probe,
         )
+        probe = entry_data.get("solar_ev_load_probe") or {}
+        if early_start and probe.get("phase") == "trial":
+            probe["early"] = True
+        if probe.get("early") and probe.get("state") is state:
+            if current_vehicle_power_available and observed_current_power_kw > 0.05:
+                probe["drew_power"] = True
+            if probe["phase"] == "accepted":
+                probe["early"] = False
+                entry_data.pop("solar_ev_early_starts", None)
+            elif probe["phase"] in {"cooldown", "expired"}:
+                probe["early"] = False
+                if probe.get("drew_power"):  # Otherwise the car never tried.
+                    entry_data["solar_ev_early_starts"] = record_failed_early_start(
+                        entry_data.get("solar_ev_early_starts"), time.monotonic()
+                    )
         if load_probe_amps:
             # This is explicitly a finite experiment, never measured surplus.
             executable_available_amps = max(executable_available_amps, min(load_probe_amps, max_amps))
             if optimizer_ceiling_amps is not None:
                 executable_available_amps = min(executable_available_amps, optimizer_ceiling_amps)
 
-    # With the export rule at never the meter cannot show spare solar, so the
-    # rate is raised in small steps instead. One car at a time: two would each
-    # read the other's step as their own result.
-    if (
-        params.get("raise_rate_when_export_blocked") is True
-        and load_probe_amps is None
-        and optimizer_ceiling_amps != 0
-        and effective_current_amps > 0
-        and not any(
-            other_id != vehicle_id and other.get("active") and (other.get("current_amps") or 0) > 0
-            for other_id, other in _dynamic_ev_state.get(entry_id, {}).items()
-        )
-    ):
+    if export_blocked_search and load_probe_amps is None and effective_current_amps > 0:
         from ..never_export_ramp import STATE_KEY, never_export_rate
+        from ..solar_surplus_config import get_household_buffer_kw
 
         ramp_amps = never_export_rate(
             state.setdefault(STATE_KEY, {}), live_status,
@@ -20484,6 +20538,14 @@ async def _dynamic_ev_update_surplus(
             ev_power_kw=observed_current_power_kw if current_vehicle_power_available else None,
             changed_at=state.get("_ev_rate_changed_at"),
             now=datetime.now(dt_timezone.utc),
+            early_soc=early_search_soc,
+            # Ordinary control leaves the battery the household buffer, or with
+            # the direct method everything it is already taking.
+            battery_keep_w=(
+                get_household_buffer_kw(params) * 1000
+                if params.get("surplus_calculation", "grid_based") == "grid_based"
+                else math.inf
+            ),
         )
         if ramp_amps is not None:
             executable_available_amps = ramp_amps
@@ -22686,14 +22748,19 @@ async def _dynamic_ev_update(
         })
         return
 
-    from .ev_grid_outage import GRID_OUTAGE_OWNER_FAMILIES, ev_grid_outage_active
+    from .ev_grid_outage import (
+        GRID_OUTAGE_OWNER_FAMILIES,
+        ev_grid_outage_active,
+        ev_outage_stops_all_charging,
+    )
     from .ev_ownership import owner_family
 
     # The mode's own executor stops this session. Until it has, do not adjust,
     # restart or wake the car from the Powerwall.
-    outage_hold = owner_family(
-        params.get("owner_mode")
-    ) in GRID_OUTAGE_OWNER_FAMILIES and ev_grid_outage_active(hass, config_entry)
+    outage_hold = (
+        owner_family(params.get("owner_mode")) in GRID_OUTAGE_OWNER_FAMILIES
+        and ev_grid_outage_active(hass, config_entry)
+    ) or ev_outage_stops_all_charging(hass, config_entry)
 
     # Check which mode we're in
     mode = params.get("dynamic_mode", "battery_target")
@@ -23504,6 +23571,8 @@ async def _action_start_ev_charging_dynamic(
     vehicle_id = params.get("vehicle_vin") or params.get("vehicle_id") or DEFAULT_VEHICLE_ID
     command = f"start_{params.get('owner_mode') or params.get('dynamic_mode', 'battery_target')}"
     async with _start_dynamic_lock:
+        if _outage_refuses_start(hass, config_entry, params, command):
+            return False
         if not start_allowed(hass, config_entry, params):
             record_ev_refusal(
                 hass, config_entry, vehicle_id, command=command,

@@ -4013,11 +4013,13 @@ def test_native_headroom_discovery_preserves_bootstrap_ramp_and_closes_export(
 
 def _run_blocked_export_plant(
     monkeypatch, *, export_rule, solar_at, minutes, raise_rate=False, car_max_amps=48,
-    other_car=False, actual_voltage=240, extra_battery_kw=0.0,
+    other_car=False, actual_voltage=240, extra_battery_kw=0.0, soc=99.5, accepts_kw=0.0,
+    **settings,
 ):
     """Run the real update loop on a full Powerwall whose solar follows load.
 
-    ``solar_at(seconds)`` is what the panels could make. Returns the commanded
+    ``solar_at(seconds)`` is what the panels could make and ``accepts_kw`` the
+    most the battery will take (or a function of the time). Returns the commanded
     ``(seconds, amps)`` pairs, the plant and the worst battery discharge.
     """
     from power_sync.automations.live_status import coordinator_data_to_ev_live_status
@@ -4029,7 +4031,7 @@ def _run_blocked_export_plant(
     state = _solar_surplus_state(current_amps=0)
     state["charging_started"] = False
     state["params"].update(
-        min_charge_amps=5, max_charge_amps=32, raise_rate_when_export_blocked=raise_rate,
+        min_charge_amps=5, max_charge_amps=32, raise_rate_when_export_blocked=raise_rate, **settings,
     )
     actions._dynamic_ev_state.clear()
     actions._dynamic_ev_state[entry.entry_id] = {vehicle_id: state}
@@ -4056,9 +4058,11 @@ def _run_blocked_export_plant(
         # Solar follows the load up to what the panels can make; the Powerwall
         # is full, so it covers any shortfall by discharging.
         load_kw = 2.3 + plant["ev_kw"]
-        solar_kw = min(solar_at(plant["seconds"]), load_kw)
+        level = soc(plant["seconds"]) if callable(soc) else soc
+        accepts = accepts_kw(plant["seconds"]) if callable(accepts_kw) else accepts_kw
+        solar_kw = min(solar_at(plant["seconds"]), load_kw + accepts)
         data = {
-            "battery_level": 99.5, "solar_power": solar_kw, "grid_power": 0.0,
+            "battery_level": level, "solar_power": solar_kw, "grid_power": 0.0,
             "battery_power": load_kw - solar_kw + (extra_battery_kw if plant["ev_kw"] else 0.0), "load_power": 2.3,
             "home_load_basis": "excludes_ev", "ev_power": plant["ev_kw"],
             "last_update": utcnow(),
@@ -4066,7 +4070,7 @@ def _run_blocked_export_plant(
         data.update(export_limit_fields(
             SimpleNamespace(raw={"config": {"site_info": {"min_site_meter_power_ac": -16.0}}}),
             grid_kw=0.0, battery_kw=data["battery_power"], solar_kw=solar_kw,
-            soc_pct=99.5, grid_connected=True, export_rule=export_rule,
+            soc_pct=level, grid_connected=True, export_rule=export_rule,
         ))
         return coordinator_data_to_ev_live_status(data)
 
@@ -4121,20 +4125,131 @@ def test_tesla_never_export_rule_starts_and_holds_surplus_charging(
         assert 0 not in amps
 
 
-def test_blocked_export_ramp_finds_hidden_solar_one_amp_at_a_time(monkeypatch):
-    """Discord #461: 7.6 kW was spare, but the car stayed at its minimum."""
+@pytest.mark.parametrize(("solar_kw", "best_amps"), [(9.9, 31), (5.9, 15), (14.0, 32)])
+def test_blocked_export_ramp_settles_within_minutes(monkeypatch, solar_kw, best_amps):
+    """Discord #244: climbing 1 A at a time used up the last hours of sun."""
     rates, plant = _run_blocked_export_plant(
-        monkeypatch, export_rule="never", solar_at=lambda _s: 9.9, minutes=50, raise_rate=True,
+        monkeypatch, export_rule="never", solar_at=lambda _s: solar_kw, minutes=20, raise_rate=True,
     )
-    first = next(i for i, (_at, value) in enumerate(rates) if value == 5)
-    steps = rates[first:]
-    for (at, amps), (next_at, next_amps) in zip(steps, steps[1:]):
-        if next_amps > amps:
-            assert next_amps == amps + 1
-            assert next_at - at >= 45
-    assert 30 <= steps[-1][1] <= 32
-    assert plant["worst_battery_kw"] <= 0.24
+    last_minimum = max(i for i, (_at, value) in enumerate(rates) if value == 5)
+    steps = rates[last_minimum:]
+    assert steps[1][1] == 32
+    assert steps[1][0] - steps[0][0] <= 60
+    settled = [value for at, value in steps if at <= steps[0][0] + 5 * 60][-1]
+    assert abs(settled - best_amps) <= 1
+    assert abs(steps[-1][1] - best_amps) <= 1
+    # Only the first trial draws hard, and only until the next usable reading.
+    if len(steps) > 2:
+        assert steps[2][0] - steps[1][0] <= 30
+    assert plant["ev_kw"] > 0
     assert 0 not in [value for _at, value in steps]
+
+
+@pytest.mark.parametrize(
+    ("solar_kw", "accepts_kw", "low", "high"),
+    [
+        (9.9, 0.4, 28, 31),   # 31.7 A spare, less what the battery takes
+        (9.9, 0.8, 28, 31),
+        (5.9, 0.4, 12, 15),
+        (14.0, 0.4, 32, 32),
+    ],
+)
+def test_blocked_export_search_starts_before_the_battery_is_full(
+    monkeypatch, solar_kw, accepts_kw, low, high,
+):
+    """Discord #244: slow charging near the top hides solar below 99% as well."""
+    rates, plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: solar_kw, minutes=20,
+        raise_rate=True, soc=95.0, accepts_kw=accepts_kw,
+    )
+    amps = [value for _at, value in rates]
+    assert amps[0] == 5
+    assert 32 in amps
+    trial_at = next(at for at, value in rates if value == 32)
+    settled = [value for at, value in rates if at <= trial_at + 5 * 60][-1]
+    assert low <= settled <= high
+    assert low <= amps[-1] <= high
+    assert 0 not in amps
+    # The battery keeps charging once the rate has settled.
+    assert solar_kw - 2.3 - plant["ev_kw"] >= 0.05
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"raise_rate": False},
+        {"soc": 88.0},
+        {"allow_parallel_charging": True},
+        {"home_battery_minimum": 98},
+        {"export_rule": "battery_ok"},
+        {"accepts_kw": 0.0},   # below full and taking nothing: no solar is spare
+    ],
+)
+def test_blocked_export_search_does_not_start_early(monkeypatch, options):
+    rates, _plant = _run_blocked_export_plant(monkeypatch, **{
+        "export_rule": "never", "solar_at": lambda _s: 9.9, "minutes": 15,
+        "raise_rate": True, "soc": 95.0, "accepts_kw": 0.4, **options,
+    })
+    assert rates == []
+
+
+@pytest.mark.parametrize("options", [{"accepts_kw": 0.0}, {"accepts_kw": 0.3, "home_battery_minimum": 99}])
+def test_blocked_export_search_begun_at_full_survives_a_small_dip(monkeypatch, options):
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 14.0, minutes=60, raise_rate=True,
+        soc=lambda s: 99.5 if s < 900 else 98.9, **options,
+    )
+    assert rates[-1][1] == 32
+
+
+def test_blocked_export_early_start_backs_off_when_there_is_little_sun(monkeypatch):
+    """Only 0.5 kW reaches the battery because that is all the sun gives."""
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 2.8, minutes=360,
+        raise_rate=True, soc=92.0, accepts_kw=5.0,
+    )
+    stops = [at for at, value in rates if value == 0]
+    assert 1 <= len(stops) <= 3
+    assert all(b - a >= 3600 for a, b in zip(stops, stops[1:]))
+
+
+def test_blocked_export_early_search_recovers_after_clouds(monkeypatch):
+    """The longer waits must not outlast a cloud or follow a start that worked."""
+    hour = 3600
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", minutes=240, raise_rate=True, soc=95.0, accepts_kw=0.4,
+        solar_at=lambda s: 5.0 if 3 * hour <= s < 3 * hour + 120 else 9.9,
+    )
+    assert any(value == 32 for at, value in rates if 3 * hour < at <= 3 * hour + 25 * 60)
+
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", minutes=130, raise_rate=True, soc=95.0, accepts_kw=0.4,
+        solar_at=lambda s: 1.0 if 3600 <= s < 4200 or 5400 <= s < 6000 else 9.9,
+    )
+    assert any(value == 5 for at, value in rates if 6000 < at <= 6000 + 15 * 60)
+
+
+def test_blocked_export_early_trials_back_off_when_they_find_nothing(monkeypatch):
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 6.0, minutes=240,
+        raise_rate=True, soc=92.0, accepts_kw=5.0,
+    )
+    trials = [at for at, value in rates if value == 32]
+    assert 2 <= len(trials) <= 5
+    assert trials[-1] - trials[-2] >= 75 * 60
+
+
+@pytest.mark.parametrize("seconds_per_kw", [900, 2400])
+def test_blocked_export_search_follows_a_battery_that_slows_down(monkeypatch, seconds_per_kw):
+    """Charging that tapers off by itself must not walk the car down."""
+    rates, plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 9.9, minutes=70,
+        raise_rate=True, soc=95.0, accepts_kw=lambda s: max(0.15, 1.5 - s / seconds_per_kw),
+    )
+    searched = [value for _at, value in rates[[v for _a, v in rates].index(32):]]
+    assert min(searched) >= 27
+    assert abs(plant["ev_kw"] / 0.24 - 30) <= 2
+    assert len(searched) <= 20
 
 
 def test_blocked_export_ramp_does_not_hunt_when_the_voltage_is_higher(monkeypatch):
@@ -4147,9 +4262,10 @@ def test_blocked_export_ramp_does_not_hunt_when_the_voltage_is_higher(monkeypatc
     steps = rates[first:]
     raises = [(at, b) for (_t, a), (at, b) in zip(steps, steps[1:]) if b > a]
     assert all(later - earlier >= 45 for (earlier, _a), (later, _b) in zip(raises, raises[1:]))
+    # One small recovery step after the first drop, then nothing for 20 minutes.
     cuts = [at for (_t, a), (at, b) in zip(steps, steps[1:]) if b < a]
-    for cut_at in cuts:
-        assert not any(cut_at < at < cut_at + 20 * 60 for at, _value in raises)
+    assert len([at for at, _value in raises if cuts[0] < at < cuts[0] + 20 * 60]) == 1
+    assert not any(cuts[1] < at < cuts[1] + 20 * 60 for at, _value in raises)
     assert steps[-1][1] in (13, 14, 15)
 
 
@@ -4174,8 +4290,8 @@ def test_blocked_export_ramp_backs_off_when_solar_falls_then_waits(monkeypatch):
     # One reading is enough for a large shortfall; 4.7 kW leaves 10 A.
     assert after[0][0] - cloud_at <= 10
     assert after[-1][1] in (10, 11)
-    # The next step up waits out the 20 minute cooldown.
-    assert all(later[1] <= earlier[1] for earlier, later in zip(after, after[1:]))
+    # One small recovery step, then no trial until the 20 minute cooldown ends.
+    assert [value for _at, value in after] == [10, 11, 10]
     assert plant["ev_kw"] > 0
 
 

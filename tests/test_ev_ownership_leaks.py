@@ -1813,13 +1813,14 @@ def test_deadline_session_still_borrows_while_the_battery_grid_charges(monkeypat
     assert [call.args[3] for call in setter.await_args_list] == [22]
 
 
+@pytest.mark.parametrize("stop_all", [False, True])
 @pytest.mark.parametrize("mode", ["battery_target", "solar_surplus"])
 @pytest.mark.parametrize("owner,held", [
     ("scheduled", True), ("price_level_opportunity", True),
     ("smart_schedule", True), ("smart_schedule_solar_surplus", True),
     ("manual", False), ("solar_surplus", False),
 ])
-def test_grid_outage_freezes_only_automatic_sessions(monkeypatch, mode, owner, held):
+def test_grid_outage_freezes_only_automatic_sessions(monkeypatch, mode, owner, held, stop_all):
     """Discord #480: the running loop must not restart or wake the car off-grid."""
     _install_ev_planner_stub(monkeypatch, plugged_in=True)
     monkeypatch.setattr(actions, "_release_dynamic_tesla_if_away", AsyncMock(return_value=False))
@@ -1831,6 +1832,9 @@ def test_grid_outage_freezes_only_automatic_sessions(monkeypatch, mode, owner, h
 
     monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(side_effect=Reached))
     hass, entry = _Hass(), _Entry()
+    if stop_all:
+        entry.options = {**entry.options, "ev_stop_all_during_grid_outage": True}
+        held = True
     hass.data.setdefault("power_sync", {}).setdefault("entry-1", {})["tesla_coordinator"] = (
         SimpleNamespace(data={"grid_status": "Off-Grid"})
     )
@@ -1846,3 +1850,37 @@ def test_grid_outage_freezes_only_automatic_sessions(monkeypatch, mode, owner, h
     finally:
         actions._dynamic_ev_state.clear()
     assert went_on is not held
+
+
+@pytest.mark.parametrize("start", ["_action_start_ev_charging", "_action_start_ev_charging_dynamic"])
+@pytest.mark.parametrize("grid_status,refused", [("Off-Grid", True), ("Active", False)])
+def test_stop_all_refuses_every_start_in_an_outage(monkeypatch, start, grid_status, refused):
+    """Discord #480: with the opt-in on, manual and Boost starts are refused too."""
+    from power_sync.automations.ev_grid_outage import GRID_OUTAGE_REASON
+    from power_sync.automations.ev_ownership import get_ev_last_refusals
+
+    class Reached(Exception):
+        pass
+
+    shared = importlib.import_module("power_sync.automations.shared_generic_charger")
+
+    def reached(*_args):
+        raise Reached
+
+    monkeypatch.setattr(shared, "start_allowed", reached)
+    hass, entry = _Hass(), _Entry()
+    entry.options = {**entry.options, "ev_stop_all_during_grid_outage": True}
+    hass.data.setdefault("power_sync", {}).setdefault("entry-1", {})["tesla_coordinator"] = (
+        SimpleNamespace(data={"grid_status": grid_status})
+    )
+    boost: dict = {}
+    call = getattr(actions, start)(hass, entry, {
+        "vehicle_vin": FLEET_VIN, "owner_mode": "boost", "_boost_start_result": boost,
+    })
+    if refused:
+        assert asyncio.run(call) is False
+        assert boost == {"not_submitted": GRID_OUTAGE_REASON}
+        assert get_ev_last_refusals(hass, entry)[FLEET_VIN]["reason"] == GRID_OUTAGE_REASON
+    else:
+        with pytest.raises(Reached):
+            asyncio.run(call)

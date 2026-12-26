@@ -524,6 +524,8 @@ from .const import (
     CONF_SIGENERGY_BACKUP_STOP_ENABLED,
     CONF_EV_PAUSE_DURING_GRID_OUTAGE,
     DEFAULT_EV_PAUSE_DURING_GRID_OUTAGE,
+    CONF_EV_STOP_ALL_DURING_GRID_OUTAGE,
+    DEFAULT_EV_STOP_ALL_DURING_GRID_OUTAGE,
     CONF_SIGENERGY_CHARGER_TYPE,
     CONF_SIGENERGY_CHARGER_HOST,
     CONF_SIGENERGY_CHARGER_PORT,
@@ -8688,6 +8690,7 @@ def _group_form_sections(
 
 _EV_CHARGING_TOP_LEVEL_FIELDS = frozenset({
     CONF_EV_CHARGING_ENABLED, CONF_EV_PROVIDER, CONF_EV_PAUSE_DURING_GRID_OUTAGE,
+    CONF_EV_STOP_ALL_DURING_GRID_OUTAGE,
 })
 
 # Collapsible groups on the options EV charging screen. Stored option keys are
@@ -17540,6 +17543,13 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 ),
             ): BooleanSelector(),
             vol.Optional(
+                CONF_EV_STOP_ALL_DURING_GRID_OUTAGE,
+                default=self._get_option(
+                    CONF_EV_STOP_ALL_DURING_GRID_OUTAGE,
+                    DEFAULT_EV_STOP_ALL_DURING_GRID_OUTAGE,
+                ),
+            ): BooleanSelector(),
+            vol.Optional(
                 CONF_TESLA_BLE_ENTITY_PREFIX,
                 default=self._get_option(
                     CONF_TESLA_BLE_ENTITY_PREFIX, DEFAULT_TESLA_BLE_ENTITY_PREFIX
@@ -17901,6 +17911,9 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         )
         final_data[CONF_EV_PAUSE_DURING_GRID_OUTAGE] = ev_input.get(
             CONF_EV_PAUSE_DURING_GRID_OUTAGE, DEFAULT_EV_PAUSE_DURING_GRID_OUTAGE
+        )
+        final_data[CONF_EV_STOP_ALL_DURING_GRID_OUTAGE] = ev_input.get(
+            CONF_EV_STOP_ALL_DURING_GRID_OUTAGE, DEFAULT_EV_STOP_ALL_DURING_GRID_OUTAGE
         )
         final_data[CONF_TESLA_BLE_ENTITY_PREFIX] = ev_input.get(
             CONF_TESLA_BLE_ENTITY_PREFIX, DEFAULT_TESLA_BLE_ENTITY_PREFIX

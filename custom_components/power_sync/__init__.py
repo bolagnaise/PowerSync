@@ -53788,6 +53788,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     _dynamic_ev_state,
                     stop_solar_surplus_ev_charging,
                 )
+                from .automations.ev_grid_outage import ev_outage_stops_all_charging
                 from .solar_surplus_config import (
                     get_solar_surplus_min_battery_soc,
                     normalize_solar_surplus_config,
@@ -53833,6 +53834,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
                         # Don't start new vehicles if parallel is disabled and one is already active
                         if not allow_parallel and surplus_session_active:
+                            configs_to_start = []
+                        if configs_to_start and ev_outage_stops_all_charging(hass, entry):
                             configs_to_start = []
 
                         for vc in configs_to_start:
@@ -53947,6 +53950,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         except Exception as e:
             _LOGGER.debug(f"EV charging evaluation error: {e}")
+
+        # After the charging modes have stopped their own sessions, and even if
+        # one of them failed above.
+        try:
+            from .automations.ev_charging_planner import stop_all_charging_for_outage
+
+            await stop_all_charging_for_outage(hass, entry)
+        except Exception as err:
+            _LOGGER.error("Grid outage: could not check for charging cars: %s", err)
 
     automation_cancel_timer = async_track_utc_time_change(
         hass,

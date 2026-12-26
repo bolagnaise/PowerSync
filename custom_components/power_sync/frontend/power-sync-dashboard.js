@@ -1605,7 +1605,7 @@ const PS_SETTING_FIELDS = {
   sustained_surplus_minutes: { label: 'Start delay', unit: 'minutes', min: 1, max: 30 },
   stop_delay_minutes: { label: 'Stop delay', unit: 'minutes', min: 1, max: 30 },
   allow_parallel_charging: { label: 'Charge the car and home battery together', type: 'checkbox' },
-  raise_rate_when_export_blocked: { label: 'Raise the car’s rate while export is blocked', type: 'checkbox', help: 'Tesla Powerwall only. When the export rule is never and the battery is full, raises the car one amp at a time and steps back if the grid or battery supplies it.' },
+  raise_rate_when_export_blocked: { label: 'Raise the car’s rate while export is blocked', type: 'checkbox', help: 'Tesla Powerwall only. When the export rule is never and the battery is full, or above 90% and charging slowly, tries the car at its highest rate, then lowers it to what solar covers. Each trial can briefly use grid or battery power.' },
   max_battery_charge_rate_kw: { label: 'Maximum home battery charge rate', unit: 'kW', min: 1, max: 30, step: 'any' },
   dual_vehicle_strategy: { label: 'Multiple car strategy', type: 'select', options: [['priority_first', 'Priority first'], ['even', 'Even split'], ['priority_only', 'Primary car only']] },
 };

@@ -1,16 +1,16 @@
-<!-- release: v2.12.2217 -->
+<!-- release: v2.12.2221 -->
 
-## Car charging pauses during a grid outage (Powerwall)
+## Option to stop all car charging during a grid outage (Powerwall)
 
-If the grid goes down, PowerSync no longer lets a schedule drain your Powerwall into the car. While the Powerwall is off-grid, Scheduled, Price Level and Smart Schedule don't start or wake a car, and PowerSync stops a charge they are running. Charging can resume once the Powerwall reports that the grid is back.
+The outage pause added in v2.12.2217 only covers charging that PowerSync's Scheduled, Price Level and Smart Schedule modes start. A new option covers the rest.
 
-This is on by default. To turn it off, open the PowerSync options in Home Assistant, go to EV charging, and switch off Pause automatic car charging during a grid outage.
+With **Stop all car charging during a grid outage** on, PowerSync stops any car it sees charging at home while the Powerwall is off-grid, whoever started it: Solar Surplus, Boost, a manual start or the car's own schedule. It tries again if the car keeps charging, and refuses new starts from PowerSync until the grid is back.
 
-It doesn't stop manual charging, Solar Surplus, or a charge the car starts from its own schedule. For those, set Off-Grid EV Reserve (Vehicle Charging During Power Outage in the Tesla app) to the battery level you want to keep for your home. PowerSync's own off-grid solar curtailment works as before.
+It is **off by default**. To turn it on, open the PowerSync options in Home Assistant, go to **EV charging**, and switch it on.
 
-## Stop keeps a car stopped, and slow starts can finish
-
-- After you press Stop, Smart Schedule leaves the car alone for 15 minutes, whatever power source it planned. A start or Boost you press yourself still works straight away.
-- A start that takes a long time, for example when it replaces a charge already running, now finishes in the background instead of being cancelled halfway.
+- PowerSync can only stop a car or charger it is set up to control, and it needs a current charging status or power reading to see a charge it didn't start.
+- If your internet goes down with the grid, cloud control of the car may not work. Local Bluetooth control still can.
+- A car you handed over to Tesla's own Charge on Solar is not stopped.
+- PowerSync's automatic modes can charge again once the grid returns. It doesn't restart a charge that you or the car started.
 
 Update through HACS and restart Home Assistant.
