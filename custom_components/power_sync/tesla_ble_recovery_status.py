@@ -94,6 +94,11 @@ def ble_recovery_status(hass: Any, entry: Any) -> dict[str, Any]:
     # This is a candidate pathway only. The operator action still validates
     # complete history, exact identities, all producers and fresh native proof.
     stop_only = bool(rows) and all(row["operation"] == "stop" and row["transport"] == "ble" for row in rows)
+    # Every Stop was saved before this board's ESPHome entry was replaced, as
+    # re-flashing does. Normal Stop recovery would refuse it.
+    blockers = {code for row in rows for code in row["binding_blockers"]}
+    reflashed = (stop_only and "esphome_entry_changed" in blockers
+                 and blockers <= {"esphome_entry_changed", "pairing_settings_changed"})
     config = {**entry.data, **entry.options}
     bridges = []
     for prefix in resolve_ble_prefixes(hass, config):
@@ -146,10 +151,12 @@ def ble_recovery_status(hass: Any, entry: Any) -> dict[str, Any]:
             "required": bool(rows or pending), "operations": operations,
             "pending_commit_incidents": [item["incident_id"] for item in pending],
             # Why recovery would answer ``non_stop_or_unproven_history``.
-            "binding_blockers": sorted({code for row in rows for code in row["binding_blockers"]}),
+            "binding_blockers": sorted(blockers),
             "candidate_service": (pending_service if pending else
+                                  "power_sync.recover_readded_ble_stop" if reflashed else
                                   "power_sync.recover_ble_stop_history" if stop_only else
                                   "power_sync.recover_ble_command_history" if charging_history or held_only else None),
+            **({"candidate_step": "recover_reflashed"} if reflashed and not pending else {}),
             "general_ble_recovery_available": bool(bridges)
                 and all(b["stop_recovery_protocol"] == 2 for b in bridges),
             "reason": (

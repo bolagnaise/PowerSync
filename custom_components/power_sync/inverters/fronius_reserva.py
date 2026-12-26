@@ -146,7 +146,6 @@ _MODE_AUTO = "Auto"
 _MODE_MANUAL = "Manual"
 _MODE_CHARGE_FROM_GRID = "Charge from Grid"
 _MODE_DISCHARGE_TO_GRID = "Discharge to Grid"
-_MODE_PV_AND_DISCHARGE_LIMIT = "PV Charge and Discharge Limit"
 _MODE_BLOCK_CHARGING = "Block Charging"
 _MODE_BLOCK_DISCHARGING = "Block Discharging"
 
@@ -513,28 +512,20 @@ class FroniusReservaBatteryController:
         return True
 
     async def set_idle(self) -> bool:
-        """Hold battery SOC by zeroing PV-charge and discharge limits."""
-        if not self._ensure_command_entities(
-            ("battery_api_mode", "storage_control_mode", "pv_charge_limit", "discharge_limit"),
-            available_required=("battery_api_mode", "storage_control_mode"),
-        ):
-            return False
+        """Hold the battery by blocking discharge; surplus solar may still charge it.
+
+        GEN24 firmware refuses a combined limit with both rates at 0 W, so a
+        full charge-and-discharge stop does not exist. Block Discharging is a
+        single mode selection that never leaves discharge open in between.
+        """
         try:
-            await self._set_select("battery_api_mode", _MODE_MANUAL)
-            await self._set_select("storage_control_mode", _MODE_PV_AND_DISCHARGE_LIMIT)
-            pv_available, discharge_available = await asyncio.gather(
-                self._wait_entity_available("pv_charge_limit"),
-                self._wait_entity_available("discharge_limit"),
-            )
-            if not pv_available or not discharge_available:
+            if not await self.block_discharging():
                 return False
-            await self._set_number("pv_charge_limit", 0)
-            await self._set_number("discharge_limit", 0)
         except Exception:
             _LOGGER.exception("Fronius GEN24 storage set_idle failed")
             await self.restore_normal()
             return False
-        _LOGGER.info("Fronius GEN24 storage idle: PV charge and discharge limits set to 0 W")
+        _LOGGER.info("Fronius GEN24 storage idle: discharging blocked, solar charging allowed")
         return True
 
     async def block_charging(self) -> bool:

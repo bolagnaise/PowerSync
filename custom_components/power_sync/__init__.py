@@ -30308,10 +30308,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         Returns:
             True if we should curtail, False if we should allow (battery absorbing solar)
         """
+        from .tesla_export_reapply import (
+            EXPORT_REAPPLY_COUNT_KEY,
+            record_export_observation,
+        )
+
+        dc_entry_data = hass.data[DOMAIN][entry.entry_id]
+
         # Get live status for battery_soc and battery_power
         live_status = await get_live_status()
 
         if live_status is None:
+            record_export_observation(dc_entry_data, False)
             _LOGGER.debug("Could not get live status for DC curtailment check - applying curtailment (conservative)")
             return True
 
@@ -30327,6 +30335,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Compute state flags
         battery_is_charging = battery_power < -50  # At least 50W charging
         is_exporting = grid_power < -100  # Exporting more than 100W
+        record_export_observation(dc_entry_data, is_exporting)
+        if not is_exporting:
+            dc_entry_data.pop(EXPORT_REAPPLY_COUNT_KEY, None)
 
         # PRIORITY CHECK: If battery is charging AND not exporting, don't curtail
         # Solar going to battery is always good - takes precedence over everything
@@ -35451,13 +35462,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 _LOGGER.info(f"🚫 CURTAILMENT TRIGGERED: Applying DC curtailment (export='never')")
 
                 # If already curtailed AND verified from API, skip unless
-                # 15 minutes have passed since last re-apply.  Tesla PW3
-                # firmware can drift out of sync with the API — periodically
-                # re-sending the command forces the gateway to re-read it.
+                # 15 minutes have passed since last re-apply or the site is
+                # measurably exporting.  Tesla PW3 firmware can drift out of
+                # sync with the API; re-sending forces the gateway to re-read it.
                 import time as _time_mod
-                _curtailment_reapply_interval = 900  # 15 minutes
-                _last_reapply = entry_data.get("_last_curtailment_reapply", 0)
-                _needs_reapply = (_time_mod.monotonic() - _last_reapply) >= _curtailment_reapply_interval
+                from .tesla_export_reapply import never_reapply_reason, record_never_applied
+                _needs_reapply = never_reapply_reason(entry_data, _time_mod.monotonic())
 
                 if current_export_rule == "never" and not using_cached_rule and not _needs_reapply:
                     _LOGGER.info(f"✅ Already curtailed (export='never', verified from API) - no action needed")
@@ -35469,7 +35479,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 else:
                     # Apply curtailment (either not 'never', using unverified cache, or periodic re-apply)
                     if _needs_reapply and current_export_rule == "never":
-                        _LOGGER.info(f"Re-applying curtailment (periodic enforcement, {_curtailment_reapply_interval}s since last apply)")
+                        _LOGGER.info(f"Re-applying curtailment ({_needs_reapply})")
                     elif using_cached_rule:
                         _LOGGER.info(f"Applying curtailment (cache says '{current_export_rule}' but unverified) → 'never'")
                     else:
@@ -35527,7 +35537,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                     _LOGGER.info(f"✓ Curtailment verified via read-back: export_rule='{verified_rule}'")
 
                         _LOGGER.info(f"✅ CURTAILMENT APPLIED: Export rule changed '{current_export_rule}' → 'never'")
-                        entry_data["_last_curtailment_reapply"] = _time_mod.monotonic()
+                        record_never_applied(entry_data, _time_mod.monotonic())
                         await update_cached_export_rule("never")
 
                         # Also curtail AC-coupled inverter if configured (uses smart logic)
@@ -35913,13 +35923,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 _LOGGER.info(f"🚫 CURTAILMENT TRIGGERED: Applying DC curtailment (export='never')")
 
                 # If already curtailed AND verified from API, skip unless
-                # 15 minutes have passed since last re-apply.  Tesla PW3
-                # firmware can drift out of sync with the API — periodically
-                # re-sending the command forces the gateway to re-read it.
+                # 15 minutes have passed since last re-apply or the site is
+                # measurably exporting.  Tesla PW3 firmware can drift out of
+                # sync with the API; re-sending forces the gateway to re-read it.
                 import time as _time_mod
-                _curtailment_reapply_interval = 900  # 15 minutes
-                _last_reapply = entry_data.get("_last_curtailment_reapply", 0)
-                _needs_reapply = (_time_mod.monotonic() - _last_reapply) >= _curtailment_reapply_interval
+                from .tesla_export_reapply import never_reapply_reason, record_never_applied
+                _needs_reapply = never_reapply_reason(entry_data, _time_mod.monotonic())
 
                 if current_export_rule == "never" and not using_cached_rule and not _needs_reapply:
                     _LOGGER.info(f"✅ Already curtailed (export='never', verified from API) - no action needed")
@@ -35931,7 +35940,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 else:
                     # Apply curtailment (either not 'never', using unverified cache, or periodic re-apply)
                     if _needs_reapply and current_export_rule == "never":
-                        _LOGGER.info(f"Re-applying curtailment (periodic enforcement, {_curtailment_reapply_interval}s since last apply)")
+                        _LOGGER.info(f"Re-applying curtailment ({_needs_reapply})")
                     elif using_cached_rule:
                         _LOGGER.info(f"Applying curtailment (cache says '{current_export_rule}' but unverified) → 'never'")
                     else:
@@ -35989,7 +35998,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                     _LOGGER.info(f"✓ Curtailment verified via read-back: export_rule='{verified_rule}'")
 
                         _LOGGER.info(f"✅ CURTAILMENT APPLIED: Export rule changed '{current_export_rule}' → 'never'")
-                        entry_data["_last_curtailment_reapply"] = _time_mod.monotonic()
+                        record_never_applied(entry_data, _time_mod.monotonic())
                         await update_cached_export_rule("never")
 
                         # Also curtail AC-coupled inverter if configured (uses smart logic)
@@ -47227,6 +47236,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "warning": (
                 "AlphaESS Hold SoC is best-effort — battery may still move. "
                 "Strict lock mode pending hardware testing."
+            ),
+        },
+        "fronius_reserva":  {
+            "supported": True,
+            "warning": (
+                "Fronius Hold SoC blocks battery discharge. "
+                "Solar may still charge the battery."
             ),
         },
         "neovolt":  {

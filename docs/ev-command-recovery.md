@@ -205,7 +205,7 @@ each held command with the bridge as it is now. It changes nothing.
 
 | Value | Meaning |
 | --- | --- |
-| `esphome_entry_changed` | The bridge was removed and added again in ESPHome. |
+| `esphome_entry_changed` | The bridge was removed and added again in ESPHome, for example after a re-flash. If only Stops are held, see [Clear held Stops after re-flashing the bridge](#reflashed-bridge-stops). |
 | `device_changed`, `entity_unique_id_changed`, `entity_platform_changed` | The saved control now belongs to a different device or firmware identity. |
 | `entity_renamed` | The saved control has a new entity ID. Restore its original name. |
 | `entity_missing_or_disabled`, `charger_entity_missing_or_disabled` | The saved control or the bridge's Charger switch is missing or disabled. |
@@ -261,6 +261,53 @@ recovery route or install the compatible companion. Pedro and yoziru packages
 are different firmware families. Use the [yoziru adapter and matching library
 pins](tesla-ble.md#tesla-ble-reliability) for that family; do not
 flash the Pedro component onto yoziru.
+
+<a id="reflashed-bridge-stops"></a>
+
+### Clear held Stops after re-flashing the bridge
+
+Installing the bridge firmware from the web installer erases the board,
+including its encryption key, and Home Assistant adds it as a new ESPHome entry.
+Stops held from before the re-flash then refuse normal recovery with
+`non_stop_or_unproven_history`. Use this procedure when
+`power_sync.get_ble_recovery_status` shows
+`candidate_step: recover_reflashed`. You don't need a backup.
+
+1. Pair the bridge with the car again, and check that the bridge's **Tesla VIN**
+   is set. Keep charging automations paused.
+2. Make sure the car is not charging.
+3. As the Home Assistant owner, open **Developer tools → Actions** and run:
+
+   ```yaml
+   action: power_sync.recover_readded_ble_stop
+   data:
+     step: recover_reflashed
+     confirm_complete_history: true
+     inventory:
+       - prefix: tesla_ble
+         vin: YOUR_17_CHARACTER_VIN
+   ```
+
+   Replace the prefix and VIN with your own. Only confirm the history if this
+   bridge has controlled no other car since the first held Stop.
+
+PowerSync matches the board by its hardware (MAC) address, reads that address
+again from the live bridge, then restarts the bridge and waits for fresh
+stopped, zero-current and zero-power readings from the car. It clears every
+held Stop on that bridge together. A changed bridge prefix or car mapping
+setting does not block it. The old Stops keep their unknown outcome in history.
+
+It covers Stops only. A held Start, current or charge-limit command, a different
+board, or an old ESPHome entry that still exists keeps everything held. If it
+fails partway, run the same action again.
+
+| Error | Meaning |
+| --- | --- |
+| `original_bridge_registry_mismatch` | The held Stops belong to a different board or a renamed Charger switch, or the old ESPHome entry still exists. |
+| `bridge_was_not_replaced` | The bridge has the same ESPHome entry as the held Stops. Use **Recover held BLE Stops**. |
+| `non_stop_or_unproven_history` | A command other than Stop is held, or a saved record does not match this bridge. |
+| `authenticated_bridge_mismatch` | The live bridge reported a different hardware address. |
+| `fresh_stopped_vehicle_proof_unavailable` | The bridge did not get fresh readings showing the car stopped. Wake the car nearby and run it again. |
 
 ### Recover one held Stop after re-adding its ESPHome bridge
 

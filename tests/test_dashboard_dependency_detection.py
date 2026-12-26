@@ -1890,7 +1890,7 @@ def test_battery_health_uses_authoritative_count_when_relay_omits_pack_row():
       if (!html.includes('<div class="pill">5 packs</div>')) {
         throw new Error('authoritative five-pack count was not rendered');
       }
-      if (!html.includes('4 of 5 packs reported individually; aggregate capacity includes all 5.')) {
+      if (!html.includes('4 of 5 packs reported individually; capacity is the site total from the source and can leave out a pack that has dropped out.')) {
         throw new Error('partial relay detail was not explained');
       }
       const renderedRows = (html.match(/class="pack"/g) || []).length;
@@ -1927,6 +1927,26 @@ def test_battery_health_uses_authoritative_count_when_relay_omits_pack_row():
       }
       if ((aggregateOnlyHtml.match(/class="pack"/g) || []).length !== 0) {
         throw new Error('aggregate-only data fabricated a detailed row');
+      }
+
+      // Ticket 231: the gateway total covered two of three Powerwalls.
+      const excludedPackCard = new PowerSyncBatteryHealth();
+      excludedPackCard.setConfig({ entity: 'sensor.power_sync_battery_health' });
+      excludedPackCard.hass = { states: { 'sensor.power_sync_battery_health': {
+        state: '59.3',
+        attributes: {
+          source: 'ha_local_tedapi',
+          battery_count: 3,
+          original_capacity_kwh: 40.5,
+          current_capacity_kwh: 24.02,
+        },
+      } } };
+      const excludedPackHtml = excludedPackCard.shadowRoot.innerHTML;
+      if (excludedPackHtml.includes('includes all')) {
+        throw new Error('card claimed the site total includes every pack');
+      }
+      if (!excludedPackHtml.includes('0 of 3 packs reported individually; capacity is the site total from the source and can leave out a pack that has dropped out.')) {
+        throw new Error('possible missing pack was not explained');
       }
 
       const ninePackCard = new PowerSyncBatteryHealth();

@@ -3394,7 +3394,7 @@ class PsAdvancedBatteryControls extends HTMLElement {
     this._controlMode = value;
     if (this.isConnected && this._initialRead === this._contextGeneration) void this._refresh();
   }
-  _newDraft() { return { power_w: '1800', minutes: '30', import_limit_w: '', export_limit_w: '', mode: 'power', target_soc: '', backup_minutes: '120', takeover: false }; }
+  _newDraft() { return { power_w: '1800', minutes: '30', import_limit_w: '', export_limit_w: '', clear_import_limit: false, clear_export_limit: false, mode: 'power', target_soc: '', backup_minutes: '120', takeover: false }; }
   _restoreTargetDraft(output, entryId) {
     const userId = this._hass?.user?.id;
     const siteId = output.entry_id ?? entryId;
@@ -3500,17 +3500,25 @@ class PsAdvancedBatteryControls extends HTMLElement {
         else if (action === 'reconcile') body.operation = 'reconcile';
         else if (action.startsWith('restore:')) { body.operation = 'restore'; body.snapshot_id = action.slice(8); }
         else {
-          for (const key of ['import_limit_w', 'export_limit_w']) if (d[key].trim() !== '') {
+          const clears = { import_limit_w: 'clear_import_limit', export_limit_w: 'clear_export_limit' };
+          for (const key of ['import_limit_w', 'export_limit_w']) if (d[clears[key]]) {
+            if (!limits.capabilities.unlimited_supported) throw Error('Restart Home Assistant to finish the PowerSync update before removing a limit.');
+            if (d[key].trim() !== '') throw Error('Enter a limit or tick the box to remove it, not both.');
+            body[clears[key]] = true;
+          } else if (d[key].trim() !== '') {
             const watts = integer(d[key]);
             if (!Number.isInteger(watts) || watts < 0 || watts > 1000000) throw Error('Limits must be whole watts from 0 to 1000000.');
             body[key] = watts;
           }
-          if (!('import_limit_w' in body) && !('export_limit_w' in body)) throw Error('Enter at least one whole-watt site limit.');
+          if (!['import_limit_w', 'export_limit_w', 'clear_import_limit', 'clear_export_limit'].some(key => key in body)) throw Error('Enter a whole-watt site limit or tick a limit to remove.');
         }
       }
+      // Restoring a saved "no limit" also removes a limit, so it needs the same warning.
+      const saved = action.startsWith('restore:') ? (limits.snapshots || []).find(item => item.snapshot_id === action.slice(8))?.baseline || {} : {};
+      const removes = [['import', 1], ['export', -1]].filter(([name, sign]) => body[`clear_${name}_limit`] || saved[`${name}_limit_w`]?.raw * sign >= 1e9).map(([name]) => name);
       const confirmation = JSON.stringify([action, resource, body]);
       if (this._confirm !== action || this._confirmPayload !== confirmation) {
-        this._message = this._confirm === action ? 'Conditions changed. Review the values and tap again to confirm.' : 'Tap the same button again to confirm.';
+        this._message = this._confirm === action ? 'Conditions changed. Review the values and tap again to confirm.' : removes.length ? `This removes the ${removes.join(' and ')} limit from the Powerwall gateway. Continue only if your network approval allows it. Tap the same button again to confirm.` : 'Tap the same button again to confirm.';
         this._confirm = action; this._confirmPayload = confirmation; this._render(); return;
       }
       this._confirm = null; this._busy = true; this._message = ''; this._render();
@@ -3529,6 +3537,8 @@ class PsAdvancedBatteryControls extends HTMLElement {
             target_soc: body.target_soc,
           });
         }
+        // A ticked removal must not linger and block or repeat on the next edit.
+        if (action === 'set') this._draft.clear_import_limit = this._draft.clear_export_limit = false;
         this._message = action === 'rebaseline' ? 'New gateway confirmed.' : 'Control updated.';
       }
     } catch (error) { if (isCurrent()) this._message = `${((action === 'rebaseline' && this._siteLimitReasonText(error?.body?.error)) || psApiErrorText(error) || 'Request unconfirmed').replace(/\.$/, '')}. Refresh state before another request.`; }
@@ -3544,6 +3554,8 @@ class PsAdvancedBatteryControls extends HTMLElement {
     const d = this._draft, o = this._output, n = this._limits, disabled = this._busy ? 'disabled' : '';
     const field = (key, label) => `<label class="field"><span class="lab">${label}</span><input type="text" data-advanced-field="${key}" value="${psEsc(d[key])}" ${disabled}></label>`;
     const btn = (key, label, blocked = false) => `<button type="button" class="btn quiet" data-advanced-action="${key}" ${disabled || (blocked ? 'disabled' : '')}>${this._confirm === key ? 'Confirm: ' : ''}${label}</button>`;
+    const limitText = key => { const limit = n.limits[key]; return limit.unlimited ? 'no limit' : `${psEsc(limit.value_w ?? 'unknown')} W`; };
+    const clearBox = (key, label) => n.capabilities.unlimited_supported ? `<label><input type="checkbox" data-advanced-field="${key}" ${d[key] ? 'checked' : ''} ${disabled}> ${label}</label>` : '';
     const notice = Object.keys(this._errors).map(path => `<p class="hint" role="alert">${psEsc(path.replace(/_/g, ' '))}: ${psEsc(this._errors[path])}. Use Refresh control state to retry.</p>`).join('');
     const max = Math.min(10000, o?.capabilities?.battery_output?.max_power_w ?? 10000);
     const message = this._message ? `<p class="hint" role="status">${psEsc(this._message)}</p>` : '';
@@ -3557,8 +3569,8 @@ class PsAdvancedBatteryControls extends HTMLElement {
       <label><input type="checkbox" data-advanced-field="takeover" ${d.takeover ? 'checked' : ''} ${disabled}> Replace an active battery target</label>${btn('target', 'Apply battery target', !o.capabilities.battery_output.supported || !!this._errors.battery_dispatch || this._loading.has('battery_dispatch'))}
       </div></details>` : ''}
       ${o?.operation ? `<p class="hint">Battery target: ${o.operation.output_mode === 'up_to' ? 'up to ' : ''}${psEsc(o.operation.power_w)} W${o.operation.target_soc === undefined ? '' : ` · ${psEsc(o.operation.target_soc)}%`} · ${psEsc(o.operation.phase.replace(/_/g, ' '))}</p>${o.operation.active ? btn('stop', 'Stop this battery target') : ''}` : ''}
-      ${n ? `<details class="control-group" data-advanced-section="limits" ${n.transaction && ['prepared','submitted','recovery_required'].includes(n.transaction.phase) ? 'open' : ''}><summary>Site limits<small>Advanced · persistent grid import and export limits</small></summary><div class="control-group-body"><p class="hint">Current import ${psEsc(n.limits.import_limit_w.value_w ?? 'unknown')} W · export ${psEsc(n.limits.export_limit_w.value_w ?? 'unknown')} W. Zero is a hard limit. Blank fields stay unchanged. These limits persist. Whole-site net watts at the gateway meter, not per battery or phase. Each accepts 0–1,000,000 whole W (5000 W = 5 kW); hardware and connection limits can be lower. Import and export are independent ceilings.</p>
-      ${n.capabilities.identity_rebaseline_required ? `<p class="hint">Pairing changed. Controls are blocked, and PowerSync plans with 0 W grid import and export until you confirm the new gateway.</p>${confirmBlock ? `<p class="hint" role="status">Cannot confirm yet: ${psEsc(this._siteLimitReasonText(confirmBlock) || 'another control is active.')}</p>` : ''}${btn('rebaseline', 'Confirm new gateway')}` : ''}${gatewayMessage}${field('import_limit_w', 'Import limit (W)')}${field('export_limit_w', 'Export limit (W)')}${btn('set', 'Apply persistent limits', !n.capabilities.writable || !!this._errors.native_site_limits || this._loading.has('native_site_limits'))}
+      ${n ? `<details class="control-group" data-advanced-section="limits" ${n.transaction && ['prepared','submitted','recovery_required'].includes(n.transaction.phase) ? 'open' : ''}><summary>Site limits<small>Advanced · persistent grid import and export limits</small></summary><div class="control-group-body"><p class="hint">Current import ${limitText('import_limit_w')} · export ${limitText('export_limit_w')}. Zero is a hard limit. Blank fields stay unchanged. These limits persist. Whole-site net watts at the gateway meter, not per battery or phase. Each accepts 0–1,000,000 whole W (5000 W = 5 kW); hardware and connection limits can be lower. Import and export are independent ceilings.</p>
+      ${n.capabilities.identity_rebaseline_required ? `<p class="hint">Pairing changed. Controls are blocked, and PowerSync plans with 0 W grid import and export until you confirm the new gateway.</p>${confirmBlock ? `<p class="hint" role="status">Cannot confirm yet: ${psEsc(this._siteLimitReasonText(confirmBlock) || 'another control is active.')}</p>` : ''}${btn('rebaseline', 'Confirm new gateway')}` : ''}${gatewayMessage}${field('import_limit_w', 'Import limit (W)')}${clearBox('clear_import_limit', 'Remove import limit')}${field('export_limit_w', 'Export limit (W)')}${clearBox('clear_export_limit', 'Remove export limit')}${btn('set', 'Apply persistent limits', !n.capabilities.writable || !!this._errors.native_site_limits || this._loading.has('native_site_limits'))}
       ${!n.capabilities.writable ? `<p class="hint" role="status">${psEsc(this._siteLimitBlockMessage(n.capabilities))}</p>` : ''}
       ${(n.snapshots || []).slice(-1).map(s => btn(`restore:${s.snapshot_id}`, 'Restore previous site limits', !n.capabilities.writable)).join('')}
       ${n.transaction ? `<p class="hint">${['prepared','submitted','recovery_required'].includes(n.transaction.phase) ? 'Check the previous change before applying another limit.' : 'Site limits updated.'}</p>${['prepared', 'submitted', 'recovery_required'].includes(n.transaction.phase) ? btn('reconcile', 'Check unresolved write') : ''}` : ''}

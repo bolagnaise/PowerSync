@@ -536,11 +536,43 @@ def test_force_discharge_sets_manual_export_mode_then_power():
     ]
 
 
-def test_idle_zeroes_pv_charge_and_discharge_limits():
+class _Gen24LimitServices(_FakeServices):
+    """Refuse a second 0 W limit, as GEN24 firmware and fronius_modbus 1.4 do."""
+
+    def __init__(self, states: _FakeStates):
+        super().__init__(states)
+        self.charge_w = self.discharge_w = 10_000
+
+    async def async_call(self, domain: str, service: str, data: dict, blocking: bool = True):
+        if data["entity_id"] == "select.reserva_storage_control_mode_2":
+            self.charge_w = 0 if data["option"] == "Block Charging" else 10_000
+            self.discharge_w = 0 if data["option"] == "Block Discharging" else 10_000
+        elif domain == "number":
+            charge_w, discharge_w = self.charge_w, self.discharge_w
+            if "pv_charge_limit" in data["entity_id"]:
+                charge_w = data["value"]
+            elif "discharge_limit" in data["entity_id"]:
+                discharge_w = data["value"]
+            if charge_w <= 0 and discharge_w <= 0:
+                raise ValueError(
+                    "A limit of 0 W would block charging and discharging at once, "
+                    "which the inverter refuses"
+                )
+            self.charge_w, self.discharge_w = charge_w, discharge_w
+        await super().async_call(domain, service, data, blocking)
+
+
+@pytest.mark.parametrize("previous_mode", ["Auto", "Block Charging", "Block Discharging"])
+def test_idle_blocks_discharge_and_keeps_solar_charging(previous_mode):
+    """Ticket 269: the refused 0 W pair put the battery back in Auto."""
     hass = _FakeHass(_reserva_states())
+    hass.states.set("select.reserva_storage_control_mode_2", previous_mode)
+    hass.services = _Gen24LimitServices(hass.states)
     controller = _controller(hass)
 
     assert asyncio.run(controller.set_idle())
+    assert hass.services.discharge_w == 0
+    assert hass.services.charge_w > 0
     assert hass.services.calls == [
         (
             "select",
@@ -552,20 +584,25 @@ def test_idle_zeroes_pv_charge_and_discharge_limits():
             "select_option",
             {
                 "entity_id": "select.reserva_storage_control_mode_2",
-                "option": "PV Charge and Discharge Limit",
+                "option": "Block Discharging",
             },
         ),
-        (
-            "number",
-            "set_value",
-            {"entity_id": "number.reserva_pv_charge_limit_2", "value": 0},
-        ),
-        (
-            "number",
-            "set_value",
-            {"entity_id": "number.reserva_discharge_limit_2", "value": 0},
-        ),
     ]
+
+
+def test_idle_reports_failure_and_restores_auto_when_mode_is_refused():
+    hass = _FakeHass(_reserva_states())
+    accept = hass.services.async_call
+
+    async def refuse_hold(domain, service, data, blocking=True):
+        if data.get("option") == "Block Discharging":
+            raise ValueError("refused")
+        await accept(domain, service, data, blocking)
+
+    hass.services.async_call = refuse_hold
+
+    assert asyncio.run(_controller(hass).set_idle()) is False
+    assert hass.states.get("select.reserva_storage_control_mode_2").state == "Auto"
 
 
 @pytest.mark.parametrize("initial_api_mode", ["Auto", "Manual"])
@@ -808,7 +845,7 @@ def test_force_discharge_uses_translation_key_options_from_fronius_modbus_1_4():
     ("command", "expected_mode"),
     [
         ("force_charge", "charge_from_grid"),
-        ("set_idle", "pv_charge_and_discharge_limit"),
+        ("set_idle", "block_discharging"),
         ("block_charging", "block_charging"),
         ("block_discharging", "block_discharging"),
         ("restore_normal", "auto"),

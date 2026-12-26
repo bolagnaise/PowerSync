@@ -21,7 +21,7 @@ PowerSync reads Home Assistant entities exposed by `fronius_modbus` for battery 
 
 - Force charge from grid
 - Force discharge/export to grid
-- Hold SOC
+- Hold SOC (discharge is blocked; surplus solar can still charge the battery)
 - Restore normal automatic storage control
 - Set backup reserve / minimum SOC
 - Smart Optimization dispatch
