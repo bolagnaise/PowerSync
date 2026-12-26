@@ -3925,14 +3925,15 @@ def test_native_headroom_discovery_preserves_bootstrap_ramp_and_closes_export(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize(
-    ("export_rule", "potential_solar_kw", "expect_start", "expect_hold"),
-    [("never", 9.9, True, True), ("never", 2.3, True, False), ("battery_ok", 9.9, False, False)],
-)
-def test_tesla_never_export_rule_starts_and_holds_surplus_charging(
-    monkeypatch, export_rule, potential_solar_kw, expect_start, expect_hold,
+def _run_blocked_export_plant(
+    monkeypatch, *, export_rule, solar_at, minutes, raise_rate=False, car_max_amps=48,
+    other_car=False, actual_voltage=240, extra_battery_kw=0.0,
 ):
-    """Discord #461: rule 'never' on a 16 kW gateway hid the solar for good."""
+    """Run the real update loop on a full Powerwall whose solar follows load.
+
+    ``solar_at(seconds)`` is what the panels could make. Returns the commanded
+    ``(seconds, amps)`` pairs, the plant and the worst battery discharge.
+    """
     from power_sync.automations.live_status import coordinator_data_to_ev_live_status
     from power_sync.tesla_export_limit import export_limit_fields
 
@@ -3941,10 +3942,15 @@ def test_tesla_never_export_rule_starts_and_holds_surplus_charging(
     vehicle_id = "5YJ3E1EA7KF000001"
     state = _solar_surplus_state(current_amps=0)
     state["charging_started"] = False
-    state["params"].update(min_charge_amps=5)
+    state["params"].update(
+        min_charge_amps=5, max_charge_amps=32, raise_rate_when_export_blocked=raise_rate,
+    )
     actions._dynamic_ev_state.clear()
     actions._dynamic_ev_state[entry.entry_id] = {vehicle_id: state}
-    plant = {"ev_kw": 0.0, "seconds": 0.0}
+    if other_car:
+        other = _solar_surplus_state(current_amps=8)
+        actions._dynamic_ev_state[entry.entry_id]["5YJ3E1EA7KF000002"] = other
+    plant = {"ev_kw": 0.0, "seconds": 0.0, "worst_battery_kw": 0.0}
     rates = []
     base = datetime.now(timezone.utc)
 
@@ -3964,10 +3970,10 @@ def test_tesla_never_export_rule_starts_and_holds_surplus_charging(
         # Solar follows the load up to what the panels can make; the Powerwall
         # is full, so it covers any shortfall by discharging.
         load_kw = 2.3 + plant["ev_kw"]
-        solar_kw = min(potential_solar_kw, load_kw)
+        solar_kw = min(solar_at(plant["seconds"]), load_kw)
         data = {
             "battery_level": 99.5, "solar_power": solar_kw, "grid_power": 0.0,
-            "battery_power": load_kw - solar_kw, "load_power": 2.3,
+            "battery_power": load_kw - solar_kw + (extra_battery_kw if plant["ev_kw"] else 0.0), "load_power": 2.3,
             "home_load_basis": "excludes_ev", "ev_power": plant["ev_kw"],
             "last_update": utcnow(),
         }
@@ -3985,8 +3991,8 @@ def test_tesla_never_export_rule_starts_and_holds_surplus_charging(
     monkeypatch.setattr(actions, "_is_vehicle_charge_complete", AsyncMock(return_value=False))
 
     async def set_amps(_hass, _entry, _vehicle, amps, _params):
-        rates.append(amps)
-        plant["ev_kw"] = amps * 0.24
+        rates.append((plant["seconds"], amps))
+        plant["ev_kw"] = min(amps, car_max_amps) * actual_voltage / 1000
         return True
 
     async def start(_hass, _entry, _vehicle, _state, amps):
@@ -3994,17 +4000,112 @@ def test_tesla_never_export_rule_starts_and_holds_surplus_charging(
 
     monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
     monkeypatch.setattr(actions, "_restart_owned_tesla", start)
+    monkeypatch.setattr(actions, "_resolve_tesla_active_charger_capability", AsyncMock(return_value={
+        "association_known": True, "capability_known": True, "max_charge_amps": 32,
+        "max_charge_amps_source": "active_charger", "voltage": 240, "phases": 1,
+    }))
 
     async def scenario():
-        for _ in range(90):  # 15 minutes; the start delay is 3 and stop delay 5
+        for _ in range(minutes * 6):
             await actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, vehicle_id)
             plant["seconds"] += 10
+            shortfall = 2.3 + plant["ev_kw"] - solar_at(plant["seconds"])
+            plant["worst_battery_kw"] = max(plant["worst_battery_kw"], shortfall)
 
     asyncio.run(scenario())
-    assert (max(rates, default=0) == 5) is expect_start
+    return rates, plant
+
+
+@pytest.mark.parametrize(
+    ("export_rule", "potential_solar_kw", "expect_start", "expect_hold"),
+    [("never", 9.9, True, True), ("never", 2.3, True, False), ("battery_ok", 9.9, False, False)],
+)
+def test_tesla_never_export_rule_starts_and_holds_surplus_charging(
+    monkeypatch, export_rule, potential_solar_kw, expect_start, expect_hold,
+):
+    """Discord #461: rule 'never' on a 16 kW gateway hid the solar for good."""
+    # The start delay is 3 minutes and the stop delay 5.
+    rates, plant = _run_blocked_export_plant(
+        monkeypatch, export_rule=export_rule, solar_at=lambda _s: potential_solar_kw, minutes=15,
+    )
+    amps = [value for _at, value in rates]
+    assert (max(amps, default=0) == 5) is expect_start
     assert (plant["ev_kw"] > 0) is expect_hold
     if expect_hold:
-        assert 0 not in rates
+        assert 0 not in amps
+
+
+def test_blocked_export_ramp_finds_hidden_solar_one_amp_at_a_time(monkeypatch):
+    """Discord #461: 7.6 kW was spare, but the car stayed at its minimum."""
+    rates, plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 9.9, minutes=50, raise_rate=True,
+    )
+    first = next(i for i, (_at, value) in enumerate(rates) if value == 5)
+    steps = rates[first:]
+    for (at, amps), (next_at, next_amps) in zip(steps, steps[1:]):
+        if next_amps > amps:
+            assert next_amps == amps + 1
+            assert next_at - at >= 45
+    assert 30 <= steps[-1][1] <= 32
+    assert plant["worst_battery_kw"] <= 0.24
+    assert 0 not in [value for _at, value in steps]
+
+
+def test_blocked_export_ramp_does_not_hunt_when_the_voltage_is_higher(monkeypatch):
+    """The car's own draw at 250 V must not read as spare solar at 240 V."""
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 2.3 + 14.2 * 0.25,
+        minutes=45, raise_rate=True, actual_voltage=250,
+    )
+    first = next(i for i, (_at, value) in enumerate(rates) if value == 5)
+    steps = rates[first:]
+    raises = [(at, b) for (_t, a), (at, b) in zip(steps, steps[1:]) if b > a]
+    assert all(later - earlier >= 45 for (earlier, _a), (later, _b) in zip(raises, raises[1:]))
+    cuts = [at for (_t, a), (at, b) in zip(steps, steps[1:]) if b < a]
+    for cut_at in cuts:
+        assert not any(cut_at < at < cut_at + 20 * 60 for at, _value in raises)
+    assert steps[-1][1] in (13, 14, 15)
+
+
+@pytest.mark.parametrize("raise_rate", [False, True])
+def test_blocked_export_small_steady_shortfall_still_stops_at_minimum(monkeypatch, raise_rate):
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 9.9, minutes=10,
+        raise_rate=raise_rate, extra_battery_kw=0.21,
+    )
+    assert rates[-1][1] == 0
+
+
+def test_blocked_export_ramp_backs_off_when_solar_falls_then_waits(monkeypatch):
+    cloud_at = 20 * 60
+    rates, plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", minutes=38, raise_rate=True,
+        solar_at=lambda seconds: 9.9 if seconds < cloud_at else 4.7,
+    )
+    before = [value for at, value in rates if at < cloud_at][-1]
+    after = [(at, value) for at, value in rates if at >= cloud_at]
+    assert before > 15
+    # One reading is enough for a large shortfall; 4.7 kW leaves 10 A.
+    assert after[0][0] - cloud_at <= 10
+    assert after[-1][1] in (10, 11)
+    # The next step up waits out the 20 minute cooldown.
+    assert all(later[1] <= earlier[1] for earlier, later in zip(after, after[1:]))
+    assert plant["ev_kw"] > 0
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"raise_rate": False},
+        {"raise_rate": True, "car_max_amps": 3},  # the car limits itself
+        {"raise_rate": True, "other_car": True},
+    ],
+)
+def test_blocked_export_ramp_does_not_step_up_when_it_cannot_learn(monkeypatch, options):
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 9.9, minutes=15, **options,
+    )
+    assert max((value for _at, value in rates), default=0) <= 5
 
 
 def test_solar_surplus_curtailed_full_battery_idle_probe_requires_solar():

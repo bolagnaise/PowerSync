@@ -1605,6 +1605,7 @@ const PS_SETTING_FIELDS = {
   sustained_surplus_minutes: { label: 'Start delay', unit: 'minutes', min: 1, max: 30 },
   stop_delay_minutes: { label: 'Stop delay', unit: 'minutes', min: 1, max: 30 },
   allow_parallel_charging: { label: 'Charge the car and home battery together', type: 'checkbox' },
+  raise_rate_when_export_blocked: { label: 'Raise the car’s rate while export is blocked', type: 'checkbox', help: 'Tesla Powerwall only. When the export rule is never and the battery is full, raises the car one amp at a time and steps back if the grid or battery supplies it.' },
   max_battery_charge_rate_kw: { label: 'Maximum home battery charge rate', unit: 'kW', min: 1, max: 30, step: 'any' },
   dual_vehicle_strategy: { label: 'Multiple car strategy', type: 'select', options: [['priority_first', 'Priority first'], ['even', 'Even split'], ['priority_only', 'Primary car only']] },
 };
@@ -1614,7 +1615,7 @@ const PS_SETTING_EDITORS = {
   reserve: { path: 'power_sync/optimization/settings', fields: ['backup_reserve'] },
   cost_neutral: { path: 'power_sync/optimization/settings', fields: ['daily_supply_charge', 'cost_neutral_daily_target'] },
   charge_by_time: { path: 'power_sync/optimization/settings', fields: ['charge_by_time_target_soc', 'charge_by_time_target_time'] },
-  solar: { path: 'power_sync/ev/solar_surplus_config', fields: ['surplus_calculation', 'home_battery_minimum', 'household_buffer_kw', 'max_export_price_cents', 'sustained_surplus_minutes', 'stop_delay_minutes', 'allow_parallel_charging', 'max_battery_charge_rate_kw', 'dual_vehicle_strategy'] },
+  solar: { path: 'power_sync/ev/solar_surplus_config', fields: ['surplus_calculation', 'home_battery_minimum', 'household_buffer_kw', 'max_export_price_cents', 'sustained_surplus_minutes', 'stop_delay_minutes', 'allow_parallel_charging', 'max_battery_charge_rate_kw', 'raise_rate_when_export_blocked', 'dual_vehicle_strategy'] },
 };
 
 // Car inputs only make sense once a vehicle or charger exists. The vehicles

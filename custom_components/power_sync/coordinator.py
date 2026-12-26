@@ -3413,6 +3413,7 @@ def _tesla_export_limit_fields(
         return {
             "native_export_limit_kw": None,
             "export_limit_clamped": False,
+            "tesla_export_blocked": False,
             "is_curtailed": False,
         }
 

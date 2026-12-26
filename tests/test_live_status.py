@@ -63,6 +63,7 @@ def test_coordinator_data_to_ev_live_status_converts_kw_to_watts():
         "home_load_basis": "includes_ev",
         "is_curtailed": True,
         "native_zero_export": False,
+        "tesla_export_blocked": False,
         "ac_production_curtailed": False,
         "site_observed_at": None,
         "site_measured_at": None,

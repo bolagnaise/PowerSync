@@ -53870,6 +53870,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                 "dual_vehicle_strategy": surplus_config.get("dual_vehicle_strategy", "priority_first"),
                                 "allow_parallel_charging": allow_parallel,
                                 "max_battery_charge_rate_kw": surplus_config.get("max_battery_charge_rate_kw", 5.0),
+                                "raise_rate_when_export_blocked": surplus_config.get("raise_rate_when_export_blocked", False),
                             }
 
                             if vc.get("vehicle_id"):

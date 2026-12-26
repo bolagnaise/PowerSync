@@ -115,6 +115,7 @@ def test_fields_mark_clamp_as_curtailed_for_the_ev_probe():
     assert fields == {
         "native_export_limit_kw": 0.0,
         "export_limit_clamped": True,
+        "tesla_export_blocked": False,  # a zero limit is not an export rule
         "is_curtailed": True,
     }
     # Never published under the optimizer's export-limit planning key.
@@ -155,6 +156,7 @@ def test_tesla_data_without_paired_gateway_reports_no_clamp():
     assert fields == {
         "native_export_limit_kw": None,
         "export_limit_clamped": False,
+        "tesla_export_blocked": False,
         "is_curtailed": False,
     }
 
@@ -228,3 +230,17 @@ def test_never_export_rule_works_without_a_paired_gateway():
 
     assert fields["native_export_limit_kw"] is None
     assert fields["is_curtailed"] is True
+
+
+def test_blocked_export_stays_known_while_the_battery_discharges():
+    """The clamp clears on a step too far; the rule must still be visible."""
+    values = dict(grid_kw=0.0, battery_kw=0.4, solar_kw=8.0, soc_pct=99.5)
+    fields = export_limit_fields(None, **values, grid_connected=True, export_rule="never")
+    assert fields["is_curtailed"] is False
+    assert fields["tesla_export_blocked"] is True
+    status = coordinator_data_to_ev_live_status(fields)
+    assert status["tesla_export_blocked"] is True
+
+    off_grid = export_limit_fields(None, **values, grid_connected=False, export_rule="never")
+    assert off_grid["tesla_export_blocked"] is False
+    assert coordinator_data_to_ev_live_status({})["tesla_export_blocked"] is False

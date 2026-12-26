@@ -106,6 +106,22 @@ local gateway, although the sensor still needs one. While export is blocked
 there is no measured surplus above what the car already uses, so the car may
 stay near its minimum current.
 
+From v2.12.2215, turn on **Raise the car's rate while export is blocked** in the
+Solar Surplus settings on the PowerSync dashboard to look for that hidden solar.
+It is off by default and works on Tesla Powerwall sites while the export rule is
+**never** and the Powerwall is at least 99%. PowerSync raises a charging car by
+1 A, waits at least 45 seconds and for a fresh site reading, then raises it
+again. If the grid or the Powerwall supplies the car, it steps back:
+
+- at once when the shortfall is a full amp or more
+- after about a minute when it is smaller but still above the allowance, which
+  is three quarters of an amp's power, up to 500 W
+
+It then waits 20 minutes before trying a higher rate. The short trials can use a
+little grid or battery energy. Charger, shared-circuit and Smart Schedule limits
+still apply. It raises the rate only while one car is charging, and not when the
+car is drawing much less than its current limit.
+
 The sensor turns off once the car absorbs the withheld solar. If you build
 your own automation on it, use it to start charging and adjust the current
 from grid export. Keying the charger to the sensor's state makes it cycle on

@@ -133,6 +133,8 @@ def export_limit_fields(
     return {
         "native_export_limit_kw": limit_kw,
         "export_limit_clamped": clamped,
+        # The rule alone, so it stays known while the battery briefly discharges.
+        "tesla_export_blocked": export_blocked and grid_connected is True,
         # Lets the Solar Surplus minimum-amp probe reveal the withheld solar.
         "is_curtailed": clamped,
     }

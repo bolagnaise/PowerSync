@@ -253,3 +253,10 @@ def test_forecast_surplus_uses_planned_battery_charge_capped_by_parallel_rate():
     # Parallel charging off: the plan never adds a reserve.
     off = {**config, "allow_parallel_charging": False}
     assert forecast_ev_surplus_kw(14.0, 1.0, off, 5.0) == 12.0
+
+
+def test_raising_the_rate_while_export_is_blocked_is_opt_in():
+    key = "raise_rate_when_export_blocked"
+    assert normalize_solar_surplus_config(None)[key] is False
+    assert normalize_solar_surplus_config({"enabled": True})[key] is False
+    assert normalize_solar_surplus_config({key: True})[key] is True

@@ -18776,6 +18776,7 @@ def _refresh_solar_surplus_runtime_params(
             "dual_vehicle_strategy": config.get("dual_vehicle_strategy", "priority_first"),
             "allow_parallel_charging": config.get("allow_parallel_charging", False),
             "max_battery_charge_rate_kw": config.get("max_battery_charge_rate_kw", 5.0),
+            "raise_rate_when_export_blocked": config.get("raise_rate_when_export_blocked", False),
             "max_export_price_cents": get_solar_surplus_max_export_price_cents(config),
         }
     )
@@ -20333,6 +20334,34 @@ async def _dynamic_ev_update_surplus(
         if load_probe_amps:
             # This is explicitly a finite experiment, never measured surplus.
             executable_available_amps = max(executable_available_amps, min(load_probe_amps, max_amps))
+            if optimizer_ceiling_amps is not None:
+                executable_available_amps = min(executable_available_amps, optimizer_ceiling_amps)
+
+    # With the export rule at never the meter cannot show spare solar, so the
+    # rate is raised in small steps instead. One car at a time: two would each
+    # read the other's step as their own result.
+    if (
+        params.get("raise_rate_when_export_blocked") is True
+        and load_probe_amps is None
+        and optimizer_ceiling_amps != 0
+        and effective_current_amps > 0
+        and not any(
+            other_id != vehicle_id and other.get("active") and (other.get("current_amps") or 0) > 0
+            for other_id, other in _dynamic_ev_state.get(entry_id, {}).items()
+        )
+    ):
+        from ..never_export_ramp import STATE_KEY, never_export_rate
+
+        ramp_amps = never_export_rate(
+            state.setdefault(STATE_KEY, {}), live_status,
+            current_amps=effective_current_amps, min_amps=min_amps, max_amps=max_amps,
+            amp_watts=voltage * phases,
+            ev_power_kw=observed_current_power_kw if current_vehicle_power_available else None,
+            changed_at=state.get("_ev_rate_changed_at"),
+            now=datetime.now(dt_timezone.utc),
+        )
+        if ramp_amps is not None:
+            executable_available_amps = ramp_amps
             if optimizer_ceiling_amps is not None:
                 executable_available_amps = min(executable_available_amps, optimizer_ceiling_amps)
 
@@ -24116,6 +24145,7 @@ async def _action_start_ev_charging_dynamic_locked(
             "dual_vehicle_strategy": params.get("dual_vehicle_strategy", "priority_first"),
             "allow_parallel_charging": params.get("allow_parallel_charging", False),
             "max_battery_charge_rate_kw": params.get("max_battery_charge_rate_kw", 5.0),
+            "raise_rate_when_export_blocked": params.get("raise_rate_when_export_blocked", False),
         }
         start_amps = 0  # Don't start immediately in solar surplus mode
         parallel_info = ""

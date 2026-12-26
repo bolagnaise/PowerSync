@@ -21,6 +21,8 @@ DEFAULT_SOLAR_SURPLUS_CONFIG: dict[str, Any] = {
     "min_battery_soc": DEFAULT_SOLAR_SURPLUS_MIN_BATTERY_SOC,
     "allow_parallel_charging": False,
     "max_battery_charge_rate_kw": 5.0,
+    # Tesla sites: step the car up while the export rule hides spare solar.
+    "raise_rate_when_export_blocked": False,
     "max_export_price_cents": DEFAULT_SOLAR_SURPLUS_MAX_EXPORT_PRICE_CENTS,
 }
 
