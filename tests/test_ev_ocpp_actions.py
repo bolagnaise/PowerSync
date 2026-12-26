@@ -25968,7 +25968,7 @@ class _FakeEvac:
             is_connected=self.connected,
             is_charging=self.charging,
             power_kw=6.9 if self.charging else 0.0,
-            raw_state=0x05 if self.charging else 0x02,
+            raw_state=0x05 if self.charging else 0x02 if self.connected else 0x01,
         )
 
     async def stop_charging(self):
@@ -26010,6 +26010,7 @@ def _backup_stop_setup(monkeypatch, *, evac=None, link="off", prefixes="car",
     monkeypatch.setattr(sys.modules["homeassistant.helpers.storage"], "Store", _Store)
     monkeypatch.setattr(backup, "_controller", lambda _connection: evac)
     monkeypatch.setattr(backup, "_CONFIRM_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(backup, "_EXCHANGE_SECONDS", 0.2)
     entry = SimpleNamespace(entry_id="entry-1", data={}, options={
         "ev_provider": actions.EV_PROVIDER_TESLA_BLE,
         "tesla_ble_entity_prefix": prefixes,
@@ -26080,25 +26081,42 @@ def test_backup_stop_without_readback_is_not_reported_as_stopped(monkeypatch):
     assert saved[backup.store_key("entry-1")]["host"] == "192.0.2.10"
 
 
-@pytest.mark.parametrize("connected,expected", [(True, ["stop", "start"]), (False, ["stop"])])
-def test_backup_stop_is_undone_only_when_powersync_starts_the_reachable_car(
-    monkeypatch, connected, expected
+def test_backup_stop_is_not_used_when_the_tesla_was_last_seen_away(monkeypatch):
+    """The car on the charger is then somebody else's."""
+    _backup, evac, entry, hass, _saved = _backup_stop_setup(monkeypatch)
+    hass.data["power_sync"]["_ev_location_cache"] = {"ble_car": "not_home"}
+    planner = sys.modules["power_sync.automations.ev_charging_planner"]
+
+    assert asyncio.run(planner.is_ev_actively_charging(hass, entry, "ble_car")) is False
+    assert asyncio.run(planner.get_ev_location(hass, entry, "ble_car")) == "not_home"
+    assert (evac.reads, evac.commands) == (0, [])
+
+
+@pytest.mark.parametrize("connected,admitted,expected", [
+    (True, True, ["stop", "start", "car"]),
+    (False, True, ["stop", "car"]),
+    (True, False, ["stop"]),
+], ids=["same-plug-in", "unplugged-since", "start-refused"])
+def test_backup_stop_is_undone_only_as_the_car_start_is_sent(
+    monkeypatch, connected, admitted, expected
 ):
     """The hold survives a restart and a turned-off setting, and is used once."""
     backup, evac, entry, hass, saved = _backup_stop_setup(monkeypatch)
-    order: list[str] = []
 
-    async def fake_start(*_args, **_kwargs):
-        order.extend(evac.commands)
+    async def prepared(*_args, charge_binding_holder, **_kwargs):
+        charge_binding_holder.append(())
         return True
 
-    monkeypatch.setattr(actions, "_start_ev_charging_ble", fake_start)
+    async def sent(*_args, **_kwargs):
+        evac.commands.append("car")
+
+    yes = AsyncMock(return_value=True)
+    start = {"vehicle_vin": "ble_car", "vehicle_id": "ble_car", "_user_initiated": True}
 
     async def scenario():
         assert await actions._action_stop_ev_charging(hass, entry, _backup_params()) is True
-        start = {"vehicle_vin": "ble_car", "vehicle_id": "ble_car", "_user_initiated": True}
         # Still unreachable: PowerSync must not start the car at the charger.
-        await actions._action_start_ev_charging(hass, entry, dict(start))
+        assert not await actions._action_start_ev_charging(hass, entry, dict(start))
         assert evac.commands == ["stop"]
 
         hass.data.pop(backup._RUNTIME_KEY)
@@ -26106,10 +26124,15 @@ def test_backup_stop_is_undone_only_when_powersync_starts_the_reachable_car(
         hass.states._states["switch.car_charger"].state = "off"
         hass.states._states["binary_sensor.car_ble_status"].state = "on"
         evac.connected = connected
-        assert await actions._action_start_ev_charging(hass, entry, dict(start)) is True
-        assert await actions._action_start_ev_charging(hass, entry, dict(start)) is True
+        monkeypatch.setattr(actions, "_tesla_ble_prepare_mutation", prepared)
+        monkeypatch.setattr(actions, "_tesla_ble_scope_current", yes)
+        monkeypatch.setattr(actions, "_tesla_ble_charge_data_binding", lambda *_a, **_k: ())
+        monkeypatch.setattr(actions, "prepare_ev_submission", AsyncMock(return_value=admitted))
+        monkeypatch.setattr(actions, "_tesla_call_service", sent)
+        monkeypatch.setattr(actions, "_wait_for_ble_command_readback", yes)
+        result = await actions._action_start_ev_charging(hass, entry, dict(start))
+        assert bool(result) is admitted
 
     asyncio.run(scenario())
     assert evac.commands == expected
-    assert order[:len(expected)] == expected  # released before the car's Start
-    assert not saved[backup.store_key("entry-1")]
+    assert bool(saved[backup.store_key("entry-1")]) is not admitted

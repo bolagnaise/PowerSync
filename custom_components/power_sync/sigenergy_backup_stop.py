@@ -18,6 +18,7 @@ from typing import Any
 from .const import (
     CONF_EV_PROVIDER,
     CONF_SIGENERGY_BACKUP_STOP_ENABLED,
+    DOMAIN,
     EV_PROVIDER_BOTH,
     EV_PROVIDER_FLEET_API,
     EV_PROVIDER_TESLA_BLE,
@@ -32,8 +33,10 @@ _RUNTIME_KEY = "power_sync_sigenergy_backup_stop"
 _READ_CACHE_SECONDS = 15.0
 _MIN_CHARGING_KW = 0.5
 _STOPPED_KW = 0.1
-_CONFIRM_ATTEMPTS = 8
+# Bounds the whole charger exchange; it runs while EV control is held.
+_EXCHANGE_SECONDS = 25.0
 _CONFIRM_INTERVAL_SECONDS = 2.0
+_EVAC_UNPLUGGED_STATE = 0x01  # A1/A2: no car connected
 _EVAC_DELIVERING_STATE = 0x05  # C2: the charger is supplying the car
 
 
@@ -180,8 +183,22 @@ async def car_unreachable(hass: Any, entry: Any, vehicle_vin: str | None) -> boo
     return known
 
 
+def _last_known_away(hass: Any, vehicle_vin: str | None) -> bool:
+    """Whether the car was last seen somewhere else, so another car may be charging."""
+    cache = (hass.data.get(DOMAIN) or {}).get("_ev_location_cache") or {}
+    return cache.get(vehicle_vin or "_default") not in (None, "home", "unknown", "unavailable")
+
+
+async def _forget_finished_hold(runtime: _Runtime, state: Any) -> None:
+    """Drop a hold once the car was unplugged or charging was started again."""
+    if runtime.hold is not None and (
+        getattr(state, "raw_state", None) == _EVAC_UNPLUGGED_STATE or _is_charging(state)
+    ):
+        await _set_hold(runtime, None)
+
+
 async def _applies(hass: Any, entry: Any, vehicle_vin: str | None, runtime: _Runtime) -> bool:
-    if not await car_unreachable(hass, entry, vehicle_vin):
+    if _last_known_away(hass, vehicle_vin) or not await car_unreachable(hass, entry, vehicle_vin):
         return False
     if not await _only_tesla(hass, entry, vehicle_vin):
         if "several" not in runtime.warned:
@@ -216,6 +233,7 @@ async def unreachable_car_charging(hass: Any, entry: Any, vehicle_vin: str | Non
                 await controller.disconnect()
             runtime.read_at = time.monotonic()
             runtime.charging = _is_charging(state)
+            await _forget_finished_hold(runtime, state)
             return runtime.charging
     except Exception as err:  # evidence only; never blocks normal control
         _LOGGER.debug("Sigenergy backup stop: charger check failed: %s", err)
@@ -239,26 +257,33 @@ async def async_backup_stop(hass: Any, entry: Any, params: dict[str, Any]) -> bo
         async with runtime.lock:
             controller = _controller(connection)
             try:
-                state = await controller.read_state()
+                async with asyncio.timeout(_EXCHANGE_SECONDS):
+                    state = await controller.read_state()
+                await _forget_finished_hold(runtime, state)
                 if not _is_charging(state):
                     # Only a stop PowerSync itself made may report success.
                     return runtime.hold is not None and _is_stopped(state)
                 # Record the hold first: a write with a lost reply may still
                 # have stopped the charger, and must be undone later.
                 await _set_hold(runtime, {**connection, "vehicle": str(vehicle_vin or "")})
-                if not await controller.stop_charging():
-                    _LOGGER.warning("Sigenergy backup stop was not accepted by the charger")
+                try:
+                    async with asyncio.timeout(_EXCHANGE_SECONDS):
+                        if not await controller.stop_charging():
+                            _LOGGER.warning("Sigenergy backup stop was not accepted by the charger")
+                            return False
+                        while True:
+                            await asyncio.sleep(_CONFIRM_INTERVAL_SECONDS)
+                            if _is_stopped(await controller.read_state()):
+                                break
+                except TimeoutError:
+                    _LOGGER.warning(
+                        "Sigenergy backup stop was sent but the charger did not confirm it")
                     return False
-                for _ in range(_CONFIRM_ATTEMPTS):
-                    await asyncio.sleep(_CONFIRM_INTERVAL_SECONDS)
-                    if _is_stopped(await controller.read_state()):
-                        _LOGGER.warning(
-                            "The car could not be reached, so PowerSync stopped "
-                            "charging at the Sigenergy charger"
-                        )
-                        return True
-                _LOGGER.warning("Sigenergy backup stop was sent but the charger still reads charging")
-                return False
+                _LOGGER.warning(
+                    "The car could not be reached, so PowerSync stopped "
+                    "charging at the Sigenergy charger"
+                )
+                return True
             finally:
                 runtime.read_at = None
                 await controller.disconnect()
@@ -267,10 +292,8 @@ async def async_backup_stop(hass: Any, entry: Any, params: dict[str, Any]) -> bo
         return False
 
 
-async def async_release_backup_stop(
-    hass: Any, entry: Any, vehicle_vin: str | None, submission_entity: str,
-) -> None:
-    """Undo PowerSync's own backup stop before it starts the reachable car.
+async def async_release_backup_stop(hass: Any, entry: Any) -> None:
+    """Undo PowerSync's own backup stop as it sends the car a Start.
 
     Runs even when the setting has since been turned off, so a stop never
     outlives it.
@@ -280,37 +303,34 @@ async def async_release_backup_stop(
     except Exception as err:
         _LOGGER.debug("Sigenergy backup stop record could not be read: %s", err)
         return
+    if runtime.hold is None:
+        return
     try:
-        if runtime.hold is None or await car_unreachable(hass, entry, vehicle_vin):
-            return
-        from .native_rate_admission import validate_ev_submission
-
-        # The car may resume as soon as the charger supplies it.
-        if not await validate_ev_submission(hass, submission_entity, operation="start"):
-            return
         async with runtime.lock:
             hold = runtime.hold
             if hold is None:
                 return
-            controller = _controller({
+            # The charger may have a new address since the stop.
+            controller = _controller(_connection(hass, entry) or {
                 key: hold[key] for key in ("host", "port", "slave_id", "charger_type")
             })
             try:
-                state = await controller.read_state()
-                if state is None:
-                    return
-                if state.is_connected and not _is_charging(state):
-                    if not await controller.start_charging():
-                        _LOGGER.warning(
-                            "Could not re-enable the Sigenergy charger after a backup "
-                            "stop. Start it in the Sigenergy app"
-                        )
+                async with asyncio.timeout(_EXCHANGE_SECONDS):
+                    state = await controller.read_state()
+                    await _forget_finished_hold(runtime, state)
+                    if runtime.hold is None:
                         return
-                    _LOGGER.info("Re-enabled the Sigenergy charger after a backup stop")
-                # Unplugged or already charging: that stop is over.
-                await _set_hold(runtime, None)
+                    # A fault or starting charger keeps the hold for the next Start.
+                    if getattr(state, "is_connected", False) and await controller.start_charging():
+                        await _set_hold(runtime, None)
+                        _LOGGER.info("Re-enabled the Sigenergy charger after a backup stop")
+                        return
             finally:
                 runtime.read_at = None
                 await controller.disconnect()
     except Exception as err:
-        _LOGGER.warning("Could not release the Sigenergy backup stop: %s", err)
+        _LOGGER.debug("Sigenergy backup stop release failed: %s", err)
+    _LOGGER.warning(
+        "Could not re-enable the Sigenergy charger after a backup stop. "
+        "If the car does not charge, start it in the Sigenergy app"
+    )
