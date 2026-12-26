@@ -3375,6 +3375,21 @@ def _fresh_local_config_snapshot(hass: Any, entry_id: str) -> Any | None:
     return snap
 
 
+def _managed_tesla_export_rule(hass: Any, entry_id: str) -> str | None:
+    """Return the export rule PowerSync's curtailment holds, if it manages one.
+
+    The cached rule is reconciled with Tesla only while curtailment is enabled.
+    With it off the cache can stay on an old value, so it is ignored.
+    """
+    from .curtailment_config import get_effective_solar_curtailment_configuration
+
+    entries = getattr(hass, "config_entries", None)
+    entry = entries.async_get_entry(entry_id) if entries is not None else None
+    if entry is None or not get_effective_solar_curtailment_configuration(entry)[0]:
+        return None
+    return hass.data.get(DOMAIN, {}).get(entry_id, {}).get("cached_export_rule")
+
+
 def _tesla_export_limit_fields(
     hass: Any, entry_id: str, grid_kw: Any, battery_kw: Any, solar_kw: Any,
     soc_pct: Any, grid_status: Any,
@@ -3391,6 +3406,7 @@ def _tesla_export_limit_fields(
             solar_kw=solar_kw,
             soc_pct=soc_pct,
             grid_connected=None if off_grid is None else not off_grid,
+            export_rule=_managed_tesla_export_rule(hass, entry_id),
         )
     except Exception as err:  # telemetry enrichment must never fail a poll
         _LOGGER.debug("Export-limit clamp inference failed: %s", err)

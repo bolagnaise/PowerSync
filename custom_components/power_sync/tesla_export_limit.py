@@ -8,6 +8,8 @@ reports nothing. This module infers the clamp from power flows instead:
 * the gateway's configured export limit is known;
 * the site is grid-connected;
 * export is at the limit (for a zero-export site, the grid sits near 0);
+* an export rule of ``never`` blocks export whatever the configured limit is,
+  so the grid sitting near 0 is then the evidence instead;
 * the Powerwall is full and not discharging, so it cannot absorb more;
 * solar is producing.
 
@@ -69,9 +71,14 @@ def export_limit_clamped(
     solar_kw: Any,
     soc_pct: Any,
     grid_connected: bool | None,
+    export_blocked: bool = False,
 ) -> bool:
-    """Return True when export at the native limit is withholding solar."""
-    limit_kw = _finite(limit_kw)
+    """Return True when the export limit or rule is withholding solar.
+
+    ``export_blocked`` means the export rule is ``never``. The rule can be out
+    of date, so it counts only while the meter shows no real export.
+    """
+    limit_kw = 0.0 if export_blocked else _finite(limit_kw)
     grid_kw, battery_kw = _finite(grid_kw), _finite(battery_kw)
     solar_kw, soc_pct = _finite(solar_kw), _finite(soc_pct)
     if None in (limit_kw, grid_kw, battery_kw, solar_kw, soc_pct):
@@ -86,6 +93,8 @@ def export_limit_clamped(
         return False
     tolerance_kw = max(_MIN_TOLERANCE_KW, limit_kw * _RELATIVE_TOLERANCE)
     export_kw = -grid_kw  # grid_kw is positive for import
+    if export_blocked and export_kw > tolerance_kw:
+        return False
     return export_kw >= limit_kw - tolerance_kw
 
 
@@ -97,14 +106,21 @@ def export_limit_fields(
     solar_kw: Any,
     soc_pct: Any,
     grid_connected: bool | None,
+    export_rule: str | None = None,
 ) -> dict[str, Any]:
     """Coordinator fields for the native export limit and the inferred clamp.
 
     Uses Tesla-specific keys rather than ``export_limit_kw``: that key is the
     optimizer's planning cap for other brands, and PowerSync's own force
     discharge temporarily rewrites the gateway limit.
+
+    ``export_rule`` is the rule PowerSync's curtailment holds, when it manages
+    one. Either that or the gateway's own rule being ``never`` blocks export.
     """
     limit_kw = native_export_limit_kw(snapshot) if snapshot is not None else None
+    export_blocked = "never" in (
+        export_rule, getattr(snapshot, "grid_export_rule", None),
+    )
     clamped = export_limit_clamped(
         limit_kw=limit_kw,
         grid_kw=grid_kw,
@@ -112,6 +128,7 @@ def export_limit_fields(
         solar_kw=solar_kw,
         soc_pct=soc_pct,
         grid_connected=grid_connected,
+        export_blocked=export_blocked,
     )
     return {
         "native_export_limit_kw": limit_kw,

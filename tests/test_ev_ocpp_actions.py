@@ -3925,6 +3925,88 @@ def test_native_headroom_discovery_preserves_bootstrap_ramp_and_closes_export(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("export_rule", "potential_solar_kw", "expect_start", "expect_hold"),
+    [("never", 9.9, True, True), ("never", 2.3, True, False), ("battery_ok", 9.9, False, False)],
+)
+def test_tesla_never_export_rule_starts_and_holds_surplus_charging(
+    monkeypatch, export_rule, potential_solar_kw, expect_start, expect_hold,
+):
+    """Discord #461: rule 'never' on a 16 kW gateway hid the solar for good."""
+    from power_sync.automations.live_status import coordinator_data_to_ev_live_status
+    from power_sync.tesla_export_limit import export_limit_fields
+
+    hass = _Hass([])
+    entry = _Entry()
+    vehicle_id = "5YJ3E1EA7KF000001"
+    state = _solar_surplus_state(current_amps=0)
+    state["charging_started"] = False
+    state["params"].update(min_charge_amps=5)
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state[entry.entry_id] = {vehicle_id: state}
+    plant = {"ev_kw": 0.0, "seconds": 0.0}
+    rates = []
+    base = datetime.now(timezone.utc)
+
+    def utcnow():
+        return base + timedelta(seconds=plant["seconds"])
+
+    class SimDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = utcnow()
+            return value.astimezone(tz) if tz is not None else value.replace(tzinfo=None)
+
+    monkeypatch.setattr(actions, "datetime", SimDatetime)
+    monkeypatch.setattr(actions.time, "monotonic", lambda: plant["seconds"])
+
+    def snapshot():
+        # Solar follows the load up to what the panels can make; the Powerwall
+        # is full, so it covers any shortfall by discharging.
+        load_kw = 2.3 + plant["ev_kw"]
+        solar_kw = min(potential_solar_kw, load_kw)
+        data = {
+            "battery_level": 99.5, "solar_power": solar_kw, "grid_power": 0.0,
+            "battery_power": load_kw - solar_kw, "load_power": 2.3,
+            "home_load_basis": "excludes_ev", "ev_power": plant["ev_kw"],
+            "last_update": utcnow(),
+        }
+        data.update(export_limit_fields(
+            SimpleNamespace(raw={"config": {"site_info": {"min_site_meter_power_ac": -16.0}}}),
+            grid_kw=0.0, battery_kw=data["battery_power"], solar_kw=solar_kw,
+            soc_pct=99.5, grid_connected=True, export_rule=export_rule,
+        ))
+        return coordinator_data_to_ev_live_status(data)
+
+    _install_solar_surplus_runtime_stubs(monkeypatch, snapshot())
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(side_effect=lambda *_a: snapshot()))
+    monkeypatch.setattr(actions, "_get_observed_ev_power_reading_kw", AsyncMock(side_effect=lambda *_a, **_k: (plant["ev_kw"], True)))
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_is_vehicle_charge_complete", AsyncMock(return_value=False))
+
+    async def set_amps(_hass, _entry, _vehicle, amps, _params):
+        rates.append(amps)
+        plant["ev_kw"] = amps * 0.24
+        return True
+
+    async def start(_hass, _entry, _vehicle, _state, amps):
+        return await set_amps(None, None, None, amps, None)
+
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+    monkeypatch.setattr(actions, "_restart_owned_tesla", start)
+
+    async def scenario():
+        for _ in range(90):  # 15 minutes; the start delay is 3 and stop delay 5
+            await actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, vehicle_id)
+            plant["seconds"] += 10
+
+    asyncio.run(scenario())
+    assert (max(rates, default=0) == 5) is expect_start
+    assert (plant["ev_kw"] > 0) is expect_hold
+    if expect_hold:
+        assert 0 not in rates
+
+
 def test_solar_surplus_curtailed_full_battery_idle_probe_requires_solar():
     surplus_kw = actions._calculate_solar_surplus(
         {

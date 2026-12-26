@@ -157,3 +157,74 @@ def test_tesla_data_without_paired_gateway_reports_no_clamp():
         "export_limit_clamped": False,
         "is_curtailed": False,
     }
+
+
+# --- Export rule "never" blocks export below the configured limit (Discord #461)
+
+
+def test_never_export_rule_clamps_below_a_16kw_gateway_limit():
+    ticket = dict(limit_kw=16.0, grid_kw=0.0, battery_kw=0.0, solar_kw=2.3, soc_pct=99.5)
+    assert _clamped(**ticket) is False
+    assert _clamped(**ticket, export_blocked=True) is True
+    assert _clamped(**{**ticket, "limit_kw": None}, export_blocked=True) is True
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"grid_kw": -5.0},             # still exporting: the rule is not in effect
+        {"grid_kw": 1.5},
+        {"grid_connected": None},
+        {"soc_pct": 90.0},
+        {"battery_kw": 2.0},
+        {"solar_kw": 0.0},
+        {"grid_kw": None},
+    ],
+)
+def test_never_export_rule_still_needs_every_other_condition(overrides):
+    assert _clamped(**{"limit_kw": 16.0, **overrides}, export_blocked=True) is False
+
+
+def _ticket_461_coordinator(*, enabled=True, cached=None, gateway=None, local=True, **snap):
+    snapshot = _snapshot(-16.0, solar_w=2300.0, load_w=2300.0, soc=99.5,
+                         grid_export_rule=gateway, **snap)
+    coordinator = harness._new_tesla_coordinator(
+        harness._FakeLocalPowerwallCoordinator(snapshot, ev_power_w=0.0) if local else None
+    )
+    entry = types.SimpleNamespace(
+        data={}, options={"battery_curtailment_enabled": enabled, "battery_system": "tesla"},
+    )
+    coordinator.hass.config_entries = types.SimpleNamespace(
+        async_get_entry=lambda _entry_id: entry
+    )
+    domain_data = next(iter(coordinator.hass.data.values()))
+    domain_data[coordinator._entry_id]["cached_export_rule"] = cached
+    return coordinator
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        (dict(cached="never"), True),                        # PowerSync curtailed
+        (dict(cached="battery_ok", gateway="never"), True),  # gateway reports it
+        (dict(cached="battery_ok", gateway="pv_only"), False),
+        (dict(cached="never", enabled=False), False),        # cache not maintained
+    ],
+)
+def test_tesla_data_uses_the_export_rule_for_ev_live_status(options, expected):
+    data = _ticket_461_coordinator(**options)._local_powerwall_energy_data()
+
+    assert data["native_export_limit_kw"] == 16.0  # still the gateway's own limit
+    assert data["export_limit_clamped"] is expected
+    assert coordinator_data_to_ev_live_status(data)["is_curtailed"] is expected
+
+
+def test_never_export_rule_works_without_a_paired_gateway():
+    coordinator = _ticket_461_coordinator(cached="never", local=False)
+
+    fields = harness_coordinator_module()._tesla_export_limit_fields(
+        coordinator.hass, coordinator._entry_id, 0.0, 0.0, 2.3, 99.5, "Active",
+    )
+
+    assert fields["native_export_limit_kw"] is None
+    assert fields["is_curtailed"] is True
