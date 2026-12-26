@@ -14268,3 +14268,258 @@ def test_grid_outage_cancels_a_running_capability_refresh(monkeypatch):
     _outage_site(executor.hass)
     executor._settings_for_vehicle_vin = lambda _vin: pytest.fail("must refuse first")
     assert asyncio.run(executor._capability_refresh_still_eligible(VIN, "S1")) is False
+
+
+# --- Opt-in: stop every car in an outage, whoever started it (Discord #480) --
+
+
+def _stop_all_site(monkeypatch, fake_actions, *, options=None, grid_status="Off-Grid", results=()):
+    sent, pending = [], list(results)
+
+    async def stop(_hass, _entry, params):
+        assert params["_ownership_recheck"]() is True
+        sent.append(params)
+        return pending.pop(0) if pending else True
+
+    fake_actions._action_stop_ev_charging_dynamic = stop
+    fake_actions._dynamic_session_holds_no_charge = lambda state: state.get("holding", False)
+    fake_actions._get_tesla_charging_state = lambda *_args: "stopped"
+    fake_actions._get_tesla_ev_entity = AsyncMock(return_value=None)
+    hass, entry, *_ = _outage_schedule(monkeypatch)
+    entry.options = {"ev_stop_all_during_grid_outage": True, **(options or {})}
+    runtime = _outage_site(hass, grid_status)
+    outage = importlib.import_module("power_sync.automations.ev_grid_outage")
+    clock = [1000.0]
+    monkeypatch.setattr(outage.time, "monotonic", lambda: clock[0])
+    sweep = lambda: asyncio.run(  # noqa: E731
+        ev_planner.stop_all_charging_for_outage(hass, entry))
+    return SimpleNamespace(hass=hass, entry=entry, runtime=runtime, sent=sent, clock=clock,
+                           sweep=sweep, outage=outage)
+
+
+@pytest.mark.parametrize("policy", ["override", "yield"])
+@pytest.mark.parametrize("owner", [None, "manual", "boost", "solar_surplus"])
+def test_stop_all_stops_a_charge_whoever_started_it(monkeypatch, fake_actions, owner, policy):
+    from power_sync.automations.ev_ownership import claim_ev_ownership
+
+    site = _stop_all_site(monkeypatch, fake_actions)
+    _set_external_policy(site.hass, VIN, policy=policy)
+    if owner:
+        claim_ev_ownership(site.hass, site.entry, VIN, owner_mode=owner)
+        fake_actions._dynamic_ev_state["entry-1"] = {
+            VIN: {"active": True, "params": {"owner_mode": owner}}}
+    site.sweep()
+    assert [p["vehicle_vin"] for p in site.sent] == [VIN]
+    assert site.sent[0]["stop_untracked"] is True
+    assert site.sent[0]["stop_reason"] == ev_planner.GRID_OUTAGE_REASON
+
+
+@pytest.mark.parametrize("options,grid_status,planned", [
+    ({"ev_stop_all_during_grid_outage": False}, "Off-Grid", False),
+    ({"monitoring_mode": True}, "Off-Grid", False),
+    ({}, "Active", False),
+    ({}, None, False),
+    ({}, "Off-Grid", True),  # PowerSync's own solar curtailment.
+])
+def test_stop_all_does_nothing_outside_an_enabled_outage(
+    monkeypatch, fake_actions, options, grid_status, planned,
+):
+    site = _stop_all_site(monkeypatch, fake_actions, options=options, grid_status=grid_status)
+    site.runtime["powerwall_local"]["curtailment_fallback"].active = planned
+    site.sweep()
+    assert site.sent == []
+
+
+def test_stop_all_is_off_by_default_and_implies_the_automatic_pause(monkeypatch, fake_actions):
+    site = _stop_all_site(
+        monkeypatch, fake_actions, options={"ev_pause_during_grid_outage": False})
+    assert site.outage.ev_grid_outage_active(site.hass, site.entry) is True
+    site.entry.options = {}
+    assert site.outage.ev_outage_stops_all_charging(site.hass, site.entry) is False
+
+
+@pytest.mark.parametrize("location", ["not_home", "unavailable", "unknown"])
+def test_stop_all_leaves_a_car_charging_elsewhere(monkeypatch, fake_actions, location):
+    """An OCPP or Zaptec site reads every car as home; ask for its own location."""
+    site = _stop_all_site(monkeypatch, fake_actions)
+    seen = []
+
+    async def where(_hass, entry, _vin=None):
+        seen.append(entry.data)
+        return location
+
+    monkeypatch.setattr(ev_planner, "get_ev_location", where)
+    site.sweep()
+    assert site.sent == []
+    assert seen[0]["ocpp_enabled"] is False and seen[0]["zaptec_standalone_enabled"] is False
+
+
+def test_stop_all_repeats_a_stop_only_when_it_is_due(monkeypatch, fake_actions):
+    site = _stop_all_site(monkeypatch, fake_actions, results=[False, True, True, True])
+    site.sweep()
+    site.clock[0] += 30
+    site.sweep()
+    assert len(site.sent) == 1
+    site.clock[0] += 31
+    site.sweep()  # The failed Stop is repeated after a minute...
+    assert len(site.sent) == 2
+    site.clock[0] += 120
+    site.sweep()  # ...an accepted one gets time to show in telemetry.
+    assert len(site.sent) == 2
+    site.clock[0] += 200
+    site.sweep()
+    assert len(site.sent) == 3
+    ev_planner.is_ev_actively_charging.return_value = False
+    site.sweep()
+    assert len(site.sent) == 3
+    ev_planner.is_ev_actively_charging.return_value = True
+    site.sweep()  # The car's schedule started it again: no wait.
+    assert len(site.sent) == 4
+
+
+@pytest.mark.parametrize("reason,sent", [("outage", 0), ("other", 1)])
+def test_stop_all_waits_for_a_stop_a_charging_mode_just_sent(
+    monkeypatch, fake_actions, reason, sent,
+):
+    from power_sync.automations.ev_ownership import record_ev_command
+
+    site = _stop_all_site(monkeypatch, fake_actions)
+    record_ev_command(
+        site.hass, site.entry, VIN, command="stop", success=True,
+        reason=ev_planner.GRID_OUTAGE_REASON if reason == "outage" else "Manual owns it",
+    )
+    site.sweep()
+    assert len(site.sent) == sent
+
+
+@pytest.mark.parametrize("holding,stops", [(True, 0), (False, 1)])
+def test_stop_all_ends_a_pending_session_but_not_a_parked_one(
+    monkeypatch, fake_actions, holding, stops,
+):
+    site = _stop_all_site(monkeypatch, fake_actions)
+    ev_planner.is_ev_actively_charging.return_value = False
+    fake_actions._dynamic_ev_state["entry-1"] = {VIN: {
+        "active": True, "holding": holding, "params": {"owner_mode": "solar_surplus"}}}
+    site.sweep()
+    assert len(site.sent) == stops
+
+
+def test_stop_all_stops_a_configured_charger_once(monkeypatch, fake_actions):
+    """A car paired with the configured charger is the same physical charge."""
+    site = _stop_all_site(monkeypatch, fake_actions, options={
+        "generic_charger_enabled": True,
+        "generic_charger_switch_entity": "switch.zeekr_charge",
+        "generic_charger_status_entity": "sensor.zeekr_status",
+    })
+    site.hass.states._states["sensor.zeekr_status"] = SimpleNamespace(
+        entity_id="sensor.zeekr_status", state="Charging", attributes={},
+        last_reported=datetime.now(timezone.utc))
+    site.sweep()
+    assert [p["charger_type"] for p in site.sent] == ["generic"]
+    assert site.sent[0]["charger_switch_entity"] == "switch.zeekr_charge"
+
+
+def test_stop_all_continues_after_one_car_fails(monkeypatch, fake_actions):
+    site = _stop_all_site(monkeypatch, fake_actions)
+    other = VIN[:-1] + ("0" if VIN[-1] != "0" else "1")
+
+    async def two(*_args, **_kwargs):
+        return [{"vin": VIN}, {"vin": other}]
+
+    tried = []
+
+    async def stop(_hass, _entry, params):
+        tried.append(params["vehicle_vin"])
+        if len(tried) == 1:
+            raise RuntimeError("offline")
+        return True
+
+    monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", two)
+    fake_actions._action_stop_ev_charging_dynamic = stop
+    site.sweep()
+    assert tried == [VIN, other]
+
+
+_OTHER_CHARGERS = {
+    "generic": {"generic_charger_enabled": True, "generic_charger_switch_entity": "switch.box"},
+    "ocpp": {"ocpp_enabled": True, "ocpp_charger_id": "box"},
+    "sigenergy": {"sigenergy_charger_enabled": True},
+    "zaptec": {"zaptec_standalone_enabled": True, "zaptec_username": "synthetic"},
+}
+
+
+@pytest.mark.parametrize("charger", sorted(_OTHER_CHARGERS))
+def test_stop_all_stops_a_tesla_that_is_not_on_the_configured_charger(
+    monkeypatch, fake_actions, charger,
+):
+    """A car without a profile takes the configured charger's type."""
+    site = _stop_all_site(monkeypatch, fake_actions, options=_OTHER_CHARGERS[charger])
+    site.sweep()
+    assert [(p["charger_type"], p["vehicle_vin"]) for p in site.sent] == [("tesla", VIN)]
+
+
+def test_stop_all_asks_the_car_only_after_the_charger_stop_did_not_work(
+    monkeypatch, fake_actions,
+):
+    site = _stop_all_site(monkeypatch, fake_actions, options={
+        **_OTHER_CHARGERS["generic"], "generic_charger_status_entity": "sensor.box",
+    })
+    site.hass.states._states["sensor.box"] = SimpleNamespace(
+        entity_id="sensor.box", state="Charging", attributes={},
+        last_reported=datetime.now(timezone.utc))
+    site.sweep()
+    site.clock[0] += 30
+    site.sweep()
+    assert [p["charger_type"] for p in site.sent] == ["generic"]
+    site.clock[0] += 31
+    site.sweep()
+    assert [p["charger_type"] for p in site.sent] == ["generic", "tesla"]
+
+
+@pytest.mark.parametrize("session_id", ["box", "_default"])
+def test_stop_all_repeats_a_failed_stop_on_a_charger_without_readings(
+    monkeypatch, fake_actions, session_id,
+):
+    """The first Stop ends the session, so nothing else shows the charge."""
+    site = _stop_all_site(monkeypatch, fake_actions, results=[False, False, True])
+    monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", _no_vehicles)
+    fake_actions._dynamic_ev_state["entry-1"] = {session_id: {"active": True, "params": {
+        "owner_mode": "manual", "charger_type": "ha_native", "charger_entity_id": "switch.box"}}}
+    site.sweep()
+    fake_actions._dynamic_ev_state.clear()
+    for _ in range(5):
+        site.clock[0] += 61
+        site.sweep()
+    assert [p["charger_entity_id"] for p in site.sent] == ["switch.box"] * 3
+    # With no session left, "_default" would stop nothing and report success.
+    assert "_default" not in [p["vehicle_id"] for p in site.sent[1:]]
+
+
+@pytest.mark.parametrize("known,stops", [(True, 1), (False, 2)])
+def test_stop_all_keeps_retrying_a_tesla_only_while_its_state_is_unknown(
+    monkeypatch, fake_actions, known, stops,
+):
+    site = _stop_all_site(monkeypatch, fake_actions, results=[False, True])
+    fake_actions._get_tesla_charging_state = lambda *_args: "stopped" if known else None
+    site.sweep()
+    ev_planner.is_ev_actively_charging.return_value = False
+    for _ in range(3):
+        site.clock[0] += 61
+        site.sweep()
+    assert len(site.sent) == stops
+
+
+@pytest.mark.parametrize("location,stops", [("unknown", 2), ("not_home", 1), ("unavailable", 1)])
+def test_stop_all_repeats_a_failed_stop_for_a_car_without_a_location(
+    monkeypatch, fake_actions, location, stops,
+):
+    site = _stop_all_site(monkeypatch, fake_actions, results=[False, True])
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="unknown"))
+    fake_actions._dynamic_ev_state["entry-1"] = {
+        VIN: {"active": True, "params": {"owner_mode": "manual"}}}
+    site.sweep()
+    fake_actions._dynamic_ev_state.clear()
+    ev_planner.get_ev_location.return_value = location
+    site.clock[0] += 61
+    site.sweep()
+    assert len(site.sent) == stops

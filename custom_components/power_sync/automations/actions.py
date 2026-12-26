@@ -12292,6 +12292,27 @@ def _record_tesla_manual_key_failure(params: Dict[str, Any], error: Exception) -
         failure.update(provider="tesla", code="key_not_paired")
 
 
+def _outage_refuses_start(
+    hass: HomeAssistant, config_entry: ConfigEntry, params: Dict[str, Any], command: str,
+) -> bool:
+    """Refuse and record a start while an outage stops all car charging."""
+    from .ev_grid_outage import GRID_OUTAGE_REASON, ev_outage_stops_all_charging
+
+    if not ev_outage_stops_all_charging(hass, config_entry):
+        return False
+    from .ev_ownership import record_ev_refusal
+
+    record_ev_refusal(
+        hass, config_entry,
+        params.get("vehicle_vin") or params.get("vehicle_id") or DEFAULT_VEHICLE_ID,
+        command=command, reason=GRID_OUTAGE_REASON,
+    )
+    # Nothing was sent, so a refused Boost must not block the next one.
+    if isinstance(result := params.get("_boost_start_result"), dict):
+        result.setdefault("not_submitted", GRID_OUTAGE_REASON)
+    return True
+
+
 @guard_ev_control
 async def _action_start_ev_charging(
     hass: HomeAssistant,
@@ -12315,6 +12336,8 @@ async def _action_start_ev_charging(
     params.pop("_tesla_stock_recovery_attempted", None)
     charger_type = params.get("charger_type", "tesla")
 
+    if _outage_refuses_start(hass, config_entry, params, "start"):
+        return False
     from .shared_generic_charger import start_allowed
     if not start_allowed(hass, config_entry, params):
         return False
@@ -22650,14 +22673,19 @@ async def _dynamic_ev_update(
         })
         return
 
-    from .ev_grid_outage import GRID_OUTAGE_OWNER_FAMILIES, ev_grid_outage_active
+    from .ev_grid_outage import (
+        GRID_OUTAGE_OWNER_FAMILIES,
+        ev_grid_outage_active,
+        ev_outage_stops_all_charging,
+    )
     from .ev_ownership import owner_family
 
     # The mode's own executor stops this session. Until it has, do not adjust,
     # restart or wake the car from the Powerwall.
-    outage_hold = owner_family(
-        params.get("owner_mode")
-    ) in GRID_OUTAGE_OWNER_FAMILIES and ev_grid_outage_active(hass, config_entry)
+    outage_hold = (
+        owner_family(params.get("owner_mode")) in GRID_OUTAGE_OWNER_FAMILIES
+        and ev_grid_outage_active(hass, config_entry)
+    ) or ev_outage_stops_all_charging(hass, config_entry)
 
     # Check which mode we're in
     mode = params.get("dynamic_mode", "battery_target")
@@ -23468,6 +23496,8 @@ async def _action_start_ev_charging_dynamic(
     vehicle_id = params.get("vehicle_vin") or params.get("vehicle_id") or DEFAULT_VEHICLE_ID
     command = f"start_{params.get('owner_mode') or params.get('dynamic_mode', 'battery_target')}"
     async with _start_dynamic_lock:
+        if _outage_refuses_start(hass, config_entry, params, command):
+            return False
         if not start_allowed(hass, config_entry, params):
             record_ev_refusal(
                 hass, config_entry, vehicle_id, command=command,

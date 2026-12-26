@@ -20,6 +20,7 @@ from calendar import day_abbr
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, time as dt_time, timezone
+from types import SimpleNamespace
 from typing import Optional, List, Dict, Any, Tuple, Iterator, Mapping, Sequence
 from enum import Enum
 
@@ -76,9 +77,14 @@ from ..tesla_ble import (
 from .ev_grid_outage import (
     GRID_OUTAGE_REASON,
     ev_grid_outage_active,
+    ev_outage_stops_all_charging,
+    failed_outage_stops,
     forget_outage_charge,
     is_own_outage_charge,
+    note_outage_stop_accepted,
     note_unconfirmed_outage_stop,
+    outage_charger_stop_exhausted,
+    outage_stop_due,
 )
 from .ev_shared_circuit_planning import resolve_circuit_planning_limit
 from .ev_vehicle_capacity import (
@@ -15933,6 +15939,194 @@ class EVChargingModeCoordinator:
             "active_modes": self._active_modes,
             "last_reason": self._last_reason,
         }
+
+
+def _outage_non_tesla_evidence(
+    hass: "HomeAssistant", config_entry: "ConfigEntry", loadpoint: str,
+    params: Mapping[str, Any],
+) -> Optional[bool]:
+    """Return True/False from a current charger reading, or None without one."""
+    if _has_current_non_tesla_charge(hass, config_entry, loadpoint):
+        return True
+    entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+    charger_type = params.get("charger_type")
+    if charger_type == "generic":
+        return _generic_charger_charge_state(hass, params)
+    if charger_type == "zaptec":
+        from ..zaptec_state import cached_zaptec_charge_state
+
+        return cached_zaptec_charge_state(entry_data, now=time.monotonic())
+    if charger_type == "sigenergy":
+        return False if is_current_ev_power_observation(
+            entry_data.get("observed_sigenergy_charger_state_at")
+        ) else None
+    if charger_type == "ocpp":
+        prefix = params.get("ocpp_charger_id")
+        return _generic_charger_charge_state(hass, {
+            "charger_status_entity": f"sensor.{prefix}_status_connector",
+        })
+    return None
+
+
+async def _outage_tesla_evidence(
+    hass: "HomeAssistant", config_entry: "ConfigEntry", vin: Optional[str],
+) -> Optional[bool]:
+    """Return True/False from the car's charging state, or None without one."""
+    if await is_ev_actively_charging(hass, config_entry, vin):
+        return True
+    from .actions import _get_tesla_charging_state, _get_tesla_ev_entity
+
+    if _get_tesla_charging_state(hass, vin):
+        return False
+    entity_id = await _get_tesla_ev_entity(
+        hass, r"sensor\..*_charging(?:_\d+)?$", vin, warn_on_missing=False,
+    )
+    state = hass.states.get(entity_id) if entity_id else None
+    known = state is not None and state.state not in ("unknown", "unavailable", "", None)
+    return False if known else None
+
+
+async def _outage_charging_loadpoints(
+    hass: "HomeAssistant", config_entry: "ConfigEntry",
+) -> List[Tuple[str, dict, Optional[bool]]]:
+    """List what PowerSync can stop as (physical charge key, stop params, charging)."""
+    from ..const import CONF_OCPP_ENABLED, CONF_ZAPTEC_STANDALONE_ENABLED
+    from .actions import (
+        DEFAULT_VEHICLE_ID,
+        _dynamic_ev_state,
+        _dynamic_session_holds_no_charge,
+    )
+
+    opts = {**config_entry.data, **config_entry.options}
+    # A configured OCPP or Zaptec charger makes every car read as "home". A car
+    # charging elsewhere must not be stopped, so ask for its own location.
+    location_entry = SimpleNamespace(
+        entry_id=config_entry.entry_id,
+        data={**opts, CONF_OCPP_ENABLED: False, CONF_ZAPTEC_STANDALONE_ENABLED: False},
+        options={},
+    )
+    vehicles = await discover_all_tesla_vehicles(hass, config_entry)
+    aliases = _paired_ble_aliases_for_fleet_vins(hass, config_entry, vehicles)
+    vins = [v["vin"] for v in vehicles if v.get("vin") and v["vin"] not in aliases]
+    sessions = {
+        vid: state
+        for vid, state in _dynamic_ev_state.get(config_entry.entry_id, {}).items()
+        if state.get("active")
+    }
+    stored = getattr(
+        hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}).get("automation_store"),
+        "_data", None,
+    ) or {}
+    profiles = [
+        config.get("vehicle_id")
+        for config in stored.get("vehicle_charging_configs", [])
+        if isinstance(config, Mapping)
+        and str(config.get("charger_type") or "tesla") != "tesla"
+    ]
+    configured = [None] if _configured_charger_type(opts) != "tesla" else []
+
+    found: Dict[str, Tuple[dict, Optional[bool]]] = {}
+    # Sessions first: stopping one also ends PowerSync's control of the car.
+    for candidate in [*sessions, *configured, *profiles, *vins]:
+        params = _build_dynamic_stop_params(
+            hass, DOMAIN, config_entry, opts,
+            vehicle_vin=candidate, stop_untracked=True, reason=GRID_OUTAGE_REASON,
+        )
+        session = sessions.get(candidate)
+        if session:
+            params = {**params, **{
+                key: value for key, value in (session.get("params") or {}).items()
+                if key.startswith(("charger_", "ocpp_", "sigenergy_")) and value is not None
+            }}
+        loadpoint = params.get("vehicle_id")
+        if not loadpoint:
+            continue
+        # A session that is not parked at 0 A may be about to draw power.
+        running = bool(session) and not _dynamic_session_holds_no_charge(session)
+        charger_type = params.get("charger_type") or "tesla"
+        if charger_type != "tesla":
+            charger_key = f"{charger_type}:" + str(next((
+                params[key] for key in (
+                    "charger_switch_entity", "ocpp_charger_id", "charger_entity_id",
+                    "sigenergy_charger_host",
+                ) if params.get(key)
+            ), ""))
+            if charger_key not in found:
+                found[charger_key] = (params, running or _outage_non_tesla_evidence(
+                    hass, config_entry, loadpoint, params,
+                ))
+            if candidate not in vins or not outage_charger_stop_exhausted(
+                hass, config_entry, charger_key, charging=found[charger_key][1],
+            ):
+                continue
+            # The charger shows no charge, or its Stop did not end it. The car
+            # may be on another charger, or this one may not report: ask the car.
+            params = {
+                "charger_type": "tesla", "vehicle_id": loadpoint, "vehicle_vin": loadpoint,
+                "stop_untracked": True, "stop_reason": GRID_OUTAGE_REASON,
+            }
+            session, running = None, False
+        elif candidate == DEFAULT_VEHICLE_ID and vins:
+            continue  # The car's own VIN also ends the default session.
+        key = f"tesla:{loadpoint}"
+        if key in found:
+            continue
+        vin = None if loadpoint == DEFAULT_VEHICLE_ID else loadpoint
+        location = await get_ev_location(hass, location_entry, vin)
+        # A failed Stop has already ended the session that vouched for this car.
+        ours = session or key in failed_outage_stops(hass, config_entry)
+        if location != "home" and not (ours and location == "unknown"):
+            continue
+        found[key] = (params, running or await _outage_tesla_evidence(hass, config_entry, vin))
+    return [(key, params, charging) for key, (params, charging) in found.items()]
+
+
+async def stop_all_charging_for_outage(
+    hass: "HomeAssistant", config_entry: "ConfigEntry",
+) -> None:
+    """Stop every car charging at home off-grid, whoever started it (#480).
+
+    Runs only with the opt-in option on. The charging modes stop their own
+    sessions first; this covers the rest and repeats a Stop that did not work.
+    """
+    if not ev_outage_stops_all_charging(hass, config_entry):
+        return
+    from .actions import DEFAULT_VEHICLE_ID, _action_stop_ev_charging_dynamic
+
+    targets = await _outage_charging_loadpoints(hass, config_entry)
+    known = {key for key, _params, _charging in targets}
+    # A failed Stop has already ended its session, which can be the only record
+    # of a charger without readings.
+    for key, params in failed_outage_stops(hass, config_entry).items():
+        if key in known or key.startswith("tesla:"):
+            continue
+        if params["vehicle_id"] == DEFAULT_VEHICLE_ID:
+            # "_default" means "every session", and there is none left to stop.
+            params = {**params, "vehicle_id": key, "vehicle_vin": key}
+        targets.append((key, params, None))
+    for key, params, charging in targets:
+        loadpoint = str(params["vehicle_id"])
+        if not outage_stop_due(
+            hass, config_entry, key, loadpoint, dict(params), charging=charging,
+        ):
+            continue
+        _LOGGER.warning("Grid outage: stopping car charging at %s", loadpoint[:8])
+        params = {
+            **params,
+            "owner_mode": "grid_outage",
+            # The stop can wait for the EV control lock; the grid may be back by then.
+            "_ownership_recheck": lambda: ev_outage_stops_all_charging(hass, config_entry),
+        }
+        try:
+            if await _action_stop_ev_charging_dynamic(hass, config_entry, params):
+                note_outage_stop_accepted(hass, config_entry, key)
+            else:
+                _LOGGER.warning(
+                    "Grid outage: Stop for %s was not accepted (%s); trying again in a minute",
+                    loadpoint[:8], params.get("_rate_refusal_reason") or "no reason given",
+                )
+        except Exception as err:
+            _LOGGER.error("Grid outage: could not stop %s: %s", loadpoint[:8], err)
 
 
 # Global coordinator instance

@@ -3116,12 +3116,14 @@
         "data": {
           "ev_charging_enabled": "Enable Tesla EV charging",
           "ev_provider": "Tesla control method",
-          "ev_pause_during_grid_outage": "Pause automatic car charging during a grid outage"
+          "ev_pause_during_grid_outage": "Pause automatic car charging during a grid outage",
+          "ev_stop_all_during_grid_outage": "Stop all car charging during a grid outage"
         },
         "data_description": {
           "ev_charging_enabled": "Let PowerSync control charging for Tesla vehicles. Not needed for OCPP, Zaptec, generic or Sigenergy chargers; set those up in their sections below.",
           "ev_provider": "Tesla Fleet API / Teslemetry = cloud API. Tesla BLE (ESPHome) = local Bluetooth through an ESPHome bridge. Teslemetry Bluetooth = local Bluetooth through the Teslemetry Bluetooth integration in Home Assistant, detected automatically. Both = either local Bluetooth option with Fleet API fallback; choose it when the car also has a Teslemetry or Tesla Fleet integration.",
-          "ev_pause_during_grid_outage": "For homes with a Powerwall. While the Powerwall is off-grid, Scheduled, Price-Level and Smart Schedule charging do not start or wake a car, and stop a charge they are running. Manual charging, Solar Surplus, charges the car starts itself and PowerSync's own off-grid solar curtailment are not affected."
+          "ev_pause_during_grid_outage": "For homes with a Powerwall. While the Powerwall is off-grid, Scheduled, Price-Level and Smart Schedule charging do not start or wake a car, and stop a charge they are running. Manual charging, Solar Surplus, charges the car starts itself and PowerSync's own off-grid solar curtailment are not affected.",
+          "ev_stop_all_during_grid_outage": "For homes with a Powerwall. While the Powerwall is off-grid, PowerSync stops any car it sees charging at home, whoever started it: Solar Surplus, Boost, a manual start or the car's own schedule. It also refuses new starts, and pauses automatic charging even if the option above is off. PowerSync's own off-grid solar curtailment is not affected."
         },
         "sections": {
           "tesla_esphome_ble": {

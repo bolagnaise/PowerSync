@@ -54,9 +54,17 @@ Price-Level Charging uses fresh status or measured power from the configured cha
 
 While the Powerwall is off-grid, Scheduled, Price Level and Smart Schedule don't start or wake a car. If one of them is already charging a car, PowerSync stops it. Charging can resume once the Powerwall reports the grid is back, if the mode still allows it. If PowerSync loses the grid status during an outage, it keeps charging paused until it reads that the grid is connected.
 
-This doesn't stop manual charging, Solar Surplus, or a charge the car starts from its own schedule. For those, set Tesla's **Vehicle Charging During Power Outage** level, which PowerSync shows as **Off-Grid EV Reserve**. PowerSync only shows it when Tesla reports that your site supports it. PowerSync's own off-grid solar curtailment doesn't pause charging. Taking the Powerwall off-grid yourself does.
+This doesn't stop manual charging, Solar Surplus, or a charge the car starts from its own schedule. For those, turn on **Stop all car charging during a grid outage** (below), or set Tesla's **Vehicle Charging During Power Outage** level, which PowerSync shows as **Off-Grid EV Reserve**. PowerSync only shows it when Tesla reports that your site supports it. PowerSync's own off-grid solar curtailment doesn't pause charging. Taking the Powerwall off-grid yourself does.
 
 To turn this off, open **EV charging** in the PowerSync options and switch off **Pause automatic car charging during a grid outage**.
+
+#### Stop all car charging during a grid outage
+
+This option is off by default. When it is on and the Powerwall is off-grid, PowerSync stops any car it sees charging at home, whoever started it: Solar Surplus, Boost, a manual start or the car's own schedule. It checks every 30 seconds and sends Stop again if the car keeps charging. It also refuses new starts from PowerSync, including Boost and manual starts, until the Powerwall reports the grid is back. Automatic charging is paused too, even if the option above is off.
+
+PowerSync can only stop a car or charger it is set up to control, and it needs a current charging status or power reading to see a charge it didn't start. A Tesla must also be reported at home. If your internet goes down with the grid, cloud control of the car may not work; local Bluetooth control still can. A car you handed over to Tesla's own **Charge on Solar** through PowerSync is not stopped. Stop is not instant, so keep a suitable **Off-Grid EV Reserve** as well if your site supports it.
+
+When the grid returns, PowerSync's automatic modes can charge again. PowerSync doesn't restart a charge you or the car started. The option does nothing in monitoring mode or during PowerSync's own off-grid solar curtailment.
 
 ### Configure Solar Surplus
 
@@ -347,6 +355,7 @@ The top of the form sets Tesla vehicle control. Each charger type has its own co
 | Enable Tesla EV charging | Let PowerSync control charging for Tesla vehicles. Not needed for OCPP, Zaptec, generic or Sigenergy chargers; set those up in their sections below. | Saved/detected value or the form’s shown fallback |
 | Tesla control method | Tesla Fleet API / Teslemetry = cloud API. Tesla BLE (ESPHome) = local Bluetooth through an ESPHome bridge. Teslemetry Bluetooth = local Bluetooth through the Teslemetry Bluetooth integration in Home Assistant, detected automatically. Both = either local Bluetooth option with Fleet API fallback; choose it when the car also has a Teslemetry or Tesla Fleet integration. | Saved/detected value or the form’s shown fallback |
 | Pause automatic car charging during a grid outage | For homes with a Powerwall. While the Powerwall is off-grid, Scheduled, Price-Level and Smart Schedule charging do not start or wake a car, and stop a charge they are running. Manual charging, Solar Surplus, charges the car starts itself and PowerSync's own off-grid solar curtailment are not affected. | On |
+| Stop all car charging during a grid outage | For homes with a Powerwall. While the Powerwall is off-grid, PowerSync stops any car it sees charging at home, whoever started it: Solar Surplus, Boost, a manual start or the car's own schedule. It also refuses new starts, and pauses automatic charging even if the option above is off. PowerSync's own off-grid solar curtailment is not affected. | Off |
 
 #### Tesla BLE (ESPHome) bridge
 
