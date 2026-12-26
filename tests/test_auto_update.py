@@ -155,7 +155,10 @@ def installation(monkeypatch):
         )
     )
     monkeypatch.setitem(sys.modules, registry.__name__, registry)
-    monkeypatch.setattr(_ha_helpers, "entity_registry", registry, raising=False)
+    # Another test module may have put its own helpers package in place by now
+    monkeypatch.setattr(
+        sys.modules["homeassistant.helpers"], "entity_registry", registry, raising=False
+    )
 
     loader = types.ModuleType("homeassistant.loader")
     loader.IntegrationNotLoaded = type("IntegrationNotLoaded", (Exception,), {})
