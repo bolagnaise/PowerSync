@@ -8649,6 +8649,21 @@ class AutoScheduleExecutor:
             params["home_battery_floor"] = home_battery_floor
             params["home_battery_window"] = home_battery_window
 
+    async def other_vehicle_reservations(
+        self, vehicle_id: str
+    ) -> _EVPowerReservations:
+        """Return what other cars' plans take from this one, for a preview."""
+        settings = self.get_settings(vehicle_id)
+        capability = await self._resolve_effective_charger_capability(
+            vehicle_id, settings
+        )
+        max_amps = None
+        if capability and capability.get("capability_known"):
+            max_amps = (await resolve_circuit_planning_limit(
+                self, vehicle_id, settings, capability
+            )).others_max_amps
+        return self._other_planned_ev_power_schedule(vehicle_id, max_amps=max_amps)
+
     def _other_planned_ev_power_schedule(
         self,
         vehicle_id: str,
