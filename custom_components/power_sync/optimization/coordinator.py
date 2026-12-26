@@ -12004,6 +12004,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     preserve = bool(getattr(settings, "preserve_home_battery", False))
                     limit_grid = bool(getattr(settings, "limit_grid_import", False))
                     stop_at_floor_value = bool(getattr(settings, "stop_at_battery_floor", True))
+                    priority = getattr(
+                        settings, "priority", getattr(charging_plan, "priority", None)
+                    )
+                    must_reach = str(
+                        getattr(priority, "value", priority) or ""
+                    ).lower() == "time_critical"
                     for timestamp in schedule_timestamps:
                         comparison = timestamp
                         if comparison.tzinfo is None:
@@ -12016,14 +12022,24 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         slot_start_utc = comparison.astimezone(dt_util.UTC)
                         if slot_start_utc <= now_utc < slot_start_utc + slot_duration:
                             comparison = now.astimezone(comparison.tzinfo)
-                        active_window = next(
-                            (
-                                window
-                                for window_start, window_end, window in parsed_windows
-                                if window_start <= comparison < window_end
-                            ),
-                            None,
-                        )
+                        active_windows = [
+                            window
+                            for window_start, window_end, window in parsed_windows
+                            if window_start <= comparison < window_end
+                        ]
+                        active_window = next(iter(active_windows), None)
+                        if must_reach:
+                            # The car runs the grid window that tops up a
+                            # solar hour, so the LP must see its full rate.
+                            active_window = next(
+                                (
+                                    window for window in active_windows
+                                    if str(
+                                        getattr(window, "source", "") or ""
+                                    ).lower().startswith("grid")
+                                ),
+                                active_window,
+                            )
                         source = str(
                             getattr(active_window, "source", "") or ""
                         ).lower()
