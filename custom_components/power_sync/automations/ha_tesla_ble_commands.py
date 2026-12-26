@@ -100,6 +100,8 @@ async def _send(
                 hass, entity_id, operation=operation,
                 **({"amps": value} if operation == "rate" else {})):
             return False
+        if operation == "start":
+            await actions._release_sigenergy_backup_stop(hass)
         if not await authorized():
             return False
 
