@@ -20350,6 +20350,25 @@ async def _dynamic_ev_update_surplus(
                     state["reason"] = "Discovering solar headroom under a bounded export-limit lease"
                 return
 
+    # With the export rule at never the meter cannot show spare solar, so the
+    # rate is found by trial instead. One car at a time: two would each read the
+    # other's step as their own result.
+    export_blocked_search = (
+        params.get("raise_rate_when_export_blocked") is True
+        and optimizer_ceiling_amps != 0
+        and not any(
+            other_id != vehicle_id and other.get("active") and (other.get("current_amps") or 0) > 0
+            for other_id, other in _dynamic_ev_state.get(entry_id, {}).items()
+        )
+    )
+    early_search_soc = None
+    if export_blocked_search and not allow_parallel and not calibration_drain:
+        # Parallel charging reserves solar for the battery, and a calibration
+        # moves it regardless, so neither shows whether solar is hidden.
+        from ..never_export_ramp import early_start_soc
+
+        early_search_soc = early_start_soc(min_soc)
+
     load_probe_amps = None
     from ..solar_surplus_config import get_stored_solar_surplus_config
     legacy_probe_allowed = headroom is None or (
@@ -20357,6 +20376,7 @@ async def _dynamic_ev_update_surplus(
         and headroom.lease is None and not headroom.saved.get("pending")
     )
     if legacy_probe_allowed and optimizer_ceiling_amps != 0:
+        from ..never_export_ramp import slow_charge_hides_solar
         from ..solar_ev_headroom import idle_load_probe
 
         def _schedule_load_probe(record, seconds):
@@ -20375,7 +20395,10 @@ async def _dynamic_ev_update_surplus(
             entry_data, vehicle_id, state, live_status,
             eligible=_curtailed_full_battery_idle_ev_probe_kw(
                 live_status, current_ev_kw, params, hass
-            ) > 0,
+            ) > 0 or (
+                current_ev_kw <= _ACTIVE_EV_POWER_EPSILON_KW
+                and slow_charge_hides_solar(live_status, early_search_soc)
+            ),
             min_amps=min_amps, power_kw=observed_current_power_kw,
             power_available=current_vehicle_power_available,
             clock=time.monotonic, utcnow=lambda: datetime.now(dt_timezone.utc),
@@ -20387,20 +20410,9 @@ async def _dynamic_ev_update_surplus(
             if optimizer_ceiling_amps is not None:
                 executable_available_amps = min(executable_available_amps, optimizer_ceiling_amps)
 
-    # With the export rule at never the meter cannot show spare solar, so the
-    # rate is raised in small steps instead. One car at a time: two would each
-    # read the other's step as their own result.
-    if (
-        params.get("raise_rate_when_export_blocked") is True
-        and load_probe_amps is None
-        and optimizer_ceiling_amps != 0
-        and effective_current_amps > 0
-        and not any(
-            other_id != vehicle_id and other.get("active") and (other.get("current_amps") or 0) > 0
-            for other_id, other in _dynamic_ev_state.get(entry_id, {}).items()
-        )
-    ):
+    if export_blocked_search and load_probe_amps is None and effective_current_amps > 0:
         from ..never_export_ramp import STATE_KEY, never_export_rate
+        from ..solar_surplus_config import get_household_buffer_kw
 
         ramp_amps = never_export_rate(
             state.setdefault(STATE_KEY, {}), live_status,
@@ -20409,6 +20421,14 @@ async def _dynamic_ev_update_surplus(
             ev_power_kw=observed_current_power_kw if current_vehicle_power_available else None,
             changed_at=state.get("_ev_rate_changed_at"),
             now=datetime.now(dt_timezone.utc),
+            early_soc=early_search_soc,
+            # Ordinary control leaves the battery the household buffer, or with
+            # the direct method everything it is already taking.
+            battery_keep_w=(
+                get_household_buffer_kw(params) * 1000
+                if params.get("surplus_calculation", "grid_based") == "grid_based"
+                else math.inf
+            ),
         )
         if ramp_amps is not None:
             executable_available_amps = ramp_amps

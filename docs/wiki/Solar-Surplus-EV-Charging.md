@@ -109,7 +109,8 @@ stay near its minimum current.
 From v2.12.2215, turn on **Raise the car's rate while export is blocked** in the
 Solar Surplus settings on the PowerSync dashboard to look for that hidden solar.
 It is off by default and works on Tesla Powerwall sites while the export rule is
-**never** and the Powerwall is at least 99%.
+**never** and the Powerwall is at least 99%. From v2.12.2220 it can start from
+90%, as described below.
 
 From v2.12.2218, PowerSync raises a charging car straight to its highest allowed
 rate, then uses the power the grid and Powerwall supply to work out how far to
@@ -124,6 +125,18 @@ If the first drop goes too far, it raises the rate again in steps of 1 A, 2 A,
 highest rate again. Each trial can draw several kW from the Powerwall or grid
 until the next reading arrives, usually for a minute or two. Once a search has
 started, it carries on if the Powerwall dips slightly, down to 97%.
+
+From v2.12.2220, the search can also start before the Powerwall is full. The
+Powerwall must be at 90% or more, at least 2 points above your home battery
+minimum, and charging at no more than 1 kW for about a minute. An idle car can
+also be started at its minimum current, after your usual start delay. When the
+Powerwall charges faster than 1 kW, ordinary Solar Surplus control already
+offers that power to the car.
+
+Slow charging does not prove that solar is hidden, so some trials will find
+nothing extra. After a trial, the rate drops far enough to leave the Powerwall
+charging slowly. With **Parallel charging** on, the search still waits for 99%,
+because that setting reserves solar for the battery.
 
 Charger, shared-circuit and Smart Schedule limits still apply. It raises the
 rate only while one car is charging, and not when the car is drawing much less

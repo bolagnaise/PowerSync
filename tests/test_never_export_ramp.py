@@ -179,3 +179,68 @@ def test_a_trial_the_caller_delayed_is_asked_for_again():
     memory = {}
     assert _rate(memory) == 32
     assert _rate(memory) == 32
+
+
+EARLY = {"battery_soc": 95.0, "is_curtailed": False, "battery_power": -400.0}
+
+
+def _early(memory, seconds=0, *, soc_from=90.0, keep=500.0, amps=10, changed=60, **status):
+    at = NOW + timedelta(seconds=seconds)
+    return never_export_rate(
+        memory, {**FULL, **EARLY, "site_measured_at": at, **status},
+        current_amps=amps, min_amps=5, max_amps=32, amp_watts=240, ev_power_kw=amps * 0.24,
+        changed_at=at - timedelta(seconds=changed), now=at, early_soc=soc_from, battery_keep_w=keep,
+    )
+
+
+def test_early_search_waits_for_a_minute_of_slow_charging():
+    memory = {}
+    assert _early(memory) is None
+    assert _early(memory, 30, battery_power=-2500.0) is None  # still charging hard
+    assert _early(memory, 60) is None
+    assert _early(memory, 125) == 32
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"soc_from": None}, {"battery_soc": 89.0}, {"battery_power": 0.0},
+        {"battery_power": -1500.0}, {"grid_power": 200.0}, {"tesla_export_blocked": False},
+    ],
+)
+def test_early_search_leaves_ordinary_control_in_charge(case):
+    memory = {}
+    assert _early(memory, **case) is None
+    assert _early(memory, 90, **case) is None
+
+
+def test_early_search_counts_charging_lost_to_the_car():
+    memory = {}
+    _early(memory)
+    assert _early(memory, 60) == 32
+    # 2400 W discharge plus the 400 W the battery was taking, less 180 W allowed.
+    assert _early(memory, 80, amps=32, changed=20, battery_power=2400.0) == 21
+
+
+def test_early_search_restores_the_rate_when_the_battery_limits_itself():
+    memory = {"battery_floor_w": 500.0, "recovery_step": 0, "stepped_back_at": NOW}
+    assert _early(memory, amps=20, battery_power=-250.0) == 19
+    assert _early(memory, 30, amps=19, changed=30, battery_power=-240.0) == 19
+    assert _early(memory, 60, amps=19, battery_power=-240.0) == 20
+    assert _early(memory, 120, amps=20, battery_power=-240.0) == 20
+
+    memory = {"battery_floor_w": 500.0, "recovery_step": 0, "stepped_back_at": NOW}
+    assert _early(memory, amps=20, battery_power=-250.0) == 19
+    assert _early(memory, 60, amps=19, battery_power=-490.0) == 19
+
+
+def test_early_search_leaves_the_minimum_to_the_stop_delay():
+    memory = {"battery_floor_w": 500.0, "stepped_back_at": NOW}
+    assert _early(memory, amps=5, battery_power=-100.0) is None
+
+
+def test_early_start_stays_clear_of_the_battery_minimum():
+    from power_sync.never_export_ramp import early_start_soc
+
+    assert early_start_soc(80) == 90
+    assert early_start_soc(95) == 97

@@ -11,6 +11,11 @@ Timing and tolerances match PowerSync Cloud's
 ``computeExportCurtailedSurplusAmps``, which climbs 1 A at a time instead; the
 owner chose the faster search here (ticket 244). A raise also needs the inferred
 clamp (``is_curtailed``), which allows no real grid import or battery discharge.
+
+Below a full battery the clamp is never inferred, because the battery may be
+taking all the solar there is. Once its charging has slowed near the top it may
+instead be limiting itself, so the same search can start there. It then also
+counts charging the battery loses to the car as a shortfall.
 This only chooses a rate; the caller applies every limit.
 """
 from __future__ import annotations
@@ -38,12 +43,40 @@ _EXPORT_VISIBLE_W = 100.0
 # A trial at the highest rate can take a full battery just below the threshold.
 # Leaving then would hand the car back mid-trial and start another once full.
 SEARCH_SOC_MARGIN = 2.0
+# Below a full battery the search needs at least this level, and charging that
+# has stayed between these rates: enough to show the battery is not short, but
+# too little for ordinary surplus control to have much left to give the car.
+EARLY_START_SOC = 90.0
+SLOW_CHARGE_MIN_W = 50.0
+SLOW_CHARGE_MAX_W = 1000.0
+SLOW_CHARGE_CONFIRM_SECONDS = 60.0
+_GRID_BALANCED_W = 100.0
 
 
 def _number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value) if math.isfinite(value) else None
+
+
+def early_start_soc(min_battery_soc: float) -> float:
+    """Return the lowest level for a search, clear of the user's battery minimum."""
+    return max(EARLY_START_SOC, min_battery_soc + SEARCH_SOC_MARGIN)
+
+
+def slow_charge_hides_solar(status: Mapping[str, Any], early_soc: float | None) -> bool:
+    """Return True when a nearly full battery's slow charging may hide solar."""
+    grid_w, battery_w = _number(status.get("grid_power")), _number(status.get("battery_power"))
+    soc, solar_w = _number(status.get("battery_soc")), _number(status.get("solar_power"))
+    if early_soc is None or None in (grid_w, battery_w, soc, solar_w):
+        return False
+    return (
+        status.get("tesla_export_blocked") is True
+        and early_soc <= soc < BATTERY_FULL_RESERVE_BYPASS_SOC
+        and abs(grid_w) <= _GRID_BALANCED_W
+        and SLOW_CHARGE_MIN_W <= -battery_w <= SLOW_CHARGE_MAX_W
+        and solar_w > SLOW_CHARGE_MIN_W
+    )
 
 
 def never_export_rate(
@@ -57,6 +90,8 @@ def never_export_rate(
     ev_power_kw: float | None,
     changed_at: datetime | None,
     now: datetime,
+    early_soc: float | None = None,
+    battery_keep_w: float = 0.0,
 ) -> int | None:
     """Return the rate to use, or None to leave ordinary surplus control in charge.
 
@@ -70,6 +105,12 @@ def never_export_rate(
     raise and ``raise_from`` the rate before it. ``trial_from`` is the rate before
     a trial at the highest rate. The caller may delay or limit any raise.
     ``ev_power_kw`` is the car's measured draw, or None when it reports none.
+
+    ``early_soc`` is the level from which a search may start before the battery
+    is full, or None to wait until it is. ``battery_keep_w`` is the charging that
+    ordinary control would leave to the battery. Below full, ``battery_floor_w``
+    holds the charging to protect, and ``charge_lost`` the rate and charging at
+    the last drop made only because charging fell.
     """
     grid_w, battery_w = _number(status.get("grid_power")), _number(status.get("battery_power"))
     soc = _number(status.get("battery_soc"))
@@ -79,7 +120,14 @@ def never_export_rate(
         memory.pop("trial_from")
         memory["stepped_back_at"] = now
     searching = "ceiling" in memory
-    soc_floor = BATTERY_FULL_RESERVE_BYPASS_SOC - (SEARCH_SOC_MARGIN if searching else 0.0)
+    early = early_soc is not None and soc is not None and soc < BATTERY_FULL_RESERVE_BYPASS_SOC
+    engaged = searching or "battery_floor_w" in memory
+    if early:
+        soc_floor = early_soc - (SEARCH_SOC_MARGIN if engaged else 0.0)
+    else:
+        soc_floor = BATTERY_FULL_RESERVE_BYPASS_SOC - (SEARCH_SOC_MARGIN if searching else 0.0)
+        for key in ("battery_floor_w", "charge_lost", "slow_at"):
+            memory.pop(key, None)
     if (
         status.get("tesla_export_blocked") is not True
         or current_amps <= 0
@@ -88,7 +136,10 @@ def never_export_rate(
         or soc < soc_floor
         or grid_w < -_EXPORT_VISIBLE_W
     ):
-        memory.pop("deficit_at", None)
+        for key in ("deficit_at", "slow_at"):
+            memory.pop(key, None)
+        if soc is not None and soc < soc_floor:
+            memory.pop("battery_floor_w", None)
         if searching and soc is not None and soc < soc_floor:
             # The trials used that much battery: wait before the next search.
             _end_search(memory)
@@ -101,7 +152,30 @@ def never_export_rate(
     if not -5 <= (now - sampled_at).total_seconds() <= SAMPLE_MAX_AGE_SECONDS:
         return None
 
+    tolerated_w = min(MAX_TOLERATED_DEFICIT_W, amp_watts * TOLERATED_STEP_RATIO)
     covered = status.get("is_curtailed") is True
+    charge_floor_w = 0.0
+    slow = False
+    if early:
+        if -battery_w > SLOW_CHARGE_MAX_W:
+            # The battery is visibly taking solar that ordinary control can use.
+            memory.pop("slow_at", None)
+            memory.pop("deficit_at", None)
+            return None
+        covered = slow_charge_hides_solar(status, soc_floor)
+        slow = covered and (
+            sampled_at - memory.setdefault("slow_at", sampled_at)
+        ).total_seconds() >= SLOW_CHARGE_CONFIRM_SECONDS
+        if not covered:
+            memory.pop("slow_at", None)
+        if not engaged and not slow:
+            return None
+        # Some charging must always remain: a battery below full that takes
+        # nothing means the solar has run out.
+        smallest_floor_w = tolerated_w + SLOW_CHARGE_MIN_W
+        charge_floor_w = (
+            max(memory.get("battery_floor_w", 0.0), smallest_floor_w) if engaged else 0.0
+        )
     hold = min(current_amps, max_amps)
     if (
         changed_at is not None
@@ -111,9 +185,21 @@ def never_export_rate(
         return hold if current_amps >= min_amps else None
     settled = changed_at is None or (now - changed_at).total_seconds() >= SETTLE_SECONDS
 
-    deficit_w = max(0.0, grid_w) + max(0.0, battery_w)
-    tolerated_w = min(MAX_TOLERATED_DEFICIT_W, amp_watts * TOLERATED_STEP_RATIO)
-    if current_amps <= min_amps and not covered:
+    if early and settled and "charge_lost" in memory:
+        lost_rate, lost_charge_w = memory.pop("charge_lost")
+        if (
+            covered
+            and min_amps <= current_amps < lost_rate
+            and -battery_w < lost_charge_w + 0.5 * amp_watts
+        ):
+            # Slowing the car did not give the battery more, so the battery is
+            # limiting itself as it fills. Protect only what it still takes.
+            memory["battery_floor_w"] = -battery_w
+            memory.pop("deficit_at", None)
+            return min(lost_rate, max_amps)
+
+    deficit_w = max(0.0, grid_w) + max(0.0, battery_w + charge_floor_w)
+    if current_amps <= min_amps and (not covered or (early and deficit_w > tolerated_w)):
         # There is no step left to take back. The ordinary stop delay decides
         # whether to stop, and holding here would keep restarting it.
         memory.pop("deficit_at", None)
@@ -124,6 +210,10 @@ def never_export_rate(
                 _end_search(memory)
         return None
     if deficit_w > tolerated_w:
+        if early and covered and not settled:
+            # The battery is still charging, so there is time to see whether it
+            # takes back what the last drop freed before dropping again.
+            return hold
         if deficit_w < amp_watts:
             # Less than one amp can be balancing noise. Two readings a minute
             # apart must agree before it costs the car a step.
@@ -133,6 +223,8 @@ def never_export_rate(
             if (sampled_at - first_at).total_seconds() < SOFT_DEFICIT_CONFIRM_SECONDS:
                 return hold
         memory.pop("deficit_at", None)
+        if covered and early:
+            memory["charge_lost"] = (current_amps, -battery_w)
         memory["stepped_back_at"] = now
         if "recovery_step" not in memory:
             memory["recovery_step"] = 1
@@ -165,6 +257,10 @@ def never_export_rate(
     if not can_raise or current_amps >= max_amps:
         return hold
     if cooled_down:
+        if early:
+            if not slow:
+                return hold
+            memory["battery_floor_w"] = min(battery_keep_w, -battery_w)
         memory.pop("recovery_step", None)
         memory.pop("target", None)
         memory.pop("raise_from", None)

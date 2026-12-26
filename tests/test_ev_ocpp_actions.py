@@ -3927,11 +3927,13 @@ def test_native_headroom_discovery_preserves_bootstrap_ramp_and_closes_export(
 
 def _run_blocked_export_plant(
     monkeypatch, *, export_rule, solar_at, minutes, raise_rate=False, car_max_amps=48,
-    other_car=False, actual_voltage=240, extra_battery_kw=0.0,
+    other_car=False, actual_voltage=240, extra_battery_kw=0.0, soc=99.5, accepts_kw=0.0,
+    **settings,
 ):
     """Run the real update loop on a full Powerwall whose solar follows load.
 
-    ``solar_at(seconds)`` is what the panels could make. Returns the commanded
+    ``solar_at(seconds)`` is what the panels could make and ``accepts_kw`` the
+    most the battery will take (or a function of the time). Returns the commanded
     ``(seconds, amps)`` pairs, the plant and the worst battery discharge.
     """
     from power_sync.automations.live_status import coordinator_data_to_ev_live_status
@@ -3943,7 +3945,7 @@ def _run_blocked_export_plant(
     state = _solar_surplus_state(current_amps=0)
     state["charging_started"] = False
     state["params"].update(
-        min_charge_amps=5, max_charge_amps=32, raise_rate_when_export_blocked=raise_rate,
+        min_charge_amps=5, max_charge_amps=32, raise_rate_when_export_blocked=raise_rate, **settings,
     )
     actions._dynamic_ev_state.clear()
     actions._dynamic_ev_state[entry.entry_id] = {vehicle_id: state}
@@ -3970,9 +3972,10 @@ def _run_blocked_export_plant(
         # Solar follows the load up to what the panels can make; the Powerwall
         # is full, so it covers any shortfall by discharging.
         load_kw = 2.3 + plant["ev_kw"]
-        solar_kw = min(solar_at(plant["seconds"]), load_kw)
+        accepts = accepts_kw(plant["seconds"]) if callable(accepts_kw) else accepts_kw
+        solar_kw = min(solar_at(plant["seconds"]), load_kw + accepts)
         data = {
-            "battery_level": 99.5, "solar_power": solar_kw, "grid_power": 0.0,
+            "battery_level": soc, "solar_power": solar_kw, "grid_power": 0.0,
             "battery_power": load_kw - solar_kw + (extra_battery_kw if plant["ev_kw"] else 0.0), "load_power": 2.3,
             "home_load_basis": "excludes_ev", "ev_power": plant["ev_kw"],
             "last_update": utcnow(),
@@ -3980,7 +3983,7 @@ def _run_blocked_export_plant(
         data.update(export_limit_fields(
             SimpleNamespace(raw={"config": {"site_info": {"min_site_meter_power_ac": -16.0}}}),
             grid_kw=0.0, battery_kw=data["battery_power"], solar_kw=solar_kw,
-            soc_pct=99.5, grid_connected=True, export_rule=export_rule,
+            soc_pct=soc, grid_connected=True, export_rule=export_rule,
         ))
         return coordinator_data_to_ev_live_status(data)
 
@@ -4053,6 +4056,67 @@ def test_blocked_export_ramp_settles_within_minutes(monkeypatch, solar_kw, best_
         assert steps[2][0] - steps[1][0] <= 30
     assert plant["ev_kw"] > 0
     assert 0 not in [value for _at, value in steps]
+
+
+@pytest.mark.parametrize(
+    ("solar_kw", "accepts_kw", "low", "high"),
+    [
+        (9.9, 0.4, 28, 31),   # 31.7 A spare, less what the battery takes
+        (9.9, 0.8, 28, 31),
+        (5.9, 0.4, 12, 15),
+        (14.0, 0.4, 32, 32),
+    ],
+)
+def test_blocked_export_search_starts_before_the_battery_is_full(
+    monkeypatch, solar_kw, accepts_kw, low, high,
+):
+    """Discord #244: slow charging near the top hides solar below 99% as well."""
+    rates, plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: solar_kw, minutes=20,
+        raise_rate=True, soc=95.0, accepts_kw=accepts_kw,
+    )
+    amps = [value for _at, value in rates]
+    assert amps[0] == 5
+    assert 32 in amps
+    trial_at = next(at for at, value in rates if value == 32)
+    settled = [value for at, value in rates if at <= trial_at + 5 * 60][-1]
+    assert low <= settled <= high
+    assert low <= amps[-1] <= high
+    assert 0 not in amps
+    # The battery keeps charging once the rate has settled.
+    assert solar_kw - 2.3 - plant["ev_kw"] >= 0.05
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"raise_rate": False},
+        {"soc": 88.0},
+        {"allow_parallel_charging": True},
+        {"home_battery_minimum": 98},
+        {"export_rule": "battery_ok"},
+        {"accepts_kw": 0.0},   # below full and taking nothing: no solar is spare
+    ],
+)
+def test_blocked_export_search_does_not_start_early(monkeypatch, options):
+    rates, _plant = _run_blocked_export_plant(monkeypatch, **{
+        "export_rule": "never", "solar_at": lambda _s: 9.9, "minutes": 15,
+        "raise_rate": True, "soc": 95.0, "accepts_kw": 0.4, **options,
+    })
+    assert rates == []
+
+
+@pytest.mark.parametrize("seconds_per_kw", [900, 2400])
+def test_blocked_export_search_follows_a_battery_that_slows_down(monkeypatch, seconds_per_kw):
+    """Charging that tapers off by itself must not walk the car down."""
+    rates, plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 9.9, minutes=70,
+        raise_rate=True, soc=95.0, accepts_kw=lambda s: max(0.15, 1.5 - s / seconds_per_kw),
+    )
+    searched = [value for _at, value in rates[[v for _a, v in rates].index(32):]]
+    assert min(searched) >= 27
+    assert abs(plant["ev_kw"] / 0.24 - 30) <= 2
+    assert len(searched) <= 20
 
 
 def test_blocked_export_ramp_does_not_hunt_when_the_voltage_is_higher(monkeypatch):
