@@ -270,19 +270,22 @@ def forecast_ev_surplus_kw(
     config: Mapping[str, Any] | None,
     planned_battery_charge_kw: float | None = None,
 ) -> float:
-    """Return forecast solar the EV may use, withholding what live control would.
+    """Return forecast solar the EV may use beside the planned battery charge.
 
-    Live control (``parallel_battery_reserve_kw``) withholds the full
-    parallel-charge rate while the battery is charging and nothing once it
-    stops or is full. With the optimizer's planned battery charge for the hour,
-    the forecast does the same. Without a plan there is no battery state to go
-    on, so the full rate is withheld. Live 2026-12-02: a flat 15 kW reserve in
-    every hour forecast no solar for a car charging on 13 kW of real surplus
-    while the battery was not charging.
+    With the optimizer's planned battery charge for the hour, the forecast
+    withholds that much, up to the parallel-charge rate. Without a plan there
+    is no battery state to go on, so the full rate is withheld. Live
+    2026-12-02: a flat 15 kW reserve in every hour forecast no solar for a car
+    charging on 13 kW of real surplus while the battery was not charging.
+
+    The reserve must follow the plan, not switch on with it. The optimizer
+    plans the battery around the car, so a full reserve for any planned charge
+    let the two plans reverse each other. Live 2026-12-27: 0.1 kW of planned
+    battery charge withheld 15 kW, and a car due by 11:00 was started and
+    stopped every few minutes for two hours.
     """
     reserve = get_parallel_charge_rate_kw(config)
     if planned_battery_charge_kw is not None:
-        planned = _finite_float(planned_battery_charge_kw)
-        if planned is None or planned <= BATTERY_CHARGING_THRESHOLD_KW:
-            reserve = 0.0
+        planned = _finite_float(planned_battery_charge_kw) or 0.0
+        reserve = min(reserve, max(0.0, planned))
     return max(0.0, pv_kw - load_kw - get_household_buffer_kw(config) - reserve)

@@ -11083,17 +11083,34 @@ def test_free_grid_authorization_is_exact_vehicle_and_fresh(monkeypatch):
         source="grid_free",
     )
 
-    assert actions._smart_schedule_has_fresh_free_grid_authorization(
+    assert actions._smart_schedule_overrides_optimizer_zero(
         _Entry(), first_vin
     )
-    assert not actions._smart_schedule_has_fresh_free_grid_authorization(
+    assert not actions._smart_schedule_overrides_optimizer_zero(
         _Entry(), second_vin
     )
 
     now += actions._SMART_SCHEDULE_AUTHORIZATION_MAX_AGE_SECONDS + 1
-    assert not actions._smart_schedule_has_fresh_free_grid_authorization(
+    assert not actions._smart_schedule_overrides_optimizer_zero(
         _Entry(), first_vin
     )
+
+
+@pytest.mark.parametrize("must_reach, allowed, source, expected", [
+    (True, True, "grid_peak", True),
+    (True, True, "solar_surplus", False),
+    (True, False, "grid_peak", False),
+    (False, True, "grid_peak", False),
+])
+def test_only_a_must_reach_grid_decision_outranks_a_planned_zero(
+    must_reach, allowed, source, expected,
+):
+    vin = "5YJTEST00000000F1"
+    actions._smart_schedule_effective_authorizations.clear()
+    actions.record_smart_schedule_effective_authorization(
+        _Entry(), vin, allowed=allowed, source=source, must_reach=must_reach,
+    )
+    assert actions._smart_schedule_overrides_optimizer_zero(_Entry(), vin) is expected
 
 
 def test_dynamic_start_defers_second_battery_target_vehicle(monkeypatch):

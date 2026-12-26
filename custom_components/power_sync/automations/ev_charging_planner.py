@@ -8405,6 +8405,7 @@ class AutoScheduleExecutor:
                 vehicle_vin or vehicle_id,
                 allowed=should_charge,
                 source=source,
+                must_reach=is_time_critical,
             )
 
         # Find current window (if in one)

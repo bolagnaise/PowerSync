@@ -13968,12 +13968,14 @@ def record_smart_schedule_effective_authorization(
     *,
     allowed: bool,
     source: str,
+    must_reach: bool = False,
 ) -> None:
     """Publish one exact-VIN Smart Schedule execution decision.
 
     The optimizer plan is intentionally separate from the live executor. This
-    short-lived record lets dynamic rate control recognize the one case where
-    the live executor authorizes free grid charging outside its stored plan.
+    short-lived record lets dynamic rate control recognize the cases where the
+    live executor charges in a slot the optimizer left at zero: free grid
+    outside its stored plan, and a must-reach car whose own plan is newer.
     """
     normalized_vin = str(vehicle_id or "").upper()
     if not _is_explicit_tesla_vin(normalized_vin):
@@ -13983,15 +13985,22 @@ def record_smart_schedule_effective_authorization(
     )[normalized_vin] = {
         "allowed": bool(allowed),
         "source": str(source or ""),
+        "must_reach": bool(must_reach),
         "recorded_at": time.monotonic(),
     }
 
 
-def _smart_schedule_has_fresh_free_grid_authorization(
+def _smart_schedule_overrides_optimizer_zero(
     config_entry: ConfigEntry,
     vehicle_id: str,
 ) -> bool:
-    """Return whether the exact VIN has a fresh live free-grid decision."""
+    """Return whether the exact VIN's fresh decision outranks a planned zero.
+
+    The optimizer's zero for a must-reach car comes from the previous car plan
+    whenever the newer one charges now. Obeying it held the car at 0 A until
+    the next solve (live 2026-12-27). Site import, battery and shared circuit
+    limits still apply.
+    """
     normalized_vin = str(vehicle_id or "").upper()
     if not _is_explicit_tesla_vin(normalized_vin):
         return False
@@ -14006,7 +14015,13 @@ def _smart_schedule_has_fresh_free_grid_authorization(
         return False
     return bool(
         record.get("allowed")
-        and record.get("source") == "grid_free"
+        and (
+            record.get("source") == "grid_free"
+            or (
+                record.get("must_reach")
+                and str(record.get("source")).startswith("grid")
+            )
+        )
         and -1 <= age <= _SMART_SCHEDULE_AUTHORIZATION_MAX_AGE_SECONDS
     )
 
@@ -18529,7 +18544,7 @@ async def _update_smart_schedule_battery_target_group(
         if (
             planned_kw == 0
             and params.get("owner_mode") == "smart_schedule"
-            and _smart_schedule_has_fresh_free_grid_authorization(
+            and _smart_schedule_overrides_optimizer_zero(
                 config_entry, vehicle_id
             )
         ):
@@ -23023,13 +23038,13 @@ async def _dynamic_ev_update(
     if (
         planned_ev_charge_kw == 0
         and params.get("owner_mode") == "smart_schedule"
-        and _smart_schedule_has_fresh_free_grid_authorization(
+        and _smart_schedule_overrides_optimizer_zero(
             config_entry, vehicle_id
         )
     ):
         _LOGGER.debug(
-            "Dynamic EV: ignoring conflicting optimizer zero for fresh "
-            "free-grid Smart Schedule authorization on %s",
+            "Dynamic EV: ignoring conflicting optimizer zero for the fresh "
+            "Smart Schedule decision on %s",
             vehicle_id,
         )
         planned_ev_charge_kw = None
