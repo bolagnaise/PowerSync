@@ -170,6 +170,8 @@ In PowerSync Mobile, use **EV > EVs and chargers > Shared charger vehicles** to 
 
 Set **Sigenergy charger type** and the Modbus host, port and slave ID. EVAC supports repeated starts. EVDC uses conservative one-shot start protection and can vary the rate when a supported charge-power limit entity is available. For EVAC Price-Level, a fresh confirmed unplug can release that session’s home-battery request.
 
+**Stop the Tesla at this charger when it can't be reached** is an optional backup for one Tesla on an EVAC. PowerSync still controls the car directly. If every configured connection to the car is down, the EVAC shows the car charging and PowerSync wants it stopped, it stops the EVAC. It does not start or slow the car this way. Leave **Enable Sigenergy EV charger** off if PowerSync controls the car directly, otherwise the same car can be counted twice. The backup is not used when PowerSync knows more than one Tesla, or with an EVDC.
+
 The EVAC is an AC charger and cannot read the car’s battery level. Set **EV battery SoC sensor** (and optionally **Fallback EV battery SoC sensor**) in EV Charging options to a percentage sensor for the car, with **Enable generic charger** off. PowerSync then uses it for **EV Battery Level**, the EV display and Smart Schedule. An EVDC’s own reading always wins; the sensor is used only when the EVDC reports none. The sensor isn’t shared when a Generic or OCPP charger is also enabled, because it may describe that charger’s car.
 
 <a id="ev-sensors-v265"></a>
@@ -393,6 +395,7 @@ Sigenergy EVAC or EVDC charger controlled over Modbus.
 | Field | Meaning / input | Fallback / limits |
 | --- | --- | --- |
 | Enable Sigenergy EV charger | Use Sigenergy Modbus for EVAC/EVDC charger status and start/stop control. | Saved/detected value or the form’s shown fallback |
+| Stop the Tesla at this charger when it can't be reached | For one Tesla plugged into a Sigenergy EVAC. If PowerSync wants the car stopped but cannot reach it, it stops the charger instead. You do not need Enable Sigenergy EV charger for this; set the host, port and slave ID below. PowerSync turns the charger back on before it next starts the car. To charge any other way after a backup stop, start the charger in the Sigenergy app. | Off |
 | Sigenergy charger type | EVAC supports repeated starts. EVDC keeps conservative one-shot start protection; dynamic rate control is enabled when a charge power limit number entity is configured or detected. | Saved/detected value or the form’s shown fallback |
 | Sigenergy charger Modbus host | IP address of the Sigenergy Modbus endpoint. Defaults to the inverter Modbus host when blank. | Saved/detected value or the form’s shown fallback |
 | Sigenergy charger Modbus port | Modbus TCP port. Default: 502. | 1–65535; step 1 |

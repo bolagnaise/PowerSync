@@ -1287,6 +1287,13 @@ async def get_ev_location(
                 _LOGGER.debug("Tesla BLE %s has current presence/plug signal, assuming location=home", prefix)
                 break
 
+    if location == "unknown":
+        from ..sigenergy_backup_stop import unreachable_car_charging
+
+        # Charging at the home charger proves the car is home.
+        if await unreachable_car_charging(hass, config_entry, vehicle_vin):
+            location = "home"
+
     # Location caching: remember last known location per vehicle.
     # When car is asleep, all sensors are unavailable — cache lets us remember where it was.
     # This prevents falsely assuming a car asleep at a shopping centre is plugged in at home.
@@ -1752,7 +1759,9 @@ async def is_ev_plugged_in(
         if plugged is not None:
             return plugged
         _LOGGER.debug("Tesla BLE %s: could not determine plug status", ble_prefix)
-        return False
+        from ..sigenergy_backup_stop import unreachable_car_charging
+
+        return await unreachable_car_charging(hass, config_entry, vehicle_vin)
 
     if vehicle_vin is None:
         # No specific vehicle — check ALL configured BLE prefixes.  In a
@@ -1764,7 +1773,9 @@ async def is_ev_plugged_in(
             if _tesla_ble_plugged_in_status(hass, prefix) is True:
                 return True
 
-    return False
+    from ..sigenergy_backup_stop import unreachable_car_charging
+
+    return await unreachable_car_charging(hass, config_entry, vehicle_vin)
 
 
 # A charging reading older than this cannot overrule an unplugged/away one.
@@ -1983,7 +1994,9 @@ async def is_ev_actively_charging(
                 )
                 return True
 
-    return False
+    from ..sigenergy_backup_stop import unreachable_car_charging
+
+    return await unreachable_car_charging(hass, config_entry, vehicle_vin)
 
 
 async def get_ev_battery_level(

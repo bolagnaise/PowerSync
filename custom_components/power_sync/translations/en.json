@@ -3193,6 +3193,7 @@
             "description": "Sigenergy EVAC or EVDC charger controlled over Modbus.",
             "data": {
               "sigenergy_charger_enabled": "Enable Sigenergy EV charger",
+              "sigenergy_backup_stop_enabled": "Stop the Tesla at this charger when it can't be reached",
               "sigenergy_charger_type": "Sigenergy charger type",
               "sigenergy_charger_host": "Sigenergy charger Modbus host",
               "sigenergy_charger_port": "Sigenergy charger Modbus port",
@@ -3202,6 +3203,7 @@
             },
             "data_description": {
               "sigenergy_charger_enabled": "Use Sigenergy Modbus for EVAC/EVDC charger status and start/stop control.",
+              "sigenergy_backup_stop_enabled": "For one Tesla plugged into a Sigenergy EVAC. If PowerSync wants the car stopped but cannot reach it, it stops the charger instead. You do not need Enable Sigenergy EV charger for this; set the host, port and slave ID below. PowerSync turns the charger back on before it next starts the car. To charge any other way after a backup stop, start the charger in the Sigenergy app.",
               "sigenergy_charger_type": "EVAC supports repeated starts. EVDC keeps conservative one-shot start protection; dynamic rate control is enabled when a charge power limit number entity is configured or detected.",
               "sigenergy_charger_host": "IP address of the Sigenergy Modbus endpoint. Defaults to the inverter Modbus host when blank.",
               "sigenergy_charger_port": "Modbus TCP port. Default: 502.",

@@ -209,6 +209,8 @@ CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH = "generic_charger_battery_capacity_kw
 # Sigenergy EV Charger configuration
 CONF_SIGENERGY_CHARGER_ENABLED = "sigenergy_charger_enabled"
 CONF_SIGENERGY_CHARGER_TYPE = "sigenergy_charger_type"
+# Stop the EVAC when the Tesla plugged into it cannot be reached.
+CONF_SIGENERGY_BACKUP_STOP_ENABLED = "sigenergy_backup_stop_enabled"
 CONF_SIGENERGY_CHARGER_HOST = "sigenergy_charger_host"
 CONF_SIGENERGY_CHARGER_PORT = "sigenergy_charger_port"
 CONF_SIGENERGY_CHARGER_SLAVE_ID = "sigenergy_charger_slave_id"

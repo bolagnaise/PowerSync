@@ -57748,3 +57748,10 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
             await Store(hass, 1, f"power_sync.chatgpt_auth.{entry.entry_id}", private=True, atomic_writes=True).async_remove()
         except Exception:
             _LOGGER.warning("ChatGPT credential storage could not be removed")
+    try:
+        from homeassistant.helpers.storage import Store
+        from .sigenergy_backup_stop import store_key
+
+        await Store(hass, 1, store_key(entry.entry_id)).async_remove()
+    except Exception:
+        _LOGGER.debug("Sigenergy backup stop record could not be removed", exc_info=True)

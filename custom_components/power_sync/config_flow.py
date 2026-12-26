@@ -521,6 +521,7 @@ from .const import (
     CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH,
     # Sigenergy EV charger configuration
     CONF_SIGENERGY_CHARGER_ENABLED,
+    CONF_SIGENERGY_BACKUP_STOP_ENABLED,
     CONF_SIGENERGY_CHARGER_TYPE,
     CONF_SIGENERGY_CHARGER_HOST,
     CONF_SIGENERGY_CHARGER_PORT,
@@ -8712,6 +8713,7 @@ EV_CHARGING_SECTIONS: dict[str, frozenset[str]] = {
     }),
     "sigenergy_charger": frozenset({
         CONF_SIGENERGY_CHARGER_ENABLED,
+        CONF_SIGENERGY_BACKUP_STOP_ENABLED,
         CONF_SIGENERGY_CHARGER_TYPE,
         CONF_SIGENERGY_CHARGER_HOST,
         CONF_SIGENERGY_CHARGER_PORT,
@@ -8749,7 +8751,7 @@ def _ev_charging_expanded_sections(
         expanded.add("zaptec_charger")
     if values.get(CONF_GENERIC_CHARGER_ENABLED):
         expanded.add("generic_charger")
-    if values.get(CONF_SIGENERGY_CHARGER_ENABLED):
+    if values.get(CONF_SIGENERGY_CHARGER_ENABLED) or values.get(CONF_SIGENERGY_BACKUP_STOP_ENABLED):
         expanded.add("sigenergy_charger")
     return expanded
 
@@ -17645,6 +17647,10 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 default=self._get_option(CONF_SIGENERGY_CHARGER_ENABLED, False),
             ): BooleanSelector(),
             vol.Optional(
+                CONF_SIGENERGY_BACKUP_STOP_ENABLED,
+                default=self._get_option(CONF_SIGENERGY_BACKUP_STOP_ENABLED, False),
+            ): BooleanSelector(),
+            vol.Optional(
                 CONF_SIGENERGY_CHARGER_TYPE,
                 default=self._get_option(CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC),
             ): SelectSelector(SelectSelectorConfig(
@@ -17958,6 +17964,9 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         # Add Sigenergy EV charger settings
         final_data[CONF_SIGENERGY_CHARGER_ENABLED] = ev_input.get(
             CONF_SIGENERGY_CHARGER_ENABLED, False
+        )
+        final_data[CONF_SIGENERGY_BACKUP_STOP_ENABLED] = ev_input.get(
+            CONF_SIGENERGY_BACKUP_STOP_ENABLED, False
         )
         final_data[CONF_SIGENERGY_CHARGER_TYPE] = ev_input.get(
             CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC

@@ -12273,6 +12273,13 @@ def _record_tesla_manual_key_failure(params: Dict[str, Any], error: Exception) -
         failure.update(provider="tesla", code="key_not_paired")
 
 
+async def _release_sigenergy_backup_stop(hass, config_entry, vehicle_vin, entity_id) -> None:
+    """Let the charger supply the car again after PowerSync's own backup stop."""
+    from ..sigenergy_backup_stop import async_release_backup_stop
+
+    await async_release_backup_stop(hass, config_entry, vehicle_vin, entity_id)
+
+
 @guard_ev_control
 async def _action_start_ev_charging(
     hass: HomeAssistant,
@@ -12564,6 +12571,10 @@ async def _action_start_ev_charging(
                 )
                 return False
         if _is_ble_available(hass, ble_prefix):
+            await _release_sigenergy_backup_stop(
+                hass, config_entry, vehicle_vin,
+                TESLA_BLE_SWITCH_CHARGER.format(prefix=ble_prefix),
+            )
             hass.data.setdefault(DOMAIN, {}).setdefault("_ev_ble_start_dispatched_at", {}).pop(ble_prefix, None)
             command_started_at = datetime.now(dt_timezone.utc)
             result, _ = await _run_ble_transport_command(
@@ -12617,6 +12628,11 @@ async def _action_start_ev_charging(
     # Teslemetry Bluetooth is the next local fallback. Its entity prefix is a
     # VIN, so never apply one vehicle's bridge to a different requested VIN.
     if not charging_started and ev_provider in (EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):
+        if not request_authority():
+            return None
+        await _release_sigenergy_backup_stop(
+            hass, config_entry, vehicle_vin, f"teslemetry_bluetooth.{vehicle_vin}"
+        )
         if not request_authority():
             return None
         found, result = await _run_modern_teslemetry_bluetooth(
@@ -12689,6 +12705,11 @@ async def _action_start_ev_charging(
                 return None
             if await _tesla_ha_command_entity(hass, config_entry, params, "start") != charge_switch_entity:
                 return False
+            await _release_sigenergy_backup_stop(
+                hass, config_entry, vehicle_vin, charge_switch_entity
+            )
+            if not request_authority():
+                return None
             try:
                 admitted = await prepare_ev_submission(hass, charge_switch_entity, operation="start")
             except SiteImportAdmissionDenied as error:
@@ -13265,7 +13286,13 @@ async def _action_stop_ev_charging(
 
         return False
     try:
-        return await _dispatch_post_native_handoff()
+        stopped = await _dispatch_post_native_handoff()
+        if not stopped:
+            from ..sigenergy_backup_stop import async_backup_stop
+
+            if await async_backup_stop(hass, config_entry, params):
+                return True
+        return stopped
     finally:
         if native_cleanup_handoff:
             _tesla_release_native_cleanup_handoff(
