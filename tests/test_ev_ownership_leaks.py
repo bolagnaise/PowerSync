@@ -1811,3 +1811,38 @@ def test_deadline_session_still_borrows_while_the_battery_grid_charges(monkeypat
     actions._dynamic_ev_state['entry-1'] = {FLEET_VIN: state}
     asyncio.run(actions._dynamic_ev_update(_Hass(), _Entry(), 'entry-1', FLEET_VIN))
     assert [call.args[3] for call in setter.await_args_list] == [22]
+
+
+@pytest.mark.parametrize("mode", ["battery_target", "solar_surplus"])
+@pytest.mark.parametrize("owner,held", [
+    ("scheduled", True), ("price_level_opportunity", True),
+    ("smart_schedule", True), ("smart_schedule_solar_surplus", True),
+    ("manual", False), ("solar_surplus", False),
+])
+def test_grid_outage_freezes_only_automatic_sessions(monkeypatch, mode, owner, held):
+    """Discord #480: the running loop must not restart or wake the car off-grid."""
+    _install_ev_planner_stub(monkeypatch, plugged_in=True)
+    monkeypatch.setattr(actions, "_release_dynamic_tesla_if_away", AsyncMock(return_value=False))
+    reached = AsyncMock(return_value=None)
+    monkeypatch.setattr(actions, "_dynamic_ev_update_surplus", reached)
+
+    class Reached(Exception):
+        pass
+
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(side_effect=Reached))
+    hass, entry = _Hass(), _Entry()
+    hass.data.setdefault("power_sync", {}).setdefault("entry-1", {})["tesla_coordinator"] = (
+        SimpleNamespace(data={"grid_status": "Off-Grid"})
+    )
+    state = _fleet_dynamic_state()
+    state["params"].update(dynamic_mode=mode, owner_mode=owner)
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {FLEET_VIN: state}
+    try:
+        asyncio.run(actions._dynamic_ev_update(hass, entry, "entry-1", FLEET_VIN))
+        went_on = bool(reached.await_count)
+    except Reached:
+        went_on = True
+    finally:
+        actions._dynamic_ev_state.clear()
+    assert went_on is not held

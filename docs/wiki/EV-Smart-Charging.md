@@ -50,6 +50,14 @@ Choose **Externally Started Charging** for each vehicle. **PowerSync controls ch
 
 Price-Level Charging uses fresh status or measured power from the configured charger before enforcing its limit on an untracked Generic, OCPP or Zaptec session. Offered OCPP power and the on/off switch are insufficient evidence. A pending PowerSync start is cancelled when that mode becomes ineligible.
 
+### Grid outages with a Powerwall
+
+While the Powerwall is off-grid, Scheduled, Price Level and Smart Schedule don't start or wake a car. If one of them is already charging a car, PowerSync stops it. Charging can resume once the Powerwall reports the grid is back, if the mode still allows it. If PowerSync loses the grid status during an outage, it keeps charging paused until it reads that the grid is connected.
+
+This doesn't stop manual charging, Solar Surplus, or a charge the car starts from its own schedule. For those, set Tesla's **Vehicle Charging During Power Outage** level, which PowerSync shows as **Off-Grid EV Reserve**. PowerSync's own off-grid solar curtailment doesn't pause charging. Taking the Powerwall off-grid yourself does.
+
+To turn this off, open **EV charging** in the PowerSync options and switch off **Pause automatic car charging during a grid outage**.
+
 ### Configure Solar Surplus
 
 Enable **Solar Charging** for eligible vehicles under **Your EVs & Chargers** in the mobile app, or under **Car settings** on the Home Assistant EV panel. Turning it off requests cleanup of that vehicle’s active Solar Surplus session on the next control update. A fresh stationary Tesla Fleet reading of zero current and power can release a waiting session that PowerSync never started without sending a Stop.
@@ -338,6 +346,7 @@ The top of the form sets Tesla vehicle control. Each charger type has its own co
 | --- | --- | --- |
 | Enable Tesla EV charging | Let PowerSync control charging for Tesla vehicles. Not needed for OCPP, Zaptec, generic or Sigenergy chargers; set those up in their sections below. | Saved/detected value or the form’s shown fallback |
 | Tesla control method | Tesla Fleet API / Teslemetry = cloud API. Tesla BLE (ESPHome) = local Bluetooth through an ESPHome bridge. Teslemetry Bluetooth = local Bluetooth through the Teslemetry Bluetooth integration in Home Assistant, detected automatically. Both = either local Bluetooth option with Fleet API fallback; choose it when the car also has a Teslemetry or Tesla Fleet integration. | Saved/detected value or the form’s shown fallback |
+| Pause automatic car charging during a grid outage | For homes with a Powerwall. While the Powerwall is off-grid, Scheduled, Price-Level and Smart Schedule charging do not start or wake a car, and stop a charge they are running. Manual charging, Solar Surplus, charges the car starts itself and PowerSync's own off-grid solar curtailment are not affected. | On |
 
 #### Tesla BLE (ESPHome) bridge
 

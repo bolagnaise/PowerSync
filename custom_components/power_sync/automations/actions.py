@@ -22611,9 +22611,20 @@ async def _dynamic_ev_update(
         })
         return
 
+    from .ev_grid_outage import GRID_OUTAGE_OWNER_FAMILIES, ev_grid_outage_active
+    from .ev_ownership import owner_family
+
+    # The mode's own executor stops this session. Until it has, do not adjust,
+    # restart or wake the car from the Powerwall.
+    outage_hold = owner_family(
+        params.get("owner_mode")
+    ) in GRID_OUTAGE_OWNER_FAMILIES and ev_grid_outage_active(hass, config_entry)
+
     # Check which mode we're in
     mode = params.get("dynamic_mode", "battery_target")
     if mode == "solar_surplus":
+        if outage_hold:
+            return
         # BLE Solar Surplus ticks run every 10 seconds, but a wake/readback can
         # take longer.  Keep one physical vehicle's decision-to-command path
         # single-flight so a later tick cannot duplicate a wake or current
@@ -22693,6 +22704,9 @@ async def _dynamic_ev_update(
                         notification_type="ev_charge_stopped",
                     )
                 return
+
+    if outage_hold:
+        return
 
     group_sessions = _smart_schedule_battery_target_states(entry_id)
     if len(group_sessions) > 1:

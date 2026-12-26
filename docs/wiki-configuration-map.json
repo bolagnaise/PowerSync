@@ -9,13 +9,13 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "d170c4b075394b52f21ddccbbac607b4d210489675c5f611d0f790f71b05ef13",
-      "const.py": "6134b3f9ad68e36100a0be2db3045c1595812d9f5aad2b8b3d0f2bc9fcba5551",
+      "config_flow.py": "6d8f6e55838a0276108dc40e8c1ebad0a0e7b32b7b5df97b89fb8ec77dd92c86",
+      "const.py": "da34a884b36af212323157c7349d1083dc48ead73fb469144b7adbae7ec03189",
       "battery_backend/profiles.py": "b8f6ca5c51957de5b35222d4dd23eeaa5e815babb3ec086aa5ae8c108ec5ae61",
       "battery_backend/discovery.py": "93d1076c674c458dcfb4a180501e6e86087de5f4c4715b94fee8614783440e79",
       "settings_metadata.py": "d2443be19209667762cf7750dd90099525d4cdbde5cce453eefdfafb6cf5a743",
-      "strings.json": "755f3e15a8e0b6e3f12c59de2fa87ce858036ec57f98ee29c99a87320c5b6597",
-      "translations/en.json": "755f3e15a8e0b6e3f12c59de2fa87ce858036ec57f98ee29c99a87320c5b6597",
+      "strings.json": "8817d581ae6371a8144ca6fcaa7986d99d6f9b6ee87257768fec655c902745c2",
+      "translations/en.json": "8817d581ae6371a8144ca6fcaa7986d99d6f9b6ee87257768fec655c902745c2",
       "services.yaml": "f91ba373d0359b5f8016e3947331ec50d183cd59bcbee3b77fed5daabcabf325",
       "switch.py": "17b340731c377abc00135504a3a0208b08bb901a01ad196d451953793e6a74de",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
@@ -23,7 +23,7 @@
       "sensor.py": "73a250ef7110b8b058bf78ca64d19165abd9d12e8455d5d681b511052db7dcc0",
       "binary_sensor.py": "9e30f56fc60218abd07f5b946961aef4531eb00e3dd2d73793ec0992fc4e3b64",
       "button.py": "69368d0dc0f8a1a9e336fed0da117103676670003db81d3360fc24bc0e6123b0",
-      "automations/actions.py": "d18ea4e9061d955fec74868995120ccae280f6e74a064ec1754b5c143f93a251",
+      "automations/actions.py": "5d1f33adabd2bd50f21848ed7b19b87f250e30e59e5dda569bf5afe5e806d76c",
       "licensing/presentation.py": "86c40df621ad1a3c4d892da1d3989ed7fef405408e164e8ea171eb8dd380e76f",
       "amber_smartshift/__init__.py": "979f85cb66d8ca1e88394cb74ecc275645f2c7598aac3e65f43e4180293ee032",
       "amber_smartshift/client.py": "c713ecb9e1f3ea26ddea2d0b058dc69e779192cdd3a747ee8cf30277358620ec",
@@ -700,6 +700,7 @@
       "options.epex_options.epex_tax_percent": "Tax",
       "options.esy_sunhome_connection.esy_config_entry_id": "ESY Sunhome integration",
       "options.ev_charging.ev_charging_enabled": "Enable Tesla EV charging",
+      "options.ev_charging.ev_pause_during_grid_outage": "Pause automatic car charging during a grid outage",
       "options.ev_charging.ev_provider": "Tesla control method",
       "options.ev_charging.generic_charger_amps_entity": "Charger amps entity",
       "options.ev_charging.generic_charger_battery_capacity_kwh": "Usable EV battery capacity",
@@ -6894,6 +6895,16 @@
     {
       "scope": "options",
       "form": "ev_charging",
+      "field": "ev_pause_during_grid_outage",
+      "label": "Pause automatic car charging during a grid outage",
+      "page": "EV-Smart-Charging.md",
+      "source_line": 15853,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "ev_charging",
       "field": "tesla_ble_entity_prefix",
       "label": "Tesla BLE entity prefix",
       "page": "EV-Smart-Charging.md",
@@ -11955,6 +11966,10 @@
       "status": "documented"
     },
     "options.ev_charging.ev_charging_enabled": {
+      "page": "EV-Smart-Charging",
+      "status": "documented"
+    },
+    "options.ev_charging.ev_pause_during_grid_outage": {
       "page": "EV-Smart-Charging",
       "status": "documented"
     },

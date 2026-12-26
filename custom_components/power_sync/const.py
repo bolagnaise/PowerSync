@@ -208,6 +208,9 @@ CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH = "generic_charger_battery_capacity_kw
 
 # Sigenergy EV Charger configuration
 CONF_SIGENERGY_CHARGER_ENABLED = "sigenergy_charger_enabled"
+# Hold automatic EV charging while a Powerwall is off-grid in an outage.
+CONF_EV_PAUSE_DURING_GRID_OUTAGE = "ev_pause_during_grid_outage"
+DEFAULT_EV_PAUSE_DURING_GRID_OUTAGE = True
 CONF_SIGENERGY_CHARGER_TYPE = "sigenergy_charger_type"
 # Stop the EVAC when the Tesla plugged into it cannot be reached.
 CONF_SIGENERGY_BACKUP_STOP_ENABLED = "sigenergy_backup_stop_enabled"

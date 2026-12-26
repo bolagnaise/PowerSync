@@ -156,6 +156,7 @@ def test_explicit_external_session_actions_reach_non_tesla_runtime_boundary():
         "__name__": "power_sync.automations.test_runtime",
         "__package__": "power_sync.automations",
         "AWAY_EV_DECISIONS": set(),
+        "GRID_OUTAGE_REASON": "Grid outage",
     }
     unit = ast.Module(body=[future, *nodes.values()], type_ignores=[])
     exec(compile(ast.fix_missing_locations(unit), "planner_policy", "exec"), namespace)
