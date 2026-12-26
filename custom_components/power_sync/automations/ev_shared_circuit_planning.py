@@ -28,6 +28,19 @@ SHARE_TOLERANCE_AMPS = 2
 # is on a charger that really is this slow. Raising the offer after another
 # car finishes has been seen to take 21 minutes.
 SOLO_PROOF_SECONDS = 25 * 60
+# Plans refresh every 5 minutes while a car is plugged in. A longer silence
+# means it was unplugged or unreadable, so the solo charge was interrupted.
+SOLO_MAX_GAP_SECONDS = 11 * 60
+
+
+@dataclass
+class _SoloOffer:
+    """One car's offer while it charged alone, and whether it is proven."""
+
+    amps: int
+    since: float
+    seen: float
+    proven: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,6 +82,12 @@ async def resolve_circuit_planning_limit(
     home_power = actions._get_home_power_settings(hass, entry)
     limit = shared_circuit_limit_amps(home_power)
     if limit is None or not capability.get("capability_known"):
+        solo.pop(vehicle_id, None)
+        return live
+
+    if await executor._get_vehicle_location(vehicle_id) not in ("home", "unknown"):
+        # Plugged in somewhere else: that charger's offer has no part in the
+        # home circuit.
         solo.pop(vehicle_id, None)
         return live
 
@@ -128,7 +147,7 @@ async def resolve_circuit_planning_limit(
 
 
 def _offer_is_proven(
-    solo: dict[str, tuple[int, float]],
+    solo: dict[str, _SoloOffer],
     vehicle_id: str,
     offered: int,
     *,
@@ -137,16 +156,21 @@ def _offer_is_proven(
     """Return whether solo charging showed that this offer never rises."""
     now = time.monotonic()
     record = solo.get(vehicle_id)
-    if record is not None and offered > record[0] + 1:
+    if record is not None and (
+        offered > record.amps + 1
+        or (not record.proven and now - record.seen > SOLO_MAX_GAP_SECONDS)
+    ):
         record = None
-    proven = record is not None and now - record[1] >= SOLO_PROOF_SECONDS
-    if proven:
+    if record is not None and record.proven:
         return True
     if not charging_alone:
         solo.pop(vehicle_id, None)
-    elif record is None:
-        solo[vehicle_id] = (offered, now)
-    return False
+        return False
+    if record is None:
+        record = solo[vehicle_id] = _SoloOffer(offered, now, now)
+    record.seen = now
+    record.proven = now - record.since >= SOLO_PROOF_SECONDS
+    return record.proven
 
 
 def _commanded_amps(actions: Any, entry: Any, vin: Optional[str]) -> float:

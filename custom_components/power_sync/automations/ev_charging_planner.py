@@ -8654,7 +8654,6 @@ class AutoScheduleExecutor:
         vehicle_id: str,
         *,
         max_amps: Optional[float] = None,
-        kw_per_amp: float = 0.0,
     ) -> _EVPowerReservations:
         """Sum other cars' simultaneous reservations over their actual windows.
 
@@ -8673,10 +8672,18 @@ class AutoScheduleExecutor:
                 circuit.times,
                 tuple(min(amps, max_amps) for amps in circuit.powers_kw),
             )
-            grid = _EVPowerReservations(
-                grid.times,
-                tuple(min(kw, max_amps * kw_per_amp) for kw in grid.powers_kw),
+            # Scale the power by the same cut in amps, so each car keeps its
+            # own wiring (single or three phase).
+            grid_amps = self._sum_other_ev_windows(
+                vehicle_id, include_home_battery=False, in_amps=True,
             )
+            times = tuple(sorted({*grid.times, *grid_amps.times}))
+            grid = _EVPowerReservations(times, tuple(
+                grid.power_at(at) * min(
+                    1.0, max_amps / max(grid_amps.power_at(at), 1e-9)
+                )
+                for at in times
+            ))
         return _EVPowerReservations(grid.times, grid.powers_kw, circuit=circuit)
 
     def _sum_other_ev_windows(
@@ -8881,7 +8888,6 @@ class AutoScheduleExecutor:
                     self._other_planned_ev_power_schedule(
                         vehicle_id,
                         max_amps=others_max_amps,
-                        kw_per_amp=charging_power_step_kw,
                     )
                 ),
                 no_grid=no_grid,

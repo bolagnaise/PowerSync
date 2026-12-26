@@ -102,7 +102,7 @@ def test_a_parked_split_offer_plans_the_whole_circuit(monkeypatch, offered):
 
 
 @pytest.mark.parametrize("change", [
-    "setting_off", "other_unplugged", "other_away", "own_small_charger",
+    "setting_off", "other_unplugged", "other_away", "own_car_away", "own_small_charger",
     "other_charged_outside_the_schedule",
 ])
 def test_the_live_offer_stands_when_sharing_does_not_explain_it(monkeypatch, change):
@@ -112,6 +112,8 @@ def test_the_live_offer_stands_when_sharing_does_not_explain_it(monkeypatch, cha
         site.offers[OTHER] = _safe_fallback_capability()
     elif change == "other_away":
         site.locations[OTHER] = "not_home"
+    elif change == "own_car_away":
+        site.locations[CAR] = "not_home"
     elif change == "own_small_charger":
         site.offers[CAR] = _live_capability(10)
         expected = 10
@@ -159,9 +161,10 @@ def test_a_charger_that_stays_slow_while_alone_is_believed(monkeypatch):
     )
     site.charge_alone(16)
     assert site.planned_amps() == pytest.approx(32)
-    clock[0] += SOLO_PROOF_SECONDS - 1
-    assert site.planned_amps() == pytest.approx(32)
-    clock[0] += 1
+    for _ in range(SOLO_PROOF_SECONDS // 300 - 1):
+        clock[0] += 300
+        assert site.planned_amps() == pytest.approx(32)
+    clock[0] += 300
     assert site.planned_amps() == pytest.approx(16)
 
     # Stopping does not forget it; a higher offer does.
@@ -172,6 +175,33 @@ def test_a_charger_that_stays_slow_while_alone_is_believed(monkeypatch):
     assert site.planned_amps() == pytest.approx(32)
     site.offers[CAR] = _live_capability(16)
     assert site.planned_amps() == pytest.approx(32)
+
+
+def test_an_interrupted_solo_charge_proves_nothing(monkeypatch):
+    """Unplugging stops the plan refreshes, so the wait must start again."""
+    site = _Site(monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setitem(
+        resolver_globals, "time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    site.charge_alone(16)
+    site.plan()
+    clock[0] += SOLO_PROOF_SECONDS * 2
+    assert site.planned_amps() == pytest.approx(32)
+    clock[0] += 300
+    assert site.planned_amps() == pytest.approx(32)
+
+
+def test_a_capped_reservation_keeps_the_other_cars_wiring(monkeypatch):
+    site = _Site(monkeypatch)
+    plan = _plan_with_window(
+        OTHER, START, START + timedelta(hours=1), 32 * 0.69
+    )
+    plan.charging_power_step_kw = 0.69
+    site.executor._state[OTHER].current_plan = plan
+    reserved = site.plan()["reserved_ev_power_schedule"]
+    assert reserved.circuit.power_at(START) == pytest.approx(16)
+    assert reserved.power_at(START) == pytest.approx(16 * 0.69)
 
 
 def test_a_slow_solar_rate_proves_nothing_about_the_charger(monkeypatch):
