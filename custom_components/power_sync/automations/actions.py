@@ -20377,7 +20377,7 @@ async def _dynamic_ev_update_surplus(
     )
     if legacy_probe_allowed and optimizer_ceiling_amps != 0:
         from ..never_export_ramp import (
-            early_start_allowed, record_early_start, slow_charge_hides_solar,
+            early_start_allowed, record_failed_early_start, slow_charge_hides_solar,
         )
         from ..solar_ev_headroom import idle_load_probe
 
@@ -20409,11 +20409,20 @@ async def _dynamic_ev_update_surplus(
             schedule=_schedule_load_probe,
         )
         probe = entry_data.get("solar_ev_load_probe") or {}
-        if early_start and probe.get("phase") == "trial" and not probe.get("early"):
+        if early_start and probe.get("phase") == "trial":
             probe["early"] = True
-            entry_data["solar_ev_early_starts"] = record_early_start(
-                entry_data.get("solar_ev_early_starts"), time.monotonic()
-            )
+        if probe.get("early") and probe.get("state") is state:
+            if current_vehicle_power_available and observed_current_power_kw > 0.05:
+                probe["drew_power"] = True
+            if probe["phase"] == "accepted":
+                probe["early"] = False
+                entry_data.pop("solar_ev_early_starts", None)
+            elif probe["phase"] in {"cooldown", "expired"}:
+                probe["early"] = False
+                if probe.get("drew_power"):  # Otherwise the car never tried.
+                    entry_data["solar_ev_early_starts"] = record_failed_early_start(
+                        entry_data.get("solar_ev_early_starts"), time.monotonic()
+                    )
         if load_probe_amps:
             # This is explicitly a finite experiment, never measured surplus.
             executable_available_amps = max(executable_available_amps, min(load_probe_amps, max_amps))

@@ -4127,6 +4127,22 @@ def test_blocked_export_early_start_backs_off_when_there_is_little_sun(monkeypat
     assert all(b - a >= 3600 for a, b in zip(stops, stops[1:]))
 
 
+def test_blocked_export_early_search_recovers_after_clouds(monkeypatch):
+    """The longer waits must not outlast a cloud or follow a start that worked."""
+    hour = 3600
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", minutes=240, raise_rate=True, soc=95.0, accepts_kw=0.4,
+        solar_at=lambda s: 5.0 if 3 * hour <= s < 3 * hour + 120 else 9.9,
+    )
+    assert any(value == 32 for at, value in rates if 3 * hour < at <= 3 * hour + 25 * 60)
+
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", minutes=130, raise_rate=True, soc=95.0, accepts_kw=0.4,
+        solar_at=lambda s: 1.0 if 3600 <= s < 4200 or 5400 <= s < 6000 else 9.9,
+    )
+    assert any(value == 5 for at, value in rates if 6000 < at <= 6000 + 15 * 60)
+
+
 def test_blocked_export_early_trials_back_off_when_they_find_nothing(monkeypatch):
     rates, _plant = _run_blocked_export_plant(
         monkeypatch, export_rule="never", solar_at=lambda _s: 6.0, minutes=240,

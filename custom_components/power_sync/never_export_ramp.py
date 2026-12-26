@@ -93,8 +93,8 @@ def early_start_allowed(attempts: Mapping[str, float] | None, now: float) -> boo
     return now - attempts["at"] >= min(wait, EARLY_START_FORGET_SECONDS)
 
 
-def record_early_start(attempts: Mapping[str, float] | None, now: float) -> dict[str, float]:
-    """Return the attempts to remember after starting an idle car early."""
+def record_failed_early_start(attempts: Mapping[str, float] | None, now: float) -> dict[str, float]:
+    """Return the attempts to remember after an early start found no spare solar."""
     if not attempts or now - attempts["at"] >= EARLY_START_FORGET_SECONDS:
         return {"count": 1, "at": now}
     return {"count": attempts["count"] + 1, "at": now}
@@ -292,16 +292,23 @@ def never_export_rate(
         if early:
             if not slow:
                 return hold
-            if "trial_base" in memory:
-                found = memory.pop("trial_best", 0) > memory.pop("trial_base") + 1
+            # A trial that was asked for but not applied yet is simply asked for again.
+            waiting = "trial_from" in memory
+            best = memory.get("trial_best", 0)
+            if "trial_base" in memory and not waiting:
+                found = best > memory.pop("trial_base") + 1
                 memory["fruitless"] = 0 if found else memory.get("fruitless", 0) + 1
+            if current_amps < best - 1:
+                # A cloud has since lowered the car, so there is more to find.
+                memory["fruitless"] = 0
             waits = 2 ** min(memory.get("fruitless", 0), MAX_FRUITLESS_DOUBLINGS)
             if (
                 stepped_back_at is not None
+                and not waiting
                 and (now - stepped_back_at).total_seconds() < ROLLBACK_COOLDOWN_SECONDS * waits
             ):
                 return hold
-            memory["trial_base"] = current_amps
+            memory["trial_base"] = memory["trial_best"] = current_amps
             memory["battery_floor_w"] = min(battery_keep_w, -battery_w)
         memory.pop("recovery_step", None)
         memory.pop("target", None)

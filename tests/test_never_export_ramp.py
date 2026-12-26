@@ -252,3 +252,22 @@ def test_early_search_forgets_what_it_saw_before_a_stop():
     # An hour later the car is back at its minimum.
     assert _early(memory, 3600, amps=5, battery_power=-450.0) == 5
     assert _early(memory, 3665, amps=5, battery_power=-450.0) == 32
+
+
+def test_early_trial_the_caller_delayed_is_asked_for_again():
+    memory = {"trial_base": 9, "trial_best": 30, "stepped_back_at": NOW - timedelta(minutes=21)}
+    _early(memory)
+    assert _early(memory, 60) == 32
+    assert _early(memory, 70) == 32
+
+
+def test_only_a_failed_early_start_delays_the_next_one():
+    from power_sync.never_export_ramp import early_start_allowed, record_failed_early_start
+
+    assert early_start_allowed(None, 0)
+    failed = record_failed_early_start(None, 0)
+    assert not early_start_allowed(failed, 3599)
+    assert early_start_allowed(failed, 3600)
+    failed = record_failed_early_start(failed, 3600)
+    assert not early_start_allowed(failed, 3600 + 7199)
+    assert record_failed_early_start(failed, 3600 + 12 * 3600)["count"] == 1
