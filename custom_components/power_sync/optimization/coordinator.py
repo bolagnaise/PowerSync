@@ -23164,12 +23164,24 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         identifiers: list[str],
     ) -> dict[str, str]:
         """Resolve Fleet/BLE aliases onto one electrical loadpoint key."""
-        from ..tesla_ble_mapping import canonical_tesla_vehicle_id
+        from ..tesla_ble_mapping import (
+            ble_only_vin_for_prefix,
+            canonical_tesla_vehicle_id,
+        )
 
         opts = {
             **getattr(self._entry, "data", {}),
             **getattr(self._entry, "options", {}),
         }
+
+        def ble_only_vin(identifier: str) -> str | None:
+            # Tesla's own schedules are read by VIN even when PowerSync only
+            # controls the car over BLE. Without the owner's explicit VIN
+            # mapping here, one car's demand was planned twice (#480).
+            if not identifier.startswith("ble_"):
+                return None
+            return ble_only_vin_for_prefix(opts, identifier[4:])
+
         fleet_vins = [
             identifier
             for identifier in identifiers
@@ -23178,7 +23190,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and not identifier.isdigit()
         ]
         return {
-            identifier: canonical_tesla_vehicle_id(
+            identifier: ble_only_vin(identifier)
+            or canonical_tesla_vehicle_id(
                 opts,
                 identifier,
                 fleet_vins,

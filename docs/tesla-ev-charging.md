@@ -97,6 +97,8 @@ Home-location schedules are expanded on the Home Assistant local clock, includin
 
 For the same VIN, overlapping Tesla and PowerSync windows are combined once per slot and share one remaining-energy budget. Distinct cars still add. Tesla-controlled charging is fixed load in the battery solve, so the optimizer reserves site-import headroom and includes it in costs, battery planning and published EV demand. Other managed cars retain joint optimization. An explicitly configured planned-EV-load sensor remains authoritative over automatic forecasts.
 
+With the **Tesla BLE (ESPHome)** provider, PowerSync matches a car to its Tesla schedule through the **Tesla VIN to BLE bridge mapping**. Without a mapping it cannot tell that the Bluetooth car and the VIN are the same car, so both can be planned. Add the mapping, or turn off schedule planning for that VIN.
+
 When a native-solar ownership hold exists, competing PowerSync windows do not become forecast demand. Confirmed native settings restrict scheduled any-source charging to the lower solar limit; opportunistic excess-solar charging above it has no guaranteed fixed window. Tesla's newer Powerwall/Wall Connector Smart Charging plans are not imported because they have no documented public schedule-read API. Existing native ownership protections remain the physical-command authority.
 
 <a id="tesla-native-window-rate"></a>

@@ -1,5 +1,6 @@
 """Tesla-owned charging is fixed site demand, counted once per vehicle."""
 
+import __future__
 import asyncio
 import ast
 import importlib.util
@@ -693,3 +694,58 @@ def test_native_history_uses_predicted_soc_only_inside_real_schedule_after_retur
     assert forecast.power_w[:6] == (0,) * 6
     assert any(forecast.power_w[6:])
     assert data == before, 'historical estimates never rewrite provider telemetry'
+
+
+def _coordinator_method(monkeypatch, name):
+    """Compile one coordinator method against the real BLE mapping module."""
+    package = ModuleType("tesla_alias_probe")
+    package.__path__ = [str(ROOT)]
+    optimization = ModuleType(package.__name__ + ".optimization")
+    optimization.__path__ = [str(ROOT / "optimization")]
+    for module in (package, optimization):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    source = ast.parse((ROOT / "optimization/coordinator.py").read_text())
+    function = next(node for node in ast.walk(source)
+                    if isinstance(node, ast.FunctionDef) and node.name == name)
+    namespace = {"__package__": optimization.__name__}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "<coordinator>", "exec",
+                 flags=__future__.annotations.compiler_flag), namespace)
+    return namespace[name]
+
+
+@pytest.mark.parametrize("provider, mapping, same_car", [
+    ("tesla_ble", f"{VIN}=comet_ble,{OTHER}=snoopy_ble", True),
+    ("both", f"{VIN}=comet_ble,{OTHER}=snoopy_ble", True),
+    # Without the owner's explicit mapping a VIN must not be borrowed.
+    ("tesla_ble", "", False),
+    ("tesla_ble", f"{VIN}=garage_ble", False),
+])
+def test_ble_only_mapped_car_with_a_tesla_schedule_is_planned_once(
+    monkeypatch, provider, mapping, same_car
+):
+    """Ticket 480: a BLE-only car's own Tesla schedule doubled its demand."""
+    canonical_ids = _coordinator_method(monkeypatch, "_canonical_ev_loadpoint_ids")
+    coordinator = SimpleNamespace(_entry=SimpleNamespace(data={}, options={
+        "ev_provider": provider,
+        "tesla_ble_entity_prefix": "comet_ble,snoopy_ble",
+        "tesla_ble_vehicle_mapping": mapping,
+    }))
+    canonical = canonical_ids(coordinator, [VIN, OTHER, "ble_comet_ble", "ble_snoopy_ble"])
+    assert canonical[VIN] == VIN and canonical[OTHER] == OTHER
+    assert (canonical["ble_comet_ble"] == VIN) is same_car
+    assert (canonical["ble_snoopy_ble"] == OTHER) is same_car
+
+    native = forecast(vehicle(charge_limit_soc=40))
+    scheduled = SimpleNamespace(
+        vehicle_id="ble_comet_ble", energy_needed_kwh=native.energy_needed_kwh * 0.9,
+        charge_efficiency=0.9, max_power_kw=(7.68,) * 5, forecast_only=True,
+        window_source=("scheduled_charging",) * 5, allow_grid=(True,) * 5,
+        allow_battery=(False,) * 5, deadline_requirements=((0, 6.9),),
+    )
+    smart, _, plans = m.merge_native_schedules(
+        native={VIN: native}, smart={}, price={}, plans=[scheduled],
+        canonical=canonical, interval_minutes=60)
+    assert plans == ([] if same_car else [scheduled])
+    if same_car:
+        assert sum(smart[VIN]) / 1000 == pytest.approx(native.energy_needed_kwh)
+        assert max(smart[VIN]) <= 7680
