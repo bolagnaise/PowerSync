@@ -10093,9 +10093,11 @@ class AutoScheduleExecutor:
                 if (
                     "already owns this loadpoint" in reason
                     or reason == "Awaiting telemetry confirmation of PowerSync stop"
+                    or reason.startswith("Manual stop hold active")
                 ):
-                    # Another PowerSync mode (Boost, a probe) holds the car or
-                    # its own Stop is settling. That is not a failed start:
+                    # Another PowerSync mode (Boost, a probe) holds the car,
+                    # its own Stop is settling, or the owner stopped the car a
+                    # few minutes ago. That is not a failed start:
                     # counting it built up an 8-minute wait, so solar charging
                     # did not resume when a Boost ended (live 2026-12-01).
                     # Check again on the next cycle.

@@ -20268,6 +20268,52 @@ class EVVehicleCommandView(HomeAssistantView):
 
         return False, failure_message or "Failed to set charging amps"
 
+    async def _finish_or_accept_start(self, start_coro) -> tuple[bool, str]:
+        """Return a start's result, or accept it while it is still running.
+
+        Replacing a running session, waking the car and confirming the start
+        can take over a minute. Home Assistant cancels a request whose client
+        gave up waiting, which left the old charge stopped and the new one
+        never started. The start runs as its own task, as Boost's does, so a
+        slow one is accepted and finishes on its own.
+        """
+        create_task = getattr(self._hass, "async_create_task", None)
+        # Home Assistant keeps a reference to tasks it creates.
+        start_task = (
+            create_task(start_coro)
+            if callable(create_task) else asyncio.ensure_future(start_coro)
+        )
+        try:
+            done, _pending = await asyncio.wait(
+                {start_task},
+                timeout=getattr(self, "_start_response_wait_seconds", 20.0),
+            )
+        except asyncio.CancelledError:
+            # Let the cancelled start finish its own cleanup first.
+            start_task.cancel()
+            await asyncio.gather(start_task, return_exceptions=True)
+            raise
+        if done:
+            return start_task.result()
+
+        def _log_late_start_result(task) -> None:
+            if task.cancelled():
+                _LOGGER.warning("EV start was cancelled after it was accepted")
+            elif (err := task.exception()) is not None:
+                _LOGGER.error("EV start failed after it was accepted: %s", err)
+            else:
+                success, message = task.result()
+                if not success:
+                    _LOGGER.warning(
+                        "EV start did not complete after it was accepted: %s", message
+                    )
+
+        start_task.add_done_callback(_log_late_start_result)
+        return True, (
+            "Start accepted. The car is waking up; charging should start "
+            "within two minutes."
+        )
+
     async def post(self, request: web.Request, vehicle_id: str) -> web.Response:
         """Handle POST request to send vehicle command."""
         try:
@@ -20331,19 +20377,23 @@ class EVVehicleCommandView(HomeAssistantView):
                         "error": "source_mode must be standard or grid_allowed"
                     }, status=400)
 
-                success, message = await self._start_charging(
-                    vehicle_vin,
-                    duration_minutes,
-                    source_mode,
+                success, message = await self._finish_or_accept_start(
+                    self._start_charging(
+                        vehicle_vin,
+                        duration_minutes,
+                        source_mode,
+                    )
                 )
 
             elif command == "start_policy_charging":
                 try:
-                    success, message = await self._start_policy_charging(
-                        data.get("policy"),
-                        vehicle_vin,
-                        data.get("duration_minutes"),
-                        data.get("preserve_home_battery"),
+                    success, message = await self._finish_or_accept_start(
+                        self._start_policy_charging(
+                            data.get("policy"),
+                            vehicle_vin,
+                            data.get("duration_minutes"),
+                            data.get("preserve_home_battery"),
+                        )
                     )
                 except ValueError as err:
                     return web.json_response({

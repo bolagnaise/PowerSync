@@ -1213,6 +1213,35 @@ def test_solar_surplus_start_respects_matching_manual_stop_hold(monkeypatch):
     assert actions._dynamic_ev_state["entry-1"]["generic_ev"]["active"] is True
 
 
+@pytest.mark.parametrize("owner_mode, dynamic_mode, allowed", [
+    ("smart_schedule", "battery_target", False),
+    ("smart_schedule_solar_surplus", "solar_surplus", False),
+    ("manual", "battery_target", True),
+    ("boost", "battery_target", True),
+])
+def test_manual_stop_hold_covers_every_smart_schedule_start(
+    monkeypatch, owner_mode, dynamic_mode, allowed,
+):
+    """Live 2026-12-27: Smart Schedule's grid start ran 75 s after a user stop."""
+    hass = _Hass()
+    entry = _Entry()
+    actions._dynamic_ev_state.clear()
+    _install_ev_planner_stub(monkeypatch, plugged_in=True)
+    ev_ownership.record_manual_stop_hold(
+        hass, entry, "generic_ev", reason="Manual stop from mobile",
+    )
+    asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, {
+        "dynamic_mode": dynamic_mode, "owner_mode": owner_mode,
+        "vehicle_vin": "generic_ev", "charger_type": "generic",
+        "fixed_charge_amps": 32, "start_amps": 32,
+    }))
+    # The stub charger has no switch, so an admitted start fails further on.
+    refusal = ev_ownership.latest_ev_refusal(hass, entry, "generic_ev")
+    held = refusal["reason"].startswith("Manual stop hold active")
+    assert held is not allowed
+    assert actions._dynamic_ev_state.get("entry-1", {}) == {}
+
+
 @pytest.mark.asyncio
 async def test_tesla_manual_stop_fences_automatic_restart_before_command(monkeypatch):
     hass = _two_fleet_vehicle_hass()

@@ -2255,3 +2255,56 @@ def test_hold_respects_the_site_import_limit(optimizer_module):
         optimizer_module, _NIGHT_THEN_DEAR_MORNING, max_grid_import_w=7_500
     )
     assert max(result.grid_import_w) <= 7_500 + 1.0
+
+
+def test_must_reach_car_uses_home_battery_down_to_reserve_then_grid(optimizer_module):
+    """Live 2026-12-27, 7:00 AM: a must-reach car due at 11:00 AM at 31c.
+
+    Solar and the home battery (38%, 20% reserve) supply the car first; paid
+    grid fills in only once the battery is at its reserve. Grid is free from
+    10:00, when the battery charges instead.
+    """
+    n = 48
+    start = datetime(2026, 12, 27, 7, 0, tzinfo=timezone(timedelta(hours=10)))
+    hours = [(7 + i * 0.5) % 24 for i in range(n)]
+    window = tuple(i < 8 for i in range(n))
+    prices = [0.0 if 10 <= h < 14 else 0.51 if 18 <= h < 21 else 0.31 for h in hours]
+    car = optimizer_module.EVChargePlan(
+        vehicle_id="car",
+        max_power_kw=tuple(7.4 if w else 0.0 for w in window),
+        energy_needed_kwh=29.5,
+        charge_efficiency=1.0,
+        allow_grid=window,
+        allow_solar=window,
+        allow_battery=window,
+        window_source=tuple("grid_peak" if w else "" for w in window),
+    )
+    result = optimizer_module.BatteryOptimizer(
+        capacity_wh=54_000,
+        max_charge_w=15_000,
+        max_discharge_w=8_100,
+        backup_reserve=0.20,
+        interval_minutes=30,
+        horizon_hours=24,
+        max_grid_import_w=14_500,
+    ).optimize(
+        import_prices=prices,
+        export_prices=[0.0] * n,
+        solar_forecast=[1.0 if 7 <= h < 17 else 0.0 for h in hours],
+        load_forecast=[0.8] * n,
+        current_soc=0.38,
+        schedule_timestamps=[start + timedelta(minutes=30 * i) for i in range(n)],
+        ev_plan=car,
+    )
+    assert result.feasible
+    sources = result.ev_source_by_vehicle_w["car"]
+    paid = range(6)
+    power = [sum(sources[name][i] for name in sources) for i in paid]
+    assert min(power) > 7_000
+    soc_before = [0.38] + [a.soc for a in result.schedule.actions]
+    for i in paid:
+        if sources["grid"][i] > 50:
+            # Paid grid only in or after the slot that reaches the reserve.
+            assert result.schedule.actions[i].soc <= 0.21, (i, soc_before)
+    assert sum(sources["battery"][i] for i in paid) * 0.5 / 1000 > 7.0
+    assert min(soc_before[:7]) >= 0.199
