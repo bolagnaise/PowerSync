@@ -21849,7 +21849,14 @@ class ChargingScheduleView(HomeAssistantView):
                 # power while the command path remains fail-closed.
                 return configured_power_kw
 
-            max_amps = float(capability["max_charge_amps"])
+            from .automations.ev_shared_circuit_planning import (
+                resolve_circuit_planning_limit,
+            )
+
+            circuit_limit = await resolve_circuit_planning_limit(
+                executor, vehicle_id, settings, capability
+            )
+            max_amps = float(circuit_limit.amps)
             voltage = float(capability["voltage"])
             phases = int(capability["phases"])
             live_power_kw = max_amps * voltage * phases / 1000.0

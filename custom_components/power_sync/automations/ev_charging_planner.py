@@ -73,6 +73,7 @@ from ..tesla_ble import (
     get_tesla_ble_charging_state,
     get_tesla_ble_plug_state,
 )
+from .ev_shared_circuit_planning import resolve_circuit_planning_limit
 from .ev_vehicle_capacity import (
     CAPACITY_SOURCE_CHARGER_FALLBACK,
     CAPACITY_SOURCE_DEFAULT_ESTIMATE,
@@ -8651,17 +8652,31 @@ class AutoScheduleExecutor:
     def _other_planned_ev_power_schedule(
         self,
         vehicle_id: str,
+        *,
+        max_amps: Optional[float] = None,
+        kw_per_amp: float = 0.0,
     ) -> _EVPowerReservations:
         """Sum other cars' simultaneous reservations over their actual windows.
 
         The result shares the site's import and solar budget, so it leaves out
         home battery windows. Its ``circuit`` counts every source, for the
-        shared charger circuit limit.
+        shared charger circuit limit. ``max_amps`` caps what the other cars
+        can hold together, because live control gives this car its even split
+        of a shared circuit whatever they planned.
         """
         grid = self._sum_other_ev_windows(vehicle_id, include_home_battery=False)
         circuit = self._sum_other_ev_windows(
             vehicle_id, include_home_battery=True, in_amps=True,
         )
+        if max_amps is not None:
+            circuit = _EVPowerReservations(
+                circuit.times,
+                tuple(min(amps, max_amps) for amps in circuit.powers_kw),
+            )
+            grid = _EVPowerReservations(
+                grid.times,
+                tuple(min(kw, max_amps * kw_per_amp) for kw in grid.powers_kw),
+            )
         return _EVPowerReservations(grid.times, grid.powers_kw, circuit=circuit)
 
     def _sum_other_ev_windows(
@@ -8816,13 +8831,21 @@ class AutoScheduleExecutor:
             # demand and stretching the plan across hours it does not need.
             # The floor still governs the command path in _start_charging()
             # and _set_vehicle_charge_rate(), where the EVSE is present.
+            others_max_amps = None
             if charger_capability is not None and charger_capability.get(
                 "capability_known"
             ):
                 charger_voltage = charger_capability["voltage"]
                 charger_phases = charger_capability["phases"]
+                # Cars power-sharing one circuit are each offered only a
+                # split of it while idle; plan from the whole circuit less
+                # the other cars' plans instead.
+                circuit_limit = await resolve_circuit_planning_limit(
+                    self, vehicle_id, settings, charger_capability
+                )
+                others_max_amps = circuit_limit.others_max_amps
                 charger_power_kw = (
-                    charger_capability["max_charge_amps"]
+                    circuit_limit.amps
                     * charger_voltage
                     * charger_phases
                     / 1000.0
@@ -8855,7 +8878,11 @@ class AutoScheduleExecutor:
                 ),
                 charging_power_step_kw=charging_power_step_kw,
                 reserved_ev_power_schedule=(
-                    self._other_planned_ev_power_schedule(vehicle_id)
+                    self._other_planned_ev_power_schedule(
+                        vehicle_id,
+                        max_amps=others_max_amps,
+                        kw_per_amp=charging_power_step_kw,
+                    )
                 ),
                 no_grid=no_grid,
                 grid_after_floor=no_grid and not policy["stop_at_battery_floor"],
@@ -9830,7 +9857,7 @@ class AutoScheduleExecutor:
             _LOGGER.warning(
                 "Auto-schedule: %s is configured for %dA but its active "
                 "charger currently reports a %dA limit (%s); preserving the "
-                "live limit for planning and commands",
+                "live limit for commands",
                 vehicle_id,
                 settings.max_charge_amps,
                 effective_max_amps,

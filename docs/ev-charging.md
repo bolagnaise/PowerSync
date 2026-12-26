@@ -62,6 +62,8 @@ Scheduled Charging and Price Level can use the current retail rate from EPEX, Oc
 
 When the battery optimizer includes Smart Schedule, it uses the vehicle's resolved charger limit and the price policy for its next departure. A five-minute cheap interval can supply five minutes of charging. A car plugged in between optimizer runs is not stopped by the earlier run's "unavailable" slot while it is charging. Every PowerSync stop is logged with its reason, and Smart Schedule reports a solar session it is holding at 0 A as waiting, not charging. If two cars request **Preserve Home Battery**, ending one mode keeps the other car's protection active until its request also ends.
 
+Tesla Wall Connectors that share power offer each plugged-in car only its split of the circuit while the cars sit idle, for example 16 A each on 32 A. With **Chargers share one circuit** on, Smart Schedule plans a car at the full circuit limit, less whatever the other cars have planned, and never leaves it less than an even split. Commands still follow the limit the charger offers at that moment, so a car speeds up as the others finish. If a car charges alone for 25 minutes and is still offered no more, Smart Schedule plans at that lower limit instead.
+
 ## Smart Schedule grid price
 
 In PowerSync Mobile, open **EV → Smart schedule**, select the vehicle and tap **Maximum grid price** under **Default Strategy**. The initial limit is 25 minor currency units per kWh, such as 25¢/kWh for an Australian site. Enter the most you want to pay for grid charging. The exact limit qualifies. Zero allows free or negative prices, and a negative limit requires the retailer to pay you at least that amount.

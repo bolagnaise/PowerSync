@@ -1,0 +1,163 @@
+"""Planned charging speed for Teslas that power-share one circuit.
+
+Tesla Wall Connectors in a power-sharing group offer every connected car its
+split of the circuit, even while the cars sit idle: two parked cars on 32 A
+each read a 16 A limit. A car that charges alone is offered the whole circuit
+within minutes. The idle offer is therefore right for a command sent now and
+wrong for a night's plan.
+
+With "Chargers share one circuit" on, this module lets a plan use the circuit
+limit while another car is on it. The other cars' planned current still comes
+out of that limit, and every command still obeys the live offer.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+import time
+from typing import Any, Mapping, Optional
+
+from .ev_shared_circuit import shared_circuit_limit_amps
+
+_LOGGER = logging.getLogger(__name__)
+
+# Offers wander a little below an exact split while the group rebalances.
+SHARE_TOLERANCE_AMPS = 2
+# A car charging alone at full offer for this long without being offered more
+# is on a charger that really is this slow. Raising the offer after another
+# car finishes has been seen to take 21 minutes.
+SOLO_PROOF_SECONDS = 25 * 60
+
+
+@dataclass(frozen=True)
+class CircuitPlanningLimit:
+    """How fast to plan one car, and the most other cars may take from it."""
+
+    amps: int
+    others_max_amps: Optional[float] = None
+
+
+def planning_amps_for_offer(
+    offered_amps: int, limit_amps: float, chargers: int, ceiling_amps: float
+) -> int:
+    """Return the planning rate for an offer made to one of ``chargers`` cars.
+
+    An offer well below an even split is the charger's own limit (a 10 A
+    mobile connector, for example) and is kept.
+    """
+    if chargers < 2 or offered_amps < limit_amps / chargers - SHARE_TOLERANCE_AMPS:
+        return offered_amps
+    return max(offered_amps, int(min(limit_amps, ceiling_amps)))
+
+
+async def resolve_circuit_planning_limit(
+    executor: Any,
+    vehicle_id: str,
+    settings: Any,
+    capability: Mapping[str, Any],
+) -> CircuitPlanningLimit:
+    """Return the planning limit for a Tesla whose live offer is known."""
+    from . import actions
+
+    offered = int(capability["max_charge_amps"])
+    live = CircuitPlanningLimit(offered)
+    hass, entry = executor.hass, getattr(executor, "config_entry", None)
+    if entry is None:
+        return live
+    solo = executor.__dict__.setdefault("_shared_circuit_solo_offers", {})
+    home_power = actions._get_home_power_settings(hass, entry)
+    limit = shared_circuit_limit_amps(home_power)
+    if limit is None or not capability.get("capability_known"):
+        solo.pop(vehicle_id, None)
+        return live
+
+    own_vin = _vin(executor, vehicle_id)
+    others: dict[str, bool] = {}
+    for other_id, other_settings in list(executor._settings.items()):
+        other_vin = _vin(executor, other_id)
+        if other_vin is None or other_vin == own_vin or other_vin in others:
+            continue
+        other = await executor._resolve_effective_charger_capability(
+            other_id, other_settings
+        )
+        if not other or not other.get("association_known"):
+            continue
+        if await executor._get_vehicle_location(other_id) not in ("home", "unknown"):
+            continue
+        charging = bool(actions._tesla_physical_charging_snapshot(
+            hass, entry, other_vin,
+            {"charger_type": "tesla", "vehicle_vin": other_vin},
+        ).get("charging"))
+        other_state = executor._state.get(other_id)
+        if charging and not getattr(other_state, "is_charging", False):
+            # Something other than Smart Schedule is charging it, so no plan
+            # says when it stops: only the live offer is certain.
+            solo.pop(vehicle_id, None)
+            return live
+        others[other_vin] = charging
+    if not others:
+        solo.pop(vehicle_id, None)
+        return live
+
+    chargers = len(others) + 1
+    # Live control splits the circuit evenly, so another car's plan can never
+    # leave this one with less than its split.
+    others_max = limit - limit / chargers
+    site_max = actions._get_home_power_max_charge_amps(hass, entry)
+    ceiling = min(
+        float(settings.max_charge_amps),
+        float(site_max) if site_max is not None else float("inf"),
+    )
+    planned = planning_amps_for_offer(offered, limit, chargers, ceiling)
+    if planned > offered and _offer_is_proven(
+        solo, vehicle_id, offered,
+        charging_alone=not any(others.values())
+        and _commanded_amps(actions, entry, own_vin) >= offered - 1,
+    ):
+        planned = offered
+    elif planned <= offered:
+        solo.pop(vehicle_id, None)
+    if planned > offered:
+        _LOGGER.debug(
+            "Shared circuit: planning %s at %dA; its charger offers %dA while "
+            "%d cars are plugged in",
+            vehicle_id, planned, offered, chargers,
+        )
+    return CircuitPlanningLimit(planned, others_max)
+
+
+def _offer_is_proven(
+    solo: dict[str, tuple[int, float]],
+    vehicle_id: str,
+    offered: int,
+    *,
+    charging_alone: bool,
+) -> bool:
+    """Return whether solo charging showed that this offer never rises."""
+    now = time.monotonic()
+    record = solo.get(vehicle_id)
+    if record is not None and offered > record[0] + 1:
+        record = None
+    proven = record is not None and now - record[1] >= SOLO_PROOF_SECONDS
+    if proven:
+        return True
+    if not charging_alone:
+        solo.pop(vehicle_id, None)
+    elif record is None:
+        solo[vehicle_id] = (offered, now)
+    return False
+
+
+def _commanded_amps(actions: Any, entry: Any, vin: Optional[str]) -> float:
+    session = actions._dynamic_ev_state.get(entry.entry_id, {}).get(vin) or {}
+    return float(session.get("current_amps") or 0) if session.get("active") else 0.0
+
+
+def _vin(executor: Any, vehicle_id: str) -> Optional[str]:
+    try:
+        resolved = executor._resolve_vehicle_vin(vehicle_id)
+    except (AttributeError, KeyError, TypeError):
+        resolved = None
+    vin = str(resolved or vehicle_id or "").upper()
+    return vin if len(vin) == 17 and vin.isalnum() else None
