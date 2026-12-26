@@ -629,6 +629,14 @@ def _bounded_price_interval(
     return (start, end) if start < end else None
 
 
+def _early_finish(now: datetime, deadline: datetime, lead: timedelta) -> datetime:
+    """Return the later of now and ``lead`` before the deadline, in elapsed time."""
+    local_zone = dt_util.now().tzinfo or timezone.utc
+    early = deadline.replace(tzinfo=local_zone).astimezone(timezone.utc) - lead
+    early = max(early, now.replace(tzinfo=local_zone).astimezone(timezone.utc))
+    return early.astimezone(local_zone).replace(tzinfo=None)
+
+
 def _price_window_times(start: datetime, end: datetime, keep_offset: bool) -> tuple[str, str]:
     """Format a selected elapsed-time interval in the site's local clock."""
     if start.tzinfo is None:
@@ -3878,6 +3886,7 @@ class ChargingPlanner:
         home_battery_floor_pct: float = 0.0,
         preserve_home_battery: bool = False,
         home_battery_soc: Optional[float] = None,
+        deadline_lead: timedelta = timedelta(0),
     ) -> ChargingPlan:
         """
         Create optimal charging plan.
@@ -3897,6 +3906,8 @@ class ChargingPlanner:
             home_battery_floor_pct: Home battery floor for EV use (%)
             preserve_home_battery: The car may not use the home battery
             home_battery_soc: Current home battery level (%), None if unknown
+            deadline_lead: Spare time a must-reach plan keeps before its
+                deadline when the hours allow it
 
         Returns:
             ChargingPlan with optimal windows
@@ -3980,7 +3991,8 @@ class ChargingPlanner:
                     available_from=start, **common,
                 )
             return await self._plan_time_critical(
-                *args, price_forecast, available_from=start, **common,
+                *args, price_forecast, available_from=start,
+                deadline_lead=deadline_lead, **common,
             )
 
         if not no_grid or priority == ChargingPriority.SOLAR_ONLY:
@@ -4874,8 +4886,13 @@ class ChargingPlanner:
         minimum_charging_power_kw: float = MIN_CHARGING_POWER_KW,
         charging_power_step_kw: Optional[float] = None,
         available_from: Optional[datetime] = None,
+        deadline_lead: timedelta = timedelta(0),
     ) -> ChargingPlan:
-        """Plan charging to meet deadline, minimizing cost as secondary goal."""
+        """Plan charging to meet deadline, minimizing cost as secondary goal.
+
+        With ``deadline_lead`` the plan finishes that much early, and uses the
+        time held back only for energy that does not fit before it.
+        """
         battery_power_schedule = battery_power_schedule or {}
 
         if not target_time:
@@ -4961,7 +4978,22 @@ class ChargingPlanner:
         repeated_price_hours = _repeated_forecast_local_hours(
             [price.hour for price in price_forecast]
         )
-        for index in reversed(range(len(price_forecast))):
+        # Latest slots first up to the early finish, then the time held back
+        # from its start, so a late car keeps charging without a gap.
+        early_finish = target_time_local
+        if deadline_lead:
+            early_finish = _early_finish(now, target_time_local, deadline_lead)
+        slots = [
+            (index, now, early_finish, True)
+            for index in reversed(range(len(price_forecast)))
+        ]
+        if deadline_lead:
+            slots += [
+                (index, early_finish, target_time_local, False)
+                for index in range(len(price_forecast))
+            ]
+        held_back_windows = []
+        for index, slot_from, slot_until, latest_first in slots:
             price = price_forecast[index]
             surplus = surplus_by_hour.get(_forecast_hour_key(price.hour))
             if energy_allocated >= energy_needed_kwh:
@@ -4971,7 +5003,7 @@ class ChargingPlanner:
             if hour_dt is None:
                 continue
 
-            bounds = _bounded_price_interval(price_forecast, index, now, target_time_local)
+            bounds = _bounded_price_interval(price_forecast, index, slot_from, slot_until)
             if bounds is None:
                 continue
             bounded_start, bounded_end = bounds
@@ -5010,21 +5042,21 @@ class ChargingPlanner:
             if energy_this_hour <= 0:
                 continue
 
+            planned_start, planned_end = bounded_start, bounded_end
             if energy_this_hour + 1e-9 < available_kwh:
-                planned_start = bounded_end - timedelta(
-                    hours=energy_this_hour / window_power_kw
-                )
-                planned_start = max(planned_start, bounded_start)
-            else:
-                planned_start = bounded_start
+                duration = timedelta(hours=energy_this_hour / window_power_kw)
+                if latest_first:
+                    planned_start = max(bounded_end - duration, bounded_start)
+                else:
+                    planned_end = min(bounded_start + duration, bounded_end)
 
             local_hour = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
             display_start, display_end = _price_window_times(
-                planned_start, bounded_end,
+                planned_start, planned_end,
                 bool(getattr(price, "end_time", None)) or price.period == "epex" or local_hour in repeated_price_hours,
             )
 
-            windows.append(PlannedChargingWindow(
+            (windows if latest_first else held_back_windows).append(PlannedChargingWindow(
                 start_time=display_start,
                 end_time=display_end,
                 source=source,
@@ -5045,6 +5077,7 @@ class ChargingPlanner:
         # selected list rather than sorting ISO strings, which misorders the
         # two offset-bearing occurrences of a repeated DST hour.
         windows.reverse()
+        windows += held_back_windows
 
         plan = ChargingPlan(
             vehicle_id=vehicle_id,
@@ -8660,17 +8693,21 @@ class AutoScheduleExecutor:
             vehicle_id, settings
         )
         max_amps = None
+        deadline_lead = timedelta(0)
         wiring = (settings.voltage, settings.phases)
         if capability and capability.get("capability_known"):
             wiring = (capability["voltage"], capability["phases"])
-            max_amps = (await resolve_circuit_planning_limit(
+            circuit_limit = await resolve_circuit_planning_limit(
                 self, vehicle_id, settings, capability
-            )).others_max_amps
+            )
+            max_amps = circuit_limit.others_max_amps
+            deadline_lead = circuit_limit.deadline_lead
         return {
             "reserved_ev_power_schedule": self._other_planned_ev_power_schedule(
                 vehicle_id, max_amps=max_amps
             ),
             "charging_power_step_kw": wiring[0] * wiring[1] / 1000.0,
+            "deadline_lead": deadline_lead,
         }
 
     def _other_planned_ev_power_schedule(
@@ -8863,6 +8900,7 @@ class AutoScheduleExecutor:
             # The floor still governs the command path in _start_charging()
             # and _set_vehicle_charge_rate(), where the EVSE is present.
             others_max_amps = None
+            deadline_lead = timedelta(0)
             if charger_capability is not None and charger_capability.get(
                 "capability_known"
             ):
@@ -8875,6 +8913,7 @@ class AutoScheduleExecutor:
                     self, vehicle_id, settings, charger_capability
                 )
                 others_max_amps = circuit_limit.others_max_amps
+                deadline_lead = circuit_limit.deadline_lead
                 charger_power_kw = (
                     circuit_limit.amps
                     * charger_voltage
@@ -8919,6 +8958,7 @@ class AutoScheduleExecutor:
                 home_battery_floor_pct=policy["consume_battery_level"],
                 preserve_home_battery=policy["preserve_home_battery"],
                 home_battery_soc=getattr(self, "_home_battery_soc", None),
+                deadline_lead=deadline_lead,
             )
 
             plan.charger_power_kw = charger_power_kw
