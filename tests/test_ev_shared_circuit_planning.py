@@ -145,9 +145,13 @@ def test_another_cars_plan_never_takes_more_than_its_split(monkeypatch):
     assert reserved.circuit.power_at(START + timedelta(hours=2)) == 0
 
     # A preview for another target counts the same reservation.
-    preview = asyncio.run(site.executor.other_vehicle_reservations(CAR))
+    site.offers[CAR] = _live_capability(16, phases=3)
+    preview = asyncio.run(site.executor.charger_sharing_inputs(CAR))
+    assert preview["charging_power_step_kw"] == pytest.approx(0.69)
+    preview = preview["reserved_ev_power_schedule"]
     assert preview.circuit.power_at(START) == pytest.approx(16)
     assert preview.power_at(START) == pytest.approx(16 * 0.23)
+    site.offers[CAR] = _live_capability(16)
 
     # A smaller plan is reserved as it is.
     site.executor._state[OTHER].current_plan = _plan_with_window(

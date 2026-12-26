@@ -21869,18 +21869,18 @@ class ChargingScheduleView(HomeAssistantView):
 
         return configured_power_kw
 
-    async def _get_other_vehicle_reservations(self, vehicle_id: str) -> Any:
-        """Return the other cars' planned charging, as the executor counts it."""
+    async def _get_charger_sharing_inputs(self, vehicle_id: str) -> dict[str, Any]:
+        """Return the executor's planner inputs for cars sharing the supply."""
         from .automations.ev_charging_planner import get_auto_schedule_executor
 
         executor = get_auto_schedule_executor()
         if executor is None or getattr(executor, "hass", None) is not self._hass:
-            return None
+            return {}
         try:
-            return await executor.other_vehicle_reservations(vehicle_id)
+            return await executor.charger_sharing_inputs(vehicle_id)
         except (AttributeError, KeyError, TypeError, ValueError):
             # A display-only preview must remain available without them.
-            return None
+            return {}
 
     def _get_saved_max_grid_price(self, vehicle_id: str) -> Optional[float]:
         """Return the saved Smart Schedule price ceiling for a preview."""
@@ -22201,9 +22201,7 @@ class ChargingScheduleView(HomeAssistantView):
                 charger_power_kw=charger_power_kw,
                 max_grid_price_cents=max_grid_price_cents,
                 resolved_capacity=resolved_capacity,
-                reserved_ev_power_schedule=(
-                    await self._get_other_vehicle_reservations(vehicle_id)
-                ),
+                **await self._get_charger_sharing_inputs(vehicle_id),
             )
 
             return web.json_response({

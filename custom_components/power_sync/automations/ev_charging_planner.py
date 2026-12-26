@@ -8649,20 +8649,29 @@ class AutoScheduleExecutor:
             params["home_battery_floor"] = home_battery_floor
             params["home_battery_window"] = home_battery_window
 
-    async def other_vehicle_reservations(
-        self, vehicle_id: str
-    ) -> _EVPowerReservations:
-        """Return what other cars' plans take from this one, for a preview."""
+    async def charger_sharing_inputs(self, vehicle_id: str) -> Dict[str, Any]:
+        """Return a preview's planner inputs for cars sharing the supply.
+
+        The other cars' reservations are in amps on a shared circuit, so they
+        come with this charger's own power per amp.
+        """
         settings = self.get_settings(vehicle_id)
         capability = await self._resolve_effective_charger_capability(
             vehicle_id, settings
         )
         max_amps = None
+        wiring = (settings.voltage, settings.phases)
         if capability and capability.get("capability_known"):
+            wiring = (capability["voltage"], capability["phases"])
             max_amps = (await resolve_circuit_planning_limit(
                 self, vehicle_id, settings, capability
             )).others_max_amps
-        return self._other_planned_ev_power_schedule(vehicle_id, max_amps=max_amps)
+        return {
+            "reserved_ev_power_schedule": self._other_planned_ev_power_schedule(
+                vehicle_id, max_amps=max_amps
+            ),
+            "charging_power_step_kw": wiring[0] * wiring[1] / 1000.0,
+        }
 
     def _other_planned_ev_power_schedule(
         self,
