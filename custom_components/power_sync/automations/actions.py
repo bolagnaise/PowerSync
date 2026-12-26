@@ -20167,23 +20167,29 @@ async def _dynamic_ev_update_surplus(
                         _LOGGER.debug(f"Could not send pause notification: {e}")
             return
 
-    # A solar session that is not charging must not wake its car beside a Boost.
+    def _held_for_another_cars_boost() -> bool:
+        """Hold a car that is not charging, so solar does not wake it."""
+        if owner_family(params.get("owner_mode") or params.get("dynamic_mode")) == "manual":
+            return False
+        circuit_reason = _shared_circuit_boost_reason(hass, config_entry, vehicle_id)
+        if not circuit_reason:
+            return False
+        if state.get("reason") != circuit_reason:
+            _LOGGER.info("⚡ Solar surplus EV %s: %s", vehicle_id, circuit_reason)
+        state["reason"] = circuit_reason
+        # Old surplus must not start the car the moment the Boost ends.
+        state["high_surplus_start"] = None
+        return True
+
     # A car seen charging is left to the controller below, which can lower it.
     if (
-        owner_family(params.get("owner_mode") or params.get("dynamic_mode")) != "manual"
-        and not floor_stop_pending
+        not floor_stop_pending
         and not restart_telemetry_pending
         and _shared_circuit_int(current_amps) == 0
         and observed_current_power_kw <= _ACTIVE_EV_POWER_EPSILON_KW
+        and _held_for_another_cars_boost()
     ):
-        circuit_reason = _shared_circuit_boost_reason(hass, config_entry, vehicle_id)
-        if circuit_reason:
-            if state.get("reason") != circuit_reason:
-                _LOGGER.info("⚡ Solar surplus EV %s: %s", vehicle_id, circuit_reason)
-            state["reason"] = circuit_reason
-            # Old surplus must not start the car the moment the Boost ends.
-            state["high_surplus_start"] = None
-            return
+        return
 
     # Resume logic
     if state.get("paused"):
@@ -20289,6 +20295,9 @@ async def _dynamic_ev_update_surplus(
                 "Solar surplus EV: %s reports stopped at 0 kW; the uncertain Start is settled",
                 vehicle_id,
             )
+        # The session can keep its last rate after the car itself stopped.
+        if _held_for_another_cars_boost():
+            return
     elif current_amps <= 0 and observed_current_power_kw > 0.05:
         effective_current_amps = max(1, int(round((observed_current_power_kw * 1000) / (voltage * phases))))
 

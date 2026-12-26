@@ -3732,7 +3732,13 @@ def test_active_solar_surplus_refreshes_threshold_with_hysteresis(monkeypatch):
     assert set_amps_calls[-1] == 0
 
 
-def test_idle_solar_session_sends_nothing_during_another_cars_boost(monkeypatch):
+@pytest.mark.parametrize("charger_type, retained_amps", [
+    ("generic", 0),
+    ("tesla", 24),  # the car stopped by itself; the session kept its rate
+])
+def test_idle_solar_session_sends_nothing_during_another_cars_boost(
+    monkeypatch, charger_type, retained_amps,
+):
     hass = _Hass([])
     hass.data["power_sync"]["entry-1"]["automation_store"] = types.SimpleNamespace(
         _data={
@@ -3743,11 +3749,11 @@ def test_idle_solar_session_sends_nothing_during_another_cars_boost(monkeypatch)
         }
     )
     vehicle_id = "generic_ev"
-    solar = _solar_surplus_state(current_amps=0)
-    solar["charging_started"] = False
+    solar = _solar_surplus_state(current_amps=retained_amps)
+    solar["charging_started"] = retained_amps > 0
     # Surplus has already lasted long enough to start this car.
     solar["high_surplus_start"] = datetime.now() - timedelta(hours=1)
-    solar["params"].update({"charger_type": "generic", "notify_on_start": False})
+    solar["params"].update({"charger_type": charger_type, "notify_on_start": False})
     boost = {
         "active": True,
         "current_amps": 16,
@@ -3772,8 +3778,25 @@ def test_idle_solar_session_sends_nothing_during_another_cars_boost(monkeypatch)
         AsyncMock(return_value=False),
     )
 
+    if charger_type == "tesla":
+        monkeypatch.setattr(
+            actions, "_get_tesla_charging_state", lambda *args: "stopped"
+        )
+        monkeypatch.setattr(
+            actions,
+            "_get_observed_ev_power_reading_kw",
+            AsyncMock(return_value=(0.0, True)),
+        )
+        monkeypatch.setattr(
+            actions, "_refresh_dynamic_tesla_charger_capability",
+            AsyncMock(return_value=True),
+        )
+        monkeypatch.setattr(
+            actions, "_is_vehicle_charge_complete", AsyncMock(return_value=False)
+        )
     start = AsyncMock(return_value=True)
     monkeypatch.setattr(actions, "_action_start_ev_charging", start)
+    monkeypatch.setattr(actions, "_restart_owned_tesla", start)
 
     def update():
         asyncio.run(
