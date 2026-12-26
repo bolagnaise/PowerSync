@@ -54,7 +54,7 @@ Price-Level Charging uses fresh status or measured power from the configured cha
 
 While the Powerwall is off-grid, Scheduled, Price Level and Smart Schedule don't start or wake a car. If one of them is already charging a car, PowerSync stops it. Charging can resume once the Powerwall reports the grid is back, if the mode still allows it. If PowerSync loses the grid status during an outage, it keeps charging paused until it reads that the grid is connected.
 
-This doesn't stop manual charging, Solar Surplus, or a charge the car starts from its own schedule. For those, set Tesla's **Vehicle Charging During Power Outage** level, which PowerSync shows as **Off-Grid EV Reserve**. PowerSync's own off-grid solar curtailment doesn't pause charging. Taking the Powerwall off-grid yourself does.
+This doesn't stop manual charging, Solar Surplus, or a charge the car starts from its own schedule. For those, set Tesla's **Vehicle Charging During Power Outage** level, which PowerSync shows as **Off-Grid EV Reserve**. PowerSync only shows it when Tesla reports that your site supports it. PowerSync's own off-grid solar curtailment doesn't pause charging. Taking the Powerwall off-grid yourself does.
 
 To turn this off, open **EV charging** in the PowerSync options and switch off **Pause automatic car charging during a grid outage**.
 
