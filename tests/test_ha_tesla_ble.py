@@ -228,6 +228,21 @@ async def test_unconfirmed_start_blocks_every_later_start_until_settled(make_car
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation,value", [("start", None), ("rate", 10)])
+async def test_stop_action_stays_local_while_a_command_is_unconfirmed(make_car, operation, value):
+    """In Both, the Stop must not depend on a cloud route that may not exist."""
+    car = make_car("both")
+    car.answer, car.applies = "failed (timeout); outcome unknown", False
+    assert (await _run(car, operation, value))[0][1] is None
+    assert recovery.get_vehicle_route(car.hass, car.entry, VIN)["kind"] == "blocked"
+    car.manager.charge_state.update(charging_state="Charging", charger_actual_current=16)
+    car.answer, car.applies = "ok", True
+    assert await actions._action_stop_ev_charging(
+        car.hass, car.entry, {"vehicle_vin": VIN, "vehicle_id": VIN, "_user_initiated": True}) is True
+    assert car.sent()[-1] == ("turn_off", None)
+
+
+@pytest.mark.asyncio
 async def test_unanswered_attempt_expires_only_on_a_newer_report(make_car, monkeypatch):
     car = make_car()
     car.answer, car.applies = "failed (timeout); outcome unknown", False
@@ -364,6 +379,27 @@ def test_entities_resolve_only_for_the_exact_vin(make_car):
     # The same VIN on two devices is ambiguous.
     car.hass.entity_registry.entities[LIMIT].device_id = "second"
     assert ble.resolve_vehicle(car.hass, VIN) is None
+
+
+@pytest.mark.parametrize("charge_age,asleep", [(5, False), (60, True)])
+def test_newer_charging_report_overrides_an_older_asleep_status(make_car, charge_age, asleep):
+    car = make_car(charging_state="Charging", charger_actual_current=16, charger_power=4)
+    car.manager.vehicle_status["asleep"] = True
+    car.age(30, "vehicle_status")
+    car.age(charge_age)
+    reading = ble.entry_reading(car.hass, car.entry, VIN)
+    assert (reading.asleep_now, reading.is_charging) == (asleep, not asleep)
+    assert (ble.stop_report(reading) is not None) is asleep
+    assert status.power_by_vin(car.hass, car.entry)[VIN][0] == (0.0 if asleep else 4.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vehicle_id,age,amps", [(VIN, 5, 16.0), ("_default", 5, 16.0), (VIN, 3600, None)])
+async def test_phase_limits_subtract_only_a_fresh_measured_current(make_car, vehicle_id, age, amps):
+    car = make_car(charging_state="Charging", charger_actual_current=16, charger_power=4)
+    car.age(age)
+    assert await actions._observed_owned_charge_amps(
+        car.hass, car.entry, vehicle_id, {"charger_type": "tesla"}) == amps
 
 
 def test_old_report_is_not_made_fresh_by_a_rewritten_entity(make_car):

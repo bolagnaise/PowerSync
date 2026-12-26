@@ -13231,6 +13231,15 @@ async def _action_stop_ev_charging(
     cleanup_authority = _tesla_transport_authority(
         hass, config_entry, params, cleanup=True, operation="stop"
     )
+    from ..tesla_ev_recovery import has_unsettled_ha_tesla_ble_attempt
+
+    # A command that ha-tesla-ble did not confirm moves other commands to the
+    # cloud, but this Stop may still go out locally first.
+    ha_tesla_ble_unsettled = (
+        ev_provider == EV_PROVIDER_BOTH
+        and has_unsettled_ha_tesla_ble_attempt(
+            hass, config_entry, vehicle_vin or params.get("vehicle_id"))
+    )
     if route and route.get("kind") == "ha" and ev_provider == EV_PROVIDER_BOTH:
         ev_provider = EV_PROVIDER_FLEET_API
     native_cleanup_handoff = False
@@ -13335,7 +13344,8 @@ async def _action_stop_ev_charging(
                 if result or ev_provider == EV_PROVIDER_TESLA_BLE:
                     return result
 
-        if ev_provider in (EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH):
+        if ev_provider in (EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH) or (
+                ha_tesla_ble_unsettled and not native_cleanup_handoff):
             from .ha_tesla_ble_commands import async_run_command, is_sole_route
 
             _, result = await async_run_command(
@@ -21074,6 +21084,14 @@ async def _observed_owned_charge_amps(
         (str(params.get(key) or "").strip() for key in power_entities if params.get(key)),
         "",
     )
+    if not entity_id and params.get("charger_type", "tesla") == "tesla":
+        from ..ha_tesla_ble import entry_reading
+
+        reading = entry_reading(hass, config_entry, vehicle_id)
+        if reading is not None and reading.current_amps is not None:
+            observed_at = reading.status_observed_at if reading.asleep_now else reading.observed_at
+            if is_current_ev_power_observation(observed_at):
+                return reading.current_amps
     if not entity_id and params.get("charger_type", "tesla") == "tesla" and vehicle_id != DEFAULT_VEHICLE_ID:
         try:
             entity_id = await _get_tesla_ev_entity(

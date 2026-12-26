@@ -5108,6 +5108,13 @@ def ha_tesla_ble_report_settles(
             "received_at": reading.observed_at.timestamp()}
 
 
+def has_unsettled_ha_tesla_ble_attempt(hass: Any, entry: Any, vehicle_id: Any) -> bool:
+    """Whether a command sent through ha-tesla-ble still has no clear outcome."""
+    runtime = _runtime(hass, entry)
+    ledger = _ledger(runtime, str(vehicle_id or ""), migrate=False) if runtime else None
+    return bool(_unresolved_ha_tesla_ble_attempts(ledger or {}))
+
+
 def ha_tesla_ble_settle_at(hass: Any, entry: Any, vehicle_id: Any) -> float | None:
     """When every unanswered ha-tesla-ble Start or Stop has had time to land.
 
