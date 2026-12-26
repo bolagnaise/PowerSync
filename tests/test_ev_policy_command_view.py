@@ -42,8 +42,45 @@ def test_vehicle_command_view_accepts_start_policy_charging():
 
     assert '"start_policy_charging"' in command_source
     assert "elif command == \"start_policy_charging\":" in command_source
-    assert "await self._start_policy_charging(" in command_source
+    assert "self._start_policy_charging(" in command_source
     assert "except ValueError as err:" in command_source
+
+
+@pytest.mark.parametrize("slow", [False, True])
+def test_a_slow_start_is_accepted_and_still_finishes(slow):
+    """Live 2026-12-27: a start took 107 s; the app gives up after 60 s."""
+    accept = _command_view_method("_finish_or_accept_start", {"asyncio": asyncio})
+
+    async def scenario():
+        finished = []
+
+        async def start():
+            if slow:
+                await asyncio.sleep(0.05)
+            finished.append(True)
+            return False, "car refused"
+
+        view = SimpleNamespace(
+            _hass=SimpleNamespace(async_create_task=asyncio.ensure_future),
+            _start_response_wait_seconds=0.01 if slow else 5,
+        )
+        result = await accept(view, start())
+        returned_early = not finished
+        await asyncio.sleep(0.1)
+        return result, returned_early, finished
+
+    warnings = []
+    accept.__globals__["_LOGGER"] = SimpleNamespace(
+        warning=lambda *args: warnings.append(args), error=lambda *args: None,
+    )
+    (success, message), returned_early, finished = asyncio.run(scenario())
+    assert finished == [True]
+    assert returned_early is slow
+    if slow:
+        assert success is True and "accepted" in message
+        assert "car refused" in str(warnings)
+    else:
+        assert (success, message) == (False, "car refused")
 
 
 def test_start_policy_charging_uses_mapping_and_owner_guard():
@@ -283,6 +320,9 @@ def test_known_manual_command_rejection_is_a_resolved_application_response():
 
         async def _start_policy_charging(self, _policy, _vehicle, _duration, _preserve=None):
             return False, "Generic Charger switch service for switch.garage_ev failed"
+
+        async def _finish_or_accept_start(self, start):
+            return await start
 
     response = asyncio.run(post(_View(), _Request(), "generic_ev"))
 

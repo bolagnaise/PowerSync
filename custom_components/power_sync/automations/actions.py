@@ -23825,9 +23825,13 @@ async def _action_start_ev_charging_dynamic_locked(
             return False
 
     # A manual dashboard start is an explicit user request and must be able
-    # to restart immediately after a user stop.  Keep the restart hold for
-    # automated Solar Surplus owners only.
-    if dynamic_mode == "solar_surplus" and owner_family(owner_mode) != "manual":
+    # to restart immediately after a user stop.  Every automatic Solar Surplus
+    # and Smart Schedule start waits for the hold, whichever source it uses:
+    # Smart Schedule's grid start skipped it and restarted a car 75 seconds
+    # after its owner had stopped it.
+    if owner_family(owner_mode) == "smart_schedule" or (
+        dynamic_mode == "solar_surplus" and owner_family(owner_mode) != "manual"
+    ):
         hold_reason = manual_stop_hold_reason(
             hass,
             config_entry,
@@ -23835,7 +23839,8 @@ async def _action_start_ev_charging_dynamic_locked(
         )
         if hold_reason:
             _LOGGER.info(
-                "Solar surplus EV: start suppressed for %s - %s",
+                "Dynamic EV: %s start suppressed for %s - %s",
+                owner_mode,
                 vehicle_id,
                 hold_reason,
             )
@@ -23849,6 +23854,7 @@ async def _action_start_ev_charging_dynamic_locked(
             )
             return False
 
+    if dynamic_mode == "solar_surplus" and owner_family(owner_mode) != "manual":
         # The app-level Solar Surplus toggle is evaluated independently of
         # EV triggers, so it can reach this shared start path while the
         # selected vehicle is explicitly unplugged. Reject that initial start
