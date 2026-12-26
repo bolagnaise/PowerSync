@@ -13975,3 +13975,296 @@ def test_smart_schedule_complete_check_uses_the_resolved_vin_for_numbered_schedu
     assert seen == [VIN]
     executor._start_charging.assert_not_awaited()
     assert state.last_decision == "complete"
+
+
+# --- Grid outage hold (Discord #480) ---------------------------------------
+
+
+def _outage_site(hass, grid_status="Off-Grid", *, planned=False):
+    runtime = hass.data["power_sync"]["entry-1"]
+    runtime["tesla_coordinator"] = SimpleNamespace(data={"grid_status": grid_status})
+    runtime["powerwall_local"] = {"curtailment_fallback": SimpleNamespace(active=planned)}
+    return runtime
+
+
+def _outage_schedule(monkeypatch, *, price_level=False):
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    monkeypatch.setattr(ev_planner, "is_ev_actively_charging", AsyncMock(return_value=True))
+    monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", _one_vehicle)
+    monkeypatch.setattr(
+        ev_planner.dt_util, "now",
+        lambda *a, **k: datetime(2026, 12, 27, 0, 18, tzinfo=timezone(timedelta(hours=10))),
+    )
+    hass, entry = _FakeHass(
+        enabled=price_level, price_settings={"opportunity_price_cents": 10},
+    ), _FakeConfigEntry()
+    hass.data["power_sync"]["entry-1"]["automation_store"]._data["scheduled_charging"] = {
+        "enabled": not price_level, "start_time": "00:00", "end_time": "06:00",
+        "max_price_cents": 20,
+    }
+    scheduled = ev_planner.ScheduledChargingExecutor(hass, entry)
+    price = ev_planner.PriceLevelChargingExecutor(hass, entry) if price_level else None
+    if price:
+        price._get_ev_soc = AsyncMock(return_value=50)
+        price._get_home_battery_soc = AsyncMock(return_value=41)
+    monkeypatch.setattr(ev_planner, "_scheduled_charging_executor", scheduled)
+    monkeypatch.setattr(ev_planner, "_price_level_executor", price)
+    return hass, entry, scheduled, price, ev_planner.EVChargingModeCoordinator(hass, entry)
+
+
+@pytest.mark.parametrize("price_level", [False, True])
+def test_grid_outage_blocks_start_and_leaves_an_external_charge_alone(
+    monkeypatch, fake_actions, price_level,
+):
+    fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
+    fake_actions._action_stop_ev_charging_dynamic = AsyncMock(return_value=True)
+    hass, _entry, scheduled, price, coordinator = _outage_schedule(
+        monkeypatch, price_level=price_level,
+    )
+    runtime = _outage_site(hass)
+    asyncio.run(coordinator.evaluate({}, 5))
+    fake_actions._action_start_ev_charging_dynamic.assert_not_awaited()
+    fake_actions._action_stop_ev_charging_dynamic.assert_not_awaited()
+    state = price._vehicle_states[VIN] if price_level else scheduled._state
+    assert state.last_decision_reason == ev_planner.GRID_OUTAGE_REASON
+
+    runtime["tesla_coordinator"].data["grid_status"] = "Active"
+    ev_planner.is_ev_actively_charging.return_value = False
+    asyncio.run(coordinator.evaluate({}, 5))
+    fake_actions._action_start_ev_charging_dynamic.assert_awaited_once()
+
+
+@pytest.mark.parametrize("force_active", [False, True])
+@pytest.mark.parametrize("owner,stops", [("scheduled", 1), ("manual", 0)])
+def test_grid_outage_stops_only_the_scheduled_charge(
+    monkeypatch, fake_actions, owner, stops, force_active,
+):
+    from power_sync.automations.ev_ownership import claim_ev_ownership
+
+    fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
+    fake_actions._action_stop_ev_charging_dynamic = AsyncMock(return_value=True)
+    hass, entry, _scheduled, _price, coordinator = _outage_schedule(monkeypatch)
+    runtime = _outage_site(hass)
+    if force_active:
+        runtime["force_charge_state"] = {"active": True, "source": "manual"}
+    claim_ev_ownership(hass, entry, VIN, owner_mode=owner)
+    asyncio.run(coordinator.evaluate({}, 5))
+    fake_actions._action_start_ev_charging_dynamic.assert_not_awaited()
+    assert fake_actions._action_stop_ev_charging_dynamic.await_count == stops
+
+
+def test_grid_outage_stops_a_price_level_charge(monkeypatch, fake_actions):
+    hass, _entry, _scheduled, price, coordinator = _outage_schedule(monkeypatch, price_level=True)
+    _outage_site(hass)
+    price._get_or_create_vehicle_state(VIN).is_charging = True
+    price._stop_charging = AsyncMock(return_value=True)
+    asyncio.run(coordinator.evaluate({}, 5))
+    price._stop_charging.assert_awaited_once_with(
+        ev_planner.GRID_OUTAGE_REASON, vehicle_vin=VIN,
+    )
+
+
+def test_grid_outage_beats_the_running_charge_price_gap_grace(monkeypatch, fake_actions):
+    hass, _entry, scheduled, price, _coordinator = _outage_schedule(monkeypatch)
+    _outage_site(hass)
+    scheduled._state.is_charging = True
+    monkeypatch.setattr(ev_pricing, "get_current_retail_price", lambda *a: None)
+    assert asyncio.run(scheduled.get_charging_decision(None)) == (
+        False, ev_planner.GRID_OUTAGE_REASON, "",
+    )
+    assert scheduled._state.price_gap_hold is False
+
+
+@pytest.mark.parametrize("charging", [False, True])
+@pytest.mark.parametrize("load_power", [1000, None])
+def test_grid_outage_holds_smart_schedule_without_home_load(monkeypatch, charging, load_power):
+    monkeypatch.setattr(ev_planner, "ev_grid_outage_active", lambda *_: True)
+    executor, state = _smart_schedule_floor_case(
+        monkeypatch, charging=charging,
+        live_status={"battery_soc": 41, "load_power": load_power},
+    )
+    executor._start_charging.assert_not_awaited()
+    executor._stop_external_charging_if_needed.assert_not_awaited()
+    assert executor._stop_charging.await_count == int(charging)
+    if charging or load_power is not None:
+        assert state.last_decision_reason == ev_planner.GRID_OUTAGE_REASON
+    assert state.wants_charge is False
+
+
+def test_grid_outage_detection(monkeypatch):
+    outage = importlib.import_module("power_sync.automations.ev_grid_outage")
+    clock = [1000.0]
+    monkeypatch.setattr(outage.time, "monotonic", lambda: clock[0])
+    hass = _FakeHass()
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={})
+    active = lambda: outage.ev_grid_outage_active(hass, entry)  # noqa: E731
+    assert active() is False  # Not a Powerwall site.
+    runtime = _outage_site(hass, None)
+    data = runtime["tesla_coordinator"].data
+    assert active() is False  # Unknown never starts an outage...
+    for status in ("Off-Grid", "Islanded", "Inactive", "SystemIslandedActive"):
+        data["grid_status"] = status
+        assert active() is True
+    data["grid_status"] = None
+    assert active() is True  # ...and never ends one.
+    entry.options = {"ev_pause_during_grid_outage": False}
+    assert active() is False
+    entry.options = {}
+    data["grid_status"] = "SystemGridConnected"
+    assert active() is False
+
+    # PowerSync's own solar curtailment, including the lag after it reconnects.
+    data["grid_status"] = "Off-Grid"
+    fallback = runtime["powerwall_local"]["curtailment_fallback"]
+    fallback.active = True
+    assert active() is False
+    fallback.active = False
+    clock[0] += outage.PLANNED_OFF_GRID_SETTLE_SECONDS - 1
+    assert active() is False
+    clock[0] += 2
+    assert active() is True
+
+
+def test_grid_outage_resends_a_failed_scheduled_stop(monkeypatch, fake_actions):
+    """The first Stop releases ownership; an unreachable car must be retried."""
+    from power_sync.automations.ev_ownership import claim_ev_ownership, release_ev_ownership
+
+    hass, entry, scheduled, _price, coordinator = _outage_schedule(monkeypatch)
+    _outage_site(hass)
+    results = [False, False, True]
+    sent = []
+
+    async def stop(_hass, _entry, params):
+        sent.append(params)
+        release_ev_ownership(hass, entry, VIN)
+        return results[len(sent) - 1]
+
+    fake_actions._action_stop_ev_charging_dynamic = stop
+    fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
+    scheduled._pending_stop_observed = AsyncMock(return_value=False)
+    claim_ev_ownership(hass, entry, VIN, owner_mode="scheduled")
+    asyncio.run(coordinator.evaluate({}, 5))
+    asyncio.run(coordinator.evaluate({}, 5))
+    assert len(sent) == 1  # Not every 30 s.
+
+    def age():
+        pending = scheduled._pending_stops[VIN]
+        for key in ("at", "resent_at"):
+            if key in pending:
+                pending[key] -= timedelta(seconds=ev_planner.OUTAGE_STOP_RETRY_SECONDS)
+
+    age()
+    ev_planner.is_ev_actively_charging.return_value = False
+    asyncio.run(coordinator.evaluate({}, 5))
+    assert len(sent) == 1  # A car that is not charging gets no Stop.
+    ev_planner.is_ev_actively_charging.return_value = True
+    asyncio.run(coordinator.evaluate({}, 5))
+    age()
+    asyncio.run(coordinator.evaluate({}, 5))
+    assert len(sent) == 3 and VIN not in scheduled._pending_stops
+    asyncio.run(coordinator.evaluate({}, 5))
+    assert len(sent) == 3  # Confirmed: a later charge is someone else's.
+    fake_actions._action_start_ev_charging_dynamic.assert_not_awaited()
+
+
+@pytest.mark.parametrize("price_level", [False, True])
+@pytest.mark.parametrize("owner,stops", [
+    ("scheduled", 1), ("price_level_recovery", 1), ("manual", 0), (None, 0),
+])
+def test_grid_outage_stops_powersyncs_charge_after_a_restart(
+    monkeypatch, fake_actions, price_level, owner, stops,
+):
+    fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
+    fake_actions._action_stop_ev_charging_dynamic = AsyncMock(return_value=True)
+    hass, _entry, _scheduled, _price, coordinator = _outage_schedule(
+        monkeypatch, price_level=price_level,
+    )
+    runtime = _outage_site(hass)
+    runtime["ev_recovered_ownership"] = {VIN: {"owner_mode": owner}} if owner else {}
+    asyncio.run(coordinator.evaluate({}, 5))
+    asyncio.run(coordinator.evaluate({}, 5))
+    assert fake_actions._action_stop_ev_charging_dynamic.await_count == stops
+
+
+@pytest.mark.parametrize("price_level", [False, True])
+def test_force_mode_in_an_outage_never_stops_an_external_charge(
+    monkeypatch, fake_actions, price_level,
+):
+    fake_actions._action_stop_ev_charging_dynamic = AsyncMock(return_value=True)
+    hass, _entry, _scheduled, _price, coordinator = _outage_schedule(
+        monkeypatch, price_level=price_level,
+    )
+    _outage_site(hass)["force_discharge_state"] = {"active": True}
+    asyncio.run(coordinator.evaluate({}, 90))  # Above every price limit.
+    fake_actions._action_stop_ev_charging_dynamic.assert_not_awaited()
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_grid_outage_retries_smart_schedules_failed_stop(monkeypatch, fake_actions, own):
+    outage = importlib.import_module("power_sync.automations.ev_grid_outage")
+    executor, state = _smart_schedule_floor_case(
+        monkeypatch, charging=False, live_status={"battery_soc": 41},
+    )
+    executor._start_charging.reset_mock()
+    _outage_site(executor.hass)
+    monkeypatch.setattr(ev_planner, "is_ev_actively_charging", AsyncMock(return_value=True))
+    executor._stop_charging = AsyncMock(return_value=False)
+    settings = executor._settings["ble_donkey"]
+    live = {"battery_soc": 41, "solar_power": 0, "load_power": None}
+    run = lambda: asyncio.run(executor._evaluate_vehicle("ble_donkey", settings, live, 10))  # noqa: E731
+    if own:
+        state.is_charging = True
+        run()
+        assert state.last_decision == "stopping"
+        state.is_charging = False  # The torn-down session reads as stopped.
+    run()
+    assert executor._stop_external_charging_if_needed.await_count == int(own)
+    if own:
+        assert "stop unconfirmed" in state.last_decision_reason
+        executor._stop_external_charging_if_needed.return_value = True
+        run()
+        assert state.last_decision == "stopped"
+        run()  # Confirmed: a later charge is not PowerSync's.
+        assert executor._stop_external_charging_if_needed.await_count == 2
+        # Without a draw for long enough, a later charge is not ours either.
+        outage.note_unconfirmed_outage_stop(executor.hass, executor.config_entry, "ble_donkey")
+        now = outage.time.monotonic()
+        monkeypatch.setattr(
+            outage.time, "monotonic", lambda: now + outage.OWN_CHARGE_FORGET_SECONDS + 1,
+        )
+        run()
+        assert executor._stop_external_charging_if_needed.await_count == 2
+    executor._start_charging.assert_not_awaited()
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_grid_outage_cancels_a_delayed_zaptec_start_it_owns(monkeypatch, fake_actions, owned):
+    hass = _FakeHass()
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={
+        "zaptec_standalone_enabled": True, "zaptec_username": "synthetic",
+        "zaptec_charger_id": "charger-1",
+    })
+    runtime = _outage_site(hass)
+    runtime["zaptec_cached_state"] = {
+        "charger_operation_mode": "charging", "total_charge_power_w": 10700,
+    }
+    runtime["zaptec_state_poll"] = {
+        "started_at": ev_planner.time.monotonic() - 1,
+        "completed_at": ev_planner.time.monotonic(),
+    }
+    executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    executor._stop_charging = AsyncMock(return_value=True)
+    executor.apply_preserve_home_battery = AsyncMock()
+    executor._get_or_create_vehicle_state("zaptec_standalone").zaptec_owned = owned
+    asyncio.run(executor._evaluate_zaptec_loadpoint(
+        "zaptec_standalone", (False, ev_planner.GRID_OUTAGE_REASON, ""),
+    ))
+    assert executor._stop_charging.await_count == int(owned)
+
+
+def test_grid_outage_cancels_a_running_capability_refresh(monkeypatch):
+    executor = ev_planner.AutoScheduleExecutor(_FakeHass(), _FakeConfigEntry(), planner=None)
+    _outage_site(executor.hass)
+    executor._settings_for_vehicle_vin = lambda _vin: pytest.fail("must refuse first")
+    assert asyncio.run(executor._capability_refresh_still_eligible(VIN, "S1")) is False
