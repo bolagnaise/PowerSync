@@ -683,7 +683,7 @@ set_storm_watch:
 
 set_off_grid_ev_reserve:
   name: Set Off-Grid EV Charging Reserve
-  description: Set the percentage of battery capacity reserved for vehicle charging during a grid outage.
+  description: Set the Powerwall level kept for the home during a grid outage. Tesla stops the Powerwall charging a vehicle once it falls below this level. A higher value protects more of the battery.
   fields:
     entry_id:
       name: PowerSync entry
@@ -692,7 +692,7 @@ set_off_grid_ev_reserve:
         text:
     percent:
       name: Reserve Percent
-      description: Percentage of battery capacity held for EV charging when off-grid (0-100)
+      description: Powerwall level (0-100) below which Tesla stops vehicle charging when off-grid. 0 lets a vehicle use the whole battery.
       required: true
       example: 20
       selector:
