@@ -201,6 +201,30 @@ def test_an_interrupted_solo_charge_proves_nothing(monkeypatch):
     assert site.planned_amps() == pytest.approx(32)
 
 
+def test_a_start_that_never_charged_proves_nothing(monkeypatch):
+    site = _Site(monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setitem(
+        resolver_globals, "time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    site.charge_alone(16)
+    site.charging = set()
+    for _ in range(SOLO_PROOF_SECONDS // 300 + 1):
+        assert site.planned_amps() == pytest.approx(32)
+        clock[0] += 300
+
+
+def test_a_slow_charger_leaves_the_other_car_the_rest(monkeypatch):
+    site = _Site(monkeypatch)
+    site.offers[CAR] = _live_capability(10)
+    site.executor._state[OTHER].current_plan = _plan_with_window(
+        OTHER, START, START + timedelta(hours=1), 32 * 0.23
+    )
+    reserved = site.plan()["reserved_ev_power_schedule"]
+    assert reserved.circuit.power_at(START) == pytest.approx(22)
+    assert reserved.power_at(START) == pytest.approx(22 * 0.23)
+
+
 def test_a_capped_reservation_keeps_the_other_cars_wiring(monkeypatch):
     site = _Site(monkeypatch)
     plan = _plan_with_window(

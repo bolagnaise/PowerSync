@@ -104,10 +104,7 @@ async def resolve_circuit_planning_limit(
             continue
         if await executor._get_vehicle_location(other_id) not in ("home", "unknown"):
             continue
-        charging = bool(actions._tesla_physical_charging_snapshot(
-            hass, entry, other_vin,
-            {"charger_type": "tesla", "vehicle_vin": other_vin},
-        ).get("charging"))
+        charging = _physically_charging(actions, hass, entry, other_vin)
         other_state = executor._state.get(other_id)
         if charging and not getattr(other_state, "is_charging", False):
             # Something other than Smart Schedule is charging it, so no plan
@@ -120,9 +117,6 @@ async def resolve_circuit_planning_limit(
         return live
 
     chargers = len(others) + 1
-    # Live control splits the circuit evenly, so another car's plan can never
-    # leave this one with less than its split.
-    others_max = limit - limit / chargers
     site_max = actions._get_home_power_max_charge_amps(hass, entry)
     ceiling = min(
         float(settings.max_charge_amps),
@@ -132,7 +126,8 @@ async def resolve_circuit_planning_limit(
     if planned > offered and _offer_is_proven(
         solo, vehicle_id, offered,
         charging_alone=not any(others.values())
-        and _commanded_amps(actions, entry, own_vin) >= offered - 1,
+        and _commanded_amps(actions, entry, own_vin) >= offered - 1
+        and _physically_charging(actions, hass, entry, own_vin),
     ):
         planned = offered
     elif planned <= offered:
@@ -143,7 +138,9 @@ async def resolve_circuit_planning_limit(
             "%d cars are plugged in",
             vehicle_id, planned, offered, chargers,
         )
-    return CircuitPlanningLimit(planned, others_max)
+    # Live control splits the circuit evenly, so other cars' plans can never
+    # leave this one with less than its split, or than all it can use.
+    return CircuitPlanningLimit(planned, limit - min(limit / chargers, planned))
 
 
 def _offer_is_proven(
@@ -171,6 +168,15 @@ def _offer_is_proven(
     record.seen = now
     record.proven = now - record.since >= SOLO_PROOF_SECONDS
     return record.proven
+
+
+def _physically_charging(
+    actions: Any, hass: Any, entry: Any, vin: Optional[str]
+) -> bool:
+    """Return whether the car itself reports charging, not just a command."""
+    return bool(vin) and bool(actions._tesla_physical_charging_snapshot(
+        hass, entry, vin, {"charger_type": "tesla", "vehicle_vin": vin},
+    ).get("charging"))
 
 
 def _commanded_amps(actions: Any, entry: Any, vin: Optional[str]) -> float:
