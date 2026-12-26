@@ -141,7 +141,42 @@ class _Services:
         self.calls.append((domain, service, data, blocking))
 
 
+@pytest.fixture(autouse=True)
+def installation(monkeypatch):
+    """Stand in for the entity registry, the loader and the files on disk."""
+    install = types.SimpleNamespace(platforms={}, running=None, on_disk=None)
+
+    registry = types.ModuleType("homeassistant.helpers.entity_registry")
+    registry.async_get = lambda hass: types.SimpleNamespace(
+        async_get=lambda entity_id: (
+            types.SimpleNamespace(platform=install.platforms[entity_id])
+            if entity_id in install.platforms
+            else None
+        )
+    )
+    monkeypatch.setitem(sys.modules, registry.__name__, registry)
+    monkeypatch.setattr(_ha_helpers, "entity_registry", registry, raising=False)
+
+    loader = types.ModuleType("homeassistant.loader")
+    loader.IntegrationNotLoaded = type("IntegrationNotLoaded", (Exception,), {})
+
+    def _loaded(hass, domain):
+        if install.running is None:
+            raise loader.IntegrationNotLoaded(domain)
+        return types.SimpleNamespace(version=install.running)
+
+    loader.async_get_loaded_integration = _loaded
+    monkeypatch.setitem(sys.modules, loader.__name__, loader)
+    monkeypatch.setattr(
+        auto_update, "read_installed_version", lambda: install.on_disk
+    )
+    return install
+
+
 class _Hass:
+    async def async_add_executor_job(self, func, *args):
+        return func(*args)
+
     def __init__(self, states: list[_State]) -> None:
         self.states = _States(states)
         self.services = _Services()
@@ -214,6 +249,86 @@ def test_find_power_sync_update_entities_requires_install_capability():
         "update.power_sync_update",
         "update.tesla_amber_sync_update",
     ]
+
+
+def _marketplace_state(state: str = "off", **attrs) -> _State:
+    return _State(
+        "update.powersync",
+        state,
+        {
+            "friendly_name": "PowerSync",
+            "supported_features": 23,
+            "installed_version": "v2.12.2213",
+            "latest_version": "v2.12.2213",
+            **attrs,
+        },
+    )
+
+
+def test_only_marketplace_or_hacs_entities_are_candidates(installation):
+    """PowerSync's own entity and bridge firmware do not download PowerSync."""
+    installation.platforms = {
+        "update.powersync": "marketplace",
+        "update.powersync_update": "power_sync",
+        "update.powersync_ble_firmware": "esphome",
+    }
+    hass = _Hass([
+        _State(entity_id, "on", {"friendly_name": "PowerSync", "supported_features": 19})
+        for entity_id in installation.platforms
+    ])
+
+    assert auto_update.find_power_sync_update_entities(hass) == ["update.powersync"]
+    assert auto_update.find_update_provider(hass).entity_id == "update.powersync"
+
+
+@pytest.mark.parametrize(
+    ("platform", "state"),
+    [
+        (None, _marketplace_state()),
+        ("marketplace", _marketplace_state("unavailable")),
+        ("hacs", _marketplace_state(supported_features=1)),
+    ],
+)
+def test_no_update_provider_unless_it_can_install_a_release(
+    installation, platform, state
+):
+    if platform:
+        installation.platforms = {state.entity_id: platform}
+    assert auto_update.find_update_provider(_Hass([state])) is None
+
+
+@pytest.mark.parametrize("on_disk", ["2.12.2213", "2.12.2212", None])
+def test_download_waiting_for_restart_is_finished_overnight(
+    installation, monkeypatch, on_disk
+):
+    """The Marketplace shows a downloaded update as done before the restart."""
+
+    async def _nothing_newer(hass):
+        return None
+
+    async def _no_wait(seconds):
+        return None
+
+    monkeypatch.setattr(
+        auto_update, "async_get_latest_published_release", _nothing_newer
+    )
+    monkeypatch.setattr(auto_update.asyncio, "sleep", _no_wait)
+    installation.platforms = {"update.powersync": "marketplace"}
+    installation.running = "2.12.2212"
+    installation.on_disk = on_disk
+
+    result = asyncio.run(
+        auto_update.async_install_power_sync_update(_Hass([_marketplace_state()]))
+    )
+
+    assert result == (
+        auto_update.AutoUpdateInstallResult(
+            entity_id="update.powersync",
+            action=auto_update.AUTO_UPDATE_ACTION_PENDING_RESTART,
+        )
+        if on_disk == "2.12.2213"
+        else None
+    )
 
 
 def test_install_does_not_mutate_hacs_repository_internals():

@@ -1,7 +1,9 @@
 """PowerSync Update Entity.
 
 Polls the GitHub Releases API to detect new versions and surfaces them
-through HA's native Updates panel (Settings → System → Updates).
+through HA's native Updates panel (Settings → System → Updates). Installing is
+handed to the Marketplace or HACS, which only look for new versions every day or
+two and so often do not offer the release yet.
 
 No authentication required — uses the public GitHub API.
 """
@@ -20,15 +22,29 @@ from homeassistant.components.update import (
     UpdateEntityFeature,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.const import ATTR_ENTITY_ID, EntityCategory
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import (
+    TrackStates,
+    async_track_state_change_filtered,
+)
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
     UpdateFailed,
 )
 
+from .auto_update import (
+    SERVICE_INSTALL,
+    UPDATE_DOMAIN,
+    UPDATE_PROVIDER_PLATFORMS,
+    find_update_provider,
+    read_installed_version,
+    update_entity_platform,
+)
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,19 +52,6 @@ _LOGGER = logging.getLogger(__name__)
 GITHUB_REPO = "bolagnaise/PowerSync"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SCAN_INTERVAL = timedelta(hours=1)
-
-
-def _installed_version() -> str:
-    """Read installed version from manifest.json."""
-    import json
-    from pathlib import Path
-
-    manifest_path = Path(__file__).parent / "manifest.json"
-    try:
-        manifest = json.loads(manifest_path.read_text())
-        return manifest.get("version", "0.0.0")
-    except Exception:
-        return "0.0.0"
 
 
 async def async_setup_entry(
@@ -59,7 +62,9 @@ async def async_setup_entry(
     """Set up the PowerSync update entity."""
     coordinator = PowerSyncUpdateCoordinator(hass)
     await coordinator.async_config_entry_first_refresh()
-    installed_version = await hass.async_add_executor_job(_installed_version)
+    installed_version = (
+        await hass.async_add_executor_job(read_installed_version) or "0.0.0"
+    )
     async_add_entities([PowerSyncUpdateEntity(coordinator, entry, installed_version)])
 
 
@@ -106,7 +111,8 @@ class PowerSyncUpdateEntity(CoordinatorEntity, UpdateEntity):
     """Update entity for PowerSync."""
 
     _attr_device_class = UpdateDeviceClass.FIRMWARE
-    _attr_supported_features = UpdateEntityFeature.RELEASE_NOTES
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_restart_required = True
     _attr_has_entity_name = True
     _attr_name = "Update"
 
@@ -122,11 +128,73 @@ class PowerSyncUpdateEntity(CoordinatorEntity, UpdateEntity):
         self._attr_unique_id = f"{entry.entry_id}_update"
         self._installed = installed_version
         self._notified_version: str | None = None
+        self._can_install = False
 
     async def async_added_to_hass(self) -> None:
         """Run when entity is added — check for update immediately."""
         await super().async_added_to_hass()
+        self._can_install = find_update_provider(self.hass) is not None
+        self.async_on_remove(
+            async_track_state_change_filtered(
+                self.hass,
+                TrackStates(False, set(), {UPDATE_DOMAIN}),
+                self._async_update_entity_changed,
+            ).async_remove
+        )
         self._check_and_notify()
+
+    @callback
+    def _async_update_entity_changed(self, event: Event) -> None:
+        """Follow the Marketplace or HACS loading, going away or downloading."""
+        entity_id = event.data[ATTR_ENTITY_ID]
+        if (
+            entity_id == self.entity_id
+            or update_entity_platform(self.hass, entity_id)
+            not in UPDATE_PROVIDER_PLATFORMS
+        ):
+            return
+        self.hass.async_create_task(
+            self._async_refresh_install_state(), name=f"{DOMAIN}_update_state"
+        )
+
+    async def _async_refresh_install_state(self) -> None:
+        """Re-read what is on disk and whether it can be updated from here."""
+        # Unreadable while a download is replacing the files: keep the last one
+        installed = (
+            await self.hass.async_add_executor_job(read_installed_version)
+            or self._installed
+        )
+        can_install = find_update_provider(self.hass) is not None
+        if (installed, can_install) != (self._installed, self._can_install):
+            self._installed = installed
+            self._can_install = can_install
+            self.async_write_ha_state()
+
+    async def async_install(
+        self, version: str | None, backup: bool, **kwargs: Any
+    ) -> None:
+        """Have the Marketplace or HACS download the release."""
+        target = (version or self.latest_version or "").strip().lstrip("v")
+        await self._async_refresh_install_state()
+        if target == self._installed:
+            return
+        provider = find_update_provider(self.hass)
+        if provider is None:
+            raise HomeAssistantError(
+                "PowerSync can only be updated from here when it was installed "
+                "through the Home Assistant Marketplace or HACS"
+            )
+        try:
+            await self.hass.services.async_call(
+                UPDATE_DOMAIN,
+                SERVICE_INSTALL,
+                {ATTR_ENTITY_ID: provider.entity_id, "version": f"v{target}"},
+                blocking=True,
+                # The Marketplace checks who asks has accepted its warning
+                context=self._context,
+            )
+        finally:
+            await self._async_refresh_install_state()
 
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
@@ -182,8 +250,19 @@ class PowerSyncUpdateEntity(CoordinatorEntity, UpdateEntity):
         }
 
     @property
+    def supported_features(self) -> UpdateEntityFeature:
+        """Offer installing only while something is there to do it."""
+        if not self._can_install:
+            return UpdateEntityFeature.RELEASE_NOTES
+        return (
+            UpdateEntityFeature.INSTALL
+            | UpdateEntityFeature.SPECIFIC_VERSION
+            | UpdateEntityFeature.RELEASE_NOTES
+        )
+
+    @property
     def installed_version(self) -> str | None:
-        """Return the installed version."""
+        """Return the version on disk, which may still need a restart to run."""
         return self._installed
 
     @property

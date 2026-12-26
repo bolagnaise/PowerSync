@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from homeassistant.components.update import UpdateEntityFeature
@@ -49,6 +51,10 @@ POWER_SYNC_UPDATE_HINTS = (
     "tesla_amber_sync",
     "tesla amber sync",
 )
+# Integrations whose update entity downloads PowerSync itself. Everything else
+# that carries the PowerSync name (its own notice entity, bridge firmware) does not.
+UPDATE_PROVIDER_PLATFORMS = ("marketplace", "hacs")
+MANIFEST_PATH = Path(__file__).parent / "manifest.json"
 AUTO_UPDATE_ACTION_INSTALLED = "installed"
 AUTO_UPDATE_ACTION_PENDING_RESTART = "pending_restart"
 AUTO_UPDATE_FAILED_ISSUE_ID = "auto_update_failed"
@@ -187,13 +193,68 @@ def _state_needs_restart(state: Any) -> bool:
     return "restart" in release_summary and "home assistant" in release_summary
 
 
+def read_installed_version() -> str | None:
+    """Return the PowerSync version on disk, or None while it can't be read.
+
+    Blocking. A download replaces the files at once, so until Home Assistant
+    restarts this is ahead of the version that is running.
+    """
+    try:
+        version = json.loads(MANIFEST_PATH.read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return str(version) if version else None
+
+
+def _running_version(hass: HomeAssistant) -> str | None:
+    """Return the PowerSync version Home Assistant loaded when it started."""
+    from homeassistant.loader import IntegrationNotLoaded, async_get_loaded_integration
+
+    try:
+        version = async_get_loaded_integration(hass, DOMAIN).version
+    except IntegrationNotLoaded:
+        return None
+    return str(version) if version else None
+
+
+async def _async_download_awaits_restart(hass: HomeAssistant) -> bool:
+    """Return True when a newer PowerSync is on disk than the one running.
+
+    The Marketplace, unlike HACS, does not say so on its update entity.
+    """
+    on_disk = await hass.async_add_executor_job(read_installed_version)
+    return _version_is_newer(on_disk, _running_version(hass))
+
+
+def update_entity_platform(hass: HomeAssistant, entity_id: str) -> str | None:
+    """Return the integration that provides an update entity, if registered."""
+    from homeassistant.helpers import entity_registry as er
+
+    entry = er.async_get(hass).async_get(entity_id)
+    return entry.platform if entry else None
+
+
+def find_update_provider(hass: HomeAssistant) -> Any | None:
+    """Return the Marketplace or HACS update entity able to install a release."""
+    for entity_id in find_power_sync_update_entities(hass):
+        state = hass.states.get(entity_id)
+        if (
+            state is not None
+            and state.state != "unavailable"
+            and _supports_specific_version(state)
+            and update_entity_platform(hass, entity_id) in UPDATE_PROVIDER_PLATFORMS
+        ):
+            return state
+    return None
+
+
 def find_power_sync_update_entities(
     hass: HomeAssistant,
     *,
     require_install: bool = True,
     exclude_entity_id: str | None = None,
 ) -> list[str]:
-    """Find likely PowerSync HACS update entities."""
+    """Find likely PowerSync update entities of the Marketplace or HACS."""
     matches: list[str] = []
     for state in hass.states.async_all(UPDATE_DOMAIN):
         if exclude_entity_id and state.entity_id == exclude_entity_id:
@@ -202,6 +263,9 @@ def find_power_sync_update_entities(
         if not any(hint in haystack for hint in POWER_SYNC_UPDATE_HINTS):
             continue
         if require_install and not _supports_install(state):
+            continue
+        platform = update_entity_platform(hass, state.entity_id)
+        if platform is not None and platform not in UPDATE_PROVIDER_PLATFORMS:
             continue
         matches.append(state.entity_id)
     return matches
@@ -412,6 +476,16 @@ async def async_install_power_sync_update(
                         entity_id=state.entity_id,
                         action=AUTO_UPDATE_ACTION_INSTALLED,
                     )
+
+            if await _async_download_awaits_restart(hass):
+                _LOGGER.info(
+                    "PowerSync auto-update: a downloaded update is waiting for "
+                    "a Home Assistant restart"
+                )
+                return AutoUpdateInstallResult(
+                    entity_id=stale_entities[0].entity_id,
+                    action=AUTO_UPDATE_ACTION_PENDING_RESTART,
+                )
 
         if attempt < HACS_REFRESH_RETRIES:
             _LOGGER.info(
