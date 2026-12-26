@@ -957,6 +957,41 @@ def test_joint_plan_uses_vehicle_policy_and_live_electrical_limits(build_ev_char
     assert jobs[0].preserve_home_battery == (True,)
 
 
+@pytest.mark.parametrize("priority, expected_kw, grid", [
+    ("time_critical", 7.36, True),
+    ("cost_optimized", 2.3, False),
+])
+def test_must_reach_solar_hour_counts_its_grid_top_up(
+    build_ev_charge_plan, priority, expected_kw, grid,
+):
+    method, holder, warnings = build_ev_charge_plan
+    executor = _ev_executor("2026-08-21T07:00:00+08:00")
+    holder["executor"] = executor
+    start = _NOW.replace(hour=23, minute=30)
+    window = {
+        "start_time": start.isoformat(),
+        "end_time": (start + timedelta(minutes=30)).isoformat(),
+    }
+    executor._state["veh-1"].current_plan.windows = [
+        types.SimpleNamespace(
+            source="solar_surplus", estimated_power_kw=2.3, price_cents_kwh=0, **window
+        ),
+        types.SimpleNamespace(
+            source="grid_peak", estimated_power_kw=5.06, price_cents_kwh=31, **window
+        ),
+    ]
+    cfg = executor._settings["veh-1"]
+    cfg.max_charge_amps, cfg.voltage = 32, 230
+    cfg.priority = priority
+    coordinator = types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True)
+
+    job = method(coordinator, [start])[0]
+
+    assert warnings == []
+    assert job.max_power_kw == pytest.approx((expected_kw,))
+    assert job.allow_grid == (grid,)
+
+
 def test_optimizer_plan_uses_smart_schedule_windows_and_policy(
     build_ev_charge_plan,
 ):

@@ -4983,17 +4983,21 @@ class ChargingPlanner:
         early_finish = target_time_local
         if deadline_lead:
             early_finish = _early_finish(now, target_time_local, deadline_lead)
+        # Within each part, grid tops up the solar hours only when every hour
+        # together still falls short of the target.
+        indexes = range(len(price_forecast))
         slots = [
-            (index, now, early_finish, True)
-            for index in reversed(range(len(price_forecast)))
+            (index, now, early_finish, True, top_up)
+            for top_up in (False, True)
+            for index in reversed(indexes)
         ]
         if deadline_lead:
             slots += [
-                (index, early_finish, target_time_local, False)
-                for index in range(len(price_forecast))
+                (index, early_finish, target_time_local, False, top_up)
+                for top_up in (False, True)
+                for index in indexes
             ]
-        held_back_windows = []
-        for index, slot_from, slot_until, latest_first in slots:
+        for index, slot_from, slot_until, latest_first, top_up in slots:
             price = price_forecast[index]
             surplus = surplus_by_hour.get(_forecast_hour_key(price.hour))
             if energy_allocated >= energy_needed_kwh:
@@ -5019,20 +5023,24 @@ class ChargingPlanner:
                 "charging_power_step_kw": charging_power_step_kw,
                 "interval_start": bounded_start,
             }
-            window_power_kw = self._get_available_ev_power(
+            solar_kw = self._get_available_ev_power(
                 hour_key, charger_power_kw, {}, solar_surplus_kw=surplus_kw,
                 allow_grid_import=False, **power_args,
             )
-            if window_power_kw > 0:
+            if top_up and solar_kw <= 0:
+                continue
+            if solar_kw > 0 and not top_up:
+                window_power_kw = solar_kw
                 source = "solar_surplus"
                 cost = 0
             else:
                 if self._is_grid_charging_blocked_at(hour_dt):
                     continue
+                # A top-up shares its hour with the solar window.
                 window_power_kw = self._get_available_ev_power(
                     hour_key, charger_power_kw, {}, solar_surplus_kw=surplus_kw,
                     **power_args,
-                )
+                ) - solar_kw
                 source = f"grid_{price.period}"
                 cost = price.import_cents
 
@@ -5056,7 +5064,7 @@ class ChargingPlanner:
                 bool(getattr(price, "end_time", None)) or price.period == "epex" or local_hour in repeated_price_hours,
             )
 
-            (windows if latest_first else held_back_windows).append(PlannedChargingWindow(
+            windows.append(PlannedChargingWindow(
                 start_time=display_start,
                 end_time=display_end,
                 source=source,
@@ -5073,11 +5081,13 @@ class ChargingPlanner:
                 grid_energy += energy_this_hour
             total_cost += energy_this_hour * cost
 
-        # Candidates are traversed backwards from the deadline. Reverse the
-        # selected list rather than sorting ISO strings, which misorders the
-        # two offset-bearing occurrences of a repeated DST hour.
-        windows.reverse()
-        windows += held_back_windows
+        # Sort by instant, not ISO string, which misorders the two
+        # offset-bearing occurrences of a repeated DST hour. Solar goes ahead
+        # of the grid that tops it up.
+        windows.sort(key=lambda window: (
+            _forecast_instant(window.start_time),
+            window.source != "solar_surplus",
+        ))
 
         plan = ChargingPlan(
             vehicle_id=vehicle_id,
@@ -5178,15 +5188,23 @@ class ChargingPlanner:
         # A Cheapest plan can top up a solar interval from grid at or below
         # the price limit. Run that grid window (the car still takes spare
         # solar first) while the live price remains within the limit;
-        # otherwise follow the solar window as before.
+        # otherwise follow the solar window as before. A must-reach plan tops
+        # up at any price, as in its other grid hours.
         if len(active_windows) > 1 and active_windows[0][0].source == "solar_surplus":
             plan_limit = getattr(plan, "max_grid_price_cents", None)
             grid_price_ok = (
                 not no_grid
-                and current_price_cents is not None
                 and (
-                    plan_limit is None
-                    or price_within_limit_cents(current_price_cents, plan_limit)
+                    is_time_critical
+                    or (
+                        current_price_cents is not None
+                        and (
+                            plan_limit is None
+                            or price_within_limit_cents(
+                                current_price_cents, plan_limit
+                            )
+                        )
+                    )
                 )
             )
             if grid_price_ok:

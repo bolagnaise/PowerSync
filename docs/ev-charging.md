@@ -64,6 +64,8 @@ When the battery optimizer includes Smart Schedule, it uses the vehicle's resolv
 
 Tesla Wall Connectors that share power offer each plugged-in car only its split of the circuit while the cars sit idle, for example 16 A each on 32 A. With **Chargers share one circuit** on, Smart Schedule plans a car at the full circuit limit, less whatever the other cars have planned, and never leaves it less than an even split. Commands still follow the limit the charger offers at that moment, so a car speeds up as the others finish. If a car charges alone for 25 minutes and is still offered no more, Smart Schedule plans at that lower limit instead. A car that must reach its target by departure is planned to finish 25 minutes early when there is time, because the charger can take that long to raise a lone car to the full rate.
 
+A car that must reach its target by departure uses spare solar first in sunny hours. If the plan would still fall short, Smart Schedule tops those hours up from the grid, even above your price limit. Demand windows still block grid charging.
+
 ## Smart Schedule grid price
 
 In PowerSync Mobile, open **EV → Smart schedule**, select the vehicle and tap **Maximum grid price** under **Default Strategy**. The initial limit is 25 minor currency units per kWh, such as 25¢/kWh for an Australian site. Enter the most you want to pay for grid charging. The exact limit qualifies. Zero allows free or negative prices, and a negative limit requires the retailer to pay you at least that amount.
