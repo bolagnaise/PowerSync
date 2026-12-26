@@ -24314,6 +24314,33 @@ def test_ble_stop_skipped_only_for_fresh_idle_bridge_reading(scenario, expected)
     assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") == expected
 
 
+@pytest.mark.parametrize("asleep,state,command_age,expected", [
+    ("on", "Stopped", None, "stopped"),
+    ("on", "Stopped", 600, "stopped"),
+    ("on", "Stopped", 30, None),     # commanded after it fell asleep
+    ("off", "Stopped", None, None),
+    ("unavailable", "Stopped", None, None),
+    ("on", "Charging", None, None),
+])
+def test_ble_stop_is_not_sent_to_a_sleeping_stopped_car(asleep, state, command_age, expected):
+    """Live 2026-12-26: a 0 A Solar stop woke a car that was already asleep."""
+    from power_sync.automations import ev_ownership
+
+    hass, entry = _idle_bridge_hass(state=state, age_seconds=300), _Entry()
+    entity = "binary_sensor.car_asleep"
+    hass.states._states[entity] = _State(
+        entity, asleep, last_changed=datetime.now(timezone.utc) - timedelta(seconds=200))
+    hass.entity_registry.entities[entity] = SimpleNamespace(
+        entity_id=entity, platform="esphome", config_entry_id="ble-test-entry",
+        device_id="ble-test-device", unique_id=entity, disabled_by=None)
+    if command_age is not None:
+        at = datetime.now(timezone.utc) - timedelta(seconds=command_age)
+        ev_ownership.get_ev_last_commands(hass, entry)[
+            ev_ownership._ownership_loadpoint_id(hass, entry, "VIN")] = {
+                "command": "start", "at": at.isoformat(), "success": True}
+    assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") == expected
+
+
 @pytest.mark.parametrize("sent,expected", [(True, None), (None, None), (False, "stopped")])
 def test_ble_stop_is_not_skipped_on_a_reading_from_before_a_controller_restart(
     monkeypatch, sent, expected,

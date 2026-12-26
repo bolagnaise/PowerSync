@@ -12879,6 +12879,11 @@ def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | Non
     The charging state and a 0 kW power packet must both come from the car's
     own bridge, be under a minute old and be newer than PowerSync's last
     command to the car (plus settling), so a just-sent Start is never masked.
+
+    A sleeping car sends no new packets, but a charging car never sleeps. So
+    the last stopped reading also counts while the bridge reports the car
+    asleep since after that command. Sending Stop would only wake it, and an
+    awake car on a shared circuit halves the current offered to the other car.
     """
     if not prefix:
         return None
@@ -12902,8 +12907,19 @@ def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | Non
         return None
     now = datetime.now(dt_timezone.utc)
     sampled = [get_tesla_ble_native_sample_time(hass, item) for item in (charging, power)]
-    if any(at is None or (now - at).total_seconds() > _BLE_STOP_SKIP_MAX_AGE_SECONDS for at in sampled):
+    if any(at is None for at in sampled):
         return None
+    if any((now - at).total_seconds() > _BLE_STOP_SKIP_MAX_AGE_SECONDS for at in sampled):
+        asleep = hass.states.get(TESLA_BLE_BINARY_ASLEEP.format(prefix=prefix))
+        asleep_since = getattr(asleep, "last_changed", None)
+        if (
+            asleep is None or str(asleep.state).strip().lower() != "on"
+            or asleep_since is None
+            or not tesla_ble_states_share_bridge(hass, prefix, asleep)
+        ):
+            return None
+        # The car fell asleep after its last reading: that is the evidence.
+        sampled = [asleep_since]
     loadpoint_id = _ownership_loadpoint_id(hass, config_entry, vehicle_id)
     settle = timedelta(seconds=_BLE_STOP_SKIP_SETTLE_SECONDS)
     restarted = (_entry_data(hass, config_entry.entry_id).get(_TESLA_RESTART_SENT_KEY) or {}).get(loadpoint_id)
