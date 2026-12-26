@@ -3732,6 +3732,69 @@ def test_active_solar_surplus_refreshes_threshold_with_hysteresis(monkeypatch):
     assert set_amps_calls[-1] == 0
 
 
+def test_idle_solar_session_sends_nothing_during_another_cars_boost(monkeypatch):
+    hass = _Hass([])
+    hass.data["power_sync"]["entry-1"]["automation_store"] = types.SimpleNamespace(
+        _data={
+            "home_power_settings": {
+                "shared_circuit_enabled": True,
+                "shared_circuit_limit_amps": 32,
+            }
+        }
+    )
+    vehicle_id = "generic_ev"
+    solar = _solar_surplus_state(current_amps=0)
+    solar["charging_started"] = False
+    # Surplus has already lasted long enough to start this car.
+    solar["high_surplus_start"] = datetime.now() - timedelta(hours=1)
+    solar["params"].update({"charger_type": "generic", "notify_on_start": False})
+    boost = {
+        "active": True,
+        "current_amps": 16,
+        "params": {
+            "owner_mode": "boost",
+            "dynamic_mode": "battery_target",
+            "charger_type": "generic",
+        },
+    }
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {vehicle_id: solar, "boosted": boost}
+    set_amps_calls = _install_solar_surplus_runtime_stubs(monkeypatch, {
+        "battery_soc": 90,
+        "grid_power": -6000,
+        "battery_power": 0,
+        "solar_power": 11000,
+        "load_power": 1000,
+    })
+    monkeypatch.setattr(
+        actions,
+        "_clear_ble_dynamic_session_if_unplugged",
+        AsyncMock(return_value=False),
+    )
+
+    start = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_action_start_ev_charging", start)
+
+    def update():
+        asyncio.run(
+            actions._dynamic_ev_update_surplus(hass, _Entry(), "entry-1", vehicle_id)
+        )
+
+    update()
+    start.assert_not_awaited()
+    assert set_amps_calls == []
+    assert solar["active"] is True
+    assert "Boost" in solar["reason"]
+
+    # The Boost ends: spare solar starts this car after its usual wait.
+    boost["active"] = False
+    update()
+    start.assert_not_awaited()
+    solar["high_surplus_start"] -= timedelta(hours=1)
+    update()
+    start.assert_awaited_once()
+
+
 def test_solar_surplus_curtailed_full_battery_keeps_active_ev_headroom():
     surplus_kw = actions._calculate_solar_surplus(
         {

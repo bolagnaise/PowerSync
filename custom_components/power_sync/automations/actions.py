@@ -15985,6 +15985,32 @@ def _shared_circuit_limit(
     return shared_circuit_limit_amps(settings)
 
 
+def _shared_circuit_boost_reason(
+    hass: HomeAssistant, config_entry: ConfigEntry | None, vehicle_id: str
+) -> Optional[str]:
+    """Return why spare solar must leave the shared circuit to another car.
+
+    A Boost, or a timed charge the owner started, asks for the fastest charge
+    now. A second car on the circuit takes half of it as soon as it wakes, so
+    an automatic solar start waits until that charge ends.
+    """
+    from .ev_ownership import owner_family
+
+    if config_entry is None or _shared_circuit_limit(hass, config_entry) is None:
+        return None
+    for other_id, state in _dynamic_ev_state.get(config_entry.entry_id, {}).items():
+        if other_id == vehicle_id or not state.get("active") or state.get("paused"):
+            continue
+        params = state.get("params") or {}
+        if (
+            owner_family(params.get("owner_mode")) in {"boost", "manual"}
+            and params.get("dynamic_mode") != "solar_surplus"
+            and _shared_circuit_int(state.get("current_amps")) > 0
+        ):
+            return "Waiting for another car's Boost or timed charge on the shared circuit"
+    return None
+
+
 def _shared_circuit_full_rate_only(
     hass: HomeAssistant,
     config_entry: ConfigEntry | None,
@@ -20135,6 +20161,24 @@ async def _dynamic_ev_update_surplus(
                         _LOGGER.debug(f"Could not send pause notification: {e}")
             return
 
+    # A solar session that is not charging must not wake its car beside a Boost.
+    # A car seen charging is left to the controller below, which can lower it.
+    if (
+        owner_family(params.get("owner_mode") or params.get("dynamic_mode")) != "manual"
+        and not floor_stop_pending
+        and not restart_telemetry_pending
+        and _shared_circuit_int(current_amps) == 0
+        and observed_current_power_kw <= _ACTIVE_EV_POWER_EPSILON_KW
+    ):
+        circuit_reason = _shared_circuit_boost_reason(hass, config_entry, vehicle_id)
+        if circuit_reason:
+            if state.get("reason") != circuit_reason:
+                _LOGGER.info("⚡ Solar surplus EV %s: %s", vehicle_id, circuit_reason)
+            state["reason"] = circuit_reason
+            # Old surplus must not start the car the moment the Boost ends.
+            state["high_surplus_start"] = None
+            return
+
     # Resume logic
     if state.get("paused"):
         stop_at_floor = params.get("stop_at_battery_floor", True)
@@ -23871,6 +23915,21 @@ async def _action_start_ev_charging_dynamic_locked(
             return False
 
     if dynamic_mode == "solar_surplus" and owner_family(owner_mode) != "manual":
+        circuit_reason = _shared_circuit_boost_reason(hass, config_entry, vehicle_id)
+        if circuit_reason and not any(
+            v_state.get("active") and _same_loadpoint(candidate_id)
+            for candidate_id, v_state in entry_vehicles.items()
+        ):
+            record_ev_command(
+                hass,
+                config_entry,
+                vehicle_id,
+                command=f"start_{owner_mode}",
+                success=False,
+                reason=circuit_reason,
+            )
+            return False
+
         # The app-level Solar Surplus toggle is evaluated independently of
         # EV triggers, so it can reach this shared start path while the
         # selected vehicle is explicitly unplugged. Reject that initial start

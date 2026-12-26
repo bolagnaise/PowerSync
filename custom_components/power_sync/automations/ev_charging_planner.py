@@ -10107,6 +10107,7 @@ class AutoScheduleExecutor:
                     "already owns this loadpoint" in reason
                     or reason == "Awaiting telemetry confirmation of PowerSync stop"
                     or reason.startswith("Manual stop hold active")
+                    or reason.endswith("on the shared circuit")
                 ):
                     # Another PowerSync mode (Boost, a probe) holds the car,
                     # its own Stop is settling, or the owner stopped the car a
