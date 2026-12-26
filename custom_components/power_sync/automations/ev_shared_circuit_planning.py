@@ -14,6 +14,7 @@ out of that limit, and every command still obeys the live offer.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 import logging
 import time
 from typing import Any, Mapping, Optional
@@ -31,6 +32,9 @@ SOLO_PROOF_SECONDS = 25 * 60
 # Plans refresh every 5 minutes while a car is plugged in. A longer silence
 # means it was unplugged or unreadable, so the solo charge was interrupted.
 SOLO_MAX_GAP_SECONDS = 11 * 60
+# A must-reach plan finishes this early when it can, so the slow rise to the
+# full circuit rate does not leave the car short at its deadline.
+DEADLINE_LEAD = timedelta(seconds=SOLO_PROOF_SECONDS)
 
 
 @dataclass
@@ -45,10 +49,14 @@ class _SoloOffer:
 
 @dataclass(frozen=True)
 class CircuitPlanningLimit:
-    """How fast to plan one car, and the most other cars may take from it."""
+    """How fast to plan one car, and the most other cars may take from it.
+
+    ``deadline_lead`` is the spare time a must-reach plan should keep.
+    """
 
     amps: int
     others_max_amps: Optional[float] = None
+    deadline_lead: timedelta = timedelta(0)
 
 
 def planning_amps_for_offer(
@@ -140,7 +148,12 @@ async def resolve_circuit_planning_limit(
         )
     # Live control splits the circuit evenly, so other cars' plans can never
     # leave this one with less than its split, or than all it can use.
-    return CircuitPlanningLimit(planned, limit - min(limit / chargers, planned))
+    return CircuitPlanningLimit(
+        planned,
+        limit - min(limit / chargers, planned),
+        # Only a rate above the even split has to wait for the group to raise it.
+        DEADLINE_LEAD if planned > limit / chargers else timedelta(0),
+    )
 
 
 def _offer_is_proven(

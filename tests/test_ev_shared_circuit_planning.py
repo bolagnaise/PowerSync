@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -247,3 +248,68 @@ def test_a_slow_solar_rate_proves_nothing_about_the_charger(monkeypatch):
     site.plan()
     clock[0] += SOLO_PROOF_SECONDS * 2
     assert site.planned_amps() == pytest.approx(32)
+
+
+def test_a_must_reach_plan_keeps_spare_time_only_above_an_even_split(monkeypatch):
+    site = _Site(monkeypatch)
+    lead = timedelta(seconds=SOLO_PROOF_SECONDS)
+    assert site.plan()["deadline_lead"] == lead
+    preview = asyncio.run(site.executor.charger_sharing_inputs(CAR))
+    assert preview["deadline_lead"] == lead
+    # The offer can still fall back to a split after it has been raised.
+    site.offers[CAR] = _live_capability(32)
+    assert site.plan()["deadline_lead"] == lead
+
+    site.offers[CAR] = _live_capability(10)
+    assert site.plan()["deadline_lead"] == timedelta(0)
+    site.offers[CAR] = _live_capability(16)
+    site.locations[OTHER] = "not_home"
+    assert site.plan()["deadline_lead"] == timedelta(0)
+
+
+@pytest.mark.parametrize(("now", "need_hours", "expected"), [
+    # Time to spare: done 25 minutes before 05:00.
+    ("01:00", 1.0, ("03:35", "04:35")),
+    # Too little: keep every minute up to 04:35, then run on without a gap.
+    ("02:00", 2.75, ("02:00", "04:45")),
+    # Inside the last 25 minutes: charge now, not at the last moment.
+    ("04:45", 0.1, ("04:45", "04:51")),
+    # Out of reach: charge right up to the deadline.
+    ("03:00", 5.0, ("03:00", "05:00")),
+])
+def test_spare_time_before_a_must_reach_deadline(monkeypatch, now, need_hours, expected):
+    at = datetime.fromisoformat(f"2026-12-27T{now}:00")
+    monkeypatch.setattr(ev_planner, "_ha_local_now_naive", lambda: at)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: at)
+    planner = ev_planner.ChargingPlanner(_Hass(), _ConfigEntry())
+    windows = asyncio.run(planner._plan_time_critical(
+        CAR, 50, 100, datetime(2026, 12, 27, 5, 0), need_hours * 7.36, 7.36, [],
+        [
+            ev_planner.PriceForecast(
+                hour=f"2026-12-27T{hour:02d}:00:00", import_cents=31.0,
+                export_cents=0.0, period="offpeak",
+            )
+            for hour in range(1, 6)
+        ],
+        deadline_lead=timedelta(minutes=25),
+    )).windows
+
+    assert windows[0].start_time[11:16] == expected[0]
+    assert windows[-1].end_time[11:16] == expected[1]
+    assert all(a.end_time == b.start_time for a, b in zip(windows, windows[1:]))
+    start, end = (datetime.fromisoformat(f"2026-12-27T{t}") for t in expected)
+    assert sum(w.estimated_energy_kwh for w in windows) == pytest.approx(
+        7.36 * (end - start).total_seconds() / 3600
+    )
+
+
+def test_spare_time_counts_real_minutes_when_the_clocks_go_back(monkeypatch):
+    zone = ZoneInfo("America/New_York")
+    now = datetime(2026, 11, 1, 1, 30, tzinfo=zone, fold=0)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    # 01:10 comes round again 40 minutes after the first 01:30.
+    deadline = datetime(2026, 11, 1, 1, 10, fold=1)
+    early = ev_planner._early_finish(
+        now.replace(tzinfo=None), deadline, timedelta(minutes=25)
+    )
+    assert (early.hour, early.minute, early.fold) == (1, 45, 0)
