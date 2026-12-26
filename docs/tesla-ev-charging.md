@@ -512,6 +512,14 @@ outcomes; a completed acknowledged producer does not leave a phantom queue
 hazard simply because telemetry is delayed. Verified pre-write errors permit
 fallback, while ambiguous mutating-command errors retain their attempt.
 
+The `ha_tesla_ble` route uses the yoziru/ha-tesla-ble integration (Home Assistant
+domain `tesla_ble`) and is separate from the ESPHome `ble` route. Entities are
+resolved by VIN and unique ID. Readings use the integration's per-group vehicle
+timestamps, never Home Assistant entity timestamps. A command is accepted on the
+car's own answer, or on a newer report that shows its effect; otherwise the
+attempt stays unresolved until a later report from the car settles it. See
+[the setup steps](tesla-ble.md#ha-tesla-ble).
+
 The provider contract was checked against [the modern adapter source](https://github.com/Teslemetry/hass-teslemetry-bluetooth/blob/a3a672d4116dfa9b29a68c73238e5380399736c2/custom_components/teslemetry_bluetooth/vehicle.py)
 and [tesla-fleet-api 1.20.0's Bluetooth contract](https://github.com/Teslemetry/python-tesla-fleet-api/blob/v1.20.0/docs/bluetooth_vehicles.md).
 

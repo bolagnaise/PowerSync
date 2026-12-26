@@ -4,6 +4,7 @@
 - [Tesla BLE charging freshness and confirmation](#tesla-ble-reliability)
 - [Update your Tesla BLE bridge](#update-your-tesla-ble-bridge)
 - [Install a new bridge from your browser](#install-a-new-bridge-from-your-browser)
+- [Use the ha-tesla-ble integration instead of an ESPHome bridge](#ha-tesla-ble)
 - [Native Tesla Charge on Solar over BLE](tesla-ev-charging.md#tesla-native-solar-ble) (optional Pedro package `esphome/charge-on-solar.yaml`)
 
 ## Update your Tesla BLE bridge
@@ -39,6 +40,29 @@ The [PowerSync Tesla BLE installer](https://bolagnaise.github.io/PowerSync/ble/)
 4. In the car with your key card, press **Pair BLE key** on the device and accept the key on the car's screen.
 
 The device is named after its address (for example `tesla_ble_dd95d4`). PowerSync finds one bridge by itself; with several, enter each prefix in PowerSync's Tesla BLE settings.
+
+<a id="ha-tesla-ble"></a>
+
+## Use the ha-tesla-ble integration instead of an ESPHome bridge
+
+[yoziru/ha-tesla-ble](https://github.com/yoziru/ha-tesla-ble) talks to the car through Home Assistant's own Bluetooth adapter or Bluetooth proxies, so you don't need a dedicated ESPHome Tesla BLE bridge. It is a separate project from the ESPHome firmware, although both appear as "Tesla BLE".
+
+1. Install **Tesla BLE** from yoziru/ha-tesla-ble in HACS, add your car and pair its key. PowerSync was built against version 1.1.14.
+2. Pair a key that may control charging. **Vehicle controls** also lets it wake the car.
+3. In PowerSync, open **Configure > EV Charging** and set the Tesla control method:
+   - **Tesla BLE (ha-tesla-ble integration)** uses only this integration. There is no cloud fallback.
+   - **Both** tries an ESPHome bridge first if you have one, then ha-tesla-ble, then Teslemetry Bluetooth, then your cloud vehicle integration.
+
+PowerSync finds the car by its VIN. There is no entity prefix or VIN mapping to enter, and you can rename the entities.
+
+PowerSync uses it to read battery level, charging state, plug state, power and charge limit, and to start, stop, set amps, set the charge limit and wake the car.
+
+What to expect:
+
+- **Home and away.** The car counts as home while it is in Bluetooth range. Out of range is treated as unknown, not away, because a sleeping car or a weak signal looks the same. Leave the integration's tracker enabled; PowerSync needs it for this.
+- **Lost answers.** PowerSync waits for the car's own answer to each command. If the answer is lost it checks the car's next report, and holds further starts and amp changes until the car's state is known. Stop is always allowed.
+- **Sleeping car.** Smart Schedule and other starts wake the car first. PowerSync doesn't wake it only to sync the charge limit.
+- **Update times.** Home Assistant shows these entities as updated on every Bluetooth message. PowerSync uses the time the car last sent each report instead.
 
 <a id="tesla-ble-power-freshness"></a>
 

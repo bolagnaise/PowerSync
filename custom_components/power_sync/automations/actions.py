@@ -67,6 +67,7 @@ from ..const import (
     EV_PROVIDER_FLEET_API,
     EV_PROVIDER_TESLA_BLE,
     EV_PROVIDER_TESLEMETRY_BT,
+    EV_PROVIDER_HA_TESLA_BLE,
     EV_PROVIDER_BOTH,
     CONF_TESLA_BLE_ENTITY_PREFIX,
     CONF_TESLA_BLE_VEHICLE_MAPPING,
@@ -321,6 +322,13 @@ async def _resolve_tesla_charge_current_entity(
         and _is_ble_available(hass, ble_prefix)
     ):
         return TESLA_BLE_NUMBER_CHARGING_AMPS.format(prefix=ble_prefix)
+
+    if ev_provider in (EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH):
+        from ..ha_tesla_ble import command_available, configured_vehicle, entry_config
+
+        ble_vehicle = configured_vehicle(hass, entry_config(config_entry), vehicle_vin)
+        if command_available(hass, ble_vehicle, "rate"):
+            return ble_vehicle.command_entity("rate")
 
     if ev_provider in (EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):
         tbt_prefix = _resolve_teslemetry_bt_prefix_for_vehicle(hass, config_entry, vehicle_vin)
@@ -919,11 +927,17 @@ async def _tesla_release_native_route_for_ble(hass, entry, params, operation, ve
     if operation == "stop" and cloud_can_act:
         return False
     ble_prefix = _resolve_ble_prefix_for_vehicle(hass, entry, vehicle)
-    if not ble_prefix or not _is_ble_available(hass, ble_prefix):
-        return False
-    if (operation != "stop" and route.get("session_scope") is not None
-            and cloud_can_act
-            and not _tesla_ble_has_fresh_charge_snapshot(hass, ble_prefix)):
+    uses_bridge = bool(ble_prefix and _is_ble_available(hass, ble_prefix))
+    if not uses_bridge:
+        from ..ha_tesla_ble import entry_reading
+        from .ha_tesla_ble_commands import available
+
+        if not available(hass, entry, vehicle, operation):
+            return False
+        reading = entry_reading(hass, entry, vehicle)
+    if (operation != "stop" and route.get("session_scope") is not None and cloud_can_act
+            and not (_tesla_ble_has_fresh_charge_snapshot(hass, ble_prefix) if uses_bridge
+                     else reading is not None and 0 <= reading.age_seconds <= 60)):
         return False
     from ..tesla_ev_recovery import async_release_native_route_for_ble
 
@@ -1576,7 +1590,10 @@ def _get_vehicle_name_from_vin(hass: HomeAssistant, vehicle_vin: str) -> str:
                     if id_str == vehicle_vin or vehicle_vin == DEFAULT_VEHICLE_ID:
                         return device.name or id_str[:8]
 
-    return ""
+    from ..ha_tesla_ble import domain_reading
+
+    reading = domain_reading(hass, vehicle_vin)
+    return reading.name if reading is not None else ""
 
 
 _TESLA_NON_CHARGING_STATES = frozenset(
@@ -1652,7 +1669,17 @@ def _get_tesla_charging_state(
         value = str(state.state or "").strip().lower()
         if value and value not in {"unknown", "unavailable", "none"}:
             return value
-    return None
+    from ..ha_tesla_ble import REPORT_MAX_AGE_SECONDS, domain_reading
+
+    reading = domain_reading(hass, vehicle_vin)
+    if reading is None or not reading.state_key:
+        return None
+    if reading.state_key in ("charging", "starting") and (
+        reading.asleep_now or reading.age_seconds > REPORT_MAX_AGE_SECONDS
+    ):
+        # An old "charging" from a car now asleep or out of range proves nothing.
+        return "stopped" if reading.asleep_now else None
+    return reading.state_key
 
 
 def _get_tesla_charging_state_changed_at(
@@ -1697,6 +1724,12 @@ def _get_tesla_charging_state_changed_at(
             and isinstance(changed_at, datetime)
         ):
             return changed_at
+    from ..ha_tesla_ble import domain_reading, resolve_vehicle
+
+    if domain_reading(hass, vehicle_vin) is not None:
+        entity = resolve_vehicle(hass, vehicle_vin).entities.get("sensor_charging_state")
+        changed_at = getattr(hass.states.get(entity), "last_changed", None) if entity else None
+        return changed_at if isinstance(changed_at, datetime) else None
     return None
 
 
@@ -2433,6 +2466,29 @@ def _tesla_physical_charging_snapshot(
         ):
             fresh_measurements.add(measurement)
 
+    from ..ha_tesla_ble import REPORT_MAX_AGE_SECONDS, entry_reading
+
+    # One report from the car itself, stamped with the time the car sent it.
+    # A sleeping or unreachable car keeps its last "charging" report, which
+    # says nothing about now.
+    ble_reading = entry_reading(hass, config_entry, vehicle_vin)
+    if ble_reading is not None and ble_reading.asleep_now:
+        charging_observations.append((ble_reading.status_observed_at, "ha_tesla_ble", False))
+    elif (ble_reading is not None and ble_reading.observed_at is not None
+            and ble_reading.state_key
+            and (ble_reading.is_stopped or ble_reading.age_seconds <= REPORT_MAX_AGE_SECONDS)):
+        charging_observations.append(
+            (ble_reading.observed_at, "ha_tesla_ble", ble_reading.state_key == "charging")
+        )
+        current = _coerce_positive_float(ble_reading.charge.get("charger_actual_current"))
+        if current is not None and current > 0.5:
+            measurement = f"ha_tesla_ble={current:.1f}A"
+            measurements.add(measurement)
+            if updated_after is not None and _datetime_is_after(
+                ble_reading.observed_at, updated_after
+            ):
+                fresh_measurements.add(measurement)
+
     # Tesla's energy coordinator exposes Wall Connector readings by exact
     # physical vehicle key. This is stronger start evidence than a lagging
     # cloud charging-state sensor, but only when the sample is typed as power,
@@ -2763,6 +2819,14 @@ async def _solar_surplus_tesla_charge_limit(hass, config_entry, vehicle_id: str)
             if value is not None and value > 0:
                 limits.append((get_tesla_ble_observed_at(hass, sample), value))
 
+    from ..ha_tesla_ble import entry_reading
+
+    reading = entry_reading(hass, config_entry, vehicle_id)
+    if reading is not None:
+        value = _coerce_positive_float(reading.charge.get("charge_limit_soc"))
+        if value is not None and value <= 100:
+            limits.append((reading.observed_at, value))
+
     if not limits:
         return None
     # If equally recent providers disagree, respect the lower limit.
@@ -2977,6 +3041,18 @@ async def _get_observed_ev_power_reading_kw(
         )
         if measured is not None:
             return measured[0], True
+        if not vehicle_id.startswith("ble_"):
+            from ..ha_tesla_ble import domain_reading
+
+            reading = domain_reading(hass, vehicle_id)
+            if reading is not None:
+                if reading.asleep_now:
+                    return 0.0, True
+                if is_current_ev_power_observation(reading.observed_at):
+                    if reading.is_stopped and not reading.reports_draw:
+                        return 0.0, True
+                    if reading.power_kw is not None:
+                        return reading.power_kw, True
 
     # The BLE-only Solar Surplus fallback deliberately uses a synthetic
     # ``ble_<prefix>`` loadpoint ID.  It has no Fleet VIN to resolve, but it
@@ -3358,11 +3434,20 @@ async def _wake_tesla_ev_over_paired_ble(
         entry = None
     if entry is None:
         return False
-    if _get_ev_config(entry)["ev_provider"] not in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
+    provider = _get_ev_config(entry)["ev_provider"]
+    if provider not in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH):
         return False
-    prefix = _resolve_ble_prefix_for_vehicle(hass, entry, vehicle_vin)
+    prefix = (_resolve_ble_prefix_for_vehicle(hass, entry, vehicle_vin)
+              if provider != EV_PROVIDER_HA_TESLA_BLE else None)
     if not prefix or not _is_ble_available(hass, prefix):
-        return False
+        from ..ha_tesla_ble import async_wake, configured_vehicle, entry_config
+
+        ble_vehicle = configured_vehicle(hass, entry_config(entry), vehicle_vin)
+        if ble_vehicle is None:
+            return False
+        return await async_wake(
+            hass, ble_vehicle,
+            **({} if wait_timeout is None else {"timeout": max(1, int(wait_timeout))}))
     try:
         if wait_timeout is None:
             woke = await _wake_tesla_ble(hass, prefix)
@@ -3878,7 +3963,7 @@ def _tesla_ble_radio_scope_current(
 # stay at 30 s.
 _DYNAMIC_EV_LOCAL_INTERVAL_SECONDS = 10
 _DYNAMIC_EV_CLOUD_INTERVAL_SECONDS = 30
-_LOCAL_TESLA_ROUTE_KINDS = frozenset({"ble", "teslemetry_bt", "teslemetry_bluetooth"})
+_LOCAL_TESLA_ROUTE_KINDS = frozenset({"ble", "ha_tesla_ble", "teslemetry_bt", "teslemetry_bluetooth"})
 
 
 def _dynamic_ev_interval_seconds(local_transport: bool) -> int:
@@ -3982,6 +4067,11 @@ def _dynamic_ev_uses_local_transport(
         and _is_ble_available(hass, ble_prefix)
     ):
         return True
+    if ev_provider in (EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH):
+        from .ha_tesla_ble_commands import available
+
+        if available(hass, config_entry, vin, "rate"):
+            return True
     if ev_provider in (EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):
         if vin and not str(vin).startswith("ble_"):
             tbt_prefix = _resolve_teslemetry_bt_prefix_for_vehicle(hass, config_entry, vin)
@@ -8174,12 +8264,17 @@ async def _run_teslemetry_bt_transport_command(
     prefix,
     operation,
     send,
+    *,
+    local_route=None,
+    command_entity=None,
 ):
     """Journal the legacy VIN-scoped Teslemetry-BT service path.
 
     This adapter has no producer-fence operation equivalent to ESPHome BLE;
     an unresolved result therefore remains a Teslemetry-BT hazard and cannot
-    silently fall through to another writer.
+    silently fall through to another writer. Another local integration with
+    one command entity per operation (ha-tesla-ble) uses the same journal by
+    naming its own ``local_route`` and ``command_entity``.
     """
     from ..tesla_ev_recovery import (
         async_begin_attempt,
@@ -8197,9 +8292,13 @@ async def _run_teslemetry_bt_transport_command(
         "stop": TESLEMETRY_BT_SWITCH_CHARGE,
         "rate": TESLEMETRY_BT_NUMBER_CHARGE_AMPS,
     }.get(operation)
-    if entity is None:
+    if command_entity is not None:
+        entity = command_entity
+    elif entity is None:
         return False, False
-    entity = entity.format(prefix=prefix)
+    else:
+        entity = entity.format(prefix=prefix)
+    base_route = dict(local_route or {"kind": "teslemetry_bt", "prefix": prefix})
     generation = current_vehicle_generation(hass, entry, vehicle)
     authority = _tesla_transport_authority(
         hass,
@@ -8238,7 +8337,7 @@ async def _run_teslemetry_bt_transport_command(
             return False, False
         finally:
             _tesla_submission_guard.reset(guard_token)
-    command_route = {"kind": "teslemetry_bt", "prefix": prefix}
+    command_route = dict(base_route)
     command_route.update(_tesla_cleanup_route_metadata(params))
     try:
         ticket = await async_begin_attempt(
@@ -8346,7 +8445,7 @@ async def _run_teslemetry_bt_transport_command(
             generation,
             vehicle_id=vehicle,
             operation=operation,
-            metadata={"route": {"kind": "teslemetry_bt", "prefix": prefix},
+            metadata={"route": base_route,
                       "entity_id": entity},
         )
 
@@ -8545,6 +8644,19 @@ async def _tesla_release_dead_route_before_finite_obligation(
     )
 
 
+def _ha_tesla_ble_command_identity(hass, config, vehicle_id):
+    """Return the exact ha-tesla-ble command entities for a car, if it has them."""
+    from ..ha_tesla_ble import configured_vehicle
+
+    vehicle = configured_vehicle(hass, config, vehicle_id)
+    if vehicle is None:
+        return None
+    entity_ids = tuple(
+        entity_id for operation in ("start", "rate", "limit")
+        if (entity_id := vehicle.command_entity(operation)))
+    return _tesla_legacy_entity_identity(hass, entity_ids) if entity_ids else None
+
+
 async def _tesla_quick_control_binding(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -8575,6 +8687,10 @@ async def _tesla_quick_control_binding(
                 )
             ),
         )
+
+    ha_tesla_ble_entities = _ha_tesla_ble_command_identity(hass, config, vehicle_id)
+    if ha_tesla_ble_entities is not None:
+        binding["ha_tesla_ble_entities"] = ha_tesla_ble_entities
 
     tbt_prefix = _resolve_teslemetry_bt_prefix_for_vehicle(
         hass, entry, vehicle_id
@@ -8652,6 +8768,12 @@ def _tesla_quick_control_binding_current(
             ),
         )
         if expected_rows is None or current_rows != expected_rows:
+            return False
+
+    if "ha_tesla_ble_entities" in expected:
+        expected_rows = _quick_control_identity_rows(expected.get("ha_tesla_ble_entities"))
+        if (expected_rows is None
+                or _ha_tesla_ble_command_identity(hass, config, vehicle_id) != expected_rows):
             return False
 
     expected_tbt = expected.get("teslemetry_bt_prefix")
@@ -9195,6 +9317,17 @@ async def _run_native_tesla_service_command(
     return _TeslaNativeMutationResult("accepted_unconfirmed")
 
 
+async def _ha_tesla_ble_command_observation(hass, config, vehicle, *, timeout, after):
+    """Read the car itself over ha-tesla-ble to check a command's effect."""
+    from ..ha_tesla_ble import async_refresh, command_available, configured_vehicle, observation
+
+    ble_vehicle = configured_vehicle(hass, config, vehicle)
+    if not command_available(hass, ble_vehicle, "start"):
+        return None
+    await async_refresh(hass, ble_vehicle, max_age=0, timeout=max(timeout, 20))
+    return observation(hass, ble_vehicle, max_age=60, after=after)
+
+
 async def _fresh_tesla_command_observation(
     hass, entry, vehicle, params, *, timeout=10, start_recovery_after=None
 ):
@@ -9243,6 +9376,13 @@ async def _fresh_tesla_command_observation(
         return None
 
     preferred_entity = preferred_source_entity()
+    # Looked up at call time, like the bridge helpers below.
+    local_read = globals().get("_ha_tesla_ble_command_observation")
+    if preferred_entity is None and local_read is not None:
+        local = await local_read(
+            hass, config, canonical, timeout=timeout, after=start_recovery_after)
+        if local is not None and authority():
+            return local
     source_binding = independent_tesla_source_binding(
         hass, canonical, preferred_entity_id=preferred_entity,
     )
@@ -9348,6 +9488,10 @@ async def _fresh_tesla_command_observation(
             and config.get(CONF_EV_PROVIDER) in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH)):
         bridge_prefix = resolve_bridge(hass, entry, canonical)
         bridge_first = bool(bridge_prefix and bridge_available(hass, bridge_prefix))
+    if preferred_entity is None and not bridge_first and local_read is not None:
+        from .ha_tesla_ble_commands import available as ha_tesla_ble_available
+
+        bridge_first = ha_tesla_ble_available(hass, entry, canonical)
     observation = await async_read_independent_tesla_vehicle(
         hass, canonical, preferred_entity_id=preferred_entity,
         timeout=remaining_timeout(),
@@ -12614,6 +12758,20 @@ async def _action_start_ev_charging(
             elif ev_provider == EV_PROVIDER_TESLA_BLE:
                 return False
 
+    # The ha-tesla-ble integration is the second local path, for a car without
+    # its own ESPHome bridge or while that bridge is unavailable.
+    if not charging_started and ev_provider in (EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH):
+        if not request_authority():
+            return None
+        from .ha_tesla_ble_commands import async_run_command
+
+        handled, result = await async_run_command(
+            hass, config_entry, params, "start", request_authority)
+        if result:
+            charging_started = True
+        elif handled:
+            return result
+
     # Teslemetry Bluetooth is the next local fallback. Its entity prefix is a
     # VIN, so never apply one vehicle's bridge to a different requested VIN.
     if not charging_started and ev_provider in (EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):
@@ -12859,29 +13017,42 @@ def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | Non
     own bridge, be under a minute old and be newer than PowerSync's last
     command to the car (plus settling), so a just-sent Start is never masked.
     """
-    if not prefix:
-        return None
+    from ..ha_tesla_ble import ASLEEP_STATUS_MAX_AGE_SECONDS, entry_reading, stop_report
     from ..tesla_ble import (
         get_tesla_ble_charge_power_state, get_tesla_ble_charging_state,
         get_tesla_ble_native_sample_time, tesla_ble_states_share_bridge,
     )
     from .ev_ownership import _entry_data, _ownership_loadpoint_id, get_ev_last_commands
 
-    charging = get_tesla_ble_charging_state(hass, prefix)
-    power = get_tesla_ble_charge_power_state(hass, prefix)
-    if charging is None or power is None or not tesla_ble_states_share_bridge(hass, prefix, charging, power):
-        return None
-    state = str(charging.state or "").strip().lower().replace(" ", "").replace("_", "")
-    if state not in _BLE_STOP_SKIP_STATES:
-        return None
-    try:
-        if float(power.state) != 0:
-            return None
-    except (TypeError, ValueError):
-        return None
     now = datetime.now(dt_timezone.utc)
-    sampled = [get_tesla_ble_native_sample_time(hass, item) for item in (charging, power)]
-    if any(at is None or (now - at).total_seconds() > _BLE_STOP_SKIP_MAX_AGE_SECONDS for at in sampled):
+    charging = get_tesla_ble_charging_state(hass, prefix) if prefix else None
+    if charging is None:
+        # No ESPHome bridge reports this car: ha-tesla-ble gives the same
+        # proof in one report with the car's own time.
+        report = stop_report(entry_reading(hass, config_entry, vehicle_id))
+        if report is None:
+            return None
+        state = report["charging_state"]
+        if state not in _BLE_STOP_SKIP_STATES and state != "asleep":
+            return None
+        sampled = [datetime.fromtimestamp(report["timestamp"], dt_timezone.utc)]
+        max_age = (ASLEEP_STATUS_MAX_AGE_SECONDS if state == "asleep"
+                   else _BLE_STOP_SKIP_MAX_AGE_SECONDS)
+    else:
+        power = get_tesla_ble_charge_power_state(hass, prefix)
+        if power is None or not tesla_ble_states_share_bridge(hass, prefix, charging, power):
+            return None
+        state = str(charging.state or "").strip().lower().replace(" ", "").replace("_", "")
+        if state not in _BLE_STOP_SKIP_STATES:
+            return None
+        try:
+            if float(power.state) != 0:
+                return None
+        except (TypeError, ValueError):
+            return None
+        sampled = [get_tesla_ble_native_sample_time(hass, item) for item in (charging, power)]
+        max_age = _BLE_STOP_SKIP_MAX_AGE_SECONDS
+    if any(at is None or (now - at).total_seconds() > max_age for at in sampled):
         return None
     loadpoint_id = _ownership_loadpoint_id(hass, config_entry, vehicle_id)
     settle = timedelta(seconds=_BLE_STOP_SKIP_SETTLE_SECONDS)
@@ -13060,6 +13231,15 @@ async def _action_stop_ev_charging(
     cleanup_authority = _tesla_transport_authority(
         hass, config_entry, params, cleanup=True, operation="stop"
     )
+    from ..tesla_ev_recovery import has_unsettled_ha_tesla_ble_attempt
+
+    # A command that ha-tesla-ble did not confirm moves other commands to the
+    # cloud, but this Stop may still go out locally first.
+    ha_tesla_ble_unsettled = (
+        ev_provider == EV_PROVIDER_BOTH
+        and has_unsettled_ha_tesla_ble_attempt(
+            hass, config_entry, vehicle_vin or params.get("vehicle_id"))
+    )
     if route and route.get("kind") == "ha" and ev_provider == EV_PROVIDER_BOTH:
         ev_provider = EV_PROVIDER_FLEET_API
     native_cleanup_handoff = False
@@ -13086,6 +13266,8 @@ async def _action_stop_ev_charging(
                 "entity_id": params.get("_tesla_native_cleanup_entity_id"),
             }
     async def _dispatch_post_native_handoff() -> bool:
+        from .ha_tesla_ble_commands import available as ha_tesla_ble_available
+
         try:
             charging_entity = await _get_tesla_ev_entity(
                 hass, r"sensor\..*_charging(?:_\d+)?$", vehicle_vin
@@ -13101,7 +13283,7 @@ async def _action_stop_ev_charging(
         bridge_first = (
             ev_provider in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH)
             and bool(ble_prefix) and _is_ble_available(hass, ble_prefix)
-        )
+        ) or ha_tesla_ble_available(hass, config_entry, vehicle_vin, "stop")
         if (charging_entity and route is None and not force_tesla_stop_request
                 and not user_initiated and not bridge_first):
             charging_state = hass.states.get(charging_entity)
@@ -13161,6 +13343,18 @@ async def _action_stop_ev_charging(
                     return None
                 if result or ev_provider == EV_PROVIDER_TESLA_BLE:
                     return result
+
+        if ev_provider in (EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH) or (
+                ha_tesla_ble_unsettled and not native_cleanup_handoff):
+            from .ha_tesla_ble_commands import async_run_command, is_sole_route
+
+            _, result = await async_run_command(
+                hass, config_entry, params, "stop", cleanup_authority)
+            if params.get("_tesla_cleanup_fallback_consumed"):
+                return None
+            # An unanswered Stop may still be sent on the next route.
+            if result or is_sole_route(config_entry):
+                return result
 
         # Teslemetry Bluetooth is the next local, vehicle-specific fallback.
         if ev_provider in (EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):
@@ -13345,6 +13539,14 @@ async def _action_set_ev_charge_limit(
                 # later command to the cloud (live 2026-12-21: this pin made
                 # TESSY's departure top-up go to Teslemetry, out of credits).
                 return None
+
+    if ev_provider in (EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH):
+        from .ha_tesla_ble_commands import async_run_command
+
+        handled, result = await async_run_command(
+            hass, config_entry, params, "limit", request_authority, percent)
+        if handled:
+            return result
 
     if ev_provider in (EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):
         found, result = await _run_modern_teslemetry_bluetooth(
@@ -13561,6 +13763,14 @@ async def _action_set_ev_charging_amps(
                 )
             elif result or ev_provider == EV_PROVIDER_TESLA_BLE:
                 return result
+
+    if ev_provider in (EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH):
+        from .ha_tesla_ble_commands import async_run_command
+
+        handled, result = await async_run_command(
+            hass, config_entry, params, "rate", request_authority, amps)
+        if handled:
+            return result
 
     # Teslemetry Bluetooth is the next local, vehicle-specific fallback.
     if ev_provider in (EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):
@@ -15342,6 +15552,12 @@ def _ev_can_take_power(hass, config_entry, vehicle_id: str, params: dict, chargi
                     and (datetime.now(dt_timezone.utc) - sampled).total_seconds()
                     <= _EV_BRIDGE_STATE_MAX_AGE_SECONDS):
                 observed = bridge.state
+            else:
+                from ..ha_tesla_ble import entry_reading
+
+                reading = entry_reading(hass, config_entry, vin)
+                if reading is not None and reading.age_seconds <= _EV_BRIDGE_STATE_MAX_AGE_SECONDS:
+                    observed = reading.charging_state or observed
         except Exception as err:  # mapping is optional; the HA state still applies
             _LOGGER.debug("Solar split: bridge state unavailable for %s: %s", vehicle_id, err)
     if norm(observed) in _EV_NO_POWER_STATES:
@@ -20868,6 +21084,14 @@ async def _observed_owned_charge_amps(
         (str(params.get(key) or "").strip() for key in power_entities if params.get(key)),
         "",
     )
+    if not entity_id and params.get("charger_type", "tesla") == "tesla":
+        from ..ha_tesla_ble import entry_reading
+
+        reading = entry_reading(hass, config_entry, vehicle_id)
+        if reading is not None and reading.current_amps is not None:
+            observed_at = reading.status_observed_at if reading.asleep_now else reading.observed_at
+            if is_current_ev_power_observation(observed_at):
+                return reading.current_amps
     if not entity_id and params.get("charger_type", "tesla") == "tesla" and vehicle_id != DEFAULT_VEHICLE_ID:
         try:
             entity_id = await _get_tesla_ev_entity(
@@ -22047,6 +22271,13 @@ async def _resolve_tesla_active_charger_capability(
                 source_kind,
             )
         )
+
+    from ..ha_tesla_ble import charger_capability
+
+    # The car itself, by VIN and with its own report time.
+    ble_report = charger_capability(hass, config_entry, vehicle_vin)
+    if ble_report is not None:
+        connection_observations.append((*ble_report, "vin"))
 
     connection_state, _observed_at = _reconcile_tesla_connection_observations(
         [
@@ -24302,7 +24533,7 @@ async def _action_start_ev_charging_dynamic_locked(
 
         _switch_route = _adoption_route(hass, config_entry, vehicle_id)
         smart_schedule_switch = (
-            _switch_route is None or _switch_route.get("kind") == "ble"
+            _switch_route is None or _switch_route.get("kind") in ("ble", "ha_tesla_ble")
         )
     # Price Level and Solar Surplus pass a running charge to each other the same
     # way (ticket 410). A settled native pin carries onto the new lease at the
@@ -24334,7 +24565,7 @@ async def _action_start_ev_charging_dynamic_locked(
 
         _running_route = _price_level_route(hass, config_entry, vehicle_id)
         price_level_switch = _running_route is None or (
-            _running_route.get("kind") in {"ble", "ha"}
+            _running_route.get("kind") in {"ble", "ha_tesla_ble", "ha"}
             and not _running_route.get("cleanup_only")
         )
         scheduled_from_waiting = (
@@ -25860,7 +26091,12 @@ def _waiting_solar_bridge_is_stopped(hass, entry, vehicle_id, params) -> bool:
         hass, _resolve_ble_prefix_for_vehicle(hass, entry, vehicle_id),
     )
     if proved_at is None:
-        return False
+        from ..ha_tesla_ble import entry_reading, stop_report
+
+        report = stop_report(entry_reading(hass, entry, vehicle_id))
+        if report is None or time.time() - report["timestamp"] > _BLE_STOP_SKIP_MAX_AGE_SECONDS:
+            return False
+        proved_at = datetime.fromtimestamp(report["timestamp"], dt_timezone.utc)
     physical = _tesla_physical_charging_snapshot(
         hass, entry, vehicle_id, params, updated_after=proved_at,
     )
@@ -25880,6 +26116,12 @@ async def _waiting_solar_tesla_is_stopped(
     if provider == EV_PROVIDER_TESLA_BLE:
         # No Fleet observation exists; only the bridge's paired packet can prove it.
         return _waiting_ble_tesla_is_stopped(hass, entry, vehicle_id, state)
+    if provider == EV_PROVIDER_HA_TESLA_BLE:
+        # The car's own report is the only source, and it covers a sleeping car.
+        return (
+            ev_recovery_status(hass, entry, vehicle_id).get("recovery_required") is False
+            and _ble_reads_not_charging(hass, entry, None, vehicle_id) is not None
+        )
     route = get_vehicle_route(hass, entry, vehicle_id)
     unbound_both = route is None and handoff in ("smart_schedule", "boost") and provider == EV_PROVIDER_BOTH
     if route is not None and (route.get("kind") != "ha" or route.get("cleanup_only")):

@@ -348,6 +348,27 @@ def _ble_vehicle_report(hass, entry, vin, *, measured_draw=False):
         return None
 
 
+def _ha_tesla_ble_reading(hass, entry, vin):
+    """Return this car's ha-tesla-ble report when no ESPHome bridge is mapped.
+
+    An explicitly mapped bridge keeps its place as the first local source.
+    """
+    try:
+        from .ha_tesla_ble import entry_reading, uses_ha_tesla_ble
+        from .tesla_ble_mapping import configured_ble_prefixes, parse_tesla_ble_vehicle_mapping
+        config = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
+        if not uses_ha_tesla_ble(config):
+            return None
+        prefix = parse_tesla_ble_vehicle_mapping(
+            config.get(CONF_TESLA_BLE_VEHICLE_MAPPING)).get(str(vin).upper())
+        if (config.get(CONF_EV_PROVIDER) == EV_PROVIDER_BOTH
+                and prefix is not None and prefix in configured_ble_prefixes(config)):
+            return None
+        return entry_reading(hass, entry, vin)
+    except Exception:
+        return None
+
+
 def _ble_charger_electrical(hass, prefix):
     """Return the bridge's plausible (voltage, phases), or None."""
     state = (hass.states.get(f"sensor.{prefix}_charger_voltage")
@@ -380,6 +401,11 @@ def ble_stop_report(hass, entry, vin):
     receipt, because an unplugged car cannot draw. Stopped and Complete also
     need a receipted 0 A or 0 W reading. Any receipted nonzero draw refuses.
     """
+    local = _ha_tesla_ble_reading(hass, entry, vin)
+    if local is not None:
+        from .ha_tesla_ble import stop_report
+        # A sleeping car is reported by ble_asleep_report instead.
+        return None if local.asleep_now else stop_report(local)
     config = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
     if config.get(CONF_EV_PROVIDER) not in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
         return None
@@ -442,6 +468,10 @@ def ble_asleep_report(hass, entry, vin):
     reservation outlived the session by days (live 2026-12-22: W3RT1E's
     7.5 kW from Monday 15:37 blocked TESSY's 04:20 start).
     """
+    local = _ha_tesla_ble_reading(hass, entry, vin)
+    if local is not None:
+        from .ha_tesla_ble import stop_report
+        return stop_report(local) if local.asleep_now else None
     config = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
     if config.get(CONF_EV_PROVIDER) not in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
         return None
@@ -481,6 +511,10 @@ def vehicle_report_for_entry(hass, entry, vin, *, measured_draw=False):
         local = _ble_vehicle_report(hass, entry, vin, measured_draw=measured_draw)
     if local is not None:
         reports.append(local)
+    from .ha_tesla_ble import charge_document
+    document = charge_document(_ha_tesla_ble_reading(hass, entry, vin))
+    if document is not None and (measured_draw or not document["charger_actual_current"]):
+        reports.append({"charge_state": document})
     return max(reports,
         key=lambda data: _timestamp(_section(data, "charge_state").get("timestamp")), default=None)
 

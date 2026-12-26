@@ -1327,6 +1327,7 @@ from .const import (
     # EV BLE configuration
     CONF_EV_PROVIDER,
     EV_PROVIDER_FLEET_API,
+    EV_PROVIDER_HA_TESLA_BLE,
     EV_PROVIDER_TESLA_BLE,
     EV_PROVIDER_TESLEMETRY_BT,
     EV_PROVIDER_BOTH,
@@ -2536,10 +2537,16 @@ def _get_ev_vehicle_status(hass, entry) -> dict:
 
     ble_prefixes = _resolve_ble_prefixes(hass, config)
     ev_provider = config.get(CONF_EV_PROVIDER, EV_PROVIDER_FLEET_API)
+    from .ha_tesla_ble import battery_level, configured_vins
+    from .ha_tesla_ble_status import power_by_vin
+
+    ha_tesla_ble_vins = configured_vins(hass, config)
+    listed_vins = {str(vin).upper() for vin in fleet_vehicle_ids}
     paired_ble_prefixes = (
         ble_prefix_vehicle_pairs(
             config,
-            fleet_vehicle_ids,
+            # A car known only to ha-tesla-ble can own a bridge too.
+            [*fleet_vehicle_ids, *(vin for vin in ha_tesla_ble_vins if vin not in listed_vins)],
             ble_prefixes,
         )
         if ev_provider == EV_PROVIDER_BOTH
@@ -2602,6 +2609,20 @@ def _get_ev_vehicle_status(hass, entry) -> dict:
             if val > 0:
                 vehicle_key = _vehicle_identity_key(paired_ble_prefixes.get(prefix)) or f"ble_{prefix}"
                 ble_power_by_vehicle_id[vehicle_key] = (val, ble_presence_observed_at)
+
+    for vin, reading in power_by_vin(hass, entry).items():
+        vehicle_key = _vehicle_identity_key(vin)
+        bridge = ble_power_by_vehicle_id.get(vehicle_key)
+        # Keep an ESPHome bridge's reading of the same car unless this is newer.
+        if (bridge is None or bridge[1] is None
+                or (reading[1] is not None and reading[1] > bridge[1])):
+            ble_power_by_vehicle_id[vehicle_key] = reading
+    if ev_soc is None:
+        for vin in ha_tesla_ble_vins:
+            level = battery_level(hass, entry, vin)
+            if level is not None:
+                ev_soc = int(level)
+                break
 
     # Check Teslemetry Bluetooth sensors
     tbt_prefix = _resolve_teslemetry_bt_prefix(hass)
@@ -2848,7 +2869,7 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
         # its single source of truth.  Retained Tesla Fleet registry devices
         # must not become a second status/aggregation source merely because
         # their entities still exist in Home Assistant.
-        if ev_provider == EV_PROVIDER_TESLA_BLE:
+        if ev_provider in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_HA_TESLA_BLE):
             continue
         is_tesla_vehicle = False
         vehicle_id = None
@@ -3229,6 +3250,13 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
                 site_presence_observed_at
             )
         vehicles.append(vehicle_status)
+
+    # ha-tesla-ble names the car by VIN, so its row merges with the same car's
+    # cloud row by source time, like two cloud providers.
+    from .ha_tesla_ble_status import status_rows
+
+    vehicles.extend(status_rows(
+        hass, entry, include_control_evidence=include_control_evidence))
 
     fleet_vehicle_ids = list(dict.fromkeys(
         str(vehicle.get("vehicle_id"))
@@ -17249,8 +17277,19 @@ class EVStatusView(HomeAssistantView):
             # Check Teslemetry Bluetooth status
             tbt_status = self._get_teslemetry_bt_status()
 
+            # Check the ha-tesla-ble integration
+            from .ha_tesla_ble import configured_vins, uses_ha_tesla_ble
+
+            ha_tesla_ble_vins = configured_vins(self._hass, config)
+            ha_tesla_ble_status = {
+                "available": bool(ha_tesla_ble_vins),
+                "configured": uses_ha_tesla_ble(config),
+                "vehicle_count": len(ha_tesla_ble_vins),
+            }
+
             # Count vehicles
             vehicle_count = 0
+            counted_vins: set[str] = set()
 
             # Count from Fleet API
             if active_integration and tesla_entries:
@@ -17270,6 +17309,10 @@ class EVStatusView(HomeAssistantView):
                                 seen_vins.add(vin_key)
                                 vehicle_count += 1
                             break
+                counted_vins = seen_vins
+
+            vehicle_count += sum(
+                vin.lower() not in counted_vins for vin in ha_tesla_ble_vins)
 
             # If BLE/BT is available and no Fleet API vehicles, count as 1 vehicle
             if (ble_status.get("available") or tbt_status.get("available")) and vehicle_count == 0:
@@ -17310,6 +17353,7 @@ class EVStatusView(HomeAssistantView):
                 has_credentials
                 or ble_status.get("available", False)
                 or tbt_status.get("available", False)
+                or ha_tesla_ble_status["available"]
                 or zaptec_status.get("available", False)
                 or byd_available
                 or geely_available
@@ -17329,6 +17373,7 @@ class EVStatusView(HomeAssistantView):
                 "ev_provider": ev_provider,
                 "tesla_ble": ble_status,
                 "teslemetry_bt": tbt_status,
+                "ha_tesla_ble": ha_tesla_ble_status,
                 "zaptec": zaptec_status,
                 "byd": {"available": byd_available, "vehicle_count": byd_count},
                 "geely": {"available": geely_available, "vehicle_count": geely_count},
@@ -17370,12 +17415,23 @@ def _get_available_ev_vehicles(hass: HomeAssistant) -> list[dict]:
                         })
                     break
 
+    # 1b. Cars in the ha-tesla-ble integration that no other one listed
+    from .ha_tesla_ble_status import app_vehicle
+    from .ha_tesla_ble import configured_vins
+
+    listed_vins = {vehicle["id"].upper() for vehicle in vehicles}
+    for vin in configured_vins(hass, config):
+        row = app_vehicle(hass, entries[0], vin) if vin not in listed_vins else None
+        if row is not None:
+            vehicles.append({
+                "id": vin, "display_name": row["display_name"], "source": row["source"]})
+
     # 2. Tesla BLE — resolve prefixes, check status entity exists
     if ev_provider in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
         ble_prefixes = _resolve_ble_prefixes(hass, config)
         paired_prefixes = ble_prefix_vehicle_pairs(
             config,
-            [vehicle["id"] for vehicle in vehicles if vehicle["source"] == "fleet_api"],
+            [vehicle["id"] for vehicle in vehicles],
             ble_prefixes,
         )
         for prefix in ble_prefixes:
@@ -18161,6 +18217,14 @@ class EVVehiclesView(HomeAssistantView):
                         },
                     })
 
+            # Add or supplement cars from the ha-tesla-ble integration. This
+            # comes first so an ESPHome bridge mapped to the same car merges.
+            if ps_entry:
+                from .ha_tesla_ble_status import merge_app_vehicles
+
+                merge_app_vehicles(
+                    self._hass, ps_entry, vehicles, self._supplement_fleet_with_ble)
+
             # Get/supplement with Tesla BLE data (supports multiple BLE prefixes)
             if ev_provider in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
                 ble_prefixes = _resolve_ble_prefixes(self._hass, config)
@@ -18281,6 +18345,8 @@ class EVVehiclesView(HomeAssistantView):
                 elif ev_provider == EV_PROVIDER_TESLA_BLE:
                     ble_prefixes = _resolve_ble_prefixes(self._hass, config)
                     message = f"Tesla BLE entities not found (prefixes: {', '.join(ble_prefixes)})"
+                elif ev_provider == EV_PROVIDER_HA_TESLA_BLE:
+                    message = "No car found in the Tesla BLE (ha-tesla-ble) integration"
                 return web.json_response({
                     "success": True,
                     "vehicles": [],
@@ -18577,6 +18643,18 @@ class EVVehicleCommandView(HomeAssistantView):
                                 return identifier_value
                             break
 
+        # Then ha-tesla-ble cars that no other integration listed
+        from .ha_tesla_ble import configured_vins
+
+        listed_vins = {vin.upper() for vin in fleet_vins}
+        for ble_vin in configured_vins(self._hass, config):
+            if ble_vin in listed_vins:
+                continue
+            fleet_vins.append(ble_vin)
+            vehicle_num += 1
+            if str(vehicle_num) == str(vehicle_id):
+                return ble_vin
+
         # BLE vehicles follow fleet vehicles in the list
         if ev_provider in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
             ble_prefixes = _resolve_ble_prefixes(self._hass, config)
@@ -18684,6 +18762,15 @@ class EVVehicleCommandView(HomeAssistantView):
             if ev_provider == EV_PROVIDER_TESLA_BLE:
                 return False
 
+        if ev_provider in (EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH):
+            from .ha_tesla_ble import async_wake, configured_vehicle
+
+            ble_vehicle = configured_vehicle(self._hass, config, vehicle_vin)
+            if ble_vehicle is not None and await async_wake(self._hass, ble_vehicle):
+                return True
+            if ev_provider == EV_PROVIDER_HA_TESLA_BLE:
+                return False
+
         # Check if already awake
         if not await self._is_vehicle_asleep(vehicle_vin):
             _LOGGER.debug("Vehicle is already awake")
@@ -18721,6 +18808,11 @@ class EVVehicleCommandView(HomeAssistantView):
         site_presence = _exact_native_ev_site_presence(self._hass, vehicle_vin)
         if site_presence is not None:
             return site_presence == "home"
+
+        from .ha_tesla_ble import at_home
+
+        if at_home(self._hass, self._get_powersync_entry(), vehicle_vin):
+            return True
 
         # Preserve legacy lookup and unknown handling when no exact report exists.
         home_entity = await self._get_tesla_ev_entity(r"binary_sensor\.(?:.*_)?located_at_home$", vehicle_vin)
@@ -18894,6 +18986,15 @@ class EVVehicleCommandView(HomeAssistantView):
                 negative_binary_evidence,
             )
             return False
+
+        if self._get_powersync_config().get(CONF_EV_PROVIDER) == EV_PROVIDER_HA_TESLA_BLE:
+            from .automations.ev_charging_planner import _ha_tesla_ble_plugged_in
+
+            # A car in range that has not sent a charge report yet may be plugged in.
+            if _ha_tesla_ble_plugged_in(
+                self._hass, self._get_powersync_entry(), vehicle_vin
+            ):
+                return True
 
         _LOGGER.warning("Could not determine if vehicle is plugged in")
         return False
@@ -21921,6 +22022,13 @@ class ChargingScheduleView(HomeAssistantView):
                     _LOGGER.debug("ChargingScheduleView: Found generic charger SoC: %.1f%%", level)
                     return int(level)
                 break
+
+        if entries:
+            from .ha_tesla_ble import battery_level
+
+            level = battery_level(self._hass, entries[0], vehicle_id)
+            if level is not None:
+                return int(level)
 
         # Method 1a: Check Tesla BLE sensor with configured prefix
         config = {}
