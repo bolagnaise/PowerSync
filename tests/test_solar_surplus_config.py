@@ -6,6 +6,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parent.parent / "custom_components" / "power_sync"
 _ps = types.ModuleType("power_sync")
@@ -245,11 +247,22 @@ def test_forecast_surplus_uses_planned_battery_charge_capped_by_parallel_rate():
     assert forecast_ev_surplus_kw(14.0, 1.0, config) == 0.0
     # Battery planned idle (full): nothing withheld for it.
     assert forecast_ev_surplus_kw(14.0, 1.0, config, 0.0) == 12.0
-    # Battery planned to charge: live control withholds the full rate.
-    assert forecast_ev_surplus_kw(14.0, 1.0, config, 3.0) == 0.0
+    # Battery planned to charge: only that much is withheld. A small change in
+    # the battery plan is a small change in the forecast (live 2026-12-27:
+    # 0.1 kW planned withheld 15 kW and flipped the car plan every solve).
+    assert forecast_ev_surplus_kw(14.0, 1.0, config, 3.0) == 9.0
+    assert forecast_ev_surplus_kw(14.0, 1.0, config, 0.1) == pytest.approx(11.9)
+    # Never more than the parallel rate.
     small = {**config, "max_battery_charge_rate_kw": 4.0}
-    assert forecast_ev_surplus_kw(14.0, 1.0, small, 1.0) == 8.0
-    assert forecast_ev_surplus_kw(14.0, 1.0, small, 0.04) == 12.0
+    assert forecast_ev_surplus_kw(14.0, 1.0, small, 9.0) == 8.0
+    assert forecast_ev_surplus_kw(14.0, 1.0, small, 1.0) == 11.0
     # Parallel charging off: the plan never adds a reserve.
     off = {**config, "allow_parallel_charging": False}
     assert forecast_ev_surplus_kw(14.0, 1.0, off, 5.0) == 12.0
+
+
+def test_raising_the_rate_while_export_is_blocked_is_opt_in():
+    key = "raise_rate_when_export_blocked"
+    assert normalize_solar_surplus_config(None)[key] is False
+    assert normalize_solar_surplus_config({"enabled": True})[key] is False
+    assert normalize_solar_surplus_config({key: True})[key] is True

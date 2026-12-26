@@ -73,6 +73,7 @@ from ..tesla_ble import (
     get_tesla_ble_charging_state,
     get_tesla_ble_plug_state,
 )
+from .ev_shared_circuit_planning import resolve_circuit_planning_limit
 from .ev_vehicle_capacity import (
     CAPACITY_SOURCE_CHARGER_FALLBACK,
     CAPACITY_SOURCE_DEFAULT_ESTIMATE,
@@ -626,6 +627,14 @@ def _bounded_price_interval(
     start = max(start, now)
     end = min(end, departure) if departure is not None else end
     return (start, end) if start < end else None
+
+
+def _early_finish(now: datetime, deadline: datetime, lead: timedelta) -> datetime:
+    """Return the later of now and ``lead`` before the deadline, in elapsed time."""
+    local_zone = dt_util.now().tzinfo or timezone.utc
+    early = deadline.replace(tzinfo=local_zone).astimezone(timezone.utc) - lead
+    early = max(early, now.replace(tzinfo=local_zone).astimezone(timezone.utc))
+    return early.astimezone(local_zone).replace(tzinfo=None)
 
 
 def _price_window_times(start: datetime, end: datetime, keep_offset: bool) -> tuple[str, str]:
@@ -1289,6 +1298,13 @@ async def get_ev_location(
             location = "home"
             _LOGGER.debug("ha-tesla-ble has the car in Bluetooth range, assuming location=home")
 
+    if location == "unknown":
+        from ..sigenergy_backup_stop import unreachable_car_charging
+
+        # Charging at the home charger proves the car is home.
+        if await unreachable_car_charging(hass, config_entry, vehicle_vin):
+            location = "home"
+
     # Location caching: remember last known location per vehicle.
     # When car is asleep, all sensors are unavailable — cache lets us remember where it was.
     # This prevents falsely assuming a car asleep at a shopping centre is plugged in at home.
@@ -1804,7 +1820,9 @@ async def is_ev_plugged_in(
         if plugged is not None:
             return plugged
         _LOGGER.debug("Tesla BLE %s: could not determine plug status", ble_prefix)
-        return False
+        from ..sigenergy_backup_stop import unreachable_car_charging
+
+        return await unreachable_car_charging(hass, config_entry, vehicle_vin)
 
     if vehicle_vin is None:
         # No specific vehicle — check ALL configured BLE prefixes.  In a
@@ -1822,7 +1840,9 @@ async def is_ev_plugged_in(
                 _ha_tesla_ble_plugged_in(hass, config_entry, vin) is True
                 for vin in configured_vins(hass, entry_config(config_entry)))
 
-    return False
+    from ..sigenergy_backup_stop import unreachable_car_charging
+
+    return await unreachable_car_charging(hass, config_entry, vehicle_vin)
 
 
 # A charging reading older than this cannot overrule an unplugged/away one.
@@ -2042,8 +2062,12 @@ async def is_ev_actively_charging(
                 return True
 
     from ..ha_tesla_ble import charging_now
+    from ..sigenergy_backup_stop import unreachable_car_charging
 
-    return charging_now(hass, config_entry, vehicle_vin, max_age=max_age_s)
+    return (
+        charging_now(hass, config_entry, vehicle_vin, max_age=max_age_s)
+        or await unreachable_car_charging(hass, config_entry, vehicle_vin)
+    )
 
 
 async def get_ev_battery_level(
@@ -3954,6 +3978,7 @@ class ChargingPlanner:
         home_battery_floor_pct: float = 0.0,
         preserve_home_battery: bool = False,
         home_battery_soc: Optional[float] = None,
+        deadline_lead: timedelta = timedelta(0),
     ) -> ChargingPlan:
         """
         Create optimal charging plan.
@@ -3973,6 +3998,8 @@ class ChargingPlanner:
             home_battery_floor_pct: Home battery floor for EV use (%)
             preserve_home_battery: The car may not use the home battery
             home_battery_soc: Current home battery level (%), None if unknown
+            deadline_lead: Spare time a must-reach plan keeps before its
+                deadline when the hours allow it
 
         Returns:
             ChargingPlan with optimal windows
@@ -4056,7 +4083,8 @@ class ChargingPlanner:
                     available_from=start, **common,
                 )
             return await self._plan_time_critical(
-                *args, price_forecast, available_from=start, **common,
+                *args, price_forecast, available_from=start,
+                deadline_lead=deadline_lead, **common,
             )
 
         if not no_grid or priority == ChargingPriority.SOLAR_ONLY:
@@ -4950,8 +4978,13 @@ class ChargingPlanner:
         minimum_charging_power_kw: float = MIN_CHARGING_POWER_KW,
         charging_power_step_kw: Optional[float] = None,
         available_from: Optional[datetime] = None,
+        deadline_lead: timedelta = timedelta(0),
     ) -> ChargingPlan:
-        """Plan charging to meet deadline, minimizing cost as secondary goal."""
+        """Plan charging to meet deadline, minimizing cost as secondary goal.
+
+        With ``deadline_lead`` the plan finishes that much early, and uses the
+        time held back only for energy that does not fit before it.
+        """
         battery_power_schedule = battery_power_schedule or {}
 
         if not target_time:
@@ -5037,7 +5070,26 @@ class ChargingPlanner:
         repeated_price_hours = _repeated_forecast_local_hours(
             [price.hour for price in price_forecast]
         )
-        for index in reversed(range(len(price_forecast))):
+        # Latest slots first up to the early finish, then the time held back
+        # from its start, so a late car keeps charging without a gap.
+        early_finish = target_time_local
+        if deadline_lead:
+            early_finish = _early_finish(now, target_time_local, deadline_lead)
+        # Within each part, grid tops up the solar hours only when every hour
+        # together still falls short of the target.
+        indexes = range(len(price_forecast))
+        slots = [
+            (index, now, early_finish, True, top_up)
+            for top_up in (False, True)
+            for index in reversed(indexes)
+        ]
+        if deadline_lead:
+            slots += [
+                (index, early_finish, target_time_local, False, top_up)
+                for top_up in (False, True)
+                for index in indexes
+            ]
+        for index, slot_from, slot_until, latest_first, top_up in slots:
             price = price_forecast[index]
             surplus = surplus_by_hour.get(_forecast_hour_key(price.hour))
             if energy_allocated >= energy_needed_kwh:
@@ -5047,7 +5099,7 @@ class ChargingPlanner:
             if hour_dt is None:
                 continue
 
-            bounds = _bounded_price_interval(price_forecast, index, now, target_time_local)
+            bounds = _bounded_price_interval(price_forecast, index, slot_from, slot_until)
             if bounds is None:
                 continue
             bounded_start, bounded_end = bounds
@@ -5063,20 +5115,24 @@ class ChargingPlanner:
                 "charging_power_step_kw": charging_power_step_kw,
                 "interval_start": bounded_start,
             }
-            window_power_kw = self._get_available_ev_power(
+            solar_kw = self._get_available_ev_power(
                 hour_key, charger_power_kw, {}, solar_surplus_kw=surplus_kw,
                 allow_grid_import=False, **power_args,
             )
-            if window_power_kw > 0:
+            if top_up and solar_kw <= 0:
+                continue
+            if solar_kw > 0 and not top_up:
+                window_power_kw = solar_kw
                 source = "solar_surplus"
                 cost = 0
             else:
                 if self._is_grid_charging_blocked_at(hour_dt):
                     continue
+                # A top-up shares its hour with the solar window.
                 window_power_kw = self._get_available_ev_power(
                     hour_key, charger_power_kw, {}, solar_surplus_kw=surplus_kw,
                     **power_args,
-                )
+                ) - solar_kw
                 source = f"grid_{price.period}"
                 cost = price.import_cents
 
@@ -5086,17 +5142,17 @@ class ChargingPlanner:
             if energy_this_hour <= 0:
                 continue
 
+            planned_start, planned_end = bounded_start, bounded_end
             if energy_this_hour + 1e-9 < available_kwh:
-                planned_start = bounded_end - timedelta(
-                    hours=energy_this_hour / window_power_kw
-                )
-                planned_start = max(planned_start, bounded_start)
-            else:
-                planned_start = bounded_start
+                duration = timedelta(hours=energy_this_hour / window_power_kw)
+                if latest_first:
+                    planned_start = max(bounded_end - duration, bounded_start)
+                else:
+                    planned_end = min(bounded_start + duration, bounded_end)
 
             local_hour = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
             display_start, display_end = _price_window_times(
-                planned_start, bounded_end,
+                planned_start, planned_end,
                 bool(getattr(price, "end_time", None)) or price.period == "epex" or local_hour in repeated_price_hours,
             )
 
@@ -5117,10 +5173,13 @@ class ChargingPlanner:
                 grid_energy += energy_this_hour
             total_cost += energy_this_hour * cost
 
-        # Candidates are traversed backwards from the deadline. Reverse the
-        # selected list rather than sorting ISO strings, which misorders the
-        # two offset-bearing occurrences of a repeated DST hour.
-        windows.reverse()
+        # Sort by instant, not ISO string, which misorders the two
+        # offset-bearing occurrences of a repeated DST hour. Solar goes ahead
+        # of the grid that tops it up.
+        windows.sort(key=lambda window: (
+            _forecast_instant(window.start_time),
+            window.source != "solar_surplus",
+        ))
 
         plan = ChargingPlan(
             vehicle_id=vehicle_id,
@@ -5221,15 +5280,23 @@ class ChargingPlanner:
         # A Cheapest plan can top up a solar interval from grid at or below
         # the price limit. Run that grid window (the car still takes spare
         # solar first) while the live price remains within the limit;
-        # otherwise follow the solar window as before.
+        # otherwise follow the solar window as before. A must-reach plan tops
+        # up at any price, as in its other grid hours.
         if len(active_windows) > 1 and active_windows[0][0].source == "solar_surplus":
             plan_limit = getattr(plan, "max_grid_price_cents", None)
             grid_price_ok = (
                 not no_grid
-                and current_price_cents is not None
                 and (
-                    plan_limit is None
-                    or price_within_limit_cents(current_price_cents, plan_limit)
+                    is_time_critical
+                    or (
+                        current_price_cents is not None
+                        and (
+                            plan_limit is None
+                            or price_within_limit_cents(
+                                current_price_cents, plan_limit
+                            )
+                        )
+                    )
                 )
             )
             if grid_price_ok:
@@ -8461,6 +8528,7 @@ class AutoScheduleExecutor:
                 vehicle_vin or vehicle_id,
                 allowed=should_charge,
                 source=source,
+                must_reach=is_time_critical,
             )
 
         # Find current window (if in one)
@@ -8756,20 +8824,69 @@ class AutoScheduleExecutor:
             params["home_battery_floor"] = home_battery_floor
             params["home_battery_window"] = home_battery_window
 
+    async def charger_sharing_inputs(self, vehicle_id: str) -> Dict[str, Any]:
+        """Return a preview's planner inputs for cars sharing the supply.
+
+        The other cars' reservations are in amps on a shared circuit, so they
+        come with this charger's own power per amp.
+        """
+        settings = self.get_settings(vehicle_id)
+        capability = await self._resolve_effective_charger_capability(
+            vehicle_id, settings
+        )
+        max_amps = None
+        deadline_lead = timedelta(0)
+        wiring = (settings.voltage, settings.phases)
+        if capability and capability.get("capability_known"):
+            wiring = (capability["voltage"], capability["phases"])
+            circuit_limit = await resolve_circuit_planning_limit(
+                self, vehicle_id, settings, capability
+            )
+            max_amps = circuit_limit.others_max_amps
+            deadline_lead = circuit_limit.deadline_lead
+        return {
+            "reserved_ev_power_schedule": self._other_planned_ev_power_schedule(
+                vehicle_id, max_amps=max_amps
+            ),
+            "charging_power_step_kw": wiring[0] * wiring[1] / 1000.0,
+            "deadline_lead": deadline_lead,
+        }
+
     def _other_planned_ev_power_schedule(
         self,
         vehicle_id: str,
+        *,
+        max_amps: Optional[float] = None,
     ) -> _EVPowerReservations:
         """Sum other cars' simultaneous reservations over their actual windows.
 
         The result shares the site's import and solar budget, so it leaves out
         home battery windows. Its ``circuit`` counts every source, for the
-        shared charger circuit limit.
+        shared charger circuit limit. ``max_amps`` caps what the other cars
+        can hold together, because live control gives this car its even split
+        of a shared circuit whatever they planned.
         """
         grid = self._sum_other_ev_windows(vehicle_id, include_home_battery=False)
         circuit = self._sum_other_ev_windows(
             vehicle_id, include_home_battery=True, in_amps=True,
         )
+        if max_amps is not None:
+            circuit = _EVPowerReservations(
+                circuit.times,
+                tuple(min(amps, max_amps) for amps in circuit.powers_kw),
+            )
+            # Scale the power by the same cut in amps, so each car keeps its
+            # own wiring (single or three phase).
+            grid_amps = self._sum_other_ev_windows(
+                vehicle_id, include_home_battery=False, in_amps=True,
+            )
+            times = tuple(sorted({*grid.times, *grid_amps.times}))
+            grid = _EVPowerReservations(times, tuple(
+                grid.power_at(at) * min(
+                    1.0, max_amps / max(grid_amps.power_at(at), 1e-9)
+                )
+                for at in times
+            ))
         return _EVPowerReservations(grid.times, grid.powers_kw, circuit=circuit)
 
     def _sum_other_ev_windows(
@@ -8924,13 +9041,23 @@ class AutoScheduleExecutor:
             # demand and stretching the plan across hours it does not need.
             # The floor still governs the command path in _start_charging()
             # and _set_vehicle_charge_rate(), where the EVSE is present.
+            others_max_amps = None
+            deadline_lead = timedelta(0)
             if charger_capability is not None and charger_capability.get(
                 "capability_known"
             ):
                 charger_voltage = charger_capability["voltage"]
                 charger_phases = charger_capability["phases"]
+                # Cars power-sharing one circuit are each offered only a
+                # split of it while idle; plan from the whole circuit less
+                # the other cars' plans instead.
+                circuit_limit = await resolve_circuit_planning_limit(
+                    self, vehicle_id, settings, charger_capability
+                )
+                others_max_amps = circuit_limit.others_max_amps
+                deadline_lead = circuit_limit.deadline_lead
                 charger_power_kw = (
-                    charger_capability["max_charge_amps"]
+                    circuit_limit.amps
                     * charger_voltage
                     * charger_phases
                     / 1000.0
@@ -8963,13 +9090,17 @@ class AutoScheduleExecutor:
                 ),
                 charging_power_step_kw=charging_power_step_kw,
                 reserved_ev_power_schedule=(
-                    self._other_planned_ev_power_schedule(vehicle_id)
+                    self._other_planned_ev_power_schedule(
+                        vehicle_id,
+                        max_amps=others_max_amps,
+                    )
                 ),
                 no_grid=no_grid,
                 grid_after_floor=no_grid and not policy["stop_at_battery_floor"],
                 home_battery_floor_pct=policy["consume_battery_level"],
                 preserve_home_battery=policy["preserve_home_battery"],
                 home_battery_soc=getattr(self, "_home_battery_soc", None),
+                deadline_lead=deadline_lead,
             )
 
             plan.charger_power_kw = charger_power_kw
@@ -9938,7 +10069,7 @@ class AutoScheduleExecutor:
             _LOGGER.warning(
                 "Auto-schedule: %s is configured for %dA but its active "
                 "charger currently reports a %dA limit (%s); preserving the "
-                "live limit for planning and commands",
+                "live limit for commands",
                 vehicle_id,
                 settings.max_charge_amps,
                 effective_max_amps,

@@ -9,21 +9,21 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "084af962948841d7306862f3f3ae579ec0faf2a318ace7315ae7fff35859a9c0",
-      "const.py": "ce8a82f812fb08e2e2e22e6948f7c7f83807cbbac92492f801db5a146305a89d",
+      "config_flow.py": "d170c4b075394b52f21ddccbbac607b4d210489675c5f611d0f790f71b05ef13",
+      "const.py": "58c437e22cc5e3511627f1d177ee5c7a2d17a6588758df4bab23c78c669ea6b1",
       "battery_backend/profiles.py": "b8f6ca5c51957de5b35222d4dd23eeaa5e815babb3ec086aa5ae8c108ec5ae61",
       "battery_backend/discovery.py": "93d1076c674c458dcfb4a180501e6e86087de5f4c4715b94fee8614783440e79",
       "settings_metadata.py": "d2443be19209667762cf7750dd90099525d4cdbde5cce453eefdfafb6cf5a743",
-      "strings.json": "93a61a1d23778fa27c00f847c6892ffafdce40c50f45e75f68a2c7e045a4039f",
-      "translations/en.json": "93a61a1d23778fa27c00f847c6892ffafdce40c50f45e75f68a2c7e045a4039f",
-      "services.yaml": "352c833286713932656203dc77d8f004f316e3ebd233ad89d688cb63a6f073f8",
+      "strings.json": "59d01fcb2cdcd7830975665cce5c93d1db062b28674be1bac6a686b3b3be3a61",
+      "translations/en.json": "59d01fcb2cdcd7830975665cce5c93d1db062b28674be1bac6a686b3b3be3a61",
+      "services.yaml": "f91ba373d0359b5f8016e3947331ec50d183cd59bcbee3b77fed5daabcabf325",
       "switch.py": "17b340731c377abc00135504a3a0208b08bb901a01ad196d451953793e6a74de",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
       "number.py": "40580ccd7a21f43aa78d46c101c83f1da6a6eaf2f178d2ea8e2ecd299da14263",
       "sensor.py": "911cbe4652a2e1563cc7f2a2fd96b97f4b8777df0d56bc3f569da8e3aa0cc7b5",
-      "binary_sensor.py": "2a35b3dadb1a63f97f5ec8a1094c470d563717b87cceeb844b252894ccb049ae",
+      "binary_sensor.py": "9e30f56fc60218abd07f5b946961aef4531eb00e3dd2d73793ec0992fc4e3b64",
       "button.py": "69368d0dc0f8a1a9e336fed0da117103676670003db81d3360fc24bc0e6123b0",
-      "automations/actions.py": "8ee4d38fb8ff0aff2d664e6ccc42a749a35f106cba164ff572bda95aca8b0c3e",
+      "automations/actions.py": "62fb04edd3ea1ef1f1e7e8227eb0aff0d2a9ee4b975b9ef872798d7354d2ab79",
       "licensing/presentation.py": "86c40df621ad1a3c4d892da1d3989ed7fef405408e164e8ea171eb8dd380e76f",
       "amber_smartshift/__init__.py": "979f85cb66d8ca1e88394cb74ecc275645f2c7598aac3e65f43e4180293ee032",
       "amber_smartshift/client.py": "c713ecb9e1f3ea26ddea2d0b058dc69e779192cdd3a747ee8cf30277358620ec",
@@ -713,6 +713,7 @@
       "options.ev_charging.generic_charger_switch_entity": "Charger switch entity",
       "options.ev_charging.ocpp_enabled": "Enable OCPP charger integration",
       "options.ev_charging.ocpp_port": "OCPP WebSocket port (old setting)",
+      "options.ev_charging.sigenergy_backup_stop_enabled": "Stop the Tesla at this charger when it can't be reached",
       "options.ev_charging.sigenergy_charger_charge_power_limit_entity": "EVDC charge power limit entity",
       "options.ev_charging.sigenergy_charger_discharge_power_limit_entity": "EVDC discharge power limit entity",
       "options.ev_charging.sigenergy_charger_enabled": "Enable Sigenergy EV charger",
@@ -7073,6 +7074,16 @@
     {
       "scope": "options",
       "form": "ev_charging",
+      "field": "sigenergy_backup_stop_enabled",
+      "label": "Stop the Tesla at this charger when it can't be reached",
+      "page": "EV-Smart-Charging.md",
+      "source_line": 15967,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "ev_charging",
       "field": "sigenergy_charger_type",
       "label": "Sigenergy charger type",
       "page": "EV-Smart-Charging.md",
@@ -11996,6 +12007,10 @@
       "status": "documented"
     },
     "options.ev_charging.ocpp_port": {
+      "page": "EV-Smart-Charging",
+      "status": "documented"
+    },
+    "options.ev_charging.sigenergy_backup_stop_enabled": {
       "page": "EV-Smart-Charging",
       "status": "documented"
     },

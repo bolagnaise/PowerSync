@@ -71,6 +71,10 @@ async def _async_update_locked(
         )
     if "allow_parallel_charging" in updated_config:
         updated_config["allow_parallel_charging"] = bool(updated_config["allow_parallel_charging"])
+    if "raise_rate_when_export_blocked" in updated_config:
+        updated_config["raise_rate_when_export_blocked"] = (
+            updated_config["raise_rate_when_export_blocked"] is True
+        )
     if "max_battery_charge_rate_kw" in updated_config:
         updated_config["max_battery_charge_rate_kw"] = max(
             1, min(30, float(updated_config["max_battery_charge_rate_kw"]))

@@ -12417,6 +12417,13 @@ def _record_tesla_manual_key_failure(params: Dict[str, Any], error: Exception) -
         failure.update(provider="tesla", code="key_not_paired")
 
 
+async def _release_sigenergy_backup_stop(hass, config_entry, vehicle_vin, entity_id) -> None:
+    """Let the charger supply the car again after PowerSync's own backup stop."""
+    from ..sigenergy_backup_stop import async_release_backup_stop
+
+    await async_release_backup_stop(hass, config_entry, vehicle_vin, entity_id)
+
+
 @guard_ev_control
 async def _action_start_ev_charging(
     hass: HomeAssistant,
@@ -12708,6 +12715,10 @@ async def _action_start_ev_charging(
                 )
                 return False
         if _is_ble_available(hass, ble_prefix):
+            await _release_sigenergy_backup_stop(
+                hass, config_entry, vehicle_vin,
+                TESLA_BLE_SWITCH_CHARGER.format(prefix=ble_prefix),
+            )
             hass.data.setdefault(DOMAIN, {}).setdefault("_ev_ble_start_dispatched_at", {}).pop(ble_prefix, None)
             command_started_at = datetime.now(dt_timezone.utc)
             result, _ = await _run_ble_transport_command(
@@ -12763,6 +12774,11 @@ async def _action_start_ev_charging(
     if not charging_started and ev_provider in (EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH):
         if not request_authority():
             return None
+        await _release_sigenergy_backup_stop(
+            hass, config_entry, vehicle_vin, f"ha_tesla_ble.{vehicle_vin}"
+        )
+        if not request_authority():
+            return None
         from .ha_tesla_ble_commands import async_run_command
 
         handled, result = await async_run_command(
@@ -12775,6 +12791,11 @@ async def _action_start_ev_charging(
     # Teslemetry Bluetooth is the next local fallback. Its entity prefix is a
     # VIN, so never apply one vehicle's bridge to a different requested VIN.
     if not charging_started and ev_provider in (EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):
+        if not request_authority():
+            return None
+        await _release_sigenergy_backup_stop(
+            hass, config_entry, vehicle_vin, f"teslemetry_bluetooth.{vehicle_vin}"
+        )
         if not request_authority():
             return None
         found, result = await _run_modern_teslemetry_bluetooth(
@@ -12847,6 +12868,11 @@ async def _action_start_ev_charging(
                 return None
             if await _tesla_ha_command_entity(hass, config_entry, params, "start") != charge_switch_entity:
                 return False
+            await _release_sigenergy_backup_stop(
+                hass, config_entry, vehicle_vin, charge_switch_entity
+            )
+            if not request_authority():
+                return None
             try:
                 admitted = await prepare_ev_submission(hass, charge_switch_entity, operation="start")
             except SiteImportAdmissionDenied as error:
@@ -13459,7 +13485,13 @@ async def _action_stop_ev_charging(
 
         return False
     try:
-        return await _dispatch_post_native_handoff()
+        stopped = await _dispatch_post_native_handoff()
+        if not stopped:
+            from ..sigenergy_backup_stop import async_backup_stop
+
+            if await async_backup_stop(hass, config_entry, params):
+                return True
+        return stopped
     finally:
         if native_cleanup_handoff:
             _tesla_release_native_cleanup_handoff(
@@ -14178,12 +14210,14 @@ def record_smart_schedule_effective_authorization(
     *,
     allowed: bool,
     source: str,
+    must_reach: bool = False,
 ) -> None:
     """Publish one exact-VIN Smart Schedule execution decision.
 
     The optimizer plan is intentionally separate from the live executor. This
-    short-lived record lets dynamic rate control recognize the one case where
-    the live executor authorizes free grid charging outside its stored plan.
+    short-lived record lets dynamic rate control recognize the cases where the
+    live executor charges in a slot the optimizer left at zero: free grid
+    outside its stored plan, and a must-reach car whose own plan is newer.
     """
     normalized_vin = str(vehicle_id or "").upper()
     if not _is_explicit_tesla_vin(normalized_vin):
@@ -14193,15 +14227,22 @@ def record_smart_schedule_effective_authorization(
     )[normalized_vin] = {
         "allowed": bool(allowed),
         "source": str(source or ""),
+        "must_reach": bool(must_reach),
         "recorded_at": time.monotonic(),
     }
 
 
-def _smart_schedule_has_fresh_free_grid_authorization(
+def _smart_schedule_overrides_optimizer_zero(
     config_entry: ConfigEntry,
     vehicle_id: str,
 ) -> bool:
-    """Return whether the exact VIN has a fresh live free-grid decision."""
+    """Return whether the exact VIN's fresh decision outranks a planned zero.
+
+    The optimizer's zero for a must-reach car comes from the previous car plan
+    whenever the newer one charges now. Obeying it held the car at 0 A until
+    the next solve (live 2026-12-27). Site import, battery and shared circuit
+    limits still apply.
+    """
     normalized_vin = str(vehicle_id or "").upper()
     if not _is_explicit_tesla_vin(normalized_vin):
         return False
@@ -14216,7 +14257,13 @@ def _smart_schedule_has_fresh_free_grid_authorization(
         return False
     return bool(
         record.get("allowed")
-        and record.get("source") == "grid_free"
+        and (
+            record.get("source") == "grid_free"
+            or (
+                record.get("must_reach")
+                and str(record.get("source")).startswith("grid")
+            )
+        )
         and -1 <= age <= _SMART_SCHEDULE_AUTHORIZATION_MAX_AGE_SECONDS
     )
 
@@ -18745,7 +18792,7 @@ async def _update_smart_schedule_battery_target_group(
         if (
             planned_kw == 0
             and params.get("owner_mode") == "smart_schedule"
-            and _smart_schedule_has_fresh_free_grid_authorization(
+            and _smart_schedule_overrides_optimizer_zero(
                 config_entry, vehicle_id
             )
         ):
@@ -18992,6 +19039,7 @@ def _refresh_solar_surplus_runtime_params(
             "dual_vehicle_strategy": config.get("dual_vehicle_strategy", "priority_first"),
             "allow_parallel_charging": config.get("allow_parallel_charging", False),
             "max_battery_charge_rate_kw": config.get("max_battery_charge_rate_kw", 5.0),
+            "raise_rate_when_export_blocked": config.get("raise_rate_when_export_blocked", False),
             "max_export_price_cents": get_solar_surplus_max_export_price_cents(config),
         }
     )
@@ -20549,6 +20597,34 @@ async def _dynamic_ev_update_surplus(
         if load_probe_amps:
             # This is explicitly a finite experiment, never measured surplus.
             executable_available_amps = max(executable_available_amps, min(load_probe_amps, max_amps))
+            if optimizer_ceiling_amps is not None:
+                executable_available_amps = min(executable_available_amps, optimizer_ceiling_amps)
+
+    # With the export rule at never the meter cannot show spare solar, so the
+    # rate is raised in small steps instead. One car at a time: two would each
+    # read the other's step as their own result.
+    if (
+        params.get("raise_rate_when_export_blocked") is True
+        and load_probe_amps is None
+        and optimizer_ceiling_amps != 0
+        and effective_current_amps > 0
+        and not any(
+            other_id != vehicle_id and other.get("active") and (other.get("current_amps") or 0) > 0
+            for other_id, other in _dynamic_ev_state.get(entry_id, {}).items()
+        )
+    ):
+        from ..never_export_ramp import STATE_KEY, never_export_rate
+
+        ramp_amps = never_export_rate(
+            state.setdefault(STATE_KEY, {}), live_status,
+            current_amps=effective_current_amps, min_amps=min_amps, max_amps=max_amps,
+            amp_watts=voltage * phases,
+            ev_power_kw=observed_current_power_kw if current_vehicle_power_available else None,
+            changed_at=state.get("_ev_rate_changed_at"),
+            now=datetime.now(dt_timezone.utc),
+        )
+        if ramp_amps is not None:
+            executable_available_amps = ramp_amps
             if optimizer_ceiling_amps is not None:
                 executable_available_amps = min(executable_available_amps, optimizer_ceiling_amps)
 
@@ -23225,13 +23301,13 @@ async def _dynamic_ev_update(
     if (
         planned_ev_charge_kw == 0
         and params.get("owner_mode") == "smart_schedule"
-        and _smart_schedule_has_fresh_free_grid_authorization(
+        and _smart_schedule_overrides_optimizer_zero(
             config_entry, vehicle_id
         )
     ):
         _LOGGER.debug(
-            "Dynamic EV: ignoring conflicting optimizer zero for fresh "
-            "free-grid Smart Schedule authorization on %s",
+            "Dynamic EV: ignoring conflicting optimizer zero for the fresh "
+            "Smart Schedule decision on %s",
             vehicle_id,
         )
         planned_ev_charge_kw = None
@@ -24347,6 +24423,7 @@ async def _action_start_ev_charging_dynamic_locked(
             "dual_vehicle_strategy": params.get("dual_vehicle_strategy", "priority_first"),
             "allow_parallel_charging": params.get("allow_parallel_charging", False),
             "max_battery_charge_rate_kw": params.get("max_battery_charge_rate_kw", 5.0),
+            "raise_rate_when_export_blocked": params.get("raise_rate_when_export_blocked", False),
         }
         start_amps = 0  # Don't start immediately in solar surplus mode
         parallel_info = ""

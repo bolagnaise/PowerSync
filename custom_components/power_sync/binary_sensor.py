@@ -363,8 +363,8 @@ class ExportLimitClampedBinarySensor(_TeslaBinarySensorBase):
     """True while export at the gateway's site export limit is withholding solar.
 
     Tesla publishes no curtailment flag. This is inferred from power flows:
-    export at the native limit, Powerwall full and not discharging, solar
-    producing. It needs the paired local gateway for the limit itself.
+    export at the native limit (or blocked by the export rule), Powerwall full
+    and not discharging, solar producing. It needs the paired local gateway for the limit itself.
     """
 
     _attr_device_class = BinarySensorDeviceClass.RUNNING

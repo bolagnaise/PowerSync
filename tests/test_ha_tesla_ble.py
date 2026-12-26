@@ -603,3 +603,37 @@ def test_automation_trigger_does_not_read_out_of_range_as_away(make_car):
         car.hass, car.entry, "sensor.tesla_0000a1_charging_state")
     assert (state["location"], state["is_charging"]) == ("unknown", True)
     assert status.trigger_state(car.hass, car.entry, "sensor.other_charging_state") is None
+
+
+@pytest.mark.asyncio
+async def test_unreachable_car_is_stopped_at_its_sigenergy_charger(make_car, monkeypatch):
+    """Live 2026-12-26: the car started on plug-in while its Bluetooth was down."""
+    from test_ev_ocpp_actions import _FakeEvac
+
+    backup = importlib.import_module("power_sync.sigenergy_backup_stop")
+    evac = _FakeEvac()
+    monkeypatch.setattr(backup, "_controller", lambda _connection: evac)
+    monkeypatch.setattr(backup, "_CONFIRM_INTERVAL_SECONDS", 0)
+    car = make_car()
+    car.entry.options = {
+        "sigenergy_backup_stop_enabled": True, "sigenergy_charger_host": "192.0.2.10"}
+    params = {"vehicle_vin": VIN, "vehicle_id": VIN, "stop_untracked": True}
+
+    # Reachable: the car is controlled directly and the charger is not read.
+    assert await planner.is_ev_actively_charging(car.hass, car.entry, VIN) is False
+    assert evac.reads == 0
+
+    car.hass.states._states[SWITCH].state = "unavailable"
+    car.hass.states._states[TRACKER].state = "not_home"
+    car.age(3600)
+    car.age(3600, "vehicle_status")
+    assert await planner.is_ev_plugged_in(car.hass, car.entry, VIN) is True
+    assert await planner.is_ev_actively_charging(car.hass, car.entry, VIN) is True
+    assert await actions._action_stop_ev_charging(car.hass, car.entry, params) is True
+    assert (evac.commands, car.sent()) == (["stop"], [])
+
+    car.hass.states._states[SWITCH].state = "off"
+    car.report()
+    assert await actions._action_start_ev_charging(
+        car.hass, car.entry, {"vehicle_vin": VIN, "vehicle_id": VIN, "_user_initiated": True}) is True
+    assert (evac.commands, car.sent()) == (["stop", "start"], [("turn_on", None)])

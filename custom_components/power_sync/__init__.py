@@ -21950,7 +21950,14 @@ class ChargingScheduleView(HomeAssistantView):
                 # power while the command path remains fail-closed.
                 return configured_power_kw
 
-            max_amps = float(capability["max_charge_amps"])
+            from .automations.ev_shared_circuit_planning import (
+                resolve_circuit_planning_limit,
+            )
+
+            circuit_limit = await resolve_circuit_planning_limit(
+                executor, vehicle_id, settings, capability
+            )
+            max_amps = float(circuit_limit.amps)
             voltage = float(capability["voltage"])
             phases = int(capability["phases"])
             live_power_kw = max_amps * voltage * phases / 1000.0
@@ -21962,6 +21969,19 @@ class ChargingScheduleView(HomeAssistantView):
             pass
 
         return configured_power_kw
+
+    async def _get_charger_sharing_inputs(self, vehicle_id: str) -> dict[str, Any]:
+        """Return the executor's planner inputs for cars sharing the supply."""
+        from .automations.ev_charging_planner import get_auto_schedule_executor
+
+        executor = get_auto_schedule_executor()
+        if executor is None or getattr(executor, "hass", None) is not self._hass:
+            return {}
+        try:
+            return await executor.charger_sharing_inputs(vehicle_id)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            # A display-only preview must remain available without them.
+            return {}
 
     def _get_saved_max_grid_price(self, vehicle_id: str) -> Optional[float]:
         """Return the saved Smart Schedule price ceiling for a preview."""
@@ -22289,6 +22309,7 @@ class ChargingScheduleView(HomeAssistantView):
                 charger_power_kw=charger_power_kw,
                 max_grid_price_cents=max_grid_price_cents,
                 resolved_capacity=resolved_capacity,
+                **await self._get_charger_sharing_inputs(vehicle_id),
             )
 
             return web.json_response({
@@ -53957,6 +53978,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                 "dual_vehicle_strategy": surplus_config.get("dual_vehicle_strategy", "priority_first"),
                                 "allow_parallel_charging": allow_parallel,
                                 "max_battery_charge_rate_kw": surplus_config.get("max_battery_charge_rate_kw", 5.0),
+                                "raise_rate_when_export_blocked": surplus_config.get("raise_rate_when_export_blocked", False),
                             }
 
                             if vc.get("vehicle_id"):
@@ -57834,3 +57856,10 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
             await Store(hass, 1, f"power_sync.chatgpt_auth.{entry.entry_id}", private=True, atomic_writes=True).async_remove()
         except Exception:
             _LOGGER.warning("ChatGPT credential storage could not be removed")
+    try:
+        from homeassistant.helpers.storage import Store
+        from .sigenergy_backup_stop import store_key
+
+        await Store(hass, 1, store_key(entry.entry_id)).async_remove()
+    except Exception:
+        _LOGGER.debug("Sigenergy backup stop record could not be removed", exc_info=True)
