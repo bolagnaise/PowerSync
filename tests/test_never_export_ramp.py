@@ -1,4 +1,4 @@
-"""Stepped EV rate while a Tesla export rule hides spare solar (Discord #461)."""
+"""EV rate search while a Tesla export rule hides spare solar (Discord #461, #244)."""
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,9 +32,9 @@ def _rate(memory=None, *, amps=10, minimum=5, maximum=32, watts=240, draw=None,
     )
 
 
-def test_steps_up_one_amp_when_settled_and_covered():
-    assert _rate() == 11
-    assert _rate(changed=None) == 11
+def test_goes_straight_to_the_highest_rate_when_settled_and_covered():
+    assert _rate() == 32
+    assert _rate(changed=None) == 32
     assert _rate(amps=32) == 32
 
 
@@ -83,9 +83,46 @@ def test_leaves_ordinary_control_in_charge(case):
 def test_steps_back_at_once_for_a_whole_amp_and_then_waits():
     memory = {}
     assert _rate(memory, battery_power=700.0, is_curtailed=False) == 7
-    assert _rate(memory, amps=7) == 7
+    assert _rate(memory, amps=7, changed=30) == 7
     later = NOW + timedelta(minutes=21)
-    assert _rate(memory, amps=7, now=later, site_measured_at=later) == 8
+    assert _rate(memory, amps=7, now=later, site_measured_at=later) == 32
+
+
+SHORT = {"battery_power": 1200.0, "is_curtailed": False}
+
+
+def test_a_drop_that_went_too_far_is_recovered_in_growing_steps():
+    memory = {}
+    assert _rate(memory) == 32
+    assert _rate(memory, amps=32, changed=20, battery_power=5000.0, is_curtailed=False) == 11
+    # Still catching up on the next reading: another drop keeps the recovery.
+    assert _rate(memory, amps=11, changed=20, **SHORT) == 6
+    assert _rate(memory, amps=6) == 7
+    assert _rate(memory, amps=6) == 7  # delayed by the caller: not a bigger step
+    assert _rate(memory, amps=7) == 9
+    assert _rate(memory, amps=9) == 13
+    assert _rate(memory, amps=13, changed=20, **SHORT) == 8
+    # One failed step ends the search until the cooldown has passed.
+    assert _rate(memory, amps=8) == 8
+    later = NOW + timedelta(minutes=21)
+    assert _rate(memory, amps=8, now=later, site_measured_at=later) == 32
+
+
+def test_recovery_stays_below_the_rate_that_fell_short():
+    memory = {}
+    assert _rate(memory, amps=12, **SHORT) == 7
+    for amps, expected in ((7, 8), (8, 10), (10, 11), (11, 11)):
+        assert _rate(memory, amps=amps) == expected
+
+
+def test_a_trial_may_dip_the_battery_a_little_but_not_repeat_at_once():
+    memory = {}
+    assert _rate(memory) == 32
+    assert _rate(memory, amps=32, battery_soc=98.0, battery_power=5000.0, is_curtailed=False) == 11
+    assert _rate(memory, amps=11, battery_soc=98.0, is_curtailed=False) == 11
+    assert _rate(memory, amps=11, battery_soc=96.0, is_curtailed=False) is None
+    assert _rate(memory, amps=11, battery_soc=98.0) is None
+    assert _rate(memory, amps=11) == 11
 
 
 def test_a_small_shortfall_needs_two_readings_a_minute_apart():
@@ -114,3 +151,31 @@ def test_steps_back_no_further_than_the_minimum_then_leaves_the_stop_delay():
 def test_resumes_the_minimum_after_a_brief_dip_but_not_after_a_shortfall():
     assert _rate(amps=1) == 5
     assert _rate({"stepped_back_at": NOW - timedelta(minutes=2)}, amps=1) is None
+
+
+def test_a_limited_recovery_step_that_falls_short_also_ends_the_search():
+    memory = {}
+    assert _rate(memory) == 32
+    assert _rate(memory, amps=32, changed=20, battery_power=5000.0, is_curtailed=False) == 11
+    assert _rate(memory, amps=11) == 12
+    assert _rate(memory, amps=12) == 14
+    # A shared circuit allowed only 13 A of that raise.
+    assert _rate(memory, amps=13, changed=20, battery_power=300.0, is_curtailed=False) == 12
+    assert _rate(memory, amps=12) == 12
+
+
+def test_an_interrupted_trial_does_not_start_another_at_once():
+    memory = {}
+    assert _rate(memory) == 32
+    assert _rate(memory, amps=32, changed=5, tesla_export_blocked=False) is None
+    # Ordinary control cut the car meanwhile: recover in small steps instead.
+    assert _rate(memory, amps=5) == 6
+    assert _rate(memory, amps=6) == 8
+    later = NOW + timedelta(minutes=21)
+    assert _rate(memory, amps=8, now=later, site_measured_at=later) == 32
+
+
+def test_a_trial_the_caller_delayed_is_asked_for_again():
+    memory = {}
+    assert _rate(memory) == 32
+    assert _rate(memory) == 32

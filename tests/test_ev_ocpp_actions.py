@@ -4035,19 +4035,23 @@ def test_tesla_never_export_rule_starts_and_holds_surplus_charging(
         assert 0 not in amps
 
 
-def test_blocked_export_ramp_finds_hidden_solar_one_amp_at_a_time(monkeypatch):
-    """Discord #461: 7.6 kW was spare, but the car stayed at its minimum."""
+@pytest.mark.parametrize(("solar_kw", "best_amps"), [(9.9, 31), (5.9, 15), (14.0, 32)])
+def test_blocked_export_ramp_settles_within_minutes(monkeypatch, solar_kw, best_amps):
+    """Discord #244: climbing 1 A at a time used up the last hours of sun."""
     rates, plant = _run_blocked_export_plant(
-        monkeypatch, export_rule="never", solar_at=lambda _s: 9.9, minutes=50, raise_rate=True,
+        monkeypatch, export_rule="never", solar_at=lambda _s: solar_kw, minutes=20, raise_rate=True,
     )
-    first = next(i for i, (_at, value) in enumerate(rates) if value == 5)
-    steps = rates[first:]
-    for (at, amps), (next_at, next_amps) in zip(steps, steps[1:]):
-        if next_amps > amps:
-            assert next_amps == amps + 1
-            assert next_at - at >= 45
-    assert 30 <= steps[-1][1] <= 32
-    assert plant["worst_battery_kw"] <= 0.24
+    last_minimum = max(i for i, (_at, value) in enumerate(rates) if value == 5)
+    steps = rates[last_minimum:]
+    assert steps[1][1] == 32
+    assert steps[1][0] - steps[0][0] <= 60
+    settled = [value for at, value in steps if at <= steps[0][0] + 5 * 60][-1]
+    assert abs(settled - best_amps) <= 1
+    assert abs(steps[-1][1] - best_amps) <= 1
+    # Only the first trial draws hard, and only until the next usable reading.
+    if len(steps) > 2:
+        assert steps[2][0] - steps[1][0] <= 30
+    assert plant["ev_kw"] > 0
     assert 0 not in [value for _at, value in steps]
 
 
@@ -4061,9 +4065,10 @@ def test_blocked_export_ramp_does_not_hunt_when_the_voltage_is_higher(monkeypatc
     steps = rates[first:]
     raises = [(at, b) for (_t, a), (at, b) in zip(steps, steps[1:]) if b > a]
     assert all(later - earlier >= 45 for (earlier, _a), (later, _b) in zip(raises, raises[1:]))
+    # One small recovery step after the first drop, then nothing for 20 minutes.
     cuts = [at for (_t, a), (at, b) in zip(steps, steps[1:]) if b < a]
-    for cut_at in cuts:
-        assert not any(cut_at < at < cut_at + 20 * 60 for at, _value in raises)
+    assert len([at for at, _value in raises if cuts[0] < at < cuts[0] + 20 * 60]) == 1
+    assert not any(cuts[1] < at < cuts[1] + 20 * 60 for at, _value in raises)
     assert steps[-1][1] in (13, 14, 15)
 
 
@@ -4088,8 +4093,8 @@ def test_blocked_export_ramp_backs_off_when_solar_falls_then_waits(monkeypatch):
     # One reading is enough for a large shortfall; 4.7 kW leaves 10 A.
     assert after[0][0] - cloud_at <= 10
     assert after[-1][1] in (10, 11)
-    # The next step up waits out the 20 minute cooldown.
-    assert all(later[1] <= earlier[1] for earlier, later in zip(after, after[1:]))
+    # One small recovery step, then no trial until the 20 minute cooldown ends.
+    assert [value for _at, value in after] == [10, 11, 10]
     assert plant["ev_kw"] > 0
 
 
