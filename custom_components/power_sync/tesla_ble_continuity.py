@@ -1,4 +1,10 @@
-"""Authenticate a re-added ESPHome producer for an explicitly held Stop."""
+"""Authenticate a re-added ESPHome producer for explicitly held Stops.
+
+``Continuity`` proves the bridge's original encryption key. ``AddressContinuity``
+covers a re-flashed bridge, whose key was erased: it matches the hardware (MAC)
+address instead. That is weaker, so it is limited to Stops and never replaces
+the bridge's own locked reboot and fresh stopped-vehicle proof.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -16,6 +22,7 @@ CHALLENGE_KEY = "_ble_stop_continuity_challenge"
 CHALLENGE_SECONDS = 20 * 60
 PURPOSE = b"PowerSync ESPHome Stop continuity v1\0"
 BINDING_PURPOSE = b"PowerSync ESPHome Stop continuity binding v1\0"
+ADDRESS_METHOD = "hardware_address"
 
 
 def _decode_key(value):
@@ -33,6 +40,39 @@ def _mac(value):
     return normalized if re.fullmatch(r"[0-9a-f]{12}", normalized) else None
 
 
+def _bridge_mac(bridge):
+    """The address on both the ESPHome entry and its Charger switch, if they agree."""
+    # ESPHome unique IDs start with the address, then "/" or (older HA) "-".
+    leading = re.match(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?=[/-])|[0-9A-Fa-f]{12}(?=[/-])",
+                       bridge.identity["unique_id"])
+    mac = _mac(getattr(bridge.config_entry, "unique_id", None))
+    return mac if (getattr(bridge.config_entry, "domain", None) == "esphome"
+                   and leading and mac == _mac(leading.group())) else None
+
+
+def _same_node(bridge, identity):
+    """The live Charger switch, or that same switch under a removed ESPHome entry."""
+    return identity == bridge.identity or _replaced_entry(bridge, identity)
+
+
+def _replaced_entry(bridge, identity):
+    live = bridge.identity
+    return bool(
+        isinstance(identity, dict)
+        and isinstance(identity.get("config_entry_id"), str) and identity["config_entry_id"]
+        and identity["config_entry_id"] != live["config_entry_id"]
+        and identity == live | {"config_entry_id": identity["config_entry_id"]}
+        and bridge.hass.config_entries.async_get_entry(identity["config_entry_id"]) is None
+    )
+
+
+def _ref_identity(ref):
+    """The Charger switch identity saved with a Stop or its quarantine."""
+    if ref.get("hazard_id") is None:
+        return (ref.get("route") or {}).get("entity_identity")
+    return ((ref.get("binding") or {}).get("entities") or {}).get("charger")
+
+
 def _device_key(hass, config_entry):
     key = _decode_key(config_entry.data.get("noise_psk"))
     if key is None or any(
@@ -47,10 +87,24 @@ def _binding(key, salt):
     return hmac.digest(key, BINDING_PURPOSE + salt.encode("ascii"), "sha256").hex()
 
 
+def proof_originals(proof):
+    """The replaced bridge identities covered by a saved continuity proof."""
+    if not isinstance(proof, dict):
+        return []
+    return proof.get("originals") if proof.get("method") == ADDRESS_METHOD else [proof.get("original")]
+
+
 def released_binding_matches(bridge, proof):
-    """Require the same configured key when resuming a durable release."""
+    """Require the same configured key or address when resuming a durable release."""
     if not isinstance(proof, dict) or proof.get("current") != bridge.identity:
         return False
+    if proof.get("method") == ADDRESS_METHOD:
+        originals = proof.get("originals")
+        return bool(
+            isinstance(originals, list) and originals
+            and all(_replaced_entry(bridge, item) for item in originals)
+            and proof.get("mac") is not None and proof["mac"] == _bridge_mac(bridge)
+        )
     original = proof.get("original")
     if (not isinstance(original, dict) or not isinstance(original.get("config_entry_id"), str)
             or bridge.hass.config_entries.async_get_entry(original["config_entry_id"]) is not None
@@ -72,6 +126,18 @@ class Continuity:
     refs: list
     key: bytes = field(repr=False)
     mac: str
+
+    @property
+    def originals(self):
+        return [self.original]
+
+    def historical_producer(self, _ref):
+        return self.original
+
+    def covers_scope(self, proof, previous, refs):
+        """Whether a held incident's saved proof still covers this exact retry."""
+        return (previous == refs and released_binding_matches(self.bridge, proof)
+                and proof.get("original") == self.original)
 
     def current(self):
         hass = self.bridge.hass
@@ -103,22 +169,114 @@ class Continuity:
 
     async def authenticate(self):
         """Prove the original key works against the live node on a fresh API connection."""
-        from aioesphomeapi import APIClient, APIConnectionError
+        await _authenticate(self.bridge.continuity_endpoint, base64.b64encode(self.key).decode("ascii"), self.mac)
 
-        host, port = self.bridge.continuity_endpoint
-        if not isinstance(host, str) or not host or type(port) is not int or not 1 <= port <= 65535:
-            raise StopRecoveryRefused("bridge_api_unavailable")
-        client = APIClient(host, port, None, noise_psk=base64.b64encode(self.key).decode("ascii"))
-        try:
-            async with asyncio.timeout(12):
-                await client.connect(login=True)
-                info = await client.device_info()
-            if _mac(info.mac_address) != self.mac:
-                raise StopRecoveryRefused("authenticated_bridge_mismatch")
-        except (APIConnectionError, OSError, TimeoutError):
-            raise StopRecoveryRefused("original_bridge_authentication_failed") from None
-        finally:
-            await client.disconnect(force=True)
+
+async def _authenticate(endpoint, noise_psk, mac):
+    """Read the live node's address over a fresh API connection."""
+    from aioesphomeapi import APIClient, APIConnectionError
+
+    host, port = endpoint
+    if not isinstance(host, str) or not host or type(port) is not int or not 1 <= port <= 65535:
+        raise StopRecoveryRefused("bridge_api_unavailable")
+    client = APIClient(host, port, None, noise_psk=noise_psk)
+    try:
+        async with asyncio.timeout(12):
+            await client.connect(login=True)
+            info = await client.device_info()
+        if _mac(info.mac_address) != mac:
+            raise StopRecoveryRefused("authenticated_bridge_mismatch")
+    except (APIConnectionError, OSError, TimeoutError):
+        raise StopRecoveryRefused("original_bridge_authentication_failed") from None
+    finally:
+        await client.disconnect(force=True)
+
+
+@dataclass(frozen=True)
+class AddressContinuity:
+    """The same board after a re-flash, matched by its hardware address."""
+
+    bridge: object
+    originals: list
+    mac: str
+    noise_psk: object = field(repr=False)
+
+    def historical_producer(self, ref):
+        return _ref_identity(ref)
+
+    def current(self):
+        data = self.bridge.config_entry.data
+        return bool(
+            all(_replaced_entry(self.bridge, item) for item in self.originals)
+            and _bridge_mac(self.bridge) == self.mac
+            and (data.get("noise_psk") or None) == self.noise_psk
+            and self.bridge.continuity_endpoint == (data.get("host"), data.get("port", 6053))
+        )
+
+    def record_matches(self, entry, record):
+        """Match the saved Stop to this board.
+
+        The saved pairing digest is deliberately not required. Re-flashing often
+        means re-entering the bridge prefix or car mapping, and an old Stop can
+        only have reached this board. The VIN comes from the bridge's own proof.
+        """
+        from . import tesla_ev_recovery as manager
+
+        route = record.get("route") or {}
+        identity = route.get("entity_identity")
+        return (
+            record.get("operation") == "stop"
+            and route.get("kind") == "ble" and route.get("prefix") == self.bridge.prefix
+            and _same_node(self.bridge, identity)
+            and route.get("entity_id") == identity["entity_id"]
+            and route.get("producer_identity") == manager._producer_identity(None, identity)
+            and route.get("session_anchor") is None
+            and route.get("session_scope") is None
+        )
+
+    def covers_scope(self, proof, _previous, _refs):
+        """A changed Stop list is still checked record by record by the caller."""
+        return (isinstance(proof, dict) and proof.get("method") == ADDRESS_METHOD
+                and released_binding_matches(self.bridge, proof)
+                and all(item in proof["originals"] for item in self.originals))
+
+    def may_rebind(self, incident, vehicles):
+        """An earlier held attempt on this same board can continue after a re-flash."""
+        producers = incident.get("current_candidate_producers")
+        return bool(isinstance(producers, list) and len(producers) == 1
+                    and _same_node(self.bridge, producers[0])
+                    and incident.get("current_candidate_vehicles") == vehicles)
+
+    async def verify(self):
+        await _authenticate(self.bridge.continuity_endpoint, self.noise_psk, self.mac)
+        if not self.bridge.current():
+            raise StopRecoveryRefused("recovery_scope_changed")
+        return {"method": ADDRESS_METHOD, "originals": self.originals,
+                "current": self.bridge.identity, "mac": self.mac}
+
+
+def resolve_address_continuity(bridge, refs):
+    """Match every retained Stop on this bridge to the same re-flashed board."""
+    originals = []
+    for ref in refs:
+        if ref.get("hazard_id") is None:
+            if ref.get("operation") != "stop":
+                raise StopRecoveryRefused("non_stop_or_unproven_history")
+        elif ref.get("kind") != "ble_quarantine":
+            raise StopRecoveryRefused("related_ble_quarantine_mismatch")
+        identity = _ref_identity(ref)
+        if not _same_node(bridge, identity):
+            raise StopRecoveryRefused("original_bridge_registry_mismatch")
+        if identity != bridge.identity and identity not in originals:
+            originals.append(identity)
+    if not originals:
+        raise StopRecoveryRefused("bridge_was_not_replaced")
+    mac = _bridge_mac(bridge)
+    if mac is None:
+        raise StopRecoveryRefused("current_bridge_registry_mismatch")
+    data = bridge.config_entry.data
+    bridge.continuity_endpoint = (data.get("host"), data.get("port", 6053))
+    return AddressContinuity(bridge, originals, mac, data.get("noise_psk") or None)
 
 
 def resolve_continuity(bridge, refs):

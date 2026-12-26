@@ -163,15 +163,16 @@ recover_ble_stop_history:
 
 recover_readded_ble_stop:
   name: Recover a Stop on a re-added ESPHome bridge
-  description: Home Assistant owner action for one unknown Stop. Prepare a challenge and use a local backup from before the bridge was re-added to verify its original device-specific key.
+  description: Home Assistant owner action for held Stops. After re-flashing a bridge, choose recover_reflashed to match the same board by its hardware address. If the bridge kept its encryption key, prepare a challenge and use a local backup to verify one Stop instead.
   fields:
     step:
       name: Step
-      description: Prepare the challenge or recover using the local backup tool's response.
+      description: Choose recover_reflashed after re-flashing the bridge; no backup is needed. Otherwise prepare the challenge, then recover using the local backup tool's response.
       required: true
       selector:
         select:
           options:
+            - recover_reflashed
             - prepare
             - recover
     inventory:
@@ -281,6 +282,14 @@ set_native_site_limits:
           max: 1000000
           step: 1
           unit_of_measurement: W
+    clear_import_limit:
+      description: Remove the gateway's import limit. Use only with the set operation and without import_limit_w.
+      selector:
+        boolean:
+    clear_export_limit:
+      description: Remove the gateway's export limit. Use only if your network approval allows it, with the set operation and without export_limit_w.
+      selector:
+        boolean:
     request_id:
       required: true
       selector:

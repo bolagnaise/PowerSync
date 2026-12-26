@@ -2891,6 +2891,41 @@ def test_gateway_confirmation_result_shows_beside_its_button():
     assert all(out.values()), out
 
 
+def test_site_limits_can_be_removed_only_after_an_explicit_warning():
+    """Ticket 244: clear a gateway site limit from the dashboard."""
+    out = _run_board(r'''
+(async () => {
+  const c=new (registry.get('power-sync-advanced-controls'))();c.entryId='entry';
+  const posts=[];let cleared=false,supported=true,snapshots=[];
+  c.hass={callApi:async(method,path,body)=>{
+    if(method==='POST'){posts.push(body);cleared=true;return {success:true};}
+    if(path.includes('battery_dispatch'))return {schema_version:1,capabilities:{battery_output:{supported:false}}};
+    if(path.includes('native_site_limits'))return {schema_version:1,configuration_revision:'cfg',approval_revision:'a',snapshots,
+      limits:{import_limit_w:{value_w:14000,unlimited:false},export_limit_w:{value_w:cleared?null:5000,unlimited:cleared}},
+      capabilities:{readable:true,writable:true,unlimited_supported:supported}};
+    return {schema_version:1,capabilities:{writable:true}};
+  }};
+  await c._act('refresh');
+  const offered=c.innerHTML.includes('Remove import limit')&&c.innerHTML.includes('Remove export limit')&&c.innerHTML.includes('export 5000 W');
+  c._draft.clear_export_limit=true;c._draft.export_limit_w='6000';await c._act('set');
+  const mixed=c._message.includes('not both')&&posts.length===0;
+  c._draft.export_limit_w='';await c._act('set');
+  const warned=c._message.includes('removes the export limit')&&c._message.includes('network approval')&&posts.length===0;
+  await c._act('set');
+  const sent=posts.length===1&&posts[0].clear_export_limit===true&&!('export_limit_w' in posts[0])&&!('clear_import_limit' in posts[0]);
+  const shown=c.innerHTML.includes('export no limit')&&c.innerHTML.includes('import 14000 W')&&c._draft.clear_export_limit===false;
+  // Snapshots saved before this option have only the raw gateway value.
+  snapshots=[{snapshot_id:'s1',baseline:{export_limit_w:{present:true,raw:-1000000000,value_w:null}}}];
+  await c._act('refresh');await c._act('restore:s1');const restoreWarned=c._message.includes('removes the export limit');
+  snapshots=[{snapshot_id:'s2',baseline:{export_limit_w:{present:true,raw:-5,value_w:5000}}}];
+  await c._act('refresh');await c._act('restore:s2');const restorePlain=c._message==='Tap the same button again to confirm.'&&posts.length===1;
+  supported=false;await c._act('refresh');const hidden=!c.innerHTML.includes('Remove export limit');
+  console.log(JSON.stringify({offered,mixed,warned,sent,shown,restoreWarned,restorePlain,hidden}));
+})().catch(e=>{console.error(e);process.exitCode=1});
+''')
+    assert all(out.values()), out
+
+
 def test_advanced_controls_start_independent_reads_once_per_entry_on_connection():
     out = _run_board(r'''
 (async () => {

@@ -378,7 +378,7 @@ def _resolve_inventory(hass, entry, inventory, bridges=None, *, allow_positive=F
             historical_producer = bridge.identity
         else:
             compatible = bridge.current() and continuity.record_matches(entry, record)
-            historical_producer = continuity.original
+            historical_producer = continuity.historical_producer(ref)
         if not compatible or not manager._liability_matches_stock_scope(ref, historical_producer):
             raise StopRecoveryRefused("non_stop_or_unproven_history")
         # An authoritative old VIN is a hard boundary, never overridden by an
@@ -397,13 +397,14 @@ def _resolve_inventory(hass, entry, inventory, bridges=None, *, allow_positive=F
     return bridges, selected, affected
 
 
-def _check_other_entries(hass, runtime, bridges, original_producer=None):
+def _check_other_entries(hass, runtime, bridges, original_producers=()):
     from . import tesla_ev_recovery as manager
 
     identities = [bridge.identity for bridge in bridges.values()]
-    identities.extend(bridge.continuity.original for bridge in bridges.values() if bridge.continuity is not None)
-    if original_producer is not None:
-        identities.append(original_producer)
+    for bridge in bridges.values():
+        if bridge.continuity is not None:
+            identities.extend(bridge.continuity.originals)
+    identities.extend(original_producers)
     for other in hass.data.get(DOMAIN, {}).values():
         if not isinstance(other, dict) or other is runtime or manager.RECOVERY_KEY not in other:
             continue
@@ -425,8 +426,14 @@ async def async_recover_ble_history(hass, entry, inventory, *, confirm_complete_
 
 async def async_recover_readded_ble_stop(hass, entry, inventory, *, confirm_complete_history=False,
                                         step=None, response=None):
-    """Prepare or execute owner-approved recovery for one re-added ESPHome Stop."""
-    if step not in ("prepare", "recover") or (step == "prepare" and response is not None):
+    """Owner-approved recovery for Stops held on a re-added ESPHome bridge.
+
+    ``prepare`` and ``recover`` verify one Stop with the original encryption key.
+    ``recover_reflashed`` covers every held Stop on a board whose key was erased,
+    matched by its hardware address.
+    """
+    if (step not in ("prepare", "recover", "recover_reflashed")
+            or (step != "recover" and response is not None)):
         raise StopRecoveryRefused("invalid_bridge_continuity_step")
     return await async_recover_ble_stops(
         hass, entry, inventory, confirm_complete_history=confirm_complete_history,
@@ -458,12 +465,17 @@ async def async_recover_ble_stops(hass, entry, inventory, *, confirm_complete_hi
         live_refs = _scoped_refs(_live_refs(runtime), bridges, _configured_prefixes(hass, entry))
         continuity = None
         if _continuity_step is not None:
-            from .tesla_ble_continuity import prepare_challenge, resolve_continuity, verify_challenge
+            from .tesla_ble_continuity import (
+                prepare_challenge, resolve_address_continuity, resolve_continuity, verify_challenge,
+            )
 
             if len(bridges) != 1:
                 raise StopRecoveryRefused("one_retained_ble_stop_required")
             bridge = next(iter(bridges.values()))
-            continuity = bridge.continuity = resolve_continuity(bridge, live_refs)
+            if _continuity_step != "recover_reflashed":
+                continuity = bridge.continuity = resolve_continuity(bridge, live_refs)
+            elif live_refs:  # none left: finish an interrupted unlock below
+                continuity = bridge.continuity = resolve_address_continuity(bridge, live_refs)
         if not live_refs:
             if continuity is None:
                 await _settle_unsent_inventory_holds(hass, entry, runtime)
@@ -480,7 +492,10 @@ async def async_recover_ble_stops(hass, entry, inventory, *, confirm_complete_hi
         elif _continuity_step == "prepare":
             return prepare_challenge(runtime, continuity, scope_digest)
         else:
-            continuity_proof = await verify_challenge(runtime, continuity, scope_digest, _continuity_response)
+            if _continuity_step == "recover_reflashed":
+                continuity_proof = await continuity.verify()
+            else:
+                continuity_proof = await verify_challenge(runtime, continuity, scope_digest, _continuity_response)
             if (manager._runtime(hass, entry) is not runtime or _configuration(entry) != config
                     or _scoped_refs(_live_refs(runtime), bridges, _configured_prefixes(hass, entry)) != refs
                     or any(manager._owner_snapshot(hass, entry, vid) != owner for vid, owner in owners.items())):
@@ -508,6 +523,12 @@ async def async_recover_ble_stops(hass, entry, inventory, *, confirm_complete_hi
                     hass, entry, runtime, incident, snapshot["revision"],
                     scope, bridges, affected, refs,
                 )
+            elif (_continuity_step == "recover_reflashed"
+                    and not continuity.covers_scope(basis.get("producer_continuity"), None, refs)):
+                if incident.get("phase") != "held" or not continuity.may_rebind(incident, list(affected.values())):
+                    raise StopRecoveryRefused("another_recovery_scope_is_held")
+                await _rebind_held_scope(hass, entry, runtime, incident, snapshot["revision"],
+                                         scope, bridges, affected, refs)
         else:
             incident = await manager.async_record_evidence_loss(
                 hass, entry, kind="evidence_lost", covered_attempts=refs,
@@ -550,14 +571,21 @@ async def _adopt_held_stock_scope(hass, entry, runtime, candidate, revision,
     bridge = bridges.get(prefix)
     if bridge is None:
         raise StopRecoveryRefused("another_recovery_scope_is_held")
-    expected_producer = bridge.continuity.original if bridge.continuity is not None else bridge.identity
+    expected_producers = [bridge.identity] if bridge.continuity is None else bridge.continuity.originals
     if (affected.get(prefix) != bridge.vin
             or candidate.get("current_candidate_vehicles") != [bridge.vin]
             or producer.get("vin") != bridge.vin
-            or any(producer.get(field) != value for field, value in expected_producer.items())
+            or not any(all(producer.get(field) == value for field, value in expected.items())
+                       for expected in expected_producers)
             or any(ref.get("vehicle_id") != bridge.vin
                    or not manager._liability_matches_stock_scope(ref, producer) for ref in stock_refs)):
         raise StopRecoveryRefused("another_recovery_scope_is_held")
+    await _rebind_held_scope(hass, entry, runtime, candidate, revision, scope, bridges, affected, refs)
+
+
+async def _rebind_held_scope(hass, entry, runtime, candidate, revision, scope, bridges, affected, refs):
+    """Move one validated held incident to the scope now being recovered."""
+    from . import tesla_ev_recovery as manager
 
     async with manager._journal_lock(runtime):
         state = runtime[manager._SIDECAR_STATE_KEY]
@@ -612,12 +640,10 @@ async def _refresh_held_scope(hass, entry, runtime, incident_id, inventory, brid
             raise StopRecoveryRefused("recovery_scope_changed")
         previous = selected.get("liability_refs")
         if basis.get("producer_continuity") is not None or any(b.continuity is not None for b in bridges.values()):
-            from .tesla_ble_continuity import released_binding_matches
-
             bridge = next(iter(bridges.values()))
             proof = basis.get("producer_continuity")
-            if (len(bridges) != 1 or bridge.continuity is None or previous != refs
-                    or not released_binding_matches(bridge, proof) or proof.get("original") != bridge.continuity.original):
+            if (len(bridges) != 1 or bridge.continuity is None
+                    or not bridge.continuity.covers_scope(proof, previous, refs)):
                 raise StopRecoveryRefused("retained_recovery_scope_changed")
         if previous == refs:
             return
@@ -933,13 +959,15 @@ async def _resume_released(hass, entry, runtime, bridges, inventory, *, expected
     binding = selected.get("resume_binding", {})
     proofs = selected.get("reconciliation_evidence", {})
     continuity_proof = selected["scope_basis"].get("producer_continuity")
-    original_producer = None
+    original_producers = []
     if continuity_proof is not None:
-        from .tesla_ble_continuity import released_binding_matches
+        from .tesla_ble_continuity import proof_originals, released_binding_matches
 
         if not isinstance(continuity_proof, dict) or len(bridges) != 1:
             raise StopRecoveryRefused("completed_recovery_binding_changed")
-        original_producer = continuity_proof.get("original")
+        original_producers = proof_originals(continuity_proof)
+        if not isinstance(original_producers, list):
+            raise StopRecoveryRefused("completed_recovery_binding_changed")
 
     if (set(proofs) != set(bridges) or binding.get("config_digest") != manager._digest(_configuration(entry))
             or selected.get("current_candidate_producers") != [b.identity for b in bridges.values()]):
@@ -952,7 +980,7 @@ async def _resume_released(hass, entry, runtime, bridges, inventory, *, expected
 
     def current():
         try:
-            _check_other_entries(hass, runtime, bridges, original_producer)
+            _check_other_entries(hass, runtime, bridges, original_producers)
             incident = runtime[manager._SIDECAR_STATE_KEY]["incidents"][incident_id]
             return bool(manager._runtime(hass, entry) is runtime and manager._sidecar_ready(runtime)
                 and not runtime.get(manager._RECOVERY_STOPPING_KEY)

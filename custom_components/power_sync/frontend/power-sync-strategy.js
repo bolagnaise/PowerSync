@@ -1787,7 +1787,7 @@ class PowerSyncBatteryHealth extends HTMLElement {
               </div>
             </div>
             ${packs.length ? `<div class="packs">${packs.map(pack => this._renderPack(pack)).join('')}</div>` : ''}
-            ${hasCapacity && displayedPackCount > packs.length ? `<div class="note">${packs.length} of ${displayedPackCount} packs reported individually; aggregate capacity includes all ${displayedPackCount}.</div>` : ''}
+            ${hasCapacity && displayedPackCount > packs.length ? `<div class="note">${packs.length} of ${displayedPackCount} packs reported individually; capacity is the site total from the source and can leave out a pack that has dropped out.</div>` : ''}
             ${hasFollower ? '<div class="note">Follower capacity is inferred from aggregate gateway data.</div>' : ''}
           ` : '<div class="empty">No battery health data available yet.</div>'}
         </div>

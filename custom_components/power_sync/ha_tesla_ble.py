@@ -125,8 +125,15 @@ class HaTeslaBleReading:
 
     @property
     def asleep_now(self) -> bool:
-        """A recent status report shows the car asleep, so it cannot charge."""
-        return self.asleep is True and 0 <= _age(self.status_observed_at) <= ASLEEP_STATUS_MAX_AGE_SECONDS
+        """A recent status report shows the car asleep, so it cannot charge.
+
+        A newer charge report that shows charging or draw means it woke since.
+        """
+        if self.asleep is not True or not (
+                0 <= _age(self.status_observed_at) <= ASLEEP_STATUS_MAX_AGE_SECONDS):
+            return False
+        woke = self.observed_at is not None and self.observed_at > self.status_observed_at
+        return not (woke and (self.state_key in _CHARGING_STATES or self.reports_draw))
 
     @property
     def awake_now(self) -> bool:
@@ -145,6 +152,11 @@ class HaTeslaBleReading:
         if watts is not None:
             return watts / 1000
         return _finite(self.charge.get("charger_power"))
+
+    @property
+    def current_amps(self) -> float | None:
+        """Measured current per phase; a sleeping car draws nothing."""
+        return 0.0 if self.asleep_now else _finite(self.charge.get("charger_actual_current"))
 
     @property
     def age_seconds(self) -> float:
