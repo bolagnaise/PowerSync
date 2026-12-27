@@ -53918,6 +53918,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                 "surplus_calculation": surplus_config.get("surplus_calculation", "grid_based"),
                                 "sustained_surplus_minutes": surplus_config.get("sustained_surplus_minutes", 2),
                                 "stop_delay_minutes": surplus_config.get("stop_delay_minutes", 5),
+                                "stop_on_battery_discharge": surplus_config.get("stop_on_battery_discharge", False),
                                 "min_battery_soc": min_battery_soc,
                                 "pause_below_soc": max(0, min_battery_soc - 10),
                                 "dual_vehicle_strategy": surplus_config.get("dual_vehicle_strategy", "priority_first"),

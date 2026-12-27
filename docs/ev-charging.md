@@ -27,7 +27,7 @@ The Solar Surplus and Price Level actions can also change that mode's thresholds
 | Action | Optional settings |
 | --- | --- |
 | `power_sync.set_price_level_charging` | `recovery_soc`, `recovery_price_cents`, `opportunity_price_cents`, `home_battery_minimum`, `preserve_home_battery`, `no_grid_import` |
-| `power_sync.set_solar_surplus_charging` | `household_buffer_kw`, `max_export_price_cents`, `home_battery_minimum`, `sustained_surplus_minutes`, `stop_delay_minutes` |
+| `power_sync.set_solar_surplus_charging` | `household_buffer_kw`, `max_export_price_cents`, `home_battery_minimum`, `sustained_surplus_minutes`, `stop_delay_minutes`, `stop_on_battery_discharge` |
 
 New setups use actions rather than adding EV mode switches to the integration screen. Existing Solar Surplus EV Charging switches retain their entity IDs and visibility, so current automations keep working, including device- or area-targeted switch actions. They are not automatically hidden or removed. You can migrate switch-based automations to `power_sync.set_solar_surplus_charging` at your convenience. Only hide an old entity after updating indirect automation targets too. Saved charging settings and the app's charging controls are preserved.
 

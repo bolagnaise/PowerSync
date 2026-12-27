@@ -1604,6 +1604,7 @@ const PS_SETTING_FIELDS = {
   home_battery_minimum: { label: 'Minimum home battery before car charging', unit: '%', min: 0, max: 100 },
   sustained_surplus_minutes: { label: 'Start delay', unit: 'minutes', min: 1, max: 30 },
   stop_delay_minutes: { label: 'Stop delay', unit: 'minutes', min: 1, max: 30 },
+  stop_on_battery_discharge: { label: 'Stop straight away if home battery is discharging', type: 'checkbox', help: 'For a Tesla set up as Tesla BLE (ESPHome) only. Skips the stop delay when spare solar is too low and the home battery is discharging. Ignored if PowerSync can also control the car through the cloud. Expect more stopping and starting on cloudy days.' },
   allow_parallel_charging: { label: 'Charge the car and home battery together', type: 'checkbox' },
   raise_rate_when_export_blocked: { label: 'Raise the car’s rate while export is blocked', type: 'checkbox', help: 'Tesla Powerwall only. When the export rule is never and the battery is full, or above 90% and charging slowly, tries the car at its highest rate, then lowers it to what solar covers. Each trial can briefly use grid or battery power.' },
   max_battery_charge_rate_kw: { label: 'Maximum home battery charge rate', unit: 'kW', min: 1, max: 30, step: 'any' },
@@ -1615,7 +1616,7 @@ const PS_SETTING_EDITORS = {
   reserve: { path: 'power_sync/optimization/settings', fields: ['backup_reserve'] },
   cost_neutral: { path: 'power_sync/optimization/settings', fields: ['daily_supply_charge', 'cost_neutral_daily_target'] },
   charge_by_time: { path: 'power_sync/optimization/settings', fields: ['charge_by_time_target_soc', 'charge_by_time_target_time'] },
-  solar: { path: 'power_sync/ev/solar_surplus_config', fields: ['surplus_calculation', 'home_battery_minimum', 'household_buffer_kw', 'max_export_price_cents', 'sustained_surplus_minutes', 'stop_delay_minutes', 'allow_parallel_charging', 'max_battery_charge_rate_kw', 'raise_rate_when_export_blocked', 'dual_vehicle_strategy'] },
+  solar: { path: 'power_sync/ev/solar_surplus_config', fields: ['surplus_calculation', 'home_battery_minimum', 'household_buffer_kw', 'max_export_price_cents', 'sustained_surplus_minutes', 'stop_delay_minutes', 'stop_on_battery_discharge', 'allow_parallel_charging', 'max_battery_charge_rate_kw', 'raise_rate_when_export_blocked', 'dual_vehicle_strategy'] },
 };
 
 // Car inputs only make sense once a vehicle or charger exists. The vehicles

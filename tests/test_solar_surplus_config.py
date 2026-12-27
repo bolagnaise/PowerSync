@@ -266,3 +266,10 @@ def test_raising_the_rate_while_export_is_blocked_is_opt_in():
     assert normalize_solar_surplus_config(None)[key] is False
     assert normalize_solar_surplus_config({"enabled": True})[key] is False
     assert normalize_solar_surplus_config({key: True})[key] is True
+
+
+def test_stopping_on_battery_discharge_is_opt_in():
+    key = "stop_on_battery_discharge"
+    assert normalize_solar_surplus_config(None)[key] is False
+    assert normalize_solar_surplus_config({"enabled": True})[key] is False
+    assert normalize_solar_surplus_config({key: True})[key] is True

@@ -1331,6 +1331,14 @@ set_solar_surplus_charging:
           step: 1
           mode: box
           unit_of_measurement: 'min'
+    stop_on_battery_discharge:
+      name: Stop straight away if home battery is discharging
+      description: >-
+        Skips the stop delay. Only for a Tesla that PowerSync controls over
+        Bluetooth alone; ignored for other chargers and cloud connections.
+      required: false
+      selector:
+        boolean:
 
 set_scheduled_charging:
   name: Set Scheduled EV charging

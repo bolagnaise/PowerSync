@@ -14290,6 +14290,66 @@ def test_solar_surplus_stop_delay_reduces_to_minimum_on_first_low_sample(monkeyp
     assert set_amps_calls == [5]
 
 
+@pytest.mark.parametrize(
+    ("enabled", "provider", "battery_w", "params", "expected"),
+    [
+        (True, "tesla_ble", 1500, {}, 0),
+        (False, "tesla_ble", 1500, {}, 5),
+        # Any cloud path would spend paid command credits on the extra stops.
+        (True, "both", 1500, {}, 5),
+        (True, "fleet_api", 1500, {}, 5),
+        # The grid, not the battery, is covering the shortfall.
+        (True, "tesla_ble", 0, {}, 5),
+        (True, "tesla_ble", None, {}, 5),
+        # Smart Schedule can plan the home battery for the car.
+        (True, "tesla_ble", 1500, {"owner_mode": "smart_schedule_solar_surplus"}, 5),
+    ],
+)
+def test_solar_surplus_battery_discharge_stop_is_opt_in_and_ble_only(
+    monkeypatch, enabled, provider, battery_w, params, expected
+):
+    entry = _Entry()
+    entry.data = {"ev_provider": provider}
+    state = _solar_surplus_state(current_amps=8)
+    state["params"].update(stop_on_battery_discharge=enabled, **params)
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {"VIN123": state}
+    calls = _install_solar_surplus_runtime_stubs(
+        monkeypatch,
+        {
+            "battery_soc": 60, "grid_power": 500, "battery_power": battery_w,
+            "solar_power": 0, "load_power": 0,
+        },
+    )
+
+    asyncio.run(actions._dynamic_ev_update_surplus(_Hass([]), entry, "entry-1", "VIN123"))
+
+    assert calls == [expected]
+    assert state["current_amps"] == expected
+    assert state["reason"].startswith("Home battery is discharging") is (expected == 0)
+
+
+def test_solar_surplus_battery_discharge_stop_leaves_viable_solar_alone(monkeypatch):
+    entry = _Entry()
+    entry.data = {"ev_provider": "tesla_ble"}
+    state = _solar_surplus_state(current_amps=16)
+    state["params"]["stop_on_battery_discharge"] = True
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {"VIN123": state}
+    # 3.84 kW car, 1 kW from the battery: solar still covers a lower rate.
+    calls = _install_solar_surplus_runtime_stubs(
+        monkeypatch,
+        {
+            "battery_soc": 60, "grid_power": 0, "battery_power": 1000,
+            "solar_power": 3340, "load_power": 500,
+        },
+    )
+
+    asyncio.run(actions._dynamic_ev_update_surplus(_Hass([]), entry, "entry-1", "VIN123"))
+
+    assert len(calls) == 1 and 5 <= calls[0] < 16
+
+
 def test_solar_surplus_high_export_value_pauses_before_rate_control(monkeypatch):
     hass = _Hass([])
     vehicle_id = "VIN123"

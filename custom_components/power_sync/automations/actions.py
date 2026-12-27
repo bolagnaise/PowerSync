@@ -18894,6 +18894,7 @@ def _refresh_solar_surplus_runtime_params(
             "surplus_calculation": config.get("surplus_calculation", "grid_based"),
             "sustained_surplus_minutes": config.get("sustained_surplus_minutes", 2),
             "stop_delay_minutes": config.get("stop_delay_minutes", 5),
+            "stop_on_battery_discharge": config.get("stop_on_battery_discharge", False),
             "dual_vehicle_strategy": config.get("dual_vehicle_strategy", "priority_first"),
             "allow_parallel_charging": config.get("allow_parallel_charging", False),
             "max_battery_charge_rate_kw": config.get("max_battery_charge_rate_kw", 5.0),
@@ -20557,6 +20558,7 @@ async def _dynamic_ev_update_surplus(
     # Hysteresis: don't start unless we have sustained surplus
     sustained_minutes = params.get("sustained_surplus_minutes", 2)
     stop_delay_minutes = params.get("stop_delay_minutes", 5)
+    battery_discharge_stop = False
 
     # Keep the existing nearest-amp targeting once charging is viable, but do
     # not let rounding manufacture the minimum needed to start or continue.
@@ -20572,9 +20574,24 @@ async def _dynamic_ev_update_surplus(
         # A later Start must build a new uninterrupted surplus window.
         state["high_surplus_start"] = None
         if effective_current_amps > 0:
+            from ..solar_surplus_config import battery_discharge_stop_applies
+
             # Track how long we've been below threshold
             low_surplus_start = state.get("low_surplus_start")
-            if low_surplus_start is None:
+            if not calibration_drain and battery_discharge_stop_applies(
+                params,
+                live_status,
+                bluetooth_only=(
+                    _get_ev_config(config_entry)["ev_provider"] == EV_PROVIDER_TESLA_BLE
+                ),
+            ):
+                _LOGGER.info(
+                    "⚡ Solar surplus EV: Stopping without the stop delay - "
+                    "home battery is discharging"
+                )
+                battery_discharge_stop = True
+                new_amps = 0
+            elif low_surplus_start is None:
                 state["low_surplus_start"] = datetime.now()
                 # Preserve the active charging session during the stop-delay
                 # grace period, but shed any current above the charger's real
@@ -20752,6 +20769,8 @@ async def _dynamic_ev_update_surplus(
         f"Surplus: {surplus_kw:.1f}kW, Allocated: {my_surplus_kw:.1f}kW, "
         f"Battery: {battery_soc:.0f}%, Target: {new_amps}A"
     )
+    if battery_discharge_stop:
+        state["reason"] = "Home battery is discharging; " + state["reason"]
     if load_probe_amps is not None:
         state["reason"] = "Bounded solar availability trial; " + state["reason"]
 
@@ -23540,6 +23559,7 @@ async def _action_start_ev_charging_dynamic(
         pause_below_soc: Pause EV charging if home battery drops below this % (default 70)
         sustained_surplus_minutes: Wait time before starting (default 2)
         stop_delay_minutes: Wait time before stopping (default 5)
+        stop_on_battery_discharge: Skip that wait while the home battery discharges (Tesla BLE only)
         dual_vehicle_strategy: "even", "priority_first", "priority_only" (default priority_first)
         allow_parallel_charging: Allow EV charging while battery is still charging if surplus
             exceeds max_battery_charge_rate_kw (default False)
@@ -24371,6 +24391,7 @@ async def _action_start_ev_charging_dynamic_locked(
             "pause_below_soc": params.get("pause_below_soc", max(0, min_battery_soc - 10)),
             "sustained_surplus_minutes": params.get("sustained_surplus_minutes", 2),
             "stop_delay_minutes": params.get("stop_delay_minutes", 5),
+            "stop_on_battery_discharge": params.get("stop_on_battery_discharge", False),
             "dual_vehicle_strategy": params.get("dual_vehicle_strategy", "priority_first"),
             "allow_parallel_charging": params.get("allow_parallel_charging", False),
             "max_battery_charge_rate_kw": params.get("max_battery_charge_rate_kw", 5.0),

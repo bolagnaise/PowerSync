@@ -16,6 +16,8 @@ DEFAULT_SOLAR_SURPLUS_CONFIG: dict[str, Any] = {
     "surplus_calculation": "grid_based",
     "sustained_surplus_minutes": 2,
     "stop_delay_minutes": 5,
+    # Tesla on Bluetooth only: skip the stop delay while the home battery discharges.
+    "stop_on_battery_discharge": False,
     "dual_vehicle_strategy": "priority_first",
     "home_battery_minimum": DEFAULT_SOLAR_SURPLUS_MIN_BATTERY_SOC,
     "min_battery_soc": DEFAULT_SOLAR_SURPLUS_MIN_BATTERY_SOC,
@@ -132,6 +134,29 @@ def get_stored_solar_surplus_config(entry_data: Mapping[str, Any] | None) -> dic
 
 # At or above this SOC the battery cannot absorb a parallel-charge reserve.
 BATTERY_FULL_RESERVE_BYPASS_SOC = 99.0
+
+
+def battery_discharge_stop_applies(
+    params: Mapping[str, Any],
+    live_status: Mapping[str, Any],
+    *,
+    bluetooth_only: bool,
+) -> bool:
+    """Return whether low surplus should stop the car without the stop delay.
+
+    Only for a Tesla commanded over Bluetooth alone: the extra stops and starts
+    would use up paid cloud command credits. Smart Schedule is left out because
+    it can plan the home battery for the car.
+    """
+    if (
+        params.get("stop_on_battery_discharge") is not True
+        or not bluetooth_only
+        or params.get("charger_type", "tesla") != "tesla"
+        or params.get("owner_mode") == "smart_schedule_solar_surplus"
+    ):
+        return False
+    battery_w = _finite_float(live_status.get("battery_power"))
+    return battery_w is not None and battery_w / 1000 > BATTERY_CHARGING_THRESHOLD_KW
 
 
 def _finite_float(value: Any) -> float | None:

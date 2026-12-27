@@ -20,6 +20,17 @@ no solar generation, such as at night, the status says "No solar generation
 right now" instead. The limit only applies to solar charging; planned grid
 charging and manual charging are not affected.
 
+When spare solar drops below the car's minimum, Solar Surplus lowers the car to
+that minimum and stops it once **Stop after surplus ends for** has passed. The
+home battery can feed the car during that wait. From v2.12.2223, turn on **Stop
+straight away if home battery is discharging** to skip the wait whenever a
+reading shows the home battery discharging. It is off by default and only
+applies to a Tesla when **Tesla BLE (ESPHome)** is PowerSync's only connection
+to the car. It is ignored if PowerSync also has a cloud connection to the car, because
+the extra stops and starts would use up cloud command credits. It doesn't
+change Smart Schedule. The car starts again after your usual start delay, so
+expect more stopping and starting on cloudy days.
+
 For a Tesla Wall Connector with a local Home Assistant entry, PowerSync can
 match the connector's serial number to the vehicle reported by Tesla Fleet or
 Teslemetry. A fresh unplugged reading prevents a Solar Surplus start while

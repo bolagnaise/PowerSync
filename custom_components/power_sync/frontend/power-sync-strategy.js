@@ -7114,6 +7114,7 @@ class PowerSyncEVPanel extends HTMLElement {
             { key: 'home_battery_minimum', min: 0, max: 100, label: 'Home battery at least', unit: '%', type: 'number', step: '1' },
             { key: 'sustained_surplus_minutes', min: 1, max: 30, label: 'Start after surplus lasts', unit: 'min', type: 'number', step: '1' },
             { key: 'stop_delay_minutes', min: 1, max: 30, label: 'Stop after surplus ends for', unit: 'min', type: 'number', step: '1' },
+            { key: 'stop_on_battery_discharge', label: 'Stop straight away if home battery is discharging', type: 'checkbox', help: 'For a Tesla set up as Tesla BLE (ESPHome) only. Skips the stop delay when spare solar is too low and the home battery is discharging. Ignored if PowerSync can also control the car through the cloud. Expect more stopping and starting on cloudy days.' },
           ],
           'Uses solar that would otherwise be exported. These thresholds apply to every car using Solar Surplus.',
         )}

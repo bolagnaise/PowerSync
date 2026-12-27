@@ -71,6 +71,10 @@ async def _async_update_locked(
         )
     if "allow_parallel_charging" in updated_config:
         updated_config["allow_parallel_charging"] = bool(updated_config["allow_parallel_charging"])
+    if "stop_on_battery_discharge" in updated_config:
+        updated_config["stop_on_battery_discharge"] = (
+            updated_config["stop_on_battery_discharge"] is True
+        )
     if "raise_rate_when_export_blocked" in updated_config:
         updated_config["raise_rate_when_export_blocked"] = (
             updated_config["raise_rate_when_export_blocked"] is True
