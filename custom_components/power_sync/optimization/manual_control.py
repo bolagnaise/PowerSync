@@ -56,6 +56,7 @@ class ManualControlProjection:
     required_discharge_kw: list[float]
     active_slots: list[bool]
     command_discharge_kw: float = 0.0
+    stores_solar_above_export_limit: bool = False
 
     @property
     def slot_count(self) -> int:
@@ -69,6 +70,9 @@ class ManualControlProjection:
             "required_charge_kw": list(self.required_charge_kw),
             "required_discharge_kw": list(self.required_discharge_kw),
             "command_discharge_kw": self.command_discharge_kw,
+            "stores_solar_above_export_limit": (
+                self.stores_solar_above_export_limit
+            ),
         }
 
     def status_payload(self) -> dict[str, Any]:
@@ -94,6 +98,7 @@ def build_manual_control_projection(
     hardware_reserve: float,
     efficiency: float,
     interval_minutes: int,
+    stores_solar_above_export_limit: bool = False,
 ) -> ManualControlProjection | None:
     """Translate an active external force state into fixed LP slot inputs.
 
@@ -183,5 +188,9 @@ def build_manual_control_projection(
         active_slots=active_slots,
         command_discharge_kw=(
             discharge_kw if control_type in {"discharge", "export"} else 0.0
+        ),
+        stores_solar_above_export_limit=(
+            bool(stores_solar_above_export_limit)
+            and control_type in {"discharge", "export"}
         ),
     )

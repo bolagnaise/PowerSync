@@ -6925,6 +6925,131 @@ def test_manual_discharge_above_site_export_limit_stays_feasible(
         assert socs[72] == pytest.approx(0.1, abs=0.005)
 
 
+def _manual_discharge_with_solar(module, *, solar, soc, stores_solar, reserve=0.05,
+                                 highs=True, monkeypatch=None):
+    from power_sync.optimization.manual_control import (
+        build_manual_control_projection,
+    )
+
+    if not highs:
+        monkeypatch.setattr(module, "HIGHS_AVAILABLE", False)
+    n = 96  # 8 h of 5-minute slots, the first 4 h under manual discharge
+    start = datetime(2026, 12, 27, 23, 10, tzinfo=timezone.utc)
+    timestamps = [start + timedelta(minutes=5 * idx) for idx in range(n)]
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=13_500, max_charge_w=5_000, max_discharge_w=11_500,
+        max_grid_export_w=5_000, backup_reserve=reserve,
+        hardware_reserve=reserve, efficiency=0.89, interval_minutes=5,
+        horizon_hours=8, terminal_weight=0.3, allow_greedy_fallback=not highs,
+    )
+    projection = build_manual_control_projection(
+        {
+            "active": True, "type": "discharge", "source": "user",
+            "expires_at": start + timedelta(hours=4), "power_w": 11_500,
+        },
+        timestamps, current_soc=soc, capacity_wh=13_500, max_charge_w=5_000,
+        max_discharge_w=11_500, hardware_reserve=reserve, efficiency=0.89,
+        interval_minutes=5, stores_solar_above_export_limit=stores_solar,
+    )
+    solar_kw = solar if isinstance(solar, list) else [solar] * n
+    return optimizer.optimize(
+        import_prices=[0.17] * n, export_prices=[0.05] * n,
+        solar_forecast=solar_kw, load_forecast=[1.4] * n, current_soc=soc,
+        allow_battery_export=[True] * n, allow_grid_charge=True,
+        grid_charge_allowed=[True] * n, schedule_timestamps=timestamps,
+        manual_control=projection.optimizer_payload(),
+    )
+
+
+@pytest.mark.parametrize("highs", [True, False])
+def test_manual_discharge_stores_solar_above_the_export_limit(
+    battery_optimizer_module, monkeypatch, highs,
+):
+    """Ticket 271: a Powerwall charges from solar a 5 kW limit keeps on site."""
+    if highs and not battery_optimizer_module.HIGHS_AVAILABLE:
+        pytest.skip("requires HiGHS LP solver")
+    result = _manual_discharge_with_solar(
+        battery_optimizer_module, solar=7.4, soc=0.03, stores_solar=True,
+        highs=highs, monkeypatch=monkeypatch,
+    )
+
+    assert result.feasible
+    manual = result.schedule.actions[:48]
+    assert {action.action for action in manual} == {"export"}
+    assert all(action.battery_discharge_w == 0 for action in manual)
+    # 7.4 kW solar - 1.4 kW home - 5 kW export limit leaves 1 kW to store.
+    assert manual[0].battery_charge_w == pytest.approx(1_000, abs=1)
+    assert result.grid_export_w[:48] == pytest.approx([5_000] * 48, abs=1)
+    assert max(result.grid_import_w[:48]) <= 1
+    assert manual[-1].soc == pytest.approx(0.03 + 4 * 0.89 / 13.5, abs=0.005)
+
+
+def test_manual_discharge_only_adds_what_solar_leaves_under_the_limit(
+    battery_optimizer_module,
+):
+    """Surplus solar fills the limit first; the battery only tops it up."""
+    if not battery_optimizer_module.HIGHS_AVAILABLE:
+        pytest.skip("requires HiGHS LP solver")
+    solar = [4.4] * 12 + [11.4] * 12 + [4.4] * 72
+    result = _manual_discharge_with_solar(
+        battery_optimizer_module, solar=solar, soc=0.5, stores_solar=True,
+    )
+
+    assert result.feasible
+    actions = result.schedule.actions
+    # 3 kW of surplus solar leaves 2 kW of the 5 kW limit for the battery.
+    assert actions[0].battery_discharge_w == pytest.approx(2_000, abs=1)
+    assert actions[0].battery_charge_w == 0
+    assert actions[15].battery_discharge_w == 0
+    assert actions[15].battery_charge_w == pytest.approx(5_000, abs=1)
+    assert actions[23].soc > actions[11].soc
+    assert max(result.grid_export_w[:48]) <= 5_000 + 1
+
+
+def test_manual_discharge_reuses_stored_solar_after_starting_below_reserve(
+    battery_optimizer_module,
+):
+    """Below reserve, recovery gating must not make the manual slots infeasible."""
+    if not battery_optimizer_module.HIGHS_AVAILABLE:
+        pytest.skip("requires HiGHS LP solver")
+    solar = [11.4] * 12 + [3.4] * 84
+    result = _manual_discharge_with_solar(
+        battery_optimizer_module, solar=solar, soc=0.03, stores_solar=True,
+    )
+
+    assert result.feasible
+    assert (result.lp_stats or {}).get("fallback_reason") is None
+    actions = result.schedule.actions
+    assert actions[11].soc > 0.3
+    # 2 kW of surplus solar leaves 3 kW of the limit for the battery.
+    assert actions[12].battery_discharge_w == pytest.approx(3_000, abs=1)
+    assert actions[47].soc == pytest.approx(0.05, abs=0.005)
+
+
+def test_manual_discharge_stops_storing_solar_when_full(battery_optimizer_module):
+    if not battery_optimizer_module.HIGHS_AVAILABLE:
+        pytest.skip("requires HiGHS LP solver")
+    result = _manual_discharge_with_solar(
+        battery_optimizer_module, solar=11.4, soc=0.95, stores_solar=True,
+    )
+
+    assert result.feasible
+    assert (result.lp_stats or {}).get("fallback_reason") is None
+    assert result.schedule.actions[47].soc == pytest.approx(1.0, abs=0.005)
+    assert result.schedule.actions[47].battery_charge_w == pytest.approx(0, abs=1)
+
+
+def test_manual_discharge_never_charges_other_systems(battery_optimizer_module):
+    if not battery_optimizer_module.HIGHS_AVAILABLE:
+        pytest.skip("requires HiGHS LP solver")
+    result = _manual_discharge_with_solar(
+        battery_optimizer_module, solar=7.4, soc=0.03, stores_solar=False,
+    )
+
+    assert result.feasible
+    assert all(a.battery_charge_w == 0 for a in result.schedule.actions[:48])
+
+
 @pytest.mark.parametrize("terminal_weight", [1.0, 0.3])
 def test_grid_charge_slot_does_not_hide_solar_refill_from_priority_export(
     battery_optimizer_module, terminal_weight,

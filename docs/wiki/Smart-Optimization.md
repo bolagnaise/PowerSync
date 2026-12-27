@@ -379,6 +379,11 @@ the existing force-control state and device telemetry remain the evidence of
 what the battery actually accepted. Monitoring-only connection methods remain
 write-free.
 
+During a manual Powerwall discharge with a known site export limit, the plan
+fills that limit from surplus solar first. The battery adds only what solar
+leaves unused, and solar above the limit is planned as battery charging, so the
+charge level can rise while the slot still shows **Export**.
+
 ### Powerwall site export limits
 
 For paired Powerwalls, Smart Optimization uses a fresh gateway site export

@@ -9866,6 +9866,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ),
                 efficiency=getattr(self._optimizer, "efficiency", 1.0),
                 interval_minutes=self._config.interval_minutes,
+                # A Powerwall told to discharge serves the export limit from
+                # solar first and stores the solar the limit keeps on site.
+                stores_solar_above_export_limit=(
+                    getattr(self, "battery_system", None) == "tesla"
+                ),
             )
             self._last_manual_control_projection = (
                 manual_control_projection.status_payload()

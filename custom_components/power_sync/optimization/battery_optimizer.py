@@ -2060,8 +2060,12 @@ class BatteryOptimizer:
             if self._active_grid_export_limits_w is not None
             else None
         )
-        manual_required_discharge_kw = self._cap_manual_export_to_site_limit(
+        (
+            manual_required_charge_kw,
+            manual_required_discharge_kw,
+        ) = self._cap_manual_export_to_site_limit(
             manual_mode_slots,
+            manual_required_charge_kw,
             manual_required_discharge_kw,
             manual_control,
             solar_forecast,
@@ -2604,12 +2608,13 @@ class BatteryOptimizer:
     def _cap_manual_export_to_site_limit(
         self,
         modes: list[str | None],
+        required_charge_kw: list[float],
         required_discharge_kw: list[float],
         manual_control: dict[str, Any] | None,
         solar_forecast: list[float],
         load_forecast: list[float],
         current_soc: float,
-    ) -> list[float]:
+    ) -> tuple[list[float], list[float]]:
         """Fit a fixed manual discharge to what the site can actually export.
 
         A user discharge commanded above the site export limit (for example
@@ -2619,9 +2624,13 @@ class BatteryOptimizer:
         native self-consumption hold. The hardware itself is clamped by the
         export limit, so project that executable rate and re-walk the SOC so
         later slots keep discharging until the timer or the floor ends it.
+
+        Systems flagged ``stores_solar_above_export_limit`` fill the limit
+        from surplus solar first. The battery only adds what solar leaves
+        unused, and charges from surplus solar the limit keeps on site.
         """
         if not any(mode == "export" for mode in modes):
-            return required_discharge_kw
+            return required_charge_kw, required_discharge_kw
         payload = manual_control if isinstance(manual_control, dict) else {}
         try:
             command_kw = float(payload.get("command_discharge_kw") or 0.0)
@@ -2629,6 +2638,8 @@ class BatteryOptimizer:
             command_kw = 0.0
         if not math.isfinite(command_kw) or command_kw <= 0:
             command_kw = 0.0
+        stores_solar = bool(payload.get("stores_solar_above_export_limit"))
+        charge = list(required_charge_kw)
         capped = list(required_discharge_kw)
         cap = max(0.0, float(self.capacity_kwh or 0.0))
         eff = max(1e-6, min(1.0, float(self.efficiency or 1.0)))
@@ -2641,18 +2652,28 @@ class BatteryOptimizer:
             limit_kw = self._grid_export_limit_kw_for_range(idx, idx + 1)
             kw = command_kw if command_kw > 0 else capped[idx]
             if limit_kw is not None:
-                net_load_kw = max(
-                    0.0,
-                    float(load_forecast[idx] or 0.0)
-                    - float(solar_forecast[idx] or 0.0),
+                limit_kw = max(0.0, limit_kw)
+                net_kw = float(load_forecast[idx] or 0.0) - float(
+                    solar_forecast[idx] or 0.0
                 )
-                kw = min(kw, max(0.0, limit_kw) + net_load_kw)
+                if stores_solar:
+                    kw = min(kw, max(0.0, limit_kw + net_kw))
+                    if cap > 0:
+                        charge[idx] = min(
+                            max(0.0, -net_kw - limit_kw),
+                            self.max_charge_kw,
+                            max(0.0, (1.0 - soc) * cap / (eff * dt)),
+                        )
+                        soc = min(1.0, soc + charge[idx] * eff * dt / cap)
+                else:
+                    kw = min(kw, limit_kw + max(0.0, net_kw))
             if command_kw > 0 and cap > 0:
                 available_kwh = max(0.0, (soc - reserve) * cap * eff)
                 kw = min(kw, available_kwh / dt)
-                soc = max(reserve, soc - kw * dt / eff / cap)
+                if kw > 0:
+                    soc = max(reserve, soc - kw * dt / eff / cap)
             capped[idx] = max(0.0, min(kw, self.max_discharge_kw))
-        return capped
+        return charge, capped
 
     def _normalize_cost_neutral_slots(
         self,
@@ -4348,6 +4369,11 @@ class BatteryOptimizer:
                 import_bonus_prices,
                 import_bonus_cap_kwh,
             )
+            # A manual discharge owns its slots. Solar it stores above the
+            # reserve may be discharged again before the timer ends.
+            for idx, mode in enumerate((manual_mode_slots or [])[:n]):
+                if mode == "export":
+                    allow_battery_export[idx] = True
 
         try:
             fixed_manual_modes = list(manual_mode_slots or [None] * n)
@@ -5403,7 +5429,14 @@ class BatteryOptimizer:
         _reach = min(1.0, soc_0)
         for t in range(p_n):
             if charge_pinned_periods[t]:
-                charge_kw = 0.0
+                # A manual discharge may still store solar above the limit.
+                charge_kw = (
+                    p_required_charge[t]
+                    if p_manual_control[t]
+                    and p_mode[t] == "export"
+                    and not ev_plan
+                    else 0.0
+                )
             else:
                 manual_grid_charge = bool(
                     p_manual_control[t]
@@ -7890,6 +7923,22 @@ class BatteryOptimizer:
                 bounds.append((0, min(max_grid_export_kw, solar_surplus_kw)))
 
         for t in range(p_n):
+            if (
+                p_manual_control[t]
+                and p_mode[t] == "export"
+                and p_required_charge[t] > 0
+            ):
+                # Surplus solar the export limit keeps on site. A planned car
+                # may take that surplus first, so only then may it be lower.
+                stored_solar_kw = min(
+                    p_required_charge[t],
+                    self._charge_limit_kw(p_load[t], p_solar[t], False),
+                )
+                bounds.append((
+                    0.0 if ev_charge_active else stored_solar_kw,
+                    stored_solar_kw,
+                ))
+                continue
             if p_mode[t] in ("export", "idle"):
                 bounds.append((0, 0.0))
                 continue
@@ -9751,7 +9800,10 @@ class BatteryOptimizer:
                 )
             elif manual_mode == "export":
                 actions[t] = (
-                    0.0,
+                    min(
+                        self._charge_limit_kw(load[t], solar[t], False),
+                        max(0.0, required_charge_kw[t]),
+                    ),
                     min(
                         self.max_discharge_kw,
                         max(0.0, required_discharge_kw[t]),
@@ -10892,7 +10944,11 @@ class BatteryOptimizer:
                 )
                 discharge_kw = 0.0
             elif manual_mode == "export":
-                charge_kw = 0.0
+                charge_kw = min(
+                    self._charge_limit_kw(load[t], solar[t], False),
+                    max(0.0, required_charge_kw[t]),
+                    max(0.0, -net_load - (max_grid_export_kw or 0.0)),
+                )
                 discharge_kw = min(
                     self.max_discharge_kw,
                     max(0.0, required_discharge_kw[t]),
@@ -11977,7 +12033,19 @@ class BatteryOptimizer:
 
             reported_charge_w = charge_kw * 1000
             reported_discharge_w = discharge_kw * 1000
-            if action == "idle":
+            # Only a manual discharge on a system that stores the solar its
+            # export limit keeps on site reaches here with charge in export.
+            manual_export_stores_solar = (
+                manual_mode == "export"
+                and charge_kw > threshold_kw
+                and discharge_kw <= threshold_kw
+            )
+            if manual_export_stores_solar:
+                reported_charge_w = (
+                    min(charge_kw, max(0.0, 1.0 - soc) * cap / (eff * dt)) * 1000
+                )
+                reported_discharge_w = 0.0
+            elif action == "idle":
                 # IDLE is a hold command. A sub-threshold LP charge can be
                 # rounded into this mode when grid import is close to the
                 # home's net load; retaining it here would publish SOC and
@@ -12100,7 +12168,9 @@ class BatteryOptimizer:
             if action in ("export", "solar_export"):
                 # Export modes never charge the battery, but they retain the
                 # battery discharge selected by the LP and its reserve cap.
-                reported_charge_w = 0.0
+                # The exception is surplus solar held back by the export limit.
+                if not manual_export_stores_solar:
+                    reported_charge_w = 0.0
 
             if (
                 action == "self_consumption"
