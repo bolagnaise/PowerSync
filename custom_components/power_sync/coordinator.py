@@ -4786,7 +4786,7 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
             if not self._capabilities_probed:
                 self._capabilities_probed = True
                 self.hass.async_create_task(
-                    self._async_probe_tesla_capabilities(),
+                    self._async_probe_tesla_capabilities(site_info),
                     name=f"{DOMAIN}_tesla_capability_probe",
                 )
 
@@ -5026,11 +5026,36 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
     # Capability probe (run once after first site_info fetch)
     # ------------------------------------------------------------------
 
-    async def _async_probe_tesla_capabilities(self) -> None:
+    @staticmethod
+    def _site_info_capabilities(site_info: Any) -> dict[str, bool]:
+        """Return the capabilities Tesla states in site_info.
+
+        The storm_mode and off_grid_vehicle_charging_reserve endpoints only
+        accept POST, so a GET probe is answered 404 even on a supported site.
+        A capability site_info does not mention is left out.
+        """
+        if not isinstance(site_info, dict):
+            return {}
+        components = site_info.get("components")
+        if not isinstance(components, dict):
+            components = {}
+        stated: dict[str, bool] = {}
+        storm = components.get("storm_mode_capable")
+        if isinstance(storm, bool):
+            stated["storm_mode"] = storm
+        reserve = components.get("off_grid_vehicle_charging_reserve_supported")
+        percent_key = "off_grid_vehicle_charging_reserve_percent"
+        if site_info.get(percent_key, components.get(percent_key)) is not None:
+            stated["off_grid_vehicle_charging_reserve"] = True
+        elif isinstance(reserve, bool):
+            stated["off_grid_vehicle_charging_reserve"] = reserve
+        return stated
+
+    async def _async_probe_tesla_capabilities(self, site_info: Any = None) -> None:
         """Probe Tesla Energy Site endpoints to determine which features are supported.
 
-        Tesla does not expose clean feature flags; instead we attempt a harmless
-        GET on each new endpoint and interpret the response:
+        What site_info states wins. For anything it leaves out we attempt a
+        harmless GET on the endpoint and interpret the response:
           - 200: feature supported → True
           - 404 / 501 / 400 "not_supported": unsupported → False
           - other 4xx: unknown (assume supported so user can retry)
@@ -5042,7 +5067,15 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
             SensitiveDataFilter.obfuscate(str(self.site_id)),
         )
 
+        stated = self._site_info_capabilities(site_info)
+
         async def _probe(name: str, path: str) -> bool:
+            if name in stated:
+                _LOGGER.info(
+                    "Tesla capability '%s' %s (site_info)",
+                    name, "supported" if stated[name] else "unsupported",
+                )
+                return stated[name]
             status, _body = await self._tesla_api_call("GET", path, max_retries=1, timeout_seconds=15)
             if status == 200:
                 _LOGGER.info("Tesla capability '%s' supported (200)", name)

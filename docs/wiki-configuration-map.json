@@ -9,21 +9,21 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "084af962948841d7306862f3f3ae579ec0faf2a318ace7315ae7fff35859a9c0",
-      "const.py": "4ff09fa86b96e3ea095dd78837b3a3b90c042dbd7d49a9972b60d55608e634b5",
+      "config_flow.py": "9acbe8738e754ea3f589116e34c507bc4696221e112c8b36ca1575774921be91",
+      "const.py": "8386e0df9b30b1ef6ba4aaa8ba95785487a30ddc3d33da479de576e8ace7b7e2",
       "battery_backend/profiles.py": "b8f6ca5c51957de5b35222d4dd23eeaa5e815babb3ec086aa5ae8c108ec5ae61",
       "battery_backend/discovery.py": "93d1076c674c458dcfb4a180501e6e86087de5f4c4715b94fee8614783440e79",
       "settings_metadata.py": "d2443be19209667762cf7750dd90099525d4cdbde5cce453eefdfafb6cf5a743",
-      "strings.json": "753296ca90c3d5ec6a65c3fadd2336c16bd0c1e3e72d0b1889325202c40306f4",
-      "translations/en.json": "753296ca90c3d5ec6a65c3fadd2336c16bd0c1e3e72d0b1889325202c40306f4",
-      "services.yaml": "352c833286713932656203dc77d8f004f316e3ebd233ad89d688cb63a6f073f8",
+      "strings.json": "67bd1f7e81b18cee8dec57ef70fccabb1ec64f22453778d66030d33dfb86a477",
+      "translations/en.json": "67bd1f7e81b18cee8dec57ef70fccabb1ec64f22453778d66030d33dfb86a477",
+      "services.yaml": "f91ba373d0359b5f8016e3947331ec50d183cd59bcbee3b77fed5daabcabf325",
       "switch.py": "17b340731c377abc00135504a3a0208b08bb901a01ad196d451953793e6a74de",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
       "number.py": "40580ccd7a21f43aa78d46c101c83f1da6a6eaf2f178d2ea8e2ecd299da14263",
       "sensor.py": "73a250ef7110b8b058bf78ca64d19165abd9d12e8455d5d681b511052db7dcc0",
       "binary_sensor.py": "9e30f56fc60218abd07f5b946961aef4531eb00e3dd2d73793ec0992fc4e3b64",
       "button.py": "69368d0dc0f8a1a9e336fed0da117103676670003db81d3360fc24bc0e6123b0",
-      "automations/actions.py": "5fcb9b5abba9e8634f29460d2bca7302e5620ce32c6190f5910bf9019e52ea9c",
+      "automations/actions.py": "f11e0aab4d21c5699eefd0ac9e30f97f69e9d4b278920afdd6ef2e12ef868adc",
       "licensing/presentation.py": "86c40df621ad1a3c4d892da1d3989ed7fef405408e164e8ea171eb8dd380e76f",
       "amber_smartshift/__init__.py": "979f85cb66d8ca1e88394cb74ecc275645f2c7598aac3e65f43e4180293ee032",
       "amber_smartshift/client.py": "c713ecb9e1f3ea26ddea2d0b058dc69e779192cdd3a747ee8cf30277358620ec",
@@ -700,7 +700,9 @@
       "options.epex_options.epex_tax_percent": "Tax",
       "options.esy_sunhome_connection.esy_config_entry_id": "ESY Sunhome integration",
       "options.ev_charging.ev_charging_enabled": "Enable Tesla EV charging",
+      "options.ev_charging.ev_pause_during_grid_outage": "Pause automatic car charging during a grid outage",
       "options.ev_charging.ev_provider": "Tesla control method",
+      "options.ev_charging.ev_stop_all_during_grid_outage": "Stop all car charging during a grid outage",
       "options.ev_charging.generic_charger_amps_entity": "Charger amps entity",
       "options.ev_charging.generic_charger_battery_capacity_kwh": "Usable EV battery capacity",
       "options.ev_charging.generic_charger_enabled": "Enable generic charger",
@@ -713,6 +715,7 @@
       "options.ev_charging.generic_charger_switch_entity": "Charger switch entity",
       "options.ev_charging.ocpp_enabled": "Enable OCPP charger integration",
       "options.ev_charging.ocpp_port": "OCPP WebSocket port (old setting)",
+      "options.ev_charging.sigenergy_backup_stop_enabled": "Stop the Tesla at this charger when it can't be reached",
       "options.ev_charging.sigenergy_charger_charge_power_limit_entity": "EVDC charge power limit entity",
       "options.ev_charging.sigenergy_charger_discharge_power_limit_entity": "EVDC discharge power limit entity",
       "options.ev_charging.sigenergy_charger_enabled": "Enable Sigenergy EV charger",
@@ -6893,6 +6896,26 @@
     {
       "scope": "options",
       "form": "ev_charging",
+      "field": "ev_pause_during_grid_outage",
+      "label": "Pause automatic car charging during a grid outage",
+      "page": "EV-Smart-Charging.md",
+      "source_line": 15853,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "ev_charging",
+      "field": "ev_stop_all_during_grid_outage",
+      "label": "Stop all car charging during a grid outage",
+      "page": "EV-Smart-Charging.md",
+      "source_line": 15853,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "ev_charging",
       "field": "tesla_ble_entity_prefix",
       "label": "Tesla BLE entity prefix",
       "page": "EV-Smart-Charging.md",
@@ -7067,6 +7090,16 @@
       "label": "Enable Sigenergy EV charger",
       "page": "EV-Smart-Charging.md",
       "source_line": 15963,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "ev_charging",
+      "field": "sigenergy_backup_stop_enabled",
+      "label": "Stop the Tesla at this charger when it can't be reached",
+      "page": "EV-Smart-Charging.md",
+      "source_line": 15967,
       "group": null,
       "rendering": "conditional union; see page availability notes"
     },
@@ -11947,6 +11980,14 @@
       "page": "EV-Smart-Charging",
       "status": "documented"
     },
+    "options.ev_charging.ev_pause_during_grid_outage": {
+      "page": "EV-Smart-Charging",
+      "status": "documented"
+    },
+    "options.ev_charging.ev_stop_all_during_grid_outage": {
+      "page": "EV-Smart-Charging",
+      "status": "documented"
+    },
     "options.ev_charging.ev_provider": {
       "page": "EV-Smart-Charging",
       "status": "documented"
@@ -11996,6 +12037,10 @@
       "status": "documented"
     },
     "options.ev_charging.ocpp_port": {
+      "page": "EV-Smart-Charging",
+      "status": "documented"
+    },
+    "options.ev_charging.sigenergy_backup_stop_enabled": {
       "page": "EV-Smart-Charging",
       "status": "documented"
     },

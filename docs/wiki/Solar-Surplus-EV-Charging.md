@@ -109,18 +109,40 @@ stay near its minimum current.
 From v2.12.2215, turn on **Raise the car's rate while export is blocked** in the
 Solar Surplus settings on the PowerSync dashboard to look for that hidden solar.
 It is off by default and works on Tesla Powerwall sites while the export rule is
-**never** and the Powerwall is at least 99%. PowerSync raises a charging car by
-1 A, waits at least 45 seconds and for a fresh site reading, then raises it
-again. If the grid or the Powerwall supplies the car, it steps back:
+**never** and the Powerwall is at least 99%. From v2.12.2220 it can start from
+90%, as described below.
 
-- at once when the shortfall is a full amp or more
+From v2.12.2218, PowerSync raises a charging car straight to its highest allowed
+rate, then uses the power the grid and Powerwall supply to work out how far to
+drop. Earlier versions climbed 1 A at a time. It lowers the rate:
+
+- as soon as a fresh reading shows a shortfall of a full amp or more
 - after about a minute when it is smaller but still above the allowance, which
   is three quarters of an amp's power, up to 500 W
 
-It then waits 20 minutes before trying a higher rate. The short trials can use a
-little grid or battery energy. Charger, shared-circuit and Smart Schedule limits
-still apply. It raises the rate only while one car is charging, and not when the
-car is drawing much less than its current limit.
+If the first drop goes too far, it raises the rate again in steps of 1 A, 2 A,
+4 A and so on, until one falls short. It then waits 20 minutes before trying the
+highest rate again. Each trial can draw several kW from the Powerwall or grid
+until the next reading arrives, usually for a minute or two. Once a search has
+started, it carries on if the Powerwall dips slightly, down to 97%.
+
+From v2.12.2220, the search can also start before the Powerwall is full. The
+Powerwall must be at 90% or more, at least 2 points above your home battery
+minimum, and charging at no more than 1 kW for about a minute. An idle car can
+also be started at its minimum current, after your usual start delay. When the
+Powerwall charges faster than 1 kW, ordinary Solar Surplus control already
+offers that power to the car.
+
+Slow charging does not prove that solar is hidden, so some trials will find
+nothing extra. Those are spaced further apart: up to 80 minutes for a charging
+car, and 1, 2, 4 hours and so on for starting an idle one. After a trial, the rate drops far enough to leave the Powerwall
+charging slowly. With **Charge the car and home battery together** on, the search still waits for 99%,
+because that setting reserves solar for the battery.
+
+Charger, shared-circuit and Smart Schedule limits still apply. It raises the
+rate only while one car is charging, and not when the car is drawing much less
+than its current limit. To limit how much a trial can draw, lower the maximum
+charging amps.
 
 The sensor turns off once the car absorbs the withheld solar. If you build
 your own automation on it, use it to start charging and adjust the current

@@ -6270,6 +6270,21 @@ def _tesla_ble_start_refusal_backoff(hass: HomeAssistant, ble_prefix: str | None
     return str(record.get("reason") or "unspecified")
 
 
+# The config entry whose car is being started, for the writers below.
+_sigenergy_backup_release_entry: ContextVar[Any] = ContextVar(
+    "sigenergy_backup_release_entry", default=None
+)
+
+
+async def _release_sigenergy_backup_stop(hass: HomeAssistant) -> None:
+    """Let the charger supply the car again, once its Start is about to be sent."""
+    entry = _sigenergy_backup_release_entry.get()
+    if entry is not None:
+        from ..sigenergy_backup_stop import async_release_backup_stop
+
+        await async_release_backup_stop(hass, entry)
+
+
 async def _start_ev_charging_ble(
     hass: HomeAssistant,
     ble_prefix: str,
@@ -6364,6 +6379,7 @@ async def _start_ev_charging_ble(
                 f"{last_ev_submission_refusal() or 'no reason given'}",
             )
             return False
+        await _release_sigenergy_backup_stop(hass)
         if not await _tesla_ble_scope_current(
             hass, charger_entity, expected_identity, authorize, stock_token
         ):
@@ -7371,6 +7387,7 @@ async def _start_ev_charging_teslemetry_bt(
             return False
         if not await prepare_ev_submission(hass, entity_id, operation="start"):
             return False
+        await _release_sigenergy_backup_stop(hass)
         if not await _tesla_legacy_transport_authorized(authorize):
             return False
         await _tesla_call_service(
@@ -9461,6 +9478,8 @@ async def _run_modern_teslemetry_bluetooth(hass, entry, params, operation, value
 
     async def track_submission(submit):
         async def _tracked_submit():
+            if operation == "start":
+                await _release_sigenergy_backup_stop(hass)
             if not await _tesla_native_authority_current(authority):
                 raise RecoverySubmissionDenied(
                     "Tesla Bluetooth authority changed before provider handover"
@@ -12273,6 +12292,27 @@ def _record_tesla_manual_key_failure(params: Dict[str, Any], error: Exception) -
         failure.update(provider="tesla", code="key_not_paired")
 
 
+def _outage_refuses_start(
+    hass: HomeAssistant, config_entry: ConfigEntry, params: Dict[str, Any], command: str,
+) -> bool:
+    """Refuse and record a start while an outage stops all car charging."""
+    from .ev_grid_outage import GRID_OUTAGE_REASON, ev_outage_stops_all_charging
+
+    if not ev_outage_stops_all_charging(hass, config_entry):
+        return False
+    from .ev_ownership import record_ev_refusal
+
+    record_ev_refusal(
+        hass, config_entry,
+        params.get("vehicle_vin") or params.get("vehicle_id") or DEFAULT_VEHICLE_ID,
+        command=command, reason=GRID_OUTAGE_REASON,
+    )
+    # Nothing was sent, so a refused Boost must not block the next one.
+    if isinstance(result := params.get("_boost_start_result"), dict):
+        result.setdefault("not_submitted", GRID_OUTAGE_REASON)
+    return True
+
+
 @guard_ev_control
 async def _action_start_ev_charging(
     hass: HomeAssistant,
@@ -12296,6 +12336,8 @@ async def _action_start_ev_charging(
     params.pop("_tesla_stock_recovery_attempted", None)
     charger_type = params.get("charger_type", "tesla")
 
+    if _outage_refuses_start(hass, config_entry, params, "start"):
+        return False
     from .shared_generic_charger import start_allowed
     if not start_allowed(hass, config_entry, params):
         return False
@@ -12441,6 +12483,7 @@ async def _action_start_ev_charging(
     ev_provider = ev_config["ev_provider"]
     vehicle_vin = params.get("vehicle_vin")
     ble_prefix = _resolve_ble_prefix_for_vehicle(hass, config_entry, vehicle_vin)
+    _sigenergy_backup_release_entry.set(config_entry)
     stop_outside_window = params.get("stop_outside_window", False)
     # Reconciliation advances the producer generation. Capture this new
     # request's authority afterwards; an older closure must stay revoked.
@@ -12701,6 +12744,7 @@ async def _action_start_ev_charging(
                 return False
             if not admitted:
                 return False
+            await _release_sigenergy_backup_stop(hass)
             if not request_authority():
                 return None
             mutation = await _run_native_tesla_service_command(
@@ -12858,12 +12902,18 @@ def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | Non
     The charging state and a 0 kW power packet must both come from the car's
     own bridge, be under a minute old and be newer than PowerSync's last
     command to the car (plus settling), so a just-sent Start is never masked.
+
+    A sleeping car sends no new packets, but a charging car never sleeps. So
+    the last stopped reading also counts while the bridge reports the car
+    asleep since after that command. Sending Stop would only wake it, and an
+    awake car on a shared circuit halves the current offered to the other car.
     """
     if not prefix:
         return None
     from ..tesla_ble import (
         get_tesla_ble_charge_power_state, get_tesla_ble_charging_state,
-        get_tesla_ble_native_sample_time, tesla_ble_states_share_bridge,
+        get_tesla_ble_connection_state, get_tesla_ble_native_sample_time,
+        tesla_ble_states_share_bridge,
     )
     from .ev_ownership import _entry_data, _ownership_loadpoint_id, get_ev_last_commands
 
@@ -12881,8 +12931,22 @@ def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | Non
         return None
     now = datetime.now(dt_timezone.utc)
     sampled = [get_tesla_ble_native_sample_time(hass, item) for item in (charging, power)]
-    if any(at is None or (now - at).total_seconds() > _BLE_STOP_SKIP_MAX_AGE_SECONDS for at in sampled):
+    if any(at is None for at in sampled):
         return None
+    if any((now - at).total_seconds() > _BLE_STOP_SKIP_MAX_AGE_SECONDS for at in sampled):
+        asleep = hass.states.get(TESLA_BLE_BINARY_ASLEEP.format(prefix=prefix))
+        asleep_since = getattr(asleep, "last_changed", None)
+        # Without a live link to the car, asleep is only the last known state.
+        link = get_tesla_ble_connection_state(hass, prefix)
+        if (
+            link is None or str(link.state).strip().lower() != "on"
+            or asleep is None or str(asleep.state).strip().lower() != "on"
+            or asleep_since is None
+            or not tesla_ble_states_share_bridge(hass, prefix, asleep)
+        ):
+            return None
+        # The car fell asleep after its last reading: that is the evidence.
+        sampled = [asleep_since]
     loadpoint_id = _ownership_loadpoint_id(hass, config_entry, vehicle_id)
     settle = timedelta(seconds=_BLE_STOP_SKIP_SETTLE_SECONDS)
     restarted = (_entry_data(hass, config_entry.entry_id).get(_TESLA_RESTART_SENT_KEY) or {}).get(loadpoint_id)
@@ -13104,6 +13168,8 @@ async def _action_stop_ev_charging(
         )
         if (charging_entity and route is None and not force_tesla_stop_request
                 and not user_initiated and not bridge_first):
+            from ..sigenergy_backup_stop import unreachable_car_charging
+
             charging_state = hass.states.get(charging_entity)
             if charging_state and charging_state.state not in ("unavailable", "unknown"):
                 state_lower = charging_state.state.lower()
@@ -13113,6 +13179,12 @@ async def _action_stop_ev_charging(
                             "EV charging state is %s, but independent charging "
                             "detection requested an untracked stop; sending the "
                             "stop command",
+                            state_lower,
+                        )
+                    elif await unreachable_car_charging(hass, config_entry, vehicle_vin):
+                        _LOGGER.info(
+                            "EV charging state is %s, but the car cannot be reached "
+                            "and its charger measures it charging",
                             state_lower,
                         )
                     else:
@@ -13265,7 +13337,13 @@ async def _action_stop_ev_charging(
 
         return False
     try:
-        return await _dispatch_post_native_handoff()
+        stopped = await _dispatch_post_native_handoff()
+        if not stopped:
+            from ..sigenergy_backup_stop import async_backup_stop
+
+            if await async_backup_stop(hass, config_entry, params):
+                return True
+        return stopped
     finally:
         if native_cleanup_handoff:
             _tesla_release_native_cleanup_handoff(
@@ -15932,6 +16010,34 @@ def _shared_circuit_limit(
         _get_home_power_settings(hass, config_entry)
     )
     return shared_circuit_limit_amps(settings)
+
+
+def _shared_circuit_boost_reason(
+    hass: HomeAssistant, config_entry: ConfigEntry | None, vehicle_id: str
+) -> Optional[str]:
+    """Return why spare solar must leave the shared circuit to another car.
+
+    A Boost, or a timed charge the owner started, asks for the fastest charge
+    now. A second car on the circuit takes half of it as soon as it wakes, so
+    an automatic solar start waits until that charge ends.
+    """
+    from .ev_ownership import owner_family
+
+    if config_entry is None or _shared_circuit_limit(hass, config_entry) is None:
+        return None
+    for other_id, state in _dynamic_ev_state.get(config_entry.entry_id, {}).items():
+        if other_id == vehicle_id or not state.get("active") or state.get("paused"):
+            continue
+        params = state.get("params") or {}
+        if (
+            owner_family(params.get("owner_mode")) in {"boost", "manual"}
+            and params.get("dynamic_mode") != "solar_surplus"
+            and _shared_circuit_int(state.get("current_amps")) > 0
+            # A full car keeps its session and amps but draws nothing.
+            and "charge_complete_hold" not in state
+        ):
+            return "Waiting for another car's Boost or timed charge on the shared circuit"
+    return None
 
 
 def _shared_circuit_full_rate_only(
@@ -20084,6 +20190,30 @@ async def _dynamic_ev_update_surplus(
                         _LOGGER.debug(f"Could not send pause notification: {e}")
             return
 
+    def _held_for_another_cars_boost() -> bool:
+        """Hold a car that is not charging, so solar does not wake it."""
+        if owner_family(params.get("owner_mode") or params.get("dynamic_mode")) == "manual":
+            return False
+        circuit_reason = _shared_circuit_boost_reason(hass, config_entry, vehicle_id)
+        if not circuit_reason:
+            return False
+        if state.get("reason") != circuit_reason:
+            _LOGGER.info("⚡ Solar surplus EV %s: %s", vehicle_id, circuit_reason)
+        state["reason"] = circuit_reason
+        # Old surplus must not start the car the moment the Boost ends.
+        state["high_surplus_start"] = None
+        return True
+
+    # A car seen charging is left to the controller below, which can lower it.
+    if (
+        not floor_stop_pending
+        and not restart_telemetry_pending
+        and _shared_circuit_int(current_amps) == 0
+        and observed_current_power_kw <= _ACTIVE_EV_POWER_EPSILON_KW
+        and _held_for_another_cars_boost()
+    ):
+        return
+
     # Resume logic
     if state.get("paused"):
         stop_at_floor = params.get("stop_at_battery_floor", True)
@@ -20188,6 +20318,9 @@ async def _dynamic_ev_update_surplus(
                 "Solar surplus EV: %s reports stopped at 0 kW; the uncertain Start is settled",
                 vehicle_id,
             )
+        # The session can keep its last rate after the car itself stopped.
+        if _held_for_another_cars_boost():
+            return
     elif current_amps <= 0 and observed_current_power_kw > 0.05:
         effective_current_amps = max(1, int(round((observed_current_power_kw * 1000) / (voltage * phases))))
 
@@ -20315,6 +20448,25 @@ async def _dynamic_ev_update_surplus(
                     state["reason"] = "Discovering solar headroom under a bounded export-limit lease"
                 return
 
+    # With the export rule at never the meter cannot show spare solar, so the
+    # rate is found by trial instead. One car at a time: two would each read the
+    # other's step as their own result.
+    export_blocked_search = (
+        params.get("raise_rate_when_export_blocked") is True
+        and optimizer_ceiling_amps != 0
+        and not any(
+            other_id != vehicle_id and other.get("active") and (other.get("current_amps") or 0) > 0
+            for other_id, other in _dynamic_ev_state.get(entry_id, {}).items()
+        )
+    )
+    early_search_soc = None
+    if export_blocked_search and not allow_parallel and not calibration_drain:
+        # Parallel charging reserves solar for the battery, and a calibration
+        # moves it regardless, so neither shows whether solar is hidden.
+        from ..never_export_ramp import early_start_soc
+
+        early_search_soc = early_start_soc(min_soc)
+
     load_probe_amps = None
     from ..solar_surplus_config import get_stored_solar_surplus_config
     legacy_probe_allowed = headroom is None or (
@@ -20322,6 +20474,9 @@ async def _dynamic_ev_update_surplus(
         and headroom.lease is None and not headroom.saved.get("pending")
     )
     if legacy_probe_allowed and optimizer_ceiling_amps != 0:
+        from ..never_export_ramp import (
+            early_start_allowed, record_failed_early_start, slow_charge_hides_solar,
+        )
         from ..solar_ev_headroom import idle_load_probe
 
         def _schedule_load_probe(record, seconds):
@@ -20336,36 +20491,45 @@ async def _dynamic_ev_update_surplus(
                 hass, expired, datetime.now(dt_timezone.utc) + timedelta(seconds=seconds)
             )
 
+        early_start = (
+            current_ev_kw <= _ACTIVE_EV_POWER_EPSILON_KW
+            and slow_charge_hides_solar(live_status, early_search_soc)
+            and early_start_allowed(entry_data.get("solar_ev_early_starts"), time.monotonic())
+        )
         load_probe_amps = idle_load_probe(
             entry_data, vehicle_id, state, live_status,
             eligible=_curtailed_full_battery_idle_ev_probe_kw(
                 live_status, current_ev_kw, params, hass
-            ) > 0,
+            ) > 0 or early_start,
             min_amps=min_amps, power_kw=observed_current_power_kw,
             power_available=current_vehicle_power_available,
             clock=time.monotonic, utcnow=lambda: datetime.now(dt_timezone.utc),
             schedule=_schedule_load_probe,
         )
+        probe = entry_data.get("solar_ev_load_probe") or {}
+        if early_start and probe.get("phase") == "trial":
+            probe["early"] = True
+        if probe.get("early") and probe.get("state") is state:
+            if current_vehicle_power_available and observed_current_power_kw > 0.05:
+                probe["drew_power"] = True
+            if probe["phase"] == "accepted":
+                probe["early"] = False
+                entry_data.pop("solar_ev_early_starts", None)
+            elif probe["phase"] in {"cooldown", "expired"}:
+                probe["early"] = False
+                if probe.get("drew_power"):  # Otherwise the car never tried.
+                    entry_data["solar_ev_early_starts"] = record_failed_early_start(
+                        entry_data.get("solar_ev_early_starts"), time.monotonic()
+                    )
         if load_probe_amps:
             # This is explicitly a finite experiment, never measured surplus.
             executable_available_amps = max(executable_available_amps, min(load_probe_amps, max_amps))
             if optimizer_ceiling_amps is not None:
                 executable_available_amps = min(executable_available_amps, optimizer_ceiling_amps)
 
-    # With the export rule at never the meter cannot show spare solar, so the
-    # rate is raised in small steps instead. One car at a time: two would each
-    # read the other's step as their own result.
-    if (
-        params.get("raise_rate_when_export_blocked") is True
-        and load_probe_amps is None
-        and optimizer_ceiling_amps != 0
-        and effective_current_amps > 0
-        and not any(
-            other_id != vehicle_id and other.get("active") and (other.get("current_amps") or 0) > 0
-            for other_id, other in _dynamic_ev_state.get(entry_id, {}).items()
-        )
-    ):
+    if export_blocked_search and load_probe_amps is None and effective_current_amps > 0:
         from ..never_export_ramp import STATE_KEY, never_export_rate
+        from ..solar_surplus_config import get_household_buffer_kw
 
         ramp_amps = never_export_rate(
             state.setdefault(STATE_KEY, {}), live_status,
@@ -20374,6 +20538,14 @@ async def _dynamic_ev_update_surplus(
             ev_power_kw=observed_current_power_kw if current_vehicle_power_available else None,
             changed_at=state.get("_ev_rate_changed_at"),
             now=datetime.now(dt_timezone.utc),
+            early_soc=early_search_soc,
+            # Ordinary control leaves the battery the household buffer, or with
+            # the direct method everything it is already taking.
+            battery_keep_w=(
+                get_household_buffer_kw(params) * 1000
+                if params.get("surplus_calculation", "grid_based") == "grid_based"
+                else math.inf
+            ),
         )
         if ramp_amps is not None:
             executable_available_amps = ramp_amps
@@ -22576,9 +22748,25 @@ async def _dynamic_ev_update(
         })
         return
 
+    from .ev_grid_outage import (
+        GRID_OUTAGE_OWNER_FAMILIES,
+        ev_grid_outage_active,
+        ev_outage_stops_all_charging,
+    )
+    from .ev_ownership import owner_family
+
+    # The mode's own executor stops this session. Until it has, do not adjust,
+    # restart or wake the car from the Powerwall.
+    outage_hold = (
+        owner_family(params.get("owner_mode")) in GRID_OUTAGE_OWNER_FAMILIES
+        and ev_grid_outage_active(hass, config_entry)
+    ) or ev_outage_stops_all_charging(hass, config_entry)
+
     # Check which mode we're in
     mode = params.get("dynamic_mode", "battery_target")
     if mode == "solar_surplus":
+        if outage_hold:
+            return
         # BLE Solar Surplus ticks run every 10 seconds, but a wake/readback can
         # take longer.  Keep one physical vehicle's decision-to-command path
         # single-flight so a later tick cannot duplicate a wake or current
@@ -22658,6 +22846,9 @@ async def _dynamic_ev_update(
                         notification_type="ev_charge_stopped",
                     )
                 return
+
+    if outage_hold:
+        return
 
     group_sessions = _smart_schedule_battery_target_states(entry_id)
     if len(group_sessions) > 1:
@@ -23380,6 +23571,8 @@ async def _action_start_ev_charging_dynamic(
     vehicle_id = params.get("vehicle_vin") or params.get("vehicle_id") or DEFAULT_VEHICLE_ID
     command = f"start_{params.get('owner_mode') or params.get('dynamic_mode', 'battery_target')}"
     async with _start_dynamic_lock:
+        if _outage_refuses_start(hass, config_entry, params, command):
+            return False
         if not start_allowed(hass, config_entry, params):
             record_ev_refusal(
                 hass, config_entry, vehicle_id, command=command,
@@ -23790,9 +23983,13 @@ async def _action_start_ev_charging_dynamic_locked(
             return False
 
     # A manual dashboard start is an explicit user request and must be able
-    # to restart immediately after a user stop.  Keep the restart hold for
-    # automated Solar Surplus owners only.
-    if dynamic_mode == "solar_surplus" and owner_family(owner_mode) != "manual":
+    # to restart immediately after a user stop.  Every automatic Solar Surplus
+    # and Smart Schedule start waits for the hold, whichever source it uses:
+    # Smart Schedule's grid start skipped it and restarted a car 75 seconds
+    # after its owner had stopped it.
+    if owner_family(owner_mode) == "smart_schedule" or (
+        dynamic_mode == "solar_surplus" and owner_family(owner_mode) != "manual"
+    ):
         hold_reason = manual_stop_hold_reason(
             hass,
             config_entry,
@@ -23800,7 +23997,8 @@ async def _action_start_ev_charging_dynamic_locked(
         )
         if hold_reason:
             _LOGGER.info(
-                "Solar surplus EV: start suppressed for %s - %s",
+                "Dynamic EV: %s start suppressed for %s - %s",
+                owner_mode,
                 vehicle_id,
                 hold_reason,
             )
@@ -23811,6 +24009,22 @@ async def _action_start_ev_charging_dynamic_locked(
                 command=f"start_{owner_mode}",
                 success=False,
                 reason=hold_reason,
+            )
+            return False
+
+    if dynamic_mode == "solar_surplus" and owner_family(owner_mode) != "manual":
+        circuit_reason = _shared_circuit_boost_reason(hass, config_entry, vehicle_id)
+        if circuit_reason and not any(
+            v_state.get("active") and _same_loadpoint(candidate_id)
+            for candidate_id, v_state in entry_vehicles.items()
+        ):
+            record_ev_command(
+                hass,
+                config_entry,
+                vehicle_id,
+                command=f"start_{owner_mode}",
+                success=False,
+                reason=circuit_reason,
             )
             return False
 

@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import importlib
 import random
+import sys
+import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +26,7 @@ from test_optimizer_ev_cooptimization import (  # noqa: F401  (fixture import)
 )
 
 circuit = importlib.import_module("power_sync.automations.ev_shared_circuit")
+ev_ownership = importlib.import_module("power_sync.automations.ev_ownership")
 allocator = importlib.import_module("power_sync.automations.ev_phase_allocator")
 CircuitLoad = circuit.CircuitLoad
 
@@ -855,3 +858,64 @@ def test_fallback_schedules_keep_both_cars_within_the_circuit(optimizer_module):
     limited = policy(vehicles, [False, False], 0, circuit_kw=7.68, **common)
     assert limited["load_kw"] == pytest.approx(7.68)
     assert sum(v["load"] for v in limited["vehicles"].values()) <= 7.68 + 1e-9
+
+
+# ---------------------------------------------------------------------------
+# Spare solar leaves the circuit to another car's Boost
+
+
+@pytest.mark.parametrize("other_params, other_amps, circuit_on, waits", [
+    ({"owner_mode": "boost", "dynamic_mode": "battery_target"}, 26, True, True),
+    ({"owner_mode": "manual", "dynamic_mode": "battery_target"}, 26, True, True),
+    ({"owner_mode": "manual", "dynamic_mode": "solar_surplus"}, 26, True, False),
+    ({"owner_mode": "smart_schedule", "dynamic_mode": "battery_target"}, 26, True, False),
+    ({"owner_mode": "boost", "dynamic_mode": "battery_target"}, 0, True, False),
+    ({"owner_mode": "boost", "dynamic_mode": "battery_target"}, 26, False, False),
+])
+def test_only_another_cars_running_boost_holds_spare_solar(
+    other_params, other_amps, circuit_on, waits,
+):
+    hass = _circuit_hass(shared_circuit_enabled=circuit_on)
+    _active("car_a", other_amps, _params(**other_params))
+
+    reason = actions._shared_circuit_boost_reason(hass, _Entry(), "car_b")
+
+    assert bool(reason) is waits
+    assert actions._shared_circuit_boost_reason(hass, _Entry(), "car_a") is None
+
+    # A boosted car that is already full keeps its session but draws nothing.
+    actions._dynamic_ev_state["entry-1"]["car_a"]["charge_complete_hold"] = {}
+    assert actions._shared_circuit_boost_reason(hass, _Entry(), "car_b") is None
+
+
+@pytest.mark.parametrize("owner_mode, dynamic_mode, waits", [
+    ("smart_schedule_solar_surplus", "solar_surplus", True),
+    ("solar_surplus", "solar_surplus", True),
+    ("smart_schedule", "battery_target", False),
+    ("manual", "solar_surplus", False),
+])
+def test_solar_start_waits_for_another_cars_boost(
+    monkeypatch, owner_mode, dynamic_mode, waits,
+):
+    """Live 2026-12-27: a solar start woke a second car and halved a Boost."""
+    hass = _circuit_hass()
+    entry = _Entry()
+    _active("car_a", 26, _params(owner_mode="boost", dynamic_mode="battery_target"))
+    planner = types.ModuleType("power_sync.automations.ev_charging_planner")
+    planner.get_ev_location = AsyncMock(return_value="home")
+    planner.get_ev_battery_level = AsyncMock(return_value=60)
+    planner.is_ev_plugged_in = AsyncMock(return_value=True)
+    monkeypatch.setitem(
+        sys.modules, "power_sync.automations.ev_charging_planner", planner
+    )
+
+    asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, {
+        "dynamic_mode": dynamic_mode, "owner_mode": owner_mode,
+        "vehicle_vin": "car_b", "charger_type": "generic",
+        "fixed_charge_amps": 16, "start_amps": 16,
+    }))
+
+    refusal = ev_ownership.latest_ev_refusal(hass, entry, "car_b") or {}
+    waited = str(refusal.get("reason") or "").endswith("on the shared circuit")
+    assert waited is waits
+    assert actions._dynamic_ev_state["entry-1"]["car_a"]["current_amps"] == 26
