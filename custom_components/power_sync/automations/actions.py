@@ -12902,12 +12902,18 @@ def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | Non
     The charging state and a 0 kW power packet must both come from the car's
     own bridge, be under a minute old and be newer than PowerSync's last
     command to the car (plus settling), so a just-sent Start is never masked.
+
+    A sleeping car sends no new packets, but a charging car never sleeps. So
+    the last stopped reading also counts while the bridge reports the car
+    asleep since after that command. Sending Stop would only wake it, and an
+    awake car on a shared circuit halves the current offered to the other car.
     """
     if not prefix:
         return None
     from ..tesla_ble import (
         get_tesla_ble_charge_power_state, get_tesla_ble_charging_state,
-        get_tesla_ble_native_sample_time, tesla_ble_states_share_bridge,
+        get_tesla_ble_connection_state, get_tesla_ble_native_sample_time,
+        tesla_ble_states_share_bridge,
     )
     from .ev_ownership import _entry_data, _ownership_loadpoint_id, get_ev_last_commands
 
@@ -12925,8 +12931,22 @@ def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | Non
         return None
     now = datetime.now(dt_timezone.utc)
     sampled = [get_tesla_ble_native_sample_time(hass, item) for item in (charging, power)]
-    if any(at is None or (now - at).total_seconds() > _BLE_STOP_SKIP_MAX_AGE_SECONDS for at in sampled):
+    if any(at is None for at in sampled):
         return None
+    if any((now - at).total_seconds() > _BLE_STOP_SKIP_MAX_AGE_SECONDS for at in sampled):
+        asleep = hass.states.get(TESLA_BLE_BINARY_ASLEEP.format(prefix=prefix))
+        asleep_since = getattr(asleep, "last_changed", None)
+        # Without a live link to the car, asleep is only the last known state.
+        link = get_tesla_ble_connection_state(hass, prefix)
+        if (
+            link is None or str(link.state).strip().lower() != "on"
+            or asleep is None or str(asleep.state).strip().lower() != "on"
+            or asleep_since is None
+            or not tesla_ble_states_share_bridge(hass, prefix, asleep)
+        ):
+            return None
+        # The car fell asleep after its last reading: that is the evidence.
+        sampled = [asleep_since]
     loadpoint_id = _ownership_loadpoint_id(hass, config_entry, vehicle_id)
     settle = timedelta(seconds=_BLE_STOP_SKIP_SETTLE_SECONDS)
     restarted = (_entry_data(hass, config_entry.entry_id).get(_TESLA_RESTART_SENT_KEY) or {}).get(loadpoint_id)
@@ -15990,6 +16010,34 @@ def _shared_circuit_limit(
         _get_home_power_settings(hass, config_entry)
     )
     return shared_circuit_limit_amps(settings)
+
+
+def _shared_circuit_boost_reason(
+    hass: HomeAssistant, config_entry: ConfigEntry | None, vehicle_id: str
+) -> Optional[str]:
+    """Return why spare solar must leave the shared circuit to another car.
+
+    A Boost, or a timed charge the owner started, asks for the fastest charge
+    now. A second car on the circuit takes half of it as soon as it wakes, so
+    an automatic solar start waits until that charge ends.
+    """
+    from .ev_ownership import owner_family
+
+    if config_entry is None or _shared_circuit_limit(hass, config_entry) is None:
+        return None
+    for other_id, state in _dynamic_ev_state.get(config_entry.entry_id, {}).items():
+        if other_id == vehicle_id or not state.get("active") or state.get("paused"):
+            continue
+        params = state.get("params") or {}
+        if (
+            owner_family(params.get("owner_mode")) in {"boost", "manual"}
+            and params.get("dynamic_mode") != "solar_surplus"
+            and _shared_circuit_int(state.get("current_amps")) > 0
+            # A full car keeps its session and amps but draws nothing.
+            and "charge_complete_hold" not in state
+        ):
+            return "Waiting for another car's Boost or timed charge on the shared circuit"
+    return None
 
 
 def _shared_circuit_full_rate_only(
@@ -20142,6 +20190,30 @@ async def _dynamic_ev_update_surplus(
                         _LOGGER.debug(f"Could not send pause notification: {e}")
             return
 
+    def _held_for_another_cars_boost() -> bool:
+        """Hold a car that is not charging, so solar does not wake it."""
+        if owner_family(params.get("owner_mode") or params.get("dynamic_mode")) == "manual":
+            return False
+        circuit_reason = _shared_circuit_boost_reason(hass, config_entry, vehicle_id)
+        if not circuit_reason:
+            return False
+        if state.get("reason") != circuit_reason:
+            _LOGGER.info("⚡ Solar surplus EV %s: %s", vehicle_id, circuit_reason)
+        state["reason"] = circuit_reason
+        # Old surplus must not start the car the moment the Boost ends.
+        state["high_surplus_start"] = None
+        return True
+
+    # A car seen charging is left to the controller below, which can lower it.
+    if (
+        not floor_stop_pending
+        and not restart_telemetry_pending
+        and _shared_circuit_int(current_amps) == 0
+        and observed_current_power_kw <= _ACTIVE_EV_POWER_EPSILON_KW
+        and _held_for_another_cars_boost()
+    ):
+        return
+
     # Resume logic
     if state.get("paused"):
         stop_at_floor = params.get("stop_at_battery_floor", True)
@@ -20246,6 +20318,9 @@ async def _dynamic_ev_update_surplus(
                 "Solar surplus EV: %s reports stopped at 0 kW; the uncertain Start is settled",
                 vehicle_id,
             )
+        # The session can keep its last rate after the car itself stopped.
+        if _held_for_another_cars_boost():
+            return
     elif current_amps <= 0 and observed_current_power_kw > 0.05:
         effective_current_amps = max(1, int(round((observed_current_power_kw * 1000) / (voltage * phases))))
 
@@ -23938,6 +24013,21 @@ async def _action_start_ev_charging_dynamic_locked(
             return False
 
     if dynamic_mode == "solar_surplus" and owner_family(owner_mode) != "manual":
+        circuit_reason = _shared_circuit_boost_reason(hass, config_entry, vehicle_id)
+        if circuit_reason and not any(
+            v_state.get("active") and _same_loadpoint(candidate_id)
+            for candidate_id, v_state in entry_vehicles.items()
+        ):
+            record_ev_command(
+                hass,
+                config_entry,
+                vehicle_id,
+                command=f"start_{owner_mode}",
+                success=False,
+                reason=circuit_reason,
+            )
+            return False
+
         # The app-level Solar Surplus toggle is evaluated independently of
         # EV triggers, so it can reach this shared start path while the
         # selected vehicle is explicitly unplugged. Reject that initial start

@@ -3732,6 +3732,92 @@ def test_active_solar_surplus_refreshes_threshold_with_hysteresis(monkeypatch):
     assert set_amps_calls[-1] == 0
 
 
+@pytest.mark.parametrize("charger_type, retained_amps", [
+    ("generic", 0),
+    ("tesla", 24),  # the car stopped by itself; the session kept its rate
+])
+def test_idle_solar_session_sends_nothing_during_another_cars_boost(
+    monkeypatch, charger_type, retained_amps,
+):
+    hass = _Hass([])
+    hass.data["power_sync"]["entry-1"]["automation_store"] = types.SimpleNamespace(
+        _data={
+            "home_power_settings": {
+                "shared_circuit_enabled": True,
+                "shared_circuit_limit_amps": 32,
+            }
+        }
+    )
+    vehicle_id = "generic_ev"
+    solar = _solar_surplus_state(current_amps=retained_amps)
+    solar["charging_started"] = retained_amps > 0
+    # Surplus has already lasted long enough to start this car.
+    solar["high_surplus_start"] = datetime.now() - timedelta(hours=1)
+    solar["params"].update({"charger_type": charger_type, "notify_on_start": False})
+    boost = {
+        "active": True,
+        "current_amps": 16,
+        "params": {
+            "owner_mode": "boost",
+            "dynamic_mode": "battery_target",
+            "charger_type": "generic",
+        },
+    }
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {vehicle_id: solar, "boosted": boost}
+    set_amps_calls = _install_solar_surplus_runtime_stubs(monkeypatch, {
+        "battery_soc": 90,
+        "grid_power": -6000,
+        "battery_power": 0,
+        "solar_power": 11000,
+        "load_power": 1000,
+    })
+    monkeypatch.setattr(
+        actions,
+        "_clear_ble_dynamic_session_if_unplugged",
+        AsyncMock(return_value=False),
+    )
+
+    if charger_type == "tesla":
+        monkeypatch.setattr(
+            actions, "_get_tesla_charging_state", lambda *args: "stopped"
+        )
+        monkeypatch.setattr(
+            actions,
+            "_get_observed_ev_power_reading_kw",
+            AsyncMock(return_value=(0.0, True)),
+        )
+        monkeypatch.setattr(
+            actions, "_refresh_dynamic_tesla_charger_capability",
+            AsyncMock(return_value=True),
+        )
+        monkeypatch.setattr(
+            actions, "_is_vehicle_charge_complete", AsyncMock(return_value=False)
+        )
+    start = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_action_start_ev_charging", start)
+    monkeypatch.setattr(actions, "_restart_owned_tesla", start)
+
+    def update():
+        asyncio.run(
+            actions._dynamic_ev_update_surplus(hass, _Entry(), "entry-1", vehicle_id)
+        )
+
+    update()
+    start.assert_not_awaited()
+    assert set_amps_calls == []
+    assert solar["active"] is True
+    assert "Boost" in solar["reason"]
+
+    # The Boost ends: spare solar starts this car after its usual wait.
+    boost["active"] = False
+    update()
+    start.assert_not_awaited()
+    solar["high_surplus_start"] -= timedelta(hours=1)
+    update()
+    start.assert_awaited_once()
+
+
 def test_solar_surplus_curtailed_full_battery_keeps_active_ev_headroom():
     surplus_kw = actions._calculate_solar_surplus(
         {
@@ -24428,6 +24514,38 @@ def test_ble_stop_skipped_only_for_fresh_idle_bridge_reading(scenario, expected)
             ev_ownership._ownership_loadpoint_id(hass, entry, "VIN")] = {
                 "command": "start", "at": at.isoformat(), "success": True}
     assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") == expected
+
+
+@pytest.mark.parametrize("asleep,state,command_age,expected", [
+    ("on", "Stopped", None, "stopped"),
+    ("on", "Stopped", 600, "stopped"),
+    ("on", "Stopped", 30, None),     # commanded after it fell asleep
+    ("off", "Stopped", None, None),
+    ("unavailable", "Stopped", None, None),
+    ("on", "Charging", None, None),
+])
+def test_ble_stop_is_not_sent_to_a_sleeping_stopped_car(asleep, state, command_age, expected):
+    """Live 2026-12-26: a 0 A Solar stop woke a car that was already asleep."""
+    from power_sync.automations import ev_ownership
+
+    hass, entry = _idle_bridge_hass(state=state, age_seconds=300), _Entry()
+    entity = "binary_sensor.car_asleep"
+    hass.states._states[entity] = _State(
+        entity, asleep, last_changed=datetime.now(timezone.utc) - timedelta(seconds=200))
+    hass.entity_registry.entities[entity] = SimpleNamespace(
+        entity_id=entity, platform="esphome", config_entry_id="ble-test-entry",
+        device_id="ble-test-device", unique_id=entity, disabled_by=None)
+    if command_age is not None:
+        at = datetime.now(timezone.utc) - timedelta(seconds=command_age)
+        ev_ownership.get_ev_last_commands(hass, entry)[
+            ev_ownership._ownership_loadpoint_id(hass, entry, "VIN")] = {
+                "command": "start", "at": at.isoformat(), "success": True}
+    assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") == expected
+
+    # A bridge that lost the car only remembers that it was asleep.
+    hass.states._states["binary_sensor.car_ble_status"] = _State(
+        "binary_sensor.car_ble_status", "off")
+    assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") is None
 
 
 @pytest.mark.parametrize("sent,expected", [(True, None), (None, None), (False, "stopped")])
