@@ -282,3 +282,96 @@ def test_reserve_stuck_at_full_pulse_is_still_reapplied(opt_module):
     _run(coordinator)
 
     assert coordinator._startup_backup_reserve == 80
+
+
+class _HoldBattery(_LaggingBattery):
+    """Tesla battery whose optimizer hold raises the reserve."""
+
+    async def set_tesla_idle_hold(self, reserve):
+        self.percent = reserve
+        return True
+
+
+def _hold_then_release(coordinator, battery, bc, monkeypatch, soc=0.33):
+    """Hold at the battery level for longer than the write window, then end it."""
+
+    async def _battery_state():
+        return soc, 13500
+
+    coordinator._get_battery_state = _battery_state
+    assert asyncio.run(coordinator._set_idle_hold_mode(battery)) is True
+    assert battery.percent == int(soc * 100)
+    _expire_write_window(bc, monkeypatch)
+    assert asyncio.run(coordinator._restore_pre_idle_backup_reserve(battery)) is True
+    assert battery.writes == [TARGET]
+    assert coordinator._idle_hold_reserve is None
+
+
+def test_ended_hold_reserve_is_never_adopted(opt_module, monkeypatch):
+    """Ticket 206: a 33% hold was still reported after it ended, so 33% replaced
+    the user's 5% as the restore target for two days."""
+    bc = _bc_module()
+    battery = _HoldBattery(TARGET, bc.ReserveTrust.CLOUD_FRESH)
+    coordinator = _coordinator(opt_module, battery)
+    _hold_then_release(coordinator, battery, bc, monkeypatch)
+    _expire_write_window(bc, monkeypatch)  # long after the release as well
+
+    battery.writes.clear()
+    _run(coordinator)
+
+    assert coordinator._startup_backup_reserve == TARGET
+    assert coordinator._startup_backup_reserve_source == "hardware backup reserve setting"
+    assert battery.writes == [TARGET]  # a hold really left behind is put back
+
+
+def test_ended_hold_reproduces_adoption_without_hold_tracking(opt_module, monkeypatch):
+    """Guards the test above: without the hold record 33% is adopted."""
+    bc = _bc_module()
+    monkeypatch.setattr(opt_module, "is_reserve_hold_leftover", lambda *_: False)
+    battery = _HoldBattery(TARGET, bc.ReserveTrust.CLOUD_FRESH)
+    coordinator = _coordinator(opt_module, battery)
+    _hold_then_release(coordinator, battery, bc, monkeypatch)
+    _expire_write_window(bc, monkeypatch)
+
+    _run(coordinator)
+
+    assert coordinator._startup_backup_reserve == 33
+
+
+def test_hold_value_returning_soon_after_release_is_not_adopted(opt_module, monkeypatch):
+    """Tesla can report the target once and then the held value again."""
+    bc = _bc_module()
+    battery = _HoldBattery(TARGET, bc.ReserveTrust.CLOUD_FRESH)
+    coordinator = _coordinator(opt_module, battery)
+    _hold_then_release(coordinator, battery, bc, monkeypatch)
+
+    battery.percent = TARGET
+    _run(coordinator)
+    battery.percent = 33
+    _run(coordinator)
+
+    assert coordinator._startup_backup_reserve == TARGET
+
+
+def test_user_change_to_an_old_hold_value_is_adopted(opt_module, monkeypatch):
+    bc = _bc_module()
+    battery = _HoldBattery(TARGET, bc.ReserveTrust.CLOUD_FRESH)
+    coordinator = _coordinator(opt_module, battery)
+    _hold_then_release(coordinator, battery, bc, monkeypatch)
+
+    battery.percent = TARGET
+    _run(coordinator)  # the hold is seen to be gone
+    _expire_write_window(bc, monkeypatch)
+    battery.percent = 33  # later, the user sets 33% in the Tesla app
+    _run(coordinator)
+
+    assert coordinator._startup_backup_reserve == 33
+
+
+def test_hold_record_is_kept_per_entry(opt_module):
+    bc = _bc_module()
+    hass = _execute_coordinator(opt_module, None).hass
+    bc.record_reserve_hold(hass, "entry-1", 33)
+
+    assert not bc.is_reserve_hold_leftover(hass, "entry-2", 33)
+    assert bc.is_reserve_hold_leftover(hass, "entry-1", 33)

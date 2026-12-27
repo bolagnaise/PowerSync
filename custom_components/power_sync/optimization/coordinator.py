@@ -36,7 +36,10 @@ from homeassistant.exceptions import ConfigEntryNotReady
 
 from .battery_controller import (
     TRUSTED_FOR_PERSIST,
+    is_reserve_hold_leftover,
     is_reserve_pulse_echo,
+    record_reserve_hold,
+    record_reserve_write,
     was_reserve_recently_written,
 )
 from .battery_efficiency import (
@@ -1239,6 +1242,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._pre_idle_backup_reserve,
                 f" ({context})" if context else "",
             )
+            held_reserve = getattr(self, "_idle_hold_reserve", None)
+            if (
+                held_reserve is not None
+                and getattr(self, "battery_system", None) == "tesla"
+            ):
+                # Tesla can report the held reserve again after the restore, so
+                # the recent-write window starts at the end of the hold.
+                record_reserve_write(getattr(self, "hass", None), held_reserve)
             self._pre_idle_backup_reserve = None
             self._idle_hold_reserve = None
             return True
@@ -1300,6 +1311,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         reserve = int(soc * 100)
         if reserve <= target:
             return False
+        record_reserve_hold(self.hass, self.entry_id, reserve)
         self._idle_reserve_adjustment = True
         try:
             result = await fenced_call(
@@ -2036,6 +2048,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Keep the existing hold floor if telemetry has slipped within the slot.
             # The pre-IDLE reserve remains the separate exit/cleanup target.
             reserve = min(max(soc_pct, getattr(self, "_idle_hold_reserve", None) or 0), 80)
+            # Before the write: an unconfirmed one can still reach the Powerwall.
+            record_reserve_hold(self.hass, self.entry_id, reserve)
             if await fenced_call(
                 self, lambda: battery.set_tesla_idle_hold(reserve), "set_tesla_idle_hold"
             ) is not True:
@@ -16867,6 +16881,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 current_reserve,
                                 reserve_pct,
                             )
+                            reserve_hold_leftover = (
+                                self._pre_idle_backup_reserve is None
+                                and self._idle_hold_reserve is None
+                                and is_reserve_hold_leftover(
+                                    self.hass,
+                                    getattr(self, "entry_id", None),
+                                    current_reserve,
+                                )
+                            )
                             # Only protect a lower reserve that matches the target
                             # PowerSync successfully wrote earlier in this runtime.
                             # The authoritative startup/manual hardware reserve is
@@ -16921,6 +16944,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                     and not was_reserve_recently_written(
                                         self.hass, current_reserve
                                     )
+                                    # Nor is the reserve of an ended hold, however
+                                    # long ago it was written: put the target back.
+                                    and not reserve_hold_leftover
                                 ):
                                     previous_reserve_pct = reserve_pct
                                     self._startup_backup_reserve = current_reserve
