@@ -16,11 +16,15 @@ DEFAULT_SOLAR_SURPLUS_CONFIG: dict[str, Any] = {
     "surplus_calculation": "grid_based",
     "sustained_surplus_minutes": 2,
     "stop_delay_minutes": 5,
+    # Tesla on Bluetooth only: skip the stop delay while the home battery discharges.
+    "stop_on_battery_discharge": False,
     "dual_vehicle_strategy": "priority_first",
     "home_battery_minimum": DEFAULT_SOLAR_SURPLUS_MIN_BATTERY_SOC,
     "min_battery_soc": DEFAULT_SOLAR_SURPLUS_MIN_BATTERY_SOC,
     "allow_parallel_charging": False,
     "max_battery_charge_rate_kw": 5.0,
+    # Tesla sites: step the car up while the export rule hides spare solar.
+    "raise_rate_when_export_blocked": False,
     "max_export_price_cents": DEFAULT_SOLAR_SURPLUS_MAX_EXPORT_PRICE_CENTS,
 }
 
@@ -130,6 +134,29 @@ def get_stored_solar_surplus_config(entry_data: Mapping[str, Any] | None) -> dic
 
 # At or above this SOC the battery cannot absorb a parallel-charge reserve.
 BATTERY_FULL_RESERVE_BYPASS_SOC = 99.0
+
+
+def battery_discharge_stop_applies(
+    params: Mapping[str, Any],
+    live_status: Mapping[str, Any],
+    *,
+    bluetooth_only: bool,
+) -> bool:
+    """Return whether low surplus should stop the car without the stop delay.
+
+    Only for a Tesla commanded over Bluetooth alone: the extra stops and starts
+    would use up paid cloud command credits. Smart Schedule is left out because
+    it can plan the home battery for the car.
+    """
+    if (
+        params.get("stop_on_battery_discharge") is not True
+        or not bluetooth_only
+        or params.get("charger_type", "tesla") != "tesla"
+        or params.get("owner_mode") == "smart_schedule_solar_surplus"
+    ):
+        return False
+    battery_w = _finite_float(live_status.get("battery_power"))
+    return battery_w is not None and battery_w / 1000 > BATTERY_CHARGING_THRESHOLD_KW
 
 
 def _finite_float(value: Any) -> float | None:
@@ -268,19 +295,22 @@ def forecast_ev_surplus_kw(
     config: Mapping[str, Any] | None,
     planned_battery_charge_kw: float | None = None,
 ) -> float:
-    """Return forecast solar the EV may use, withholding what live control would.
+    """Return forecast solar the EV may use beside the planned battery charge.
 
-    Live control (``parallel_battery_reserve_kw``) withholds the full
-    parallel-charge rate while the battery is charging and nothing once it
-    stops or is full. With the optimizer's planned battery charge for the hour,
-    the forecast does the same. Without a plan there is no battery state to go
-    on, so the full rate is withheld. Live 2026-12-02: a flat 15 kW reserve in
-    every hour forecast no solar for a car charging on 13 kW of real surplus
-    while the battery was not charging.
+    With the optimizer's planned battery charge for the hour, the forecast
+    withholds that much, up to the parallel-charge rate. Without a plan there
+    is no battery state to go on, so the full rate is withheld. Live
+    2026-12-02: a flat 15 kW reserve in every hour forecast no solar for a car
+    charging on 13 kW of real surplus while the battery was not charging.
+
+    The reserve must follow the plan, not switch on with it. The optimizer
+    plans the battery around the car, so a full reserve for any planned charge
+    let the two plans reverse each other. Live 2026-12-27: 0.1 kW of planned
+    battery charge withheld 15 kW, and a car due by 11:00 was started and
+    stopped every few minutes for two hours.
     """
     reserve = get_parallel_charge_rate_kw(config)
     if planned_battery_charge_kw is not None:
-        planned = _finite_float(planned_battery_charge_kw)
-        if planned is None or planned <= BATTERY_CHARGING_THRESHOLD_KW:
-            reserve = 0.0
+        planned = _finite_float(planned_battery_charge_kw) or 0.0
+        reserve = min(reserve, max(0.0, planned))
     return max(0.0, pv_kw - load_kw - get_household_buffer_kw(config) - reserve)

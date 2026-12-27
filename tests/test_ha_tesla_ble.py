@@ -603,3 +603,35 @@ def test_automation_trigger_does_not_read_out_of_range_as_away(make_car):
         car.hass, car.entry, "sensor.tesla_0000a1_charging_state")
     assert (state["location"], state["is_charging"]) == ("unknown", True)
     assert status.trigger_state(car.hass, car.entry, "sensor.other_charging_state") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["ha_tesla_ble", "both"])
+async def test_charger_backup_stop_waits_until_the_car_is_out_of_range(make_car, provider):
+    """The Sigenergy charger is stopped only when no route reaches the car."""
+    from power_sync.sigenergy_backup_stop import car_unreachable
+
+    car = make_car(provider)
+    assert await car_unreachable(car.hass, car.entry, VIN) is False
+    for entity_id in (SWITCH, AMPS, LIMIT, WAKE, REFRESH):
+        car.hass.states.get(entity_id).state = "unavailable"
+    assert await car_unreachable(car.hass, car.entry, VIN) is True
+
+
+@pytest.mark.asyncio
+async def test_start_undoes_a_charger_backup_stop_first(make_car, monkeypatch):
+    """A charger PowerSync stopped would otherwise give the started car no power."""
+    from power_sync import sigenergy_backup_stop
+
+    car = make_car()
+    released = []
+
+    async def release(_hass, entry):
+        released.append((entry, list(car.sent())))
+
+    monkeypatch.setattr(sigenergy_backup_stop, "async_release_backup_stop", release)
+    monkeypatch.setitem(sys.modules, sigenergy_backup_stop.__name__, sigenergy_backup_stop)
+    assert await actions._action_start_ev_charging(
+        car.hass, car.entry, {"vehicle_vin": VIN, "vehicle_id": VIN, "_user_initiated": True}) is True
+    assert released == [(car.entry, [])]
+    assert car.sent() == [("turn_on", None)]

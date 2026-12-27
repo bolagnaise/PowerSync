@@ -3732,6 +3732,92 @@ def test_active_solar_surplus_refreshes_threshold_with_hysteresis(monkeypatch):
     assert set_amps_calls[-1] == 0
 
 
+@pytest.mark.parametrize("charger_type, retained_amps", [
+    ("generic", 0),
+    ("tesla", 24),  # the car stopped by itself; the session kept its rate
+])
+def test_idle_solar_session_sends_nothing_during_another_cars_boost(
+    monkeypatch, charger_type, retained_amps,
+):
+    hass = _Hass([])
+    hass.data["power_sync"]["entry-1"]["automation_store"] = types.SimpleNamespace(
+        _data={
+            "home_power_settings": {
+                "shared_circuit_enabled": True,
+                "shared_circuit_limit_amps": 32,
+            }
+        }
+    )
+    vehicle_id = "generic_ev"
+    solar = _solar_surplus_state(current_amps=retained_amps)
+    solar["charging_started"] = retained_amps > 0
+    # Surplus has already lasted long enough to start this car.
+    solar["high_surplus_start"] = datetime.now() - timedelta(hours=1)
+    solar["params"].update({"charger_type": charger_type, "notify_on_start": False})
+    boost = {
+        "active": True,
+        "current_amps": 16,
+        "params": {
+            "owner_mode": "boost",
+            "dynamic_mode": "battery_target",
+            "charger_type": "generic",
+        },
+    }
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {vehicle_id: solar, "boosted": boost}
+    set_amps_calls = _install_solar_surplus_runtime_stubs(monkeypatch, {
+        "battery_soc": 90,
+        "grid_power": -6000,
+        "battery_power": 0,
+        "solar_power": 11000,
+        "load_power": 1000,
+    })
+    monkeypatch.setattr(
+        actions,
+        "_clear_ble_dynamic_session_if_unplugged",
+        AsyncMock(return_value=False),
+    )
+
+    if charger_type == "tesla":
+        monkeypatch.setattr(
+            actions, "_get_tesla_charging_state", lambda *args: "stopped"
+        )
+        monkeypatch.setattr(
+            actions,
+            "_get_observed_ev_power_reading_kw",
+            AsyncMock(return_value=(0.0, True)),
+        )
+        monkeypatch.setattr(
+            actions, "_refresh_dynamic_tesla_charger_capability",
+            AsyncMock(return_value=True),
+        )
+        monkeypatch.setattr(
+            actions, "_is_vehicle_charge_complete", AsyncMock(return_value=False)
+        )
+    start = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_action_start_ev_charging", start)
+    monkeypatch.setattr(actions, "_restart_owned_tesla", start)
+
+    def update():
+        asyncio.run(
+            actions._dynamic_ev_update_surplus(hass, _Entry(), "entry-1", vehicle_id)
+        )
+
+    update()
+    start.assert_not_awaited()
+    assert set_amps_calls == []
+    assert solar["active"] is True
+    assert "Boost" in solar["reason"]
+
+    # The Boost ends: spare solar starts this car after its usual wait.
+    boost["active"] = False
+    update()
+    start.assert_not_awaited()
+    solar["high_surplus_start"] -= timedelta(hours=1)
+    update()
+    start.assert_awaited_once()
+
+
 def test_solar_surplus_curtailed_full_battery_keeps_active_ev_headroom():
     surplus_kw = actions._calculate_solar_surplus(
         {
@@ -3923,6 +4009,305 @@ def test_native_headroom_discovery_preserves_bootstrap_ramp_and_closes_export(
         assert writes == ["release", "zero-export"]
 
     asyncio.run(scenario())
+
+
+def _run_blocked_export_plant(
+    monkeypatch, *, export_rule, solar_at, minutes, raise_rate=False, car_max_amps=48,
+    other_car=False, actual_voltage=240, extra_battery_kw=0.0, soc=99.5, accepts_kw=0.0,
+    **settings,
+):
+    """Run the real update loop on a full Powerwall whose solar follows load.
+
+    ``solar_at(seconds)`` is what the panels could make and ``accepts_kw`` the
+    most the battery will take (or a function of the time). Returns the commanded
+    ``(seconds, amps)`` pairs, the plant and the worst battery discharge.
+    """
+    from power_sync.automations.live_status import coordinator_data_to_ev_live_status
+    from power_sync.tesla_export_limit import export_limit_fields
+
+    hass = _Hass([])
+    entry = _Entry()
+    vehicle_id = "5YJ3E1EA7KF000001"
+    state = _solar_surplus_state(current_amps=0)
+    state["charging_started"] = False
+    state["params"].update(
+        min_charge_amps=5, max_charge_amps=32, raise_rate_when_export_blocked=raise_rate, **settings,
+    )
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state[entry.entry_id] = {vehicle_id: state}
+    if other_car:
+        other = _solar_surplus_state(current_amps=8)
+        actions._dynamic_ev_state[entry.entry_id]["5YJ3E1EA7KF000002"] = other
+    plant = {"ev_kw": 0.0, "seconds": 0.0, "worst_battery_kw": 0.0}
+    rates = []
+    base = datetime.now(timezone.utc)
+
+    def utcnow():
+        return base + timedelta(seconds=plant["seconds"])
+
+    class SimDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = utcnow()
+            return value.astimezone(tz) if tz is not None else value.replace(tzinfo=None)
+
+    monkeypatch.setattr(actions, "datetime", SimDatetime)
+    monkeypatch.setattr(actions.time, "monotonic", lambda: plant["seconds"])
+
+    def snapshot():
+        # Solar follows the load up to what the panels can make; the Powerwall
+        # is full, so it covers any shortfall by discharging.
+        load_kw = 2.3 + plant["ev_kw"]
+        level = soc(plant["seconds"]) if callable(soc) else soc
+        accepts = accepts_kw(plant["seconds"]) if callable(accepts_kw) else accepts_kw
+        solar_kw = min(solar_at(plant["seconds"]), load_kw + accepts)
+        data = {
+            "battery_level": level, "solar_power": solar_kw, "grid_power": 0.0,
+            "battery_power": load_kw - solar_kw + (extra_battery_kw if plant["ev_kw"] else 0.0), "load_power": 2.3,
+            "home_load_basis": "excludes_ev", "ev_power": plant["ev_kw"],
+            "last_update": utcnow(),
+        }
+        data.update(export_limit_fields(
+            SimpleNamespace(raw={"config": {"site_info": {"min_site_meter_power_ac": -16.0}}}),
+            grid_kw=0.0, battery_kw=data["battery_power"], solar_kw=solar_kw,
+            soc_pct=level, grid_connected=True, export_rule=export_rule,
+        ))
+        return coordinator_data_to_ev_live_status(data)
+
+    _install_solar_surplus_runtime_stubs(monkeypatch, snapshot())
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(side_effect=lambda *_a: snapshot()))
+    monkeypatch.setattr(actions, "_get_observed_ev_power_reading_kw", AsyncMock(side_effect=lambda *_a, **_k: (plant["ev_kw"], True)))
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_is_vehicle_charge_complete", AsyncMock(return_value=False))
+
+    async def set_amps(_hass, _entry, _vehicle, amps, _params):
+        rates.append((plant["seconds"], amps))
+        plant["ev_kw"] = min(amps, car_max_amps) * actual_voltage / 1000
+        return True
+
+    async def start(_hass, _entry, _vehicle, _state, amps):
+        return await set_amps(None, None, None, amps, None)
+
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+    monkeypatch.setattr(actions, "_restart_owned_tesla", start)
+    monkeypatch.setattr(actions, "_resolve_tesla_active_charger_capability", AsyncMock(return_value={
+        "association_known": True, "capability_known": True, "max_charge_amps": 32,
+        "max_charge_amps_source": "active_charger", "voltage": 240, "phases": 1,
+    }))
+
+    async def scenario():
+        for _ in range(minutes * 6):
+            await actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, vehicle_id)
+            plant["seconds"] += 10
+            shortfall = 2.3 + plant["ev_kw"] - solar_at(plant["seconds"])
+            plant["worst_battery_kw"] = max(plant["worst_battery_kw"], shortfall)
+
+    asyncio.run(scenario())
+    return rates, plant
+
+
+@pytest.mark.parametrize(
+    ("export_rule", "potential_solar_kw", "expect_start", "expect_hold"),
+    [("never", 9.9, True, True), ("never", 2.3, True, False), ("battery_ok", 9.9, False, False)],
+)
+def test_tesla_never_export_rule_starts_and_holds_surplus_charging(
+    monkeypatch, export_rule, potential_solar_kw, expect_start, expect_hold,
+):
+    """Discord #461: rule 'never' on a 16 kW gateway hid the solar for good."""
+    # The start delay is 3 minutes and the stop delay 5.
+    rates, plant = _run_blocked_export_plant(
+        monkeypatch, export_rule=export_rule, solar_at=lambda _s: potential_solar_kw, minutes=15,
+    )
+    amps = [value for _at, value in rates]
+    assert (max(amps, default=0) == 5) is expect_start
+    assert (plant["ev_kw"] > 0) is expect_hold
+    if expect_hold:
+        assert 0 not in amps
+
+
+@pytest.mark.parametrize(("solar_kw", "best_amps"), [(9.9, 31), (5.9, 15), (14.0, 32)])
+def test_blocked_export_ramp_settles_within_minutes(monkeypatch, solar_kw, best_amps):
+    """Discord #244: climbing 1 A at a time used up the last hours of sun."""
+    rates, plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: solar_kw, minutes=20, raise_rate=True,
+    )
+    last_minimum = max(i for i, (_at, value) in enumerate(rates) if value == 5)
+    steps = rates[last_minimum:]
+    assert steps[1][1] == 32
+    assert steps[1][0] - steps[0][0] <= 60
+    settled = [value for at, value in steps if at <= steps[0][0] + 5 * 60][-1]
+    assert abs(settled - best_amps) <= 1
+    assert abs(steps[-1][1] - best_amps) <= 1
+    # Only the first trial draws hard, and only until the next usable reading.
+    if len(steps) > 2:
+        assert steps[2][0] - steps[1][0] <= 30
+    assert plant["ev_kw"] > 0
+    assert 0 not in [value for _at, value in steps]
+
+
+@pytest.mark.parametrize(
+    ("solar_kw", "accepts_kw", "low", "high"),
+    [
+        (9.9, 0.4, 28, 31),   # 31.7 A spare, less what the battery takes
+        (9.9, 0.8, 28, 31),
+        (5.9, 0.4, 12, 15),
+        (14.0, 0.4, 32, 32),
+    ],
+)
+def test_blocked_export_search_starts_before_the_battery_is_full(
+    monkeypatch, solar_kw, accepts_kw, low, high,
+):
+    """Discord #244: slow charging near the top hides solar below 99% as well."""
+    rates, plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: solar_kw, minutes=20,
+        raise_rate=True, soc=95.0, accepts_kw=accepts_kw,
+    )
+    amps = [value for _at, value in rates]
+    assert amps[0] == 5
+    assert 32 in amps
+    trial_at = next(at for at, value in rates if value == 32)
+    settled = [value for at, value in rates if at <= trial_at + 5 * 60][-1]
+    assert low <= settled <= high
+    assert low <= amps[-1] <= high
+    assert 0 not in amps
+    # The battery keeps charging once the rate has settled.
+    assert solar_kw - 2.3 - plant["ev_kw"] >= 0.05
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"raise_rate": False},
+        {"soc": 88.0},
+        {"allow_parallel_charging": True},
+        {"home_battery_minimum": 98},
+        {"export_rule": "battery_ok"},
+        {"accepts_kw": 0.0},   # below full and taking nothing: no solar is spare
+    ],
+)
+def test_blocked_export_search_does_not_start_early(monkeypatch, options):
+    rates, _plant = _run_blocked_export_plant(monkeypatch, **{
+        "export_rule": "never", "solar_at": lambda _s: 9.9, "minutes": 15,
+        "raise_rate": True, "soc": 95.0, "accepts_kw": 0.4, **options,
+    })
+    assert rates == []
+
+
+@pytest.mark.parametrize("options", [{"accepts_kw": 0.0}, {"accepts_kw": 0.3, "home_battery_minimum": 99}])
+def test_blocked_export_search_begun_at_full_survives_a_small_dip(monkeypatch, options):
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 14.0, minutes=60, raise_rate=True,
+        soc=lambda s: 99.5 if s < 900 else 98.9, **options,
+    )
+    assert rates[-1][1] == 32
+
+
+def test_blocked_export_early_start_backs_off_when_there_is_little_sun(monkeypatch):
+    """Only 0.5 kW reaches the battery because that is all the sun gives."""
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 2.8, minutes=360,
+        raise_rate=True, soc=92.0, accepts_kw=5.0,
+    )
+    stops = [at for at, value in rates if value == 0]
+    assert 1 <= len(stops) <= 3
+    assert all(b - a >= 3600 for a, b in zip(stops, stops[1:]))
+
+
+def test_blocked_export_early_search_recovers_after_clouds(monkeypatch):
+    """The longer waits must not outlast a cloud or follow a start that worked."""
+    hour = 3600
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", minutes=240, raise_rate=True, soc=95.0, accepts_kw=0.4,
+        solar_at=lambda s: 5.0 if 3 * hour <= s < 3 * hour + 120 else 9.9,
+    )
+    assert any(value == 32 for at, value in rates if 3 * hour < at <= 3 * hour + 25 * 60)
+
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", minutes=130, raise_rate=True, soc=95.0, accepts_kw=0.4,
+        solar_at=lambda s: 1.0 if 3600 <= s < 4200 or 5400 <= s < 6000 else 9.9,
+    )
+    assert any(value == 5 for at, value in rates if 6000 < at <= 6000 + 15 * 60)
+
+
+def test_blocked_export_early_trials_back_off_when_they_find_nothing(monkeypatch):
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 6.0, minutes=240,
+        raise_rate=True, soc=92.0, accepts_kw=5.0,
+    )
+    trials = [at for at, value in rates if value == 32]
+    assert 2 <= len(trials) <= 5
+    assert trials[-1] - trials[-2] >= 75 * 60
+
+
+@pytest.mark.parametrize("seconds_per_kw", [900, 2400])
+def test_blocked_export_search_follows_a_battery_that_slows_down(monkeypatch, seconds_per_kw):
+    """Charging that tapers off by itself must not walk the car down."""
+    rates, plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 9.9, minutes=70,
+        raise_rate=True, soc=95.0, accepts_kw=lambda s: max(0.15, 1.5 - s / seconds_per_kw),
+    )
+    searched = [value for _at, value in rates[[v for _a, v in rates].index(32):]]
+    assert min(searched) >= 27
+    assert abs(plant["ev_kw"] / 0.24 - 30) <= 2
+    assert len(searched) <= 20
+
+
+def test_blocked_export_ramp_does_not_hunt_when_the_voltage_is_higher(monkeypatch):
+    """The car's own draw at 250 V must not read as spare solar at 240 V."""
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 2.3 + 14.2 * 0.25,
+        minutes=45, raise_rate=True, actual_voltage=250,
+    )
+    first = next(i for i, (_at, value) in enumerate(rates) if value == 5)
+    steps = rates[first:]
+    raises = [(at, b) for (_t, a), (at, b) in zip(steps, steps[1:]) if b > a]
+    assert all(later - earlier >= 45 for (earlier, _a), (later, _b) in zip(raises, raises[1:]))
+    # One small recovery step after the first drop, then nothing for 20 minutes.
+    cuts = [at for (_t, a), (at, b) in zip(steps, steps[1:]) if b < a]
+    assert len([at for at, _value in raises if cuts[0] < at < cuts[0] + 20 * 60]) == 1
+    assert not any(cuts[1] < at < cuts[1] + 20 * 60 for at, _value in raises)
+    assert steps[-1][1] in (13, 14, 15)
+
+
+@pytest.mark.parametrize("raise_rate", [False, True])
+def test_blocked_export_small_steady_shortfall_still_stops_at_minimum(monkeypatch, raise_rate):
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 9.9, minutes=10,
+        raise_rate=raise_rate, extra_battery_kw=0.21,
+    )
+    assert rates[-1][1] == 0
+
+
+def test_blocked_export_ramp_backs_off_when_solar_falls_then_waits(monkeypatch):
+    cloud_at = 20 * 60
+    rates, plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", minutes=38, raise_rate=True,
+        solar_at=lambda seconds: 9.9 if seconds < cloud_at else 4.7,
+    )
+    before = [value for at, value in rates if at < cloud_at][-1]
+    after = [(at, value) for at, value in rates if at >= cloud_at]
+    assert before > 15
+    # One reading is enough for a large shortfall; 4.7 kW leaves 10 A.
+    assert after[0][0] - cloud_at <= 10
+    assert after[-1][1] in (10, 11)
+    # One small recovery step, then no trial until the 20 minute cooldown ends.
+    assert [value for _at, value in after] == [10, 11, 10]
+    assert plant["ev_kw"] > 0
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"raise_rate": False},
+        {"raise_rate": True, "car_max_amps": 3},  # the car limits itself
+        {"raise_rate": True, "other_car": True},
+    ],
+)
+def test_blocked_export_ramp_does_not_step_up_when_it_cannot_learn(monkeypatch, options):
+    rates, _plant = _run_blocked_export_plant(
+        monkeypatch, export_rule="never", solar_at=lambda _s: 9.9, minutes=15, **options,
+    )
+    assert max((value for _at, value in rates), default=0) <= 5
 
 
 def test_solar_surplus_curtailed_full_battery_idle_probe_requires_solar():
@@ -10900,17 +11285,34 @@ def test_free_grid_authorization_is_exact_vehicle_and_fresh(monkeypatch):
         source="grid_free",
     )
 
-    assert actions._smart_schedule_has_fresh_free_grid_authorization(
+    assert actions._smart_schedule_overrides_optimizer_zero(
         _Entry(), first_vin
     )
-    assert not actions._smart_schedule_has_fresh_free_grid_authorization(
+    assert not actions._smart_schedule_overrides_optimizer_zero(
         _Entry(), second_vin
     )
 
     now += actions._SMART_SCHEDULE_AUTHORIZATION_MAX_AGE_SECONDS + 1
-    assert not actions._smart_schedule_has_fresh_free_grid_authorization(
+    assert not actions._smart_schedule_overrides_optimizer_zero(
         _Entry(), first_vin
     )
+
+
+@pytest.mark.parametrize("must_reach, allowed, source, expected", [
+    (True, True, "grid_peak", True),
+    (True, True, "solar_surplus", False),
+    (True, False, "grid_peak", False),
+    (False, True, "grid_peak", False),
+])
+def test_only_a_must_reach_grid_decision_outranks_a_planned_zero(
+    must_reach, allowed, source, expected,
+):
+    vin = "5YJTEST00000000F1"
+    actions._smart_schedule_effective_authorizations.clear()
+    actions.record_smart_schedule_effective_authorization(
+        _Entry(), vin, allowed=allowed, source=source, must_reach=must_reach,
+    )
+    assert actions._smart_schedule_overrides_optimizer_zero(_Entry(), vin) is expected
 
 
 def test_dynamic_start_defers_second_battery_target_vehicle(monkeypatch):
@@ -13886,6 +14288,66 @@ def test_solar_surplus_stop_delay_reduces_to_minimum_on_first_low_sample(monkeyp
     assert state["target_amps"] == 5
     assert state["low_surplus_start"] is not None
     assert set_amps_calls == [5]
+
+
+@pytest.mark.parametrize(
+    ("enabled", "provider", "battery_w", "params", "expected"),
+    [
+        (True, "tesla_ble", 1500, {}, 0),
+        (False, "tesla_ble", 1500, {}, 5),
+        # Any cloud path would spend paid command credits on the extra stops.
+        (True, "both", 1500, {}, 5),
+        (True, "fleet_api", 1500, {}, 5),
+        # The grid, not the battery, is covering the shortfall.
+        (True, "tesla_ble", 0, {}, 5),
+        (True, "tesla_ble", None, {}, 5),
+        # Smart Schedule can plan the home battery for the car.
+        (True, "tesla_ble", 1500, {"owner_mode": "smart_schedule_solar_surplus"}, 5),
+    ],
+)
+def test_solar_surplus_battery_discharge_stop_is_opt_in_and_ble_only(
+    monkeypatch, enabled, provider, battery_w, params, expected
+):
+    entry = _Entry()
+    entry.data = {"ev_provider": provider}
+    state = _solar_surplus_state(current_amps=8)
+    state["params"].update(stop_on_battery_discharge=enabled, **params)
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {"VIN123": state}
+    calls = _install_solar_surplus_runtime_stubs(
+        monkeypatch,
+        {
+            "battery_soc": 60, "grid_power": 500, "battery_power": battery_w,
+            "solar_power": 0, "load_power": 0,
+        },
+    )
+
+    asyncio.run(actions._dynamic_ev_update_surplus(_Hass([]), entry, "entry-1", "VIN123"))
+
+    assert calls == [expected]
+    assert state["current_amps"] == expected
+    assert state["reason"].startswith("Home battery is discharging") is (expected == 0)
+
+
+def test_solar_surplus_battery_discharge_stop_leaves_viable_solar_alone(monkeypatch):
+    entry = _Entry()
+    entry.data = {"ev_provider": "tesla_ble"}
+    state = _solar_surplus_state(current_amps=16)
+    state["params"]["stop_on_battery_discharge"] = True
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {"VIN123": state}
+    # 3.84 kW car, 1 kW from the battery: solar still covers a lower rate.
+    calls = _install_solar_surplus_runtime_stubs(
+        monkeypatch,
+        {
+            "battery_soc": 60, "grid_power": 0, "battery_power": 1000,
+            "solar_power": 3340, "load_power": 500,
+        },
+    )
+
+    asyncio.run(actions._dynamic_ev_update_surplus(_Hass([]), entry, "entry-1", "VIN123"))
+
+    assert len(calls) == 1 and 5 <= calls[0] < 16
 
 
 def test_solar_surplus_high_export_value_pauses_before_rate_control(monkeypatch):
@@ -24114,6 +24576,38 @@ def test_ble_stop_skipped_only_for_fresh_idle_bridge_reading(scenario, expected)
     assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") == expected
 
 
+@pytest.mark.parametrize("asleep,state,command_age,expected", [
+    ("on", "Stopped", None, "stopped"),
+    ("on", "Stopped", 600, "stopped"),
+    ("on", "Stopped", 30, None),     # commanded after it fell asleep
+    ("off", "Stopped", None, None),
+    ("unavailable", "Stopped", None, None),
+    ("on", "Charging", None, None),
+])
+def test_ble_stop_is_not_sent_to_a_sleeping_stopped_car(asleep, state, command_age, expected):
+    """Live 2026-12-26: a 0 A Solar stop woke a car that was already asleep."""
+    from power_sync.automations import ev_ownership
+
+    hass, entry = _idle_bridge_hass(state=state, age_seconds=300), _Entry()
+    entity = "binary_sensor.car_asleep"
+    hass.states._states[entity] = _State(
+        entity, asleep, last_changed=datetime.now(timezone.utc) - timedelta(seconds=200))
+    hass.entity_registry.entities[entity] = SimpleNamespace(
+        entity_id=entity, platform="esphome", config_entry_id="ble-test-entry",
+        device_id="ble-test-device", unique_id=entity, disabled_by=None)
+    if command_age is not None:
+        at = datetime.now(timezone.utc) - timedelta(seconds=command_age)
+        ev_ownership.get_ev_last_commands(hass, entry)[
+            ev_ownership._ownership_loadpoint_id(hass, entry, "VIN")] = {
+                "command": "start", "at": at.isoformat(), "success": True}
+    assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") == expected
+
+    # A bridge that lost the car only remembers that it was asleep.
+    hass.states._states["binary_sensor.car_ble_status"] = _State(
+        "binary_sensor.car_ble_status", "off")
+    assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") is None
+
+
 @pytest.mark.parametrize("sent,expected", [(True, None), (None, None), (False, "stopped")])
 def test_ble_stop_is_not_skipped_on_a_reading_from_before_a_controller_restart(
     monkeypatch, sent, expected,
@@ -25752,3 +26246,318 @@ def test_ble_rate_an_idle_car_already_has_is_not_resent(monkeypatch):
     assert _run_change_only(
         monkeypatch, hass, lambda: actions._set_ev_charging_amps_ble(hass, "car", 16)) is True
     assert hass.services.calls == []
+
+
+class _FakeEvac:
+    """An EVAC with a car on it that draws whenever the charger is enabled."""
+
+    def __init__(self, *, charging=True, connected=True, obeys=True):
+        self.charging, self.connected, self.obeys = charging, connected, obeys
+        self.commands: list[str] = []
+        self.reads = 0
+
+    async def read_state(self):
+        self.reads += 1
+        return SimpleNamespace(
+            is_connected=self.connected,
+            is_charging=self.charging,
+            power_kw=6.9 if self.charging else 0.0,
+            raw_state=0x05 if self.charging else 0x02 if self.connected else 0x01,
+        )
+
+    async def stop_charging(self):
+        self.commands.append("stop")
+        if self.obeys:
+            self.charging = False
+        return True
+
+    async def start_charging(self, amps=None):
+        self.commands.append("start")
+        self.charging = True
+        return True
+
+    async def disconnect(self):
+        return None
+
+
+def _backup_stop_setup(monkeypatch, *, evac=None, link="off", prefixes="car",
+                       enabled=True, charger_type="evac"):
+    # Load only the planner, not the whole optimizer package.
+    optimization = types.ModuleType("power_sync.optimization")
+    optimization.__path__ = [str(ROOT / "optimization")]
+    monkeypatch.setitem(sys.modules, "power_sync.optimization", optimization)
+    importlib.import_module("power_sync.automations.ev_charging_planner")
+    backup = importlib.import_module("power_sync.sigenergy_backup_stop")
+    evac = evac or _FakeEvac()
+    saved: dict[str, object] = {}
+
+    class _Store:
+        def __init__(self, _hass, _version, key, **_kwargs):
+            self.key = key
+
+        async def async_load(self):
+            return saved.get(self.key)
+
+        async def async_save(self, data):
+            saved[self.key] = data
+
+    monkeypatch.setattr(sys.modules["homeassistant.helpers.storage"], "Store", _Store)
+    monkeypatch.setattr(backup, "_controller", lambda _connection: evac)
+    monkeypatch.setattr(backup, "_CONFIRM_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(backup, "_EXCHANGE_SECONDS", 0.2)
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={
+        "ev_provider": actions.EV_PROVIDER_TESLA_BLE,
+        "tesla_ble_entity_prefix": prefixes,
+        "sigenergy_backup_stop_enabled": enabled,
+        "sigenergy_charger_host": "192.0.2.10",
+        "sigenergy_charger_slave_id": 2,
+        "sigenergy_charger_type": charger_type,
+    })
+    hass = _Hass([
+        state for prefix in prefixes.split(",") for state in (
+            _State(f"switch.{prefix}_charger", "unavailable" if link == "off" else "off"),
+            _State(f"binary_sensor.{prefix}_ble_status", link),
+        )
+    ])
+    return backup, evac, entry, hass, saved
+
+
+def _backup_params():
+    return {"vehicle_vin": "ble_car", "vehicle_id": "ble_car", "stop_untracked": True}
+
+
+def test_unreachable_tesla_charging_on_evac_is_detected_and_stopped(monkeypatch):
+    """Live 2026-12-26: the car started on plug-in while its Bluetooth was down."""
+    backup, evac, entry, hass, saved = _backup_stop_setup(monkeypatch)
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+
+    async def scenario():
+        assert await planner.get_ev_location(hass, entry, "ble_car") == "home"
+        assert await planner.is_ev_plugged_in(hass, entry, "ble_car") is True
+        assert await planner.is_ev_actively_charging(hass, entry, "ble_car") is True
+        # The three questions share one Modbus read.
+        assert evac.reads == 1
+        assert await actions._action_stop_ev_charging(hass, entry, _backup_params()) is True
+        assert await planner.is_ev_actively_charging(hass, entry, "ble_car") is False
+        # A repeated Stop sees the held charger and sends nothing more.
+        assert await actions._action_stop_ev_charging(hass, entry, _backup_params()) is True
+
+    asyncio.run(scenario())
+    assert evac.commands == ["stop"]
+    assert saved[backup.store_key("entry-1")]["slave_id"] == 2
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"enabled": False},
+    {"link": "on"},
+    {"prefixes": "car,other"},
+    {"charger_type": "evdc"},
+    {"evac": _FakeEvac(charging=False)},
+], ids=["off", "reachable", "two-cars", "evdc", "not-charging"])
+def test_backup_stop_leaves_the_charger_alone(monkeypatch, kwargs):
+    _backup, evac, entry, hass, saved = _backup_stop_setup(monkeypatch, **kwargs)
+    monkeypatch.setattr(actions, "_stop_ev_charging_ble", AsyncMock(return_value=False))
+
+    result = asyncio.run(actions._action_stop_ev_charging(hass, entry, _backup_params()))
+
+    assert not result
+    assert evac.commands == []
+    assert not any(saved.values())
+
+
+def test_backup_stop_without_readback_is_not_reported_as_stopped(monkeypatch):
+    backup, evac, entry, hass, saved = _backup_stop_setup(
+        monkeypatch, evac=_FakeEvac(obeys=False))
+
+    assert not asyncio.run(actions._action_stop_ev_charging(hass, entry, _backup_params()))
+    assert evac.commands == ["stop"]
+    # The command may still take effect, so it stays recorded for release.
+    assert saved[backup.store_key("entry-1")]["host"] == "192.0.2.10"
+
+
+def test_backup_stop_is_not_used_when_the_tesla_was_last_seen_away(monkeypatch):
+    """The car on the charger is then somebody else's."""
+    _backup, evac, entry, hass, _saved = _backup_stop_setup(monkeypatch)
+    hass.data["power_sync"]["_ev_location_cache"] = {"ble_car": "not_home"}
+    planner = sys.modules["power_sync.automations.ev_charging_planner"]
+
+    assert asyncio.run(planner.is_ev_actively_charging(hass, entry, "ble_car")) is False
+    assert asyncio.run(planner.get_ev_location(hass, entry, "ble_car")) == "not_home"
+    assert (evac.reads, evac.commands) == (0, [])
+
+
+@pytest.mark.parametrize("connected,admitted,expected", [
+    (True, True, ["stop", "start", "car"]),
+    (False, True, ["stop", "car"]),
+    (True, False, ["stop"]),
+], ids=["same-plug-in", "unplugged-since", "start-refused"])
+def test_backup_stop_is_undone_only_as_the_car_start_is_sent(
+    monkeypatch, connected, admitted, expected
+):
+    """The hold survives a restart and a turned-off setting, and is used once."""
+    backup, evac, entry, hass, saved = _backup_stop_setup(monkeypatch)
+
+    async def prepared(*_args, charge_binding_holder, **_kwargs):
+        charge_binding_holder.append(())
+        return True
+
+    async def sent(*_args, **_kwargs):
+        evac.commands.append("car")
+
+    yes = AsyncMock(return_value=True)
+    start = {"vehicle_vin": "ble_car", "vehicle_id": "ble_car", "_user_initiated": True}
+
+    async def scenario():
+        assert await actions._action_stop_ev_charging(hass, entry, _backup_params()) is True
+        # Still unreachable: PowerSync must not start the car at the charger.
+        assert not await actions._action_start_ev_charging(hass, entry, dict(start))
+        assert evac.commands == ["stop"]
+
+        hass.data.pop(backup._RUNTIME_KEY)
+        entry.options["sigenergy_backup_stop_enabled"] = False
+        hass.states._states["switch.car_charger"].state = "off"
+        hass.states._states["binary_sensor.car_ble_status"].state = "on"
+        evac.connected = connected
+        monkeypatch.setattr(actions, "_tesla_ble_prepare_mutation", prepared)
+        monkeypatch.setattr(actions, "_tesla_ble_scope_current", yes)
+        monkeypatch.setattr(actions, "_tesla_ble_charge_data_binding", lambda *_a, **_k: ())
+        monkeypatch.setattr(actions, "prepare_ev_submission", AsyncMock(return_value=admitted))
+        monkeypatch.setattr(actions, "_tesla_call_service", sent)
+        monkeypatch.setattr(actions, "_wait_for_ble_command_readback", yes)
+        result = await actions._action_start_ev_charging(hass, entry, dict(start))
+        assert bool(result) is admitted
+
+    asyncio.run(scenario())
+    assert evac.commands == expected
+    assert bool(saved[backup.store_key("entry-1")]) is not admitted
+
+
+@pytest.mark.parametrize(
+    ("method", "basis"),
+    [("grid_based", None), ("direct", "includes_ev"), ("direct", "excludes_ev")],
+)
+def test_surplus_cuts_once_per_stale_site_reading(monkeypatch, method, basis):
+    """Ticket 244, 2026-12-27 14:21: one dip took a car 32 A -> 19 -> 9 -> 5 A.
+
+    The car reports each lower rate over Bluetooth within seconds, while the
+    site reading was measured before the first cut.
+    """
+    vin = "5YJ3E1EA1JF000001"
+    charging_entity = "sensor.test_vehicle_charging"
+    hass = _Hass([_State(charging_entity, "charging")])
+    clock = {}
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"] if tz else clock["now"].replace(tzinfo=None)
+
+    # A _Clock, so the controller's isinstance checks accept derived times.
+    start = clock["now"] = _Clock(2026, 12, 27, 3, 21, 38, tzinfo=timezone.utc)
+    monkeypatch.setattr(actions, "datetime", _Clock)
+    state = _solar_surplus_state(current_amps=32)
+    state["_ev_rate_changed_at"] = start - timedelta(minutes=20)
+    state["params"].update(
+        owner_mode="solar_surplus", vehicle_vin=vin, voltage=240, phases=1,
+        min_charge_amps=5, max_charge_amps=32, household_buffer_kw=0,
+        surplus_calculation=method, tesla_charging_state_entity=charging_entity,
+    )
+    monkeypatch.setitem(actions._dynamic_ev_state, "entry-1", {vin: state})
+    # The coordinator's own EV reading does not follow the car.
+    live = {
+        "battery_soc": 87, "battery_power": 0, "ev_power": 0,
+        "ev_power_at_site_sample": 0,
+    }
+    if basis:
+        live["home_load_basis"] = basis
+
+    def site(shortfall_kw, ev_kw, at):
+        home_kw = 1.0
+        load_kw = home_kw + (0 if basis == "excludes_ev" else ev_kw)
+        live.update(
+            grid_power=shortfall_kw * 1000, load_power=load_kw * 1000,
+            solar_power=(home_kw + ev_kw - shortfall_kw) * 1000, site_measured_at=at,
+        )
+
+    calls = _install_solar_surplus_runtime_stubs(monkeypatch, live)
+    monkeypatch.setattr(
+        actions, "_get_observed_ev_power_reading_kw",
+        AsyncMock(side_effect=lambda *a, **k: (state["current_amps"] * 0.24, True)),
+    )
+    monkeypatch.setattr(actions, "_ev_can_take_power", lambda *a, **k: True)
+    monkeypatch.setattr(actions, "_refresh_dynamic_tesla_charger_capability",
+                        AsyncMock(return_value=True))
+    _set_external_policy(hass, vin, "override")
+
+    def tick():
+        asyncio.run(actions._dynamic_ev_update_surplus(hass, _Entry(), "entry-1", vin))
+        clock["now"] += timedelta(seconds=10)
+
+    site(0, 7.68, start - timedelta(seconds=20))
+    tick()
+    assert calls == []
+
+    # One reading, 3.18 kW short. Three ticks see it; only the first may cut.
+    site(3.18, 7.68, start + timedelta(seconds=5))
+    for _ in range(3):
+        tick()
+    assert calls == [19]
+
+    # A new reading that includes the 19 A draw and is still short cuts again.
+    site(1.2, 4.56, clock["now"] - timedelta(seconds=1))
+    tick()
+    assert calls == [19, 14]
+    tick()
+    assert calls == [19, 14]
+
+    # A reading with real spare solar restores the rate once the car settled.
+    clock["now"] += timedelta(seconds=30)
+    site(-4.32, 3.36, clock["now"] - timedelta(seconds=1))
+    tick()
+    assert calls == [19, 14, 32]
+
+
+def test_missing_ev_draw_needs_a_stale_reading_and_a_measured_draw(monkeypatch):
+    now = datetime.now(timezone.utc)
+    at = lambda seconds: now - timedelta(seconds=seconds)
+    missing = actions._measured_draw_missing_from_site_sample_kw
+    # Two cuts after one reading: all of the fall is still in that reading.
+    history = [(at(40), 7.7), (at(20), 7.7), (at(10), 4.6)]
+    state = {"_ev_draw_history": list(history), "_ev_rate_changed_at": at(9)}
+    assert missing({"site_measured_at": at(30)}, state, 2.2) == pytest.approx(5.5)
+    # Taken between the cuts, so it may include the first: credit only the rest.
+    state = {"_ev_draw_history": list(history), "_ev_rate_changed_at": at(9)}
+    assert missing({"site_measured_at": at(15)}, state, 2.2) == pytest.approx(2.4)
+    for live, observed, changed in [
+        ({"site_measured_at": at(5)}, 2.2, at(9)),    # reading includes the cut
+        ({"site_measured_at": at(30)}, None, at(9)),  # no measured draw
+        ({"site_measured_at": at(30)}, 9.0, at(9)),   # the car went up
+        ({"site_measured_at": at(90)}, 2.2, at(9)),   # draw then is unknown
+        ({"site_measured_at": at(30)}, 2.2, None),    # rate never changed
+        ({}, 2.2, at(9)),
+    ]:
+        state = {"_ev_draw_history": list(history), "_ev_rate_changed_at": changed}
+        assert missing(live, state, observed) == 0
+
+
+@pytest.mark.parametrize(
+    ("observed_kw", "sampled_kw", "missing_kw", "expected"),
+    [
+        (7.0, 4.0, 0.0, 4.0),   # a rise the site has not seen stays discounted
+        (4.0, 7.0, 3.0, 7.0),   # both readings saw the same fall: counted once
+        (0.0, 0.0, 3.0, 10.0),  # only the car's own meter saw it
+        (0.0, 0.0, 0.0, 7.0),
+    ],
+)
+def test_missing_ev_draw_combines_with_the_site_ev_drift(
+    observed_kw, sampled_kw, missing_kw, expected
+):
+    live = {
+        "solar_power": 9000, "grid_power": 0, "battery_power": 0, "load_power": 0,
+        "ev_power": observed_kw * 1000, "ev_power_at_site_sample": sampled_kw * 1000,
+    }
+    current_kw = observed_kw or 7.0
+    assert actions._calculate_solar_surplus(
+        live, current_kw, {"surplus_calculation": "grid_based", "household_buffer_kw": 0},
+        ev_draw_missing_kw=missing_kw,
+    ) == pytest.approx(expected)

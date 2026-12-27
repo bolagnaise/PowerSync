@@ -20,6 +20,17 @@ no solar generation, such as at night, the status says "No solar generation
 right now" instead. The limit only applies to solar charging; planned grid
 charging and manual charging are not affected.
 
+When spare solar drops below the car's minimum, Solar Surplus lowers the car to
+that minimum and stops it once **Stop after surplus ends for** has passed. The
+home battery can feed the car during that wait. From v2.12.2223, turn on **Stop
+straight away if home battery is discharging** to skip the wait whenever a
+reading shows the home battery discharging. It is off by default and only
+applies to a Tesla when **Tesla BLE (ESPHome)** is PowerSync's only connection
+to the car. It is ignored if PowerSync also has a cloud connection to the car, because
+the extra stops and starts would use up cloud command credits. It doesn't
+change Smart Schedule. The car starts again after your usual start delay, so
+expect more stopping and starting on cloudy days.
+
 For a Tesla Wall Connector with a local Home Assistant entry, PowerSync can
 match the connector's serial number to the vehicle reported by Tesla Fleet or
 Teslemetry. A fresh unplugged reading prevents a Solar Surplus start while
@@ -98,6 +109,51 @@ throttled solar. On a zero-export site the grid stays near 0 with a full
 battery, so there is no visible surplus. While the sensor is on, Solar Surplus
 can start an idle car at its minimum current to reveal the withheld solar, and
 it checks the result against fresh telemetry.
+
+From v2.12.2213, a grid export rule of **never**, including one set by
+PowerSync's curtailment, counts as zero export whatever the site limit is, as
+long as the grid is actually near 0. Solar Surplus can use this without a paired
+local gateway, although the sensor still needs one. While export is blocked
+there is no measured surplus above what the car already uses, so the car may
+stay near its minimum current.
+
+From v2.12.2215, turn on **Raise the car's rate while export is blocked** in the
+Solar Surplus settings on the PowerSync dashboard to look for that hidden solar.
+It is off by default and works on Tesla Powerwall sites while the export rule is
+**never** and the Powerwall is at least 99%. From v2.12.2220 it can start from
+90%, as described below.
+
+From v2.12.2218, PowerSync raises a charging car straight to its highest allowed
+rate, then uses the power the grid and Powerwall supply to work out how far to
+drop. Earlier versions climbed 1 A at a time. It lowers the rate:
+
+- as soon as a fresh reading shows a shortfall of a full amp or more
+- after about a minute when it is smaller but still above the allowance, which
+  is three quarters of an amp's power, up to 500 W
+
+If the first drop goes too far, it raises the rate again in steps of 1 A, 2 A,
+4 A and so on, until one falls short. It then waits 20 minutes before trying the
+highest rate again. Each trial can draw several kW from the Powerwall or grid
+until the next reading arrives, usually for a minute or two. Once a search has
+started, it carries on if the Powerwall dips slightly, down to 97%.
+
+From v2.12.2220, the search can also start before the Powerwall is full. The
+Powerwall must be at 90% or more, at least 2 points above your home battery
+minimum, and charging at no more than 1 kW for about a minute. An idle car can
+also be started at its minimum current, after your usual start delay. When the
+Powerwall charges faster than 1 kW, ordinary Solar Surplus control already
+offers that power to the car.
+
+Slow charging does not prove that solar is hidden, so some trials will find
+nothing extra. Those are spaced further apart: up to 80 minutes for a charging
+car, and 1, 2, 4 hours and so on for starting an idle one. After a trial, the rate drops far enough to leave the Powerwall
+charging slowly. With **Charge the car and home battery together** on, the search still waits for 99%,
+because that setting reserves solar for the battery.
+
+Charger, shared-circuit and Smart Schedule limits still apply. It raises the
+rate only while one car is charging, and not when the car is drawing much less
+than its current limit. To limit how much a trial can draw, lower the maximum
+charging amps.
 
 The sensor turns off once the car absorbs the withheld solar. If you build
 your own automation on it, use it to start charging and adjust the current

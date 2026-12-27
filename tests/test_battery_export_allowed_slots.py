@@ -8033,6 +8033,30 @@ def test_active_grid_charge_is_released_when_mains_headroom_runs_out(opt_module)
     assert coordinator._last_executed_action == "self_consumption"
 
 
+def test_small_planned_charge_is_not_blamed_on_the_mains_limit(opt_module, caplog):
+    """Ticket 478: Spread Import planned under 250 W beside a charging car."""
+    battery = _FakeBattery()
+    coordinator = _ticket_220_mains_coordinator(
+        opt_module,
+        battery,
+        0.0,
+        {"phase_type": "single", "max_grid_import_amps": 63, "default_voltage": 230},
+    )
+    coordinator.energy_coordinator.data.update(
+        {"solar_power": 7.4, "load_power": 10.5, "grid_power": 4.3, "battery_power": -1.2}
+    )
+    coordinator._should_spread_import_schedule = lambda: True
+
+    with caplog.at_level("INFO"):
+        blocked = coordinator._mains_limit_blocks_grid_charge(
+            SimpleNamespace(action="charge", power_w=120)
+        )
+
+    assert blocked is True
+    assert "planned grid charge is below 250W" in caplog.text
+    assert "leaves no room" not in caplog.text
+
+
 def _ticket_477_mains_hold_coordinator(opt_module, battery, hold_result=True):
     """Ticket 477: a car fills a 16 A three-phase mains limit before dawn."""
     coordinator = _ticket_220_mains_coordinator(

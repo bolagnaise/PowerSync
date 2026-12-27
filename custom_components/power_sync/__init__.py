@@ -20369,6 +20369,52 @@ class EVVehicleCommandView(HomeAssistantView):
 
         return False, failure_message or "Failed to set charging amps"
 
+    async def _finish_or_accept_start(self, start_coro) -> tuple[bool, str]:
+        """Return a start's result, or accept it while it is still running.
+
+        Replacing a running session, waking the car and confirming the start
+        can take over a minute. Home Assistant cancels a request whose client
+        gave up waiting, which left the old charge stopped and the new one
+        never started. The start runs as its own task, as Boost's does, so a
+        slow one is accepted and finishes on its own.
+        """
+        create_task = getattr(self._hass, "async_create_task", None)
+        # Home Assistant keeps a reference to tasks it creates.
+        start_task = (
+            create_task(start_coro)
+            if callable(create_task) else asyncio.ensure_future(start_coro)
+        )
+        try:
+            done, _pending = await asyncio.wait(
+                {start_task},
+                timeout=getattr(self, "_start_response_wait_seconds", 20.0),
+            )
+        except asyncio.CancelledError:
+            # Let the cancelled start finish its own cleanup first.
+            start_task.cancel()
+            await asyncio.gather(start_task, return_exceptions=True)
+            raise
+        if done:
+            return start_task.result()
+
+        def _log_late_start_result(task) -> None:
+            if task.cancelled():
+                _LOGGER.warning("EV start was cancelled after it was accepted")
+            elif (err := task.exception()) is not None:
+                _LOGGER.error("EV start failed after it was accepted: %s", err)
+            else:
+                success, message = task.result()
+                if not success:
+                    _LOGGER.warning(
+                        "EV start did not complete after it was accepted: %s", message
+                    )
+
+        start_task.add_done_callback(_log_late_start_result)
+        return True, (
+            "Start accepted. The car is waking up; charging should start "
+            "within two minutes."
+        )
+
     async def post(self, request: web.Request, vehicle_id: str) -> web.Response:
         """Handle POST request to send vehicle command."""
         try:
@@ -20432,19 +20478,23 @@ class EVVehicleCommandView(HomeAssistantView):
                         "error": "source_mode must be standard or grid_allowed"
                     }, status=400)
 
-                success, message = await self._start_charging(
-                    vehicle_vin,
-                    duration_minutes,
-                    source_mode,
+                success, message = await self._finish_or_accept_start(
+                    self._start_charging(
+                        vehicle_vin,
+                        duration_minutes,
+                        source_mode,
+                    )
                 )
 
             elif command == "start_policy_charging":
                 try:
-                    success, message = await self._start_policy_charging(
-                        data.get("policy"),
-                        vehicle_vin,
-                        data.get("duration_minutes"),
-                        data.get("preserve_home_battery"),
+                    success, message = await self._finish_or_accept_start(
+                        self._start_policy_charging(
+                            data.get("policy"),
+                            vehicle_vin,
+                            data.get("duration_minutes"),
+                            data.get("preserve_home_battery"),
+                        )
                     )
                 except ValueError as err:
                     return web.json_response({
@@ -21950,7 +22000,14 @@ class ChargingScheduleView(HomeAssistantView):
                 # power while the command path remains fail-closed.
                 return configured_power_kw
 
-            max_amps = float(capability["max_charge_amps"])
+            from .automations.ev_shared_circuit_planning import (
+                resolve_circuit_planning_limit,
+            )
+
+            circuit_limit = await resolve_circuit_planning_limit(
+                executor, vehicle_id, settings, capability
+            )
+            max_amps = float(circuit_limit.amps)
             voltage = float(capability["voltage"])
             phases = int(capability["phases"])
             live_power_kw = max_amps * voltage * phases / 1000.0
@@ -21962,6 +22019,19 @@ class ChargingScheduleView(HomeAssistantView):
             pass
 
         return configured_power_kw
+
+    async def _get_charger_sharing_inputs(self, vehicle_id: str) -> dict[str, Any]:
+        """Return the executor's planner inputs for cars sharing the supply."""
+        from .automations.ev_charging_planner import get_auto_schedule_executor
+
+        executor = get_auto_schedule_executor()
+        if executor is None or getattr(executor, "hass", None) is not self._hass:
+            return {}
+        try:
+            return await executor.charger_sharing_inputs(vehicle_id)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            # A display-only preview must remain available without them.
+            return {}
 
     def _get_saved_max_grid_price(self, vehicle_id: str) -> Optional[float]:
         """Return the saved Smart Schedule price ceiling for a preview."""
@@ -22289,6 +22359,7 @@ class ChargingScheduleView(HomeAssistantView):
                 charger_power_kw=charger_power_kw,
                 max_grid_price_cents=max_grid_price_cents,
                 resolved_capacity=resolved_capacity,
+                **await self._get_charger_sharing_inputs(vehicle_id),
             )
 
             return web.json_response({
@@ -53825,6 +53896,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     _dynamic_ev_state,
                     stop_solar_surplus_ev_charging,
                 )
+                from .automations.ev_grid_outage import ev_outage_stops_all_charging
                 from .solar_surplus_config import (
                     get_solar_surplus_min_battery_soc,
                     normalize_solar_surplus_config,
@@ -53870,6 +53942,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
                         # Don't start new vehicles if parallel is disabled and one is already active
                         if not allow_parallel and surplus_session_active:
+                            configs_to_start = []
+                        if configs_to_start and ev_outage_stops_all_charging(hass, entry):
                             configs_to_start = []
 
                         for vc in configs_to_start:
@@ -53952,11 +54026,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                 "surplus_calculation": surplus_config.get("surplus_calculation", "grid_based"),
                                 "sustained_surplus_minutes": surplus_config.get("sustained_surplus_minutes", 2),
                                 "stop_delay_minutes": surplus_config.get("stop_delay_minutes", 5),
+                                "stop_on_battery_discharge": surplus_config.get("stop_on_battery_discharge", False),
                                 "min_battery_soc": min_battery_soc,
                                 "pause_below_soc": max(0, min_battery_soc - 10),
                                 "dual_vehicle_strategy": surplus_config.get("dual_vehicle_strategy", "priority_first"),
                                 "allow_parallel_charging": allow_parallel,
                                 "max_battery_charge_rate_kw": surplus_config.get("max_battery_charge_rate_kw", 5.0),
+                                "raise_rate_when_export_blocked": surplus_config.get("raise_rate_when_export_blocked", False),
                             }
 
                             if vc.get("vehicle_id"):
@@ -53983,6 +54059,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         except Exception as e:
             _LOGGER.debug(f"EV charging evaluation error: {e}")
+
+        # After the charging modes have stopped their own sessions, and even if
+        # one of them failed above.
+        try:
+            from .automations.ev_charging_planner import stop_all_charging_for_outage
+
+            await stop_all_charging_for_outage(hass, entry)
+        except Exception as err:
+            _LOGGER.error("Grid outage: could not check for charging cars: %s", err)
 
     automation_cancel_timer = async_track_utc_time_change(
         hass,
@@ -57834,3 +57919,10 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
             await Store(hass, 1, f"power_sync.chatgpt_auth.{entry.entry_id}", private=True, atomic_writes=True).async_remove()
         except Exception:
             _LOGGER.warning("ChatGPT credential storage could not be removed")
+    try:
+        from homeassistant.helpers.storage import Store
+        from .sigenergy_backup_stop import store_key
+
+        await Store(hass, 1, store_key(entry.entry_id)).async_remove()
+    except Exception:
+        _LOGGER.debug("Sigenergy backup stop record could not be removed", exc_info=True)

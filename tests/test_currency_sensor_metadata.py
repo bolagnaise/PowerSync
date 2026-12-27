@@ -2369,6 +2369,23 @@ def test_all_four_daily_cost_sensors_publish_tolerant_coverage_values():
     assert attrs["priced_energy_kwh"] == 35.546
 
 
+def test_average_cost_sensors_expose_their_own_home_load_coverage():
+    """Ticket #480: the dashboard explains a blank average from this attribute."""
+    sensor = _sensor_module()
+    summary = {"home_load_coverage": "complete", "home_load_coverage_mtd": "partial"}
+    for key, expected in (
+        ("daily_avg_cost_per_kwh", "complete"),
+        ("mtd_avg_cost_per_kwh", "partial"),
+    ):
+        entity = sensor.TeslaEnergySensor(
+            SimpleNamespace(data={"energy_summary": summary}),
+            next(d for d in sensor.ENERGY_SENSORS if d.key == key),
+            _entry("agl"),
+        )
+        entity.hass = _hass("AUD")
+        assert entity.extra_state_attributes["home_load_coverage"] == expected
+
+
 def test_optimizer_status_keeps_solver_cycle_trace_out_of_the_recorder():
     """Ticket 243: a non-converged projection made the status attributes exceed 16 KB."""
     import json

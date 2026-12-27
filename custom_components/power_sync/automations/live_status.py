@@ -77,6 +77,7 @@ def coordinator_data_to_ev_live_status(data: dict[str, Any]) -> dict[str, Any]:
         "home_load_basis": data.get("home_load_basis", "includes_ev"),
         "is_curtailed": bool(data.get("is_curtailed", False)) or native_zero_export,
         "native_zero_export": native_zero_export,
+        "tesla_export_blocked": data.get("tesla_export_blocked") is True,
         "ac_production_curtailed": False,
         "site_observed_at": data.get("last_update"),
         # When the site aggregate was measured, which can precede receipt.

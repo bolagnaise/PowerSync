@@ -20,6 +20,7 @@ from calendar import day_abbr
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, time as dt_time, timezone
+from types import SimpleNamespace
 from typing import Optional, List, Dict, Any, Tuple, Iterator, Mapping, Sequence
 from enum import Enum
 
@@ -73,6 +74,19 @@ from ..tesla_ble import (
     get_tesla_ble_charging_state,
     get_tesla_ble_plug_state,
 )
+from .ev_grid_outage import (
+    GRID_OUTAGE_REASON,
+    ev_grid_outage_active,
+    ev_outage_stops_all_charging,
+    failed_outage_stops,
+    forget_outage_charge,
+    is_own_outage_charge,
+    note_outage_stop_accepted,
+    note_unconfirmed_outage_stop,
+    outage_charger_stop_exhausted,
+    outage_stop_due,
+)
+from .ev_shared_circuit_planning import resolve_circuit_planning_limit
 from .ev_vehicle_capacity import (
     CAPACITY_SOURCE_CHARGER_FALLBACK,
     CAPACITY_SOURCE_DEFAULT_ESTIMATE,
@@ -185,6 +199,8 @@ AUTO_SCHEDULE_START_RETRY_BASE_SECONDS = 30
 SMART_SCHEDULE_CLAIM_MAX_AGE_SECONDS = 120.0
 # An unconfirmed Scheduled Stop blocks restarts at most this long without a draw.
 SCHEDULED_PENDING_STOP_MAX_SECONDS = 15 * 60
+# How soon a failed Stop is sent again while the car drains an off-grid battery.
+OUTAGE_STOP_RETRY_SECONDS = 60
 # Price-Level waits this long for a Zaptec poll to show its Stop took effect.
 # Afterwards it re-evaluates instead of waiting for ever: a charger still
 # charging is stopped again (or kept, if the price now allows it), and missing
@@ -407,6 +423,14 @@ class _EVIntervalPower(float):
         return obj
 
 
+def _outage_charge_ids(hass, config_entry, loadpoint_id) -> tuple[str, ...]:
+    """Return the ids one physical car's charge may be remembered under."""
+    from .actions import _canonical_dynamic_tesla_vehicle_id
+
+    canonical = _canonical_dynamic_tesla_vehicle_id(hass, config_entry, loadpoint_id)
+    return tuple(dict.fromkeys(vid for vid in (loadpoint_id, canonical) if vid))
+
+
 def _hourly_battery_charge_kw(
     slots: Sequence[tuple[datetime, float]],
 ) -> Dict[str, float]:
@@ -626,6 +650,14 @@ def _bounded_price_interval(
     start = max(start, now)
     end = min(end, departure) if departure is not None else end
     return (start, end) if start < end else None
+
+
+def _early_finish(now: datetime, deadline: datetime, lead: timedelta) -> datetime:
+    """Return the later of now and ``lead`` before the deadline, in elapsed time."""
+    local_zone = dt_util.now().tzinfo or timezone.utc
+    early = deadline.replace(tzinfo=local_zone).astimezone(timezone.utc) - lead
+    early = max(early, now.replace(tzinfo=local_zone).astimezone(timezone.utc))
+    return early.astimezone(local_zone).replace(tzinfo=None)
 
 
 def _price_window_times(start: datetime, end: datetime, keep_offset: bool) -> tuple[str, str]:
@@ -1289,6 +1321,25 @@ async def get_ev_location(
             location = "home"
             _LOGGER.debug("ha-tesla-ble has the car in Bluetooth range, assuming location=home")
 
+    if location == "unknown":
+        from ..sigenergy_backup_stop import unreachable_car_charging
+
+        # Charging at the home charger proves the car is home.
+        if await unreachable_car_charging(hass, config_entry, vehicle_vin):
+            location = "home"
+
+    # A sleeping car has no location after a restart, but the home's Wall
+    # Connector still names the car plugged into it. Never remembered below:
+    # once the car unplugs, this must not keep saying it is home.
+    connector_presence = False
+    if location == "unknown":
+        from ..wall_connector_presence import home_wall_connector_reports_vehicle
+
+        if home_wall_connector_reports_vehicle(hass, config_entry, vehicle_vin):
+            location = "home"
+            connector_presence = True
+            _LOGGER.debug("EV is connected to the home Wall Connector, location=home")
+
     # Location caching: remember last known location per vehicle.
     # When car is asleep, all sensors are unavailable — cache lets us remember where it was.
     # This prevents falsely assuming a car asleep at a shopping centre is plugged in at home.
@@ -1299,7 +1350,7 @@ async def get_ev_location(
         if location == "unknown" and cache_key in cache and allow_cached:
             location = cache[cache_key]
             _LOGGER.debug(f"Using cached last known EV location for {cache_key}: {location}")
-        elif location != "unknown":
+        elif location != "unknown" and not connector_presence:
             cache[cache_key] = location
 
     # A VIN-matched tracker that exists but currently has no usable state is
@@ -1804,7 +1855,9 @@ async def is_ev_plugged_in(
         if plugged is not None:
             return plugged
         _LOGGER.debug("Tesla BLE %s: could not determine plug status", ble_prefix)
-        return False
+        from ..sigenergy_backup_stop import unreachable_car_charging
+
+        return await unreachable_car_charging(hass, config_entry, vehicle_vin)
 
     if vehicle_vin is None:
         # No specific vehicle — check ALL configured BLE prefixes.  In a
@@ -1822,7 +1875,9 @@ async def is_ev_plugged_in(
                 _ha_tesla_ble_plugged_in(hass, config_entry, vin) is True
                 for vin in configured_vins(hass, entry_config(config_entry)))
 
-    return False
+    from ..sigenergy_backup_stop import unreachable_car_charging
+
+    return await unreachable_car_charging(hass, config_entry, vehicle_vin)
 
 
 # A charging reading older than this cannot overrule an unplugged/away one.
@@ -2043,7 +2098,12 @@ async def is_ev_actively_charging(
 
     from ..ha_tesla_ble import charging_now
 
-    return charging_now(hass, config_entry, vehicle_vin, max_age=max_age_s)
+    if charging_now(hass, config_entry, vehicle_vin, max_age=max_age_s):
+        return True
+
+    from ..sigenergy_backup_stop import unreachable_car_charging
+
+    return await unreachable_car_charging(hass, config_entry, vehicle_vin)
 
 
 async def get_ev_battery_level(
@@ -3954,6 +4014,7 @@ class ChargingPlanner:
         home_battery_floor_pct: float = 0.0,
         preserve_home_battery: bool = False,
         home_battery_soc: Optional[float] = None,
+        deadline_lead: timedelta = timedelta(0),
     ) -> ChargingPlan:
         """
         Create optimal charging plan.
@@ -3973,6 +4034,8 @@ class ChargingPlanner:
             home_battery_floor_pct: Home battery floor for EV use (%)
             preserve_home_battery: The car may not use the home battery
             home_battery_soc: Current home battery level (%), None if unknown
+            deadline_lead: Spare time a must-reach plan keeps before its
+                deadline when the hours allow it
 
         Returns:
             ChargingPlan with optimal windows
@@ -4056,7 +4119,8 @@ class ChargingPlanner:
                     available_from=start, **common,
                 )
             return await self._plan_time_critical(
-                *args, price_forecast, available_from=start, **common,
+                *args, price_forecast, available_from=start,
+                deadline_lead=deadline_lead, **common,
             )
 
         if not no_grid or priority == ChargingPriority.SOLAR_ONLY:
@@ -4950,8 +5014,13 @@ class ChargingPlanner:
         minimum_charging_power_kw: float = MIN_CHARGING_POWER_KW,
         charging_power_step_kw: Optional[float] = None,
         available_from: Optional[datetime] = None,
+        deadline_lead: timedelta = timedelta(0),
     ) -> ChargingPlan:
-        """Plan charging to meet deadline, minimizing cost as secondary goal."""
+        """Plan charging to meet deadline, minimizing cost as secondary goal.
+
+        With ``deadline_lead`` the plan finishes that much early, and uses the
+        time held back only for energy that does not fit before it.
+        """
         battery_power_schedule = battery_power_schedule or {}
 
         if not target_time:
@@ -5037,7 +5106,26 @@ class ChargingPlanner:
         repeated_price_hours = _repeated_forecast_local_hours(
             [price.hour for price in price_forecast]
         )
-        for index in reversed(range(len(price_forecast))):
+        # Latest slots first up to the early finish, then the time held back
+        # from its start, so a late car keeps charging without a gap.
+        early_finish = target_time_local
+        if deadline_lead:
+            early_finish = _early_finish(now, target_time_local, deadline_lead)
+        # Within each part, grid tops up the solar hours only when every hour
+        # together still falls short of the target.
+        indexes = range(len(price_forecast))
+        slots = [
+            (index, now, early_finish, True, top_up)
+            for top_up in (False, True)
+            for index in reversed(indexes)
+        ]
+        if deadline_lead:
+            slots += [
+                (index, early_finish, target_time_local, False, top_up)
+                for top_up in (False, True)
+                for index in indexes
+            ]
+        for index, slot_from, slot_until, latest_first, top_up in slots:
             price = price_forecast[index]
             surplus = surplus_by_hour.get(_forecast_hour_key(price.hour))
             if energy_allocated >= energy_needed_kwh:
@@ -5047,7 +5135,7 @@ class ChargingPlanner:
             if hour_dt is None:
                 continue
 
-            bounds = _bounded_price_interval(price_forecast, index, now, target_time_local)
+            bounds = _bounded_price_interval(price_forecast, index, slot_from, slot_until)
             if bounds is None:
                 continue
             bounded_start, bounded_end = bounds
@@ -5063,20 +5151,24 @@ class ChargingPlanner:
                 "charging_power_step_kw": charging_power_step_kw,
                 "interval_start": bounded_start,
             }
-            window_power_kw = self._get_available_ev_power(
+            solar_kw = self._get_available_ev_power(
                 hour_key, charger_power_kw, {}, solar_surplus_kw=surplus_kw,
                 allow_grid_import=False, **power_args,
             )
-            if window_power_kw > 0:
+            if top_up and solar_kw <= 0:
+                continue
+            if solar_kw > 0 and not top_up:
+                window_power_kw = solar_kw
                 source = "solar_surplus"
                 cost = 0
             else:
                 if self._is_grid_charging_blocked_at(hour_dt):
                     continue
+                # A top-up shares its hour with the solar window.
                 window_power_kw = self._get_available_ev_power(
                     hour_key, charger_power_kw, {}, solar_surplus_kw=surplus_kw,
                     **power_args,
-                )
+                ) - solar_kw
                 source = f"grid_{price.period}"
                 cost = price.import_cents
 
@@ -5086,17 +5178,17 @@ class ChargingPlanner:
             if energy_this_hour <= 0:
                 continue
 
+            planned_start, planned_end = bounded_start, bounded_end
             if energy_this_hour + 1e-9 < available_kwh:
-                planned_start = bounded_end - timedelta(
-                    hours=energy_this_hour / window_power_kw
-                )
-                planned_start = max(planned_start, bounded_start)
-            else:
-                planned_start = bounded_start
+                duration = timedelta(hours=energy_this_hour / window_power_kw)
+                if latest_first:
+                    planned_start = max(bounded_end - duration, bounded_start)
+                else:
+                    planned_end = min(bounded_start + duration, bounded_end)
 
             local_hour = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
             display_start, display_end = _price_window_times(
-                planned_start, bounded_end,
+                planned_start, planned_end,
                 bool(getattr(price, "end_time", None)) or price.period == "epex" or local_hour in repeated_price_hours,
             )
 
@@ -5117,10 +5209,13 @@ class ChargingPlanner:
                 grid_energy += energy_this_hour
             total_cost += energy_this_hour * cost
 
-        # Candidates are traversed backwards from the deadline. Reverse the
-        # selected list rather than sorting ISO strings, which misorders the
-        # two offset-bearing occurrences of a repeated DST hour.
-        windows.reverse()
+        # Sort by instant, not ISO string, which misorders the two
+        # offset-bearing occurrences of a repeated DST hour. Solar goes ahead
+        # of the grid that tops it up.
+        windows.sort(key=lambda window: (
+            _forecast_instant(window.start_time),
+            window.source != "solar_surplus",
+        ))
 
         plan = ChargingPlan(
             vehicle_id=vehicle_id,
@@ -5221,15 +5316,23 @@ class ChargingPlanner:
         # A Cheapest plan can top up a solar interval from grid at or below
         # the price limit. Run that grid window (the car still takes spare
         # solar first) while the live price remains within the limit;
-        # otherwise follow the solar window as before.
+        # otherwise follow the solar window as before. A must-reach plan tops
+        # up at any price, as in its other grid hours.
         if len(active_windows) > 1 and active_windows[0][0].source == "solar_surplus":
             plan_limit = getattr(plan, "max_grid_price_cents", None)
             grid_price_ok = (
                 not no_grid
-                and current_price_cents is not None
                 and (
-                    plan_limit is None
-                    or price_within_limit_cents(current_price_cents, plan_limit)
+                    is_time_critical
+                    or (
+                        current_price_cents is not None
+                        and (
+                            plan_limit is None
+                            or price_within_limit_cents(
+                                current_price_cents, plan_limit
+                            )
+                        )
+                    )
                 )
             )
             if grid_price_ok:
@@ -6117,6 +6220,8 @@ class AutoScheduleExecutor:
         connector_serial: str,
     ) -> bool:
         """Fail closed when a probe's exact loadpoint or policy changes."""
+        if ev_grid_outage_active(self.hass, self.config_entry):
+            return False
         from ..const import CONF_MONITORING_MODE
         from .actions import _tesla_physical_charging_snapshot
         from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
@@ -7255,6 +7360,15 @@ class AutoScheduleExecutor:
             if at_home(self.hass, getattr(self, "config_entry", None), vehicle_vin):
                 location = "home"
 
+        # A current Wall Connector record naming this car. Not remembered.
+        if location == "unknown":
+            from ..wall_connector_presence import home_wall_connector_reports_vehicle
+
+            if home_wall_connector_reports_vehicle(
+                self.hass, self.config_entry, vehicle_vin
+            ):
+                return "home"
+
         # Method 3 (fallback): Use last known location from cache
         # If car is asleep and all sensors are unavailable, use where it was last seen.
         if location == "unknown" and vehicle_id in self._location_cache:
@@ -8062,6 +8176,37 @@ class AutoScheduleExecutor:
             )
             return
 
+        grid_outage = ev_grid_outage_active(self.hass, self.config_entry)
+        if grid_outage and state.is_charging:
+            # Before the telemetry checks: Home Load may be missing off-grid.
+            stopped = await self._stop_charging(
+                vehicle_id, settings, state, reason=GRID_OUTAGE_REASON,
+            )
+            if not stopped:
+                # The failed stop already released ownership: keep it ours.
+                note_unconfirmed_outage_stop(
+                    self.hass, self.config_entry, vehicle_vin or vehicle_id,
+                )
+            state.last_decision = "stopped" if stopped else "stopping"
+            state.last_decision_reason = (
+                GRID_OUTAGE_REASON if stopped
+                else f"{GRID_OUTAGE_REASON}; stop unconfirmed"
+            )
+            self._sync_active_charging_preserve_intent(
+                vehicle_id, effective_preserve_home_battery, state,
+                state.last_decision_reason,
+            )
+            return
+
+        if grid_outage and await self._retry_own_outage_stop(
+            vehicle_id, settings, state, vehicle_vin,
+        ):
+            self._sync_active_charging_preserve_intent(
+                vehicle_id, effective_preserve_home_battery, state,
+                state.last_decision_reason,
+            )
+            return
+
         # Every charging source shares the dynamic site-import ceiling. An
         # absent sample can still run lifecycle cleanup, but cannot authorize
         # a positive start or be synthesized into zero measured site load.
@@ -8081,7 +8226,8 @@ class AutoScheduleExecutor:
         # episode.  The task is backgrounded so the 30-second executor loop and
         # other vehicles remain independent.
         if (
-            charger_capability is not None
+            not grid_outage
+            and charger_capability is not None
             and charger_capability.get("capability_refresh_required")
             and re.fullmatch(
                 r"[A-HJ-NPR-Z0-9]{17}",
@@ -8439,6 +8585,9 @@ class AutoScheduleExecutor:
                     vehicle_id,
                 )
 
+        if grid_outage and (should_charge or GRID_OUTAGE_REASON in reason):
+            should_charge, reason = False, GRID_OUTAGE_REASON
+
         state.wants_charge = bool(should_charge)
         state.wants_charge_source = str(source or "")
         state.wants_charge_at = time.monotonic()
@@ -8461,6 +8610,7 @@ class AutoScheduleExecutor:
                 vehicle_vin or vehicle_id,
                 allowed=should_charge,
                 source=source,
+                must_reach=is_time_critical,
             )
 
         # Find current window (if in one)
@@ -8669,7 +8819,7 @@ class AutoScheduleExecutor:
                 else:
                     state.last_decision = "charging"
                     reason = f"{reason}; stop unconfirmed, retry scheduled"
-            elif await self._stop_external_charging_if_needed(
+            elif reason != GRID_OUTAGE_REASON and await self._stop_external_charging_if_needed(
                 vehicle_id,
                 settings,
                 state,
@@ -8714,6 +8864,40 @@ class AutoScheduleExecutor:
             reason,
         )
 
+    async def _retry_own_outage_stop(
+        self,
+        vehicle_id: str,
+        settings: AutoScheduleSettings,
+        state: AutoScheduleState,
+        vehicle_vin: Optional[str],
+    ) -> bool:
+        """Stop a charge PowerSync started that is still running off-grid."""
+        loadpoint = vehicle_vin or vehicle_id
+        opts = {**self.config_entry.data, **self.config_entry.options}
+        if _effective_auto_schedule_charger_type(settings, opts) == "tesla":
+            charging = await is_ev_actively_charging(
+                self.hass, self.config_entry, vehicle_vin=vehicle_vin,
+            )
+        else:
+            charging = _has_current_non_tesla_charge(
+                self.hass, self.config_entry, loadpoint,
+            )
+        if not charging:
+            return False
+        ids = _outage_charge_ids(self.hass, self.config_entry, loadpoint)
+        if not is_own_outage_charge(self.hass, self.config_entry, ids):
+            return False
+        stopped = await self._stop_external_charging_if_needed(
+            vehicle_id, settings, state, GRID_OUTAGE_REASON,
+        )
+        if stopped:
+            forget_outage_charge(self.hass, self.config_entry, ids)
+        state.last_decision = "stopped" if stopped else "stopping"
+        state.last_decision_reason = (
+            GRID_OUTAGE_REASON if stopped else f"{GRID_OUTAGE_REASON}; stop unconfirmed"
+        )
+        return True
+
     def _home_battery_reserve_percent(self) -> float:
         """Return the battery's own backup reserve, or 0 when it is unknown."""
         from ..const import DOMAIN
@@ -8756,20 +8940,69 @@ class AutoScheduleExecutor:
             params["home_battery_floor"] = home_battery_floor
             params["home_battery_window"] = home_battery_window
 
+    async def charger_sharing_inputs(self, vehicle_id: str) -> Dict[str, Any]:
+        """Return a preview's planner inputs for cars sharing the supply.
+
+        The other cars' reservations are in amps on a shared circuit, so they
+        come with this charger's own power per amp.
+        """
+        settings = self.get_settings(vehicle_id)
+        capability = await self._resolve_effective_charger_capability(
+            vehicle_id, settings
+        )
+        max_amps = None
+        deadline_lead = timedelta(0)
+        wiring = (settings.voltage, settings.phases)
+        if capability and capability.get("capability_known"):
+            wiring = (capability["voltage"], capability["phases"])
+            circuit_limit = await resolve_circuit_planning_limit(
+                self, vehicle_id, settings, capability
+            )
+            max_amps = circuit_limit.others_max_amps
+            deadline_lead = circuit_limit.deadline_lead
+        return {
+            "reserved_ev_power_schedule": self._other_planned_ev_power_schedule(
+                vehicle_id, max_amps=max_amps
+            ),
+            "charging_power_step_kw": wiring[0] * wiring[1] / 1000.0,
+            "deadline_lead": deadline_lead,
+        }
+
     def _other_planned_ev_power_schedule(
         self,
         vehicle_id: str,
+        *,
+        max_amps: Optional[float] = None,
     ) -> _EVPowerReservations:
         """Sum other cars' simultaneous reservations over their actual windows.
 
         The result shares the site's import and solar budget, so it leaves out
         home battery windows. Its ``circuit`` counts every source, for the
-        shared charger circuit limit.
+        shared charger circuit limit. ``max_amps`` caps what the other cars
+        can hold together, because live control gives this car its even split
+        of a shared circuit whatever they planned.
         """
         grid = self._sum_other_ev_windows(vehicle_id, include_home_battery=False)
         circuit = self._sum_other_ev_windows(
             vehicle_id, include_home_battery=True, in_amps=True,
         )
+        if max_amps is not None:
+            circuit = _EVPowerReservations(
+                circuit.times,
+                tuple(min(amps, max_amps) for amps in circuit.powers_kw),
+            )
+            # Scale the power by the same cut in amps, so each car keeps its
+            # own wiring (single or three phase).
+            grid_amps = self._sum_other_ev_windows(
+                vehicle_id, include_home_battery=False, in_amps=True,
+            )
+            times = tuple(sorted({*grid.times, *grid_amps.times}))
+            grid = _EVPowerReservations(times, tuple(
+                grid.power_at(at) * min(
+                    1.0, max_amps / max(grid_amps.power_at(at), 1e-9)
+                )
+                for at in times
+            ))
         return _EVPowerReservations(grid.times, grid.powers_kw, circuit=circuit)
 
     def _sum_other_ev_windows(
@@ -8924,13 +9157,23 @@ class AutoScheduleExecutor:
             # demand and stretching the plan across hours it does not need.
             # The floor still governs the command path in _start_charging()
             # and _set_vehicle_charge_rate(), where the EVSE is present.
+            others_max_amps = None
+            deadline_lead = timedelta(0)
             if charger_capability is not None and charger_capability.get(
                 "capability_known"
             ):
                 charger_voltage = charger_capability["voltage"]
                 charger_phases = charger_capability["phases"]
+                # Cars power-sharing one circuit are each offered only a
+                # split of it while idle; plan from the whole circuit less
+                # the other cars' plans instead.
+                circuit_limit = await resolve_circuit_planning_limit(
+                    self, vehicle_id, settings, charger_capability
+                )
+                others_max_amps = circuit_limit.others_max_amps
+                deadline_lead = circuit_limit.deadline_lead
                 charger_power_kw = (
-                    charger_capability["max_charge_amps"]
+                    circuit_limit.amps
                     * charger_voltage
                     * charger_phases
                     / 1000.0
@@ -8963,13 +9206,17 @@ class AutoScheduleExecutor:
                 ),
                 charging_power_step_kw=charging_power_step_kw,
                 reserved_ev_power_schedule=(
-                    self._other_planned_ev_power_schedule(vehicle_id)
+                    self._other_planned_ev_power_schedule(
+                        vehicle_id,
+                        max_amps=others_max_amps,
+                    )
                 ),
                 no_grid=no_grid,
                 grid_after_floor=no_grid and not policy["stop_at_battery_floor"],
                 home_battery_floor_pct=policy["consume_battery_level"],
                 preserve_home_battery=policy["preserve_home_battery"],
                 home_battery_soc=getattr(self, "_home_battery_soc", None),
+                deadline_lead=deadline_lead,
             )
 
             plan.charger_power_kw = charger_power_kw
@@ -9938,7 +10185,7 @@ class AutoScheduleExecutor:
             _LOGGER.warning(
                 "Auto-schedule: %s is configured for %dA but its active "
                 "charger currently reports a %dA limit (%s); preserving the "
-                "live limit for planning and commands",
+                "live limit for commands",
                 vehicle_id,
                 settings.max_charge_amps,
                 effective_max_amps,
@@ -10085,9 +10332,12 @@ class AutoScheduleExecutor:
                 if (
                     "already owns this loadpoint" in reason
                     or reason == "Awaiting telemetry confirmation of PowerSync stop"
+                    or reason.startswith("Manual stop hold active")
+                    or reason.endswith("on the shared circuit")
                 ):
-                    # Another PowerSync mode (Boost, a probe) holds the car or
-                    # its own Stop is settling. That is not a failed start:
+                    # Another PowerSync mode (Boost, a probe) holds the car,
+                    # its own Stop is settling, or the owner stopped the car a
+                    # few minutes ago. That is not a failed start:
                     # counting it built up an 8-minute wait, so solar charging
                     # did not resume when a Boost ended (live 2026-12-01).
                     # Check again on the next cycle.
@@ -13338,6 +13588,10 @@ class PriceLevelChargingExecutor:
         )
         if not success:
             return False
+        if reason == GRID_OUTAGE_REASON and vehicle_vin:
+            forget_outage_charge(self.hass, self.config_entry, _outage_charge_ids(
+                self.hass, self.config_entry, vehicle_vin,
+            ))
 
         opts = {**self.config_entry.data, **self.config_entry.options}
         is_zaptec = _build_dynamic_stop_params(
@@ -13469,6 +13723,8 @@ class PriceLevelChargingExecutor:
             opportunity_price_cents=settings.get("opportunity_price_cents", 10),
         )
         decision = _price_level_ride_out_price_gap(self._state, decision)
+        if decision.should_charge and ev_grid_outage_active(self.hass, self.config_entry):
+            decision = PriceLevelPolicyDecision(False, GRID_OUTAGE_REASON, "")
         self._state.last_decision = (
             "wants_charge" if decision.should_charge else "waiting"
         )
@@ -13583,6 +13839,8 @@ class PriceLevelChargingExecutor:
         vehicle_state.price_too_high = decision.price_too_high
         if decision.price_too_high:
             vehicle_state.price_last_high_at = time.monotonic()
+        if decision.should_charge and ev_grid_outage_active(self.hass, self.config_entry):
+            decision = PriceLevelPolicyDecision(False, GRID_OUTAGE_REASON, "")
         vehicle_state.last_decision = (
             "wants_charge" if decision.should_charge else "waiting"
         )
@@ -13608,6 +13866,8 @@ class PriceLevelChargingExecutor:
                 state, PriceLevelPolicyDecision(should_charge, reason, mode),
             )
             should_charge, reason, mode = held.should_charge, held.reason, held.mode
+            if should_charge and ev_grid_outage_active(self.hass, self.config_entry):
+                should_charge, reason, mode = False, GRID_OUTAGE_REASON, ""
             decision = (should_charge, reason, mode)
         elif reason != "No price data available" and isinstance(getattr(state, "missing_data", None), dict):
             # The price is back: the next gap gets a fresh grace period.
@@ -13656,6 +13916,13 @@ class PriceLevelChargingExecutor:
                 await self._start_charging(mode, reason, vehicle_vin=loadpoint_id)
             elif not should_charge and state.is_charging:
                 await self._stop_charging(reason, vehicle_vin=loadpoint_id)
+            elif (
+                untracked_charge and reason == GRID_OUTAGE_REASON
+                and not self._own_outage_charge(loadpoint_id)
+            ):
+                # The outage hold ends PowerSync's own charging only.
+                state.last_decision = "waiting"
+                state.last_decision_reason = reason
             elif not should_charge and untracked_charge and self._scheduled_may_take(loadpoint_id):
                 state.last_decision = "waiting"
                 state.last_decision_reason = (
@@ -13822,6 +14089,19 @@ class PriceLevelChargingExecutor:
             entry_data, now=time.monotonic(), after=boundary,
             require_power_draw=require_power_draw,
         )
+
+    def _own_outage_charge(self, vehicle_id: str) -> bool:
+        """Whether an unowned running charge is one PowerSync started."""
+        return is_own_outage_charge(
+            self.hass, self.config_entry,
+            _outage_charge_ids(self.hass, self.config_entry, vehicle_id),
+        )
+
+    async def stop_own_charges_for_outage(self) -> None:
+        """Stop only the charges Price-Level is running."""
+        for vin, state in list(self._vehicle_states.items()):
+            if state.is_charging or state.start_pending:
+                await self._stop_charging(GRID_OUTAGE_REASON, vehicle_vin=vin)
 
     def _tracked_zaptec_vehicle_ids(self) -> list[str]:
         """Retain physical command obligations independently of discovery rows."""
@@ -14005,11 +14285,20 @@ class PriceLevelChargingExecutor:
             if (
                 external_action != "abort"
                 and not should_charge
-                and self._scheduled_may_take(pseudo_vin)
+                and (
+                    # The outage hold ends PowerSync's own charging only.
+                    (
+                        reason == GRID_OUTAGE_REASON
+                        and not vehicle_state.zaptec_owned
+                        and not self._own_outage_charge(pseudo_vin)
+                    )
+                    or self._scheduled_may_take(pseudo_vin)
+                )
             ):
                 vehicle_state.last_decision = "waiting"
                 vehicle_state.last_decision_reason = (
-                    f"{reason}; Scheduled charging allows this charge now"
+                    reason if reason == GRID_OUTAGE_REASON
+                    else f"{reason}; Scheduled charging allows this charge now"
                 )
                 await self.apply_preserve_home_battery(False, reason)
                 return decision
@@ -14416,6 +14705,15 @@ class PriceLevelChargingExecutor:
                         )
                     elif reason == "Price-level charging is disabled":
                         vehicle_state.last_decision = "disabled"
+                        vehicle_state.last_decision_reason = reason
+                    elif reason == GRID_OUTAGE_REASON and not (
+                        await is_ev_actively_charging(
+                            self.hass, self.config_entry, vehicle_vin=vin
+                        )
+                        and self._own_outage_charge(vin)
+                    ):
+                        # The outage hold ends PowerSync's own charging only.
+                        vehicle_state.last_decision = "waiting"
                         vehicle_state.last_decision_reason = reason
                     else:
                         # Price-level remains enabled, so it may enforce the
@@ -15094,6 +15392,12 @@ class ScheduledChargingExecutor:
         self._clear_preserve_home_battery_intent(reason)
         return True
 
+    def _grid_outage_decision(self) -> Tuple[bool, str, str]:
+        """Refuse a charge the schedule would otherwise allow."""
+        self._state.last_decision = "waiting"
+        self._state.last_decision_reason = GRID_OUTAGE_REASON
+        return False, GRID_OUTAGE_REASON, ""
+
     async def get_charging_decision(self, current_price_cents: Optional[float]) -> Tuple[bool, str, str]:
         """
         Get charging decision without taking action.
@@ -15161,6 +15465,8 @@ class ScheduledChargingExecutor:
                 if self._state.is_charging and not missing_data_grace_expired(
                     self._state.missing_data, "retail_price", missing=True,
                 ):
+                    if ev_grid_outage_active(self.hass, self.config_entry):
+                        return self._grid_outage_decision()
                     # Phase 2: inside its window, a running scheduled charge
                     # rides out a short price gap; a start still waits.
                     minutes = missing_data_grace_minutes_left(
@@ -15179,6 +15485,8 @@ class ScheduledChargingExecutor:
         missing_data_grace_expired(self._state.missing_data, "retail_price", missing=False)
 
         if price_within_limit_cents(current_price_cents, max_price):
+            if ev_grid_outage_active(self.hass, self.config_entry):
+                return self._grid_outage_decision()
             reason = f"Scheduled: {start_time}-{end_time}, price {current_price_cents:.1f}c <= {max_price}c"
             self._state.last_decision = "wants_charge"
             self._state.last_decision_reason = reason
@@ -15582,6 +15890,9 @@ class EVChargingModeCoordinator:
                 str(fc_state.get("source") or "").strip().lower() != "optimizer"
             )
             if fd_state.get("active") or fc_blocks:
+                if ev_grid_outage_active(self.hass, self.config_entry):
+                    # An outage still ends a charge these modes are running.
+                    await self._stop_own_charges_for_outage()
                 force_type = "discharge" if fd_state.get("active") else "charge"
                 _LOGGER.debug(
                     "EV Coordinator: skipping — force %s active", force_type
@@ -15655,6 +15966,8 @@ class EVChargingModeCoordinator:
             elif had_scheduled_control:
                 # End Scheduled independently of Price-Level on another car.
                 stopped = await scheduled_exec._stop_charging(reason)
+                if not stopped and reason == GRID_OUTAGE_REASON:
+                    await self._retry_scheduled_outage_stops(scheduled_exec)
                 scheduled_active = scheduled_exec._state.is_charging
             elif not any_price_level_charging and reason != "Scheduled charging is disabled":
                 external_vehicle_vin, external_charge, external_guard_reason = (
@@ -15663,6 +15976,17 @@ class EVChargingModeCoordinator:
                         self.config_entry,
                     )
                 )
+                if (
+                    external_charge and reason == GRID_OUTAGE_REASON
+                    and not (external_vehicle_vin and is_own_outage_charge(
+                        self.hass, self.config_entry,
+                        _outage_charge_ids(self.hass, self.config_entry, external_vehicle_vin),
+                    ))
+                ):
+                    # The outage hold ends PowerSync's own charging only.
+                    external_charge, external_guard_reason = (
+                        False, "it was not started by PowerSync",
+                    )
                 if not external_charge and external_guard_reason != "no active external scheduled session":
                     _LOGGER.info(
                         "Scheduled charging leaving external session alone: %s",
@@ -15692,6 +16016,12 @@ class EVChargingModeCoordinator:
                                 external_vehicle_vin,
                                 scheduled_reason,
                             )
+                            if reason == GRID_OUTAGE_REASON:
+                                forget_outage_charge(
+                                    self.hass, self.config_entry, _outage_charge_ids(
+                                        self.hass, self.config_entry, external_vehicle_vin,
+                                    ),
+                                )
                             scheduled_exec.update_charging_state(False, scheduled_reason)
                             scheduled_exec._state.last_decision = "stopped"
                             scheduled_exec._state.last_decision_reason = scheduled_reason
@@ -15712,6 +16042,41 @@ class EVChargingModeCoordinator:
         self._is_charging = bool(self._active_modes)
         self._last_reason = " | ".join(reasons) or scheduled_reason
 
+    async def _stop_own_charges_for_outage(self) -> None:
+        price_level = get_price_level_executor()
+        if price_level:
+            await price_level.stop_own_charges_for_outage()
+        scheduled = get_scheduled_charging_executor()
+        if scheduled and (
+            scheduled._state.is_charging or scheduled._pending_stops
+            or scheduled._has_scheduled_tesla_sessions()
+        ):
+            await scheduled._stop_charging(GRID_OUTAGE_REASON)
+            await self._retry_scheduled_outage_stops(scheduled)
+
+    async def _retry_scheduled_outage_stops(self, scheduled: "ScheduledChargingExecutor") -> None:
+        """Resend a failed Stop while the car keeps charging off-grid.
+
+        Normally an unconfirmed Stop is only observed. In an outage the car
+        would drain the home battery until the house loses power.
+        """
+        now = datetime.now(timezone.utc)
+        for vin, pending in list(scheduled._pending_stops.items()):
+            last_sent = pending.get("resent_at") or pending["at"]
+            if (now - last_sent).total_seconds() < OUTAGE_STOP_RETRY_SECONDS:
+                continue
+            if not await is_ev_actively_charging(self.hass, self.config_entry, vehicle_vin=vin):
+                continue
+            pending["resent_at"] = now
+            _LOGGER.warning(
+                "Scheduled charging: %s still charging after an unconfirmed Stop "
+                "during a grid outage; sending Stop again", vin[:8],
+            )
+            if await self._stop_external_scheduled_charging(
+                GRID_OUTAGE_REASON, vehicle_vin=vin,
+            ):
+                scheduled._pending_stops.pop(vin, None)
+
     def get_state(self) -> dict:
         """Get coordinator state for API."""
         return {
@@ -15719,6 +16084,194 @@ class EVChargingModeCoordinator:
             "active_modes": self._active_modes,
             "last_reason": self._last_reason,
         }
+
+
+def _outage_non_tesla_evidence(
+    hass: "HomeAssistant", config_entry: "ConfigEntry", loadpoint: str,
+    params: Mapping[str, Any],
+) -> Optional[bool]:
+    """Return True/False from a current charger reading, or None without one."""
+    if _has_current_non_tesla_charge(hass, config_entry, loadpoint):
+        return True
+    entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+    charger_type = params.get("charger_type")
+    if charger_type == "generic":
+        return _generic_charger_charge_state(hass, params)
+    if charger_type == "zaptec":
+        from ..zaptec_state import cached_zaptec_charge_state
+
+        return cached_zaptec_charge_state(entry_data, now=time.monotonic())
+    if charger_type == "sigenergy":
+        return False if is_current_ev_power_observation(
+            entry_data.get("observed_sigenergy_charger_state_at")
+        ) else None
+    if charger_type == "ocpp":
+        prefix = params.get("ocpp_charger_id")
+        return _generic_charger_charge_state(hass, {
+            "charger_status_entity": f"sensor.{prefix}_status_connector",
+        })
+    return None
+
+
+async def _outage_tesla_evidence(
+    hass: "HomeAssistant", config_entry: "ConfigEntry", vin: Optional[str],
+) -> Optional[bool]:
+    """Return True/False from the car's charging state, or None without one."""
+    if await is_ev_actively_charging(hass, config_entry, vin):
+        return True
+    from .actions import _get_tesla_charging_state, _get_tesla_ev_entity
+
+    if _get_tesla_charging_state(hass, vin):
+        return False
+    entity_id = await _get_tesla_ev_entity(
+        hass, r"sensor\..*_charging(?:_\d+)?$", vin, warn_on_missing=False,
+    )
+    state = hass.states.get(entity_id) if entity_id else None
+    known = state is not None and state.state not in ("unknown", "unavailable", "", None)
+    return False if known else None
+
+
+async def _outage_charging_loadpoints(
+    hass: "HomeAssistant", config_entry: "ConfigEntry",
+) -> List[Tuple[str, dict, Optional[bool]]]:
+    """List what PowerSync can stop as (physical charge key, stop params, charging)."""
+    from ..const import CONF_OCPP_ENABLED, CONF_ZAPTEC_STANDALONE_ENABLED
+    from .actions import (
+        DEFAULT_VEHICLE_ID,
+        _dynamic_ev_state,
+        _dynamic_session_holds_no_charge,
+    )
+
+    opts = {**config_entry.data, **config_entry.options}
+    # A configured OCPP or Zaptec charger makes every car read as "home". A car
+    # charging elsewhere must not be stopped, so ask for its own location.
+    location_entry = SimpleNamespace(
+        entry_id=config_entry.entry_id,
+        data={**opts, CONF_OCPP_ENABLED: False, CONF_ZAPTEC_STANDALONE_ENABLED: False},
+        options={},
+    )
+    vehicles = await discover_all_tesla_vehicles(hass, config_entry)
+    aliases = _paired_ble_aliases_for_fleet_vins(hass, config_entry, vehicles)
+    vins = [v["vin"] for v in vehicles if v.get("vin") and v["vin"] not in aliases]
+    sessions = {
+        vid: state
+        for vid, state in _dynamic_ev_state.get(config_entry.entry_id, {}).items()
+        if state.get("active")
+    }
+    stored = getattr(
+        hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}).get("automation_store"),
+        "_data", None,
+    ) or {}
+    profiles = [
+        config.get("vehicle_id")
+        for config in stored.get("vehicle_charging_configs", [])
+        if isinstance(config, Mapping)
+        and str(config.get("charger_type") or "tesla") != "tesla"
+    ]
+    configured = [None] if _configured_charger_type(opts) != "tesla" else []
+
+    found: Dict[str, Tuple[dict, Optional[bool]]] = {}
+    # Sessions first: stopping one also ends PowerSync's control of the car.
+    for candidate in [*sessions, *configured, *profiles, *vins]:
+        params = _build_dynamic_stop_params(
+            hass, DOMAIN, config_entry, opts,
+            vehicle_vin=candidate, stop_untracked=True, reason=GRID_OUTAGE_REASON,
+        )
+        session = sessions.get(candidate)
+        if session:
+            params = {**params, **{
+                key: value for key, value in (session.get("params") or {}).items()
+                if key.startswith(("charger_", "ocpp_", "sigenergy_")) and value is not None
+            }}
+        loadpoint = params.get("vehicle_id")
+        if not loadpoint:
+            continue
+        # A session that is not parked at 0 A may be about to draw power.
+        running = bool(session) and not _dynamic_session_holds_no_charge(session)
+        charger_type = params.get("charger_type") or "tesla"
+        if charger_type != "tesla":
+            charger_key = f"{charger_type}:" + str(next((
+                params[key] for key in (
+                    "charger_switch_entity", "ocpp_charger_id", "charger_entity_id",
+                    "sigenergy_charger_host",
+                ) if params.get(key)
+            ), ""))
+            if charger_key not in found:
+                found[charger_key] = (params, running or _outage_non_tesla_evidence(
+                    hass, config_entry, loadpoint, params,
+                ))
+            if candidate not in vins or not outage_charger_stop_exhausted(
+                hass, config_entry, charger_key, charging=found[charger_key][1],
+            ):
+                continue
+            # The charger shows no charge, or its Stop did not end it. The car
+            # may be on another charger, or this one may not report: ask the car.
+            params = {
+                "charger_type": "tesla", "vehicle_id": loadpoint, "vehicle_vin": loadpoint,
+                "stop_untracked": True, "stop_reason": GRID_OUTAGE_REASON,
+            }
+            session, running = None, False
+        elif candidate == DEFAULT_VEHICLE_ID and vins:
+            continue  # The car's own VIN also ends the default session.
+        key = f"tesla:{loadpoint}"
+        if key in found:
+            continue
+        vin = None if loadpoint == DEFAULT_VEHICLE_ID else loadpoint
+        location = await get_ev_location(hass, location_entry, vin)
+        # A failed Stop has already ended the session that vouched for this car.
+        ours = session or key in failed_outage_stops(hass, config_entry)
+        if location != "home" and not (ours and location == "unknown"):
+            continue
+        found[key] = (params, running or await _outage_tesla_evidence(hass, config_entry, vin))
+    return [(key, params, charging) for key, (params, charging) in found.items()]
+
+
+async def stop_all_charging_for_outage(
+    hass: "HomeAssistant", config_entry: "ConfigEntry",
+) -> None:
+    """Stop every car charging at home off-grid, whoever started it (#480).
+
+    Runs only with the opt-in option on. The charging modes stop their own
+    sessions first; this covers the rest and repeats a Stop that did not work.
+    """
+    if not ev_outage_stops_all_charging(hass, config_entry):
+        return
+    from .actions import DEFAULT_VEHICLE_ID, _action_stop_ev_charging_dynamic
+
+    targets = await _outage_charging_loadpoints(hass, config_entry)
+    known = {key for key, _params, _charging in targets}
+    # A failed Stop has already ended its session, which can be the only record
+    # of a charger without readings.
+    for key, params in failed_outage_stops(hass, config_entry).items():
+        if key in known or key.startswith("tesla:"):
+            continue
+        if params["vehicle_id"] == DEFAULT_VEHICLE_ID:
+            # "_default" means "every session", and there is none left to stop.
+            params = {**params, "vehicle_id": key, "vehicle_vin": key}
+        targets.append((key, params, None))
+    for key, params, charging in targets:
+        loadpoint = str(params["vehicle_id"])
+        if not outage_stop_due(
+            hass, config_entry, key, loadpoint, dict(params), charging=charging,
+        ):
+            continue
+        _LOGGER.warning("Grid outage: stopping car charging at %s", loadpoint[:8])
+        params = {
+            **params,
+            "owner_mode": "grid_outage",
+            # The stop can wait for the EV control lock; the grid may be back by then.
+            "_ownership_recheck": lambda: ev_outage_stops_all_charging(hass, config_entry),
+        }
+        try:
+            if await _action_stop_ev_charging_dynamic(hass, config_entry, params):
+                note_outage_stop_accepted(hass, config_entry, key)
+            else:
+                _LOGGER.warning(
+                    "Grid outage: Stop for %s was not accepted (%s); trying again in a minute",
+                    loadpoint[:8], params.get("_rate_refusal_reason") or "no reason given",
+                )
+        except Exception as err:
+            _LOGGER.error("Grid outage: could not stop %s: %s", loadpoint[:8], err)
 
 
 # Global coordinator instance

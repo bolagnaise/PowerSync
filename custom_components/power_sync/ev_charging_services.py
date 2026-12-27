@@ -31,6 +31,7 @@ ACTION_SETTINGS = {
         "home_battery_minimum": _number(int, 0, 100),
         "sustained_surplus_minutes": _number(int, 1, 30),
         "stop_delay_minutes": _number(int, 1, 30),
+        "stop_on_battery_discharge": cv.boolean,
     },
     "price_level": {
         "recovery_soc": _number(int, 0, 100),

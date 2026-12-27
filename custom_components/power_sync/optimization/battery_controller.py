@@ -142,6 +142,40 @@ def is_reserve_pulse_echo(
     return int(target_percent) == target
 
 
+_RESERVE_HOLD_VALUES_KEY = "power_sync_reserve_hold_values"
+
+
+def record_reserve_hold(hass: Any, entry_id: str | None, percent: int) -> None:
+    """Remember a reserve the optimizer raised only to hold the battery.
+
+    A hold can last for hours, so the timed write window may already be over
+    when it ends. The value is kept until a different reading is seen.
+    """
+    data = getattr(hass, "data", None)
+    if isinstance(data, dict):
+        data.setdefault(_RESERVE_HOLD_VALUES_KEY, {}).setdefault(entry_id, set()).add(
+            int(percent)
+        )
+
+
+def is_reserve_hold_leftover(
+    hass: Any, entry_id: str | None, percent: int | None
+) -> bool:
+    """True if ``percent`` is still the reserve of one of this entry's own holds.
+
+    Call only after the hold has ended. Any other reading forgets the holds, so
+    a later change made in the Tesla app to the same value is adopted normally.
+    """
+    data = getattr(hass, "data", None)
+    if percent is None or not isinstance(data, dict):
+        return False
+    holds = data.get(_RESERVE_HOLD_VALUES_KEY, {})
+    if int(percent) in holds.get(entry_id, ()):
+        return True
+    holds.pop(entry_id, None)
+    return False
+
+
 def _coerce_reserve_percent(value: Any) -> int | None:
     try:
         reserve = int(round(float(value)))

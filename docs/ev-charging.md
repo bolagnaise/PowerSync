@@ -27,7 +27,7 @@ The Solar Surplus and Price Level actions can also change that mode's thresholds
 | Action | Optional settings |
 | --- | --- |
 | `power_sync.set_price_level_charging` | `recovery_soc`, `recovery_price_cents`, `opportunity_price_cents`, `home_battery_minimum`, `preserve_home_battery`, `no_grid_import` |
-| `power_sync.set_solar_surplus_charging` | `household_buffer_kw`, `max_export_price_cents`, `home_battery_minimum`, `sustained_surplus_minutes`, `stop_delay_minutes` |
+| `power_sync.set_solar_surplus_charging` | `household_buffer_kw`, `max_export_price_cents`, `home_battery_minimum`, `sustained_surplus_minutes`, `stop_delay_minutes`, `stop_on_battery_discharge` |
 
 New setups use actions rather than adding EV mode switches to the integration screen. Existing Solar Surplus EV Charging switches retain their entity IDs and visibility, so current automations keep working, including device- or area-targeted switch actions. They are not automatically hidden or removed. You can migrate switch-based automations to `power_sync.set_solar_surplus_charging` at your convenience. Only hide an old entity after updating indirect automation targets too. Saved charging settings and the app's charging controls are preserved.
 
@@ -60,7 +60,13 @@ When Smart Schedule is on for a Tesla, its target and the car’s charge limit a
 
 Scheduled Charging and Price Level can use the current retail rate from EPEX, Octopus or Localvolts with the battery optimizer switched off. A price-limited session waits when its provider has no valid rate covering the current time. Smart Schedule still needs live site power before increasing charging. Disabling Smart Schedule lets it clean up its own session if site telemetry goes offline.
 
-When the battery optimizer includes Smart Schedule, it uses the vehicle's resolved charger limit and the price policy for its next departure. A five-minute cheap interval can supply five minutes of charging. A car plugged in between optimizer runs is not stopped by the earlier run's "unavailable" slot while it is charging. Every PowerSync stop is logged with its reason, and Smart Schedule reports a solar session it is holding at 0 A as waiting, not charging. If two cars request **Preserve Home Battery**, ending one mode keeps the other car's protection active until its request also ends.
+When the battery optimizer includes Smart Schedule, it uses the vehicle's resolved charger limit and the price policy for its next departure. A five-minute cheap interval can supply five minutes of charging. A car plugged in between optimizer runs is not stopped by the earlier run's "unavailable" slot while it is charging. When solar charging ends, PowerSync doesn't wake a Tesla on Bluetooth that is already stopped and asleep. After you press Stop, Smart Schedule leaves the car alone for 15 minutes, whatever power source it planned; a start or Boost you press yourself still works straight away. Every PowerSync stop is logged with its reason, and Smart Schedule reports a solar session it is holding at 0 A as waiting, not charging. If two cars request **Preserve Home Battery**, ending one mode keeps the other car's protection active until its request also ends.
+
+Tesla Wall Connectors that share power offer each plugged-in car only its split of the circuit while the cars sit idle, for example 16 A each on 32 A. With **Chargers share one circuit** on, Smart Schedule plans a car at the full circuit limit, less whatever the other cars have planned, and never leaves it less than an even split. Commands still follow the limit the charger offers at that moment, so a car speeds up as the others finish. If a car charges alone for 25 minutes and is still offered no more, Smart Schedule plans at that lower limit instead. A car that must reach its target by departure is planned to finish 25 minutes early when there is time, because the charger can take that long to raise a lone car to the full rate.
+
+While you Boost one car, or run a timed charge, on a shared circuit, spare solar doesn't start another car on it. Waking a second car can halve the first one's speed. A car that is already charging carries on, and Smart Schedule can still start a car for its planned grid hours.
+
+A car that must reach its target by departure uses spare solar first in sunny hours. If the plan would still fall short, Smart Schedule tops those hours up from the grid, even above your price limit. Demand windows still block grid charging.
 
 ## Smart Schedule grid price
 
@@ -81,6 +87,8 @@ Tesla integrations such as Tessie, Tesla Fleet and Teslemetry accept a new charg
 With **Prioritise switch-only charging in Price Level** enabled, the charger starts only when its configured full draw fits both the measured site headroom and any current EV charging plan. PowerSync checks immediately before switching on, after any configured wake delay. Once the switch is on, it waits up to 150 seconds by default for fresh charging status or measured power. If you changed **Generic charger start confirmation timeout**, allow enough time for your charger to report. If the switch is already on and the charger or car already reads as charging, Price Level takes over from that reading (up to 60 minutes old) without waiting.
 
 When Tesla command recovery holds a Scheduled start, PowerSync shows the vehicle as waiting and keeps control for the next eligible retry. Charging history begins once the car confirms charging. If the previous command has finished and the same vehicle and charging control are still available, PowerSync can set the permitted current before retrying Start.
+
+After a Home Assistant restart, a sleeping Tesla reports no location until it wakes. If your Powerwall site's Wall Connector is currently connected and names that car's VIN, PowerSync counts the car as home. This needs a reading from the last 5 minutes and an exact VIN match. A location reported by the car itself always takes priority, and the result isn't remembered once the car unplugs.
 
 A Tesla charging session that PowerSync still controls keeps adjusting the charging current and limit when its mode changes during the session, for example from Price Level to Solar Surplus. PowerSync continues only through the same vehicle and charging control that started the session, and only when no earlier command is still unresolved.
 

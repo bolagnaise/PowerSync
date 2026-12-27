@@ -521,6 +521,11 @@ from .const import (
     CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH,
     # Sigenergy EV charger configuration
     CONF_SIGENERGY_CHARGER_ENABLED,
+    CONF_SIGENERGY_BACKUP_STOP_ENABLED,
+    CONF_EV_PAUSE_DURING_GRID_OUTAGE,
+    DEFAULT_EV_PAUSE_DURING_GRID_OUTAGE,
+    CONF_EV_STOP_ALL_DURING_GRID_OUTAGE,
+    DEFAULT_EV_STOP_ALL_DURING_GRID_OUTAGE,
     CONF_SIGENERGY_CHARGER_TYPE,
     CONF_SIGENERGY_CHARGER_HOST,
     CONF_SIGENERGY_CHARGER_PORT,
@@ -8683,7 +8688,10 @@ def _group_form_sections(
     return grouped
 
 
-_EV_CHARGING_TOP_LEVEL_FIELDS = frozenset({CONF_EV_CHARGING_ENABLED, CONF_EV_PROVIDER})
+_EV_CHARGING_TOP_LEVEL_FIELDS = frozenset({
+    CONF_EV_CHARGING_ENABLED, CONF_EV_PROVIDER, CONF_EV_PAUSE_DURING_GRID_OUTAGE,
+    CONF_EV_STOP_ALL_DURING_GRID_OUTAGE,
+})
 
 # Collapsible groups on the options EV charging screen. Stored option keys are
 # unchanged; sections only nest the submitted form data.
@@ -8712,6 +8720,7 @@ EV_CHARGING_SECTIONS: dict[str, frozenset[str]] = {
     }),
     "sigenergy_charger": frozenset({
         CONF_SIGENERGY_CHARGER_ENABLED,
+        CONF_SIGENERGY_BACKUP_STOP_ENABLED,
         CONF_SIGENERGY_CHARGER_TYPE,
         CONF_SIGENERGY_CHARGER_HOST,
         CONF_SIGENERGY_CHARGER_PORT,
@@ -8749,7 +8758,7 @@ def _ev_charging_expanded_sections(
         expanded.add("zaptec_charger")
     if values.get(CONF_GENERIC_CHARGER_ENABLED):
         expanded.add("generic_charger")
-    if values.get(CONF_SIGENERGY_CHARGER_ENABLED):
+    if values.get(CONF_SIGENERGY_CHARGER_ENABLED) or values.get(CONF_SIGENERGY_BACKUP_STOP_ENABLED):
         expanded.add("sigenergy_charger")
     return expanded
 
@@ -17527,6 +17536,20 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                 mode=SelectSelectorMode.DROPDOWN,
             )),
             vol.Optional(
+                CONF_EV_PAUSE_DURING_GRID_OUTAGE,
+                default=self._get_option(
+                    CONF_EV_PAUSE_DURING_GRID_OUTAGE,
+                    DEFAULT_EV_PAUSE_DURING_GRID_OUTAGE,
+                ),
+            ): BooleanSelector(),
+            vol.Optional(
+                CONF_EV_STOP_ALL_DURING_GRID_OUTAGE,
+                default=self._get_option(
+                    CONF_EV_STOP_ALL_DURING_GRID_OUTAGE,
+                    DEFAULT_EV_STOP_ALL_DURING_GRID_OUTAGE,
+                ),
+            ): BooleanSelector(),
+            vol.Optional(
                 CONF_TESLA_BLE_ENTITY_PREFIX,
                 default=self._get_option(
                     CONF_TESLA_BLE_ENTITY_PREFIX, DEFAULT_TESLA_BLE_ENTITY_PREFIX
@@ -17643,6 +17666,10 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             vol.Optional(
                 CONF_SIGENERGY_CHARGER_ENABLED,
                 default=self._get_option(CONF_SIGENERGY_CHARGER_ENABLED, False),
+            ): BooleanSelector(),
+            vol.Optional(
+                CONF_SIGENERGY_BACKUP_STOP_ENABLED,
+                default=self._get_option(CONF_SIGENERGY_BACKUP_STOP_ENABLED, False),
             ): BooleanSelector(),
             vol.Optional(
                 CONF_SIGENERGY_CHARGER_TYPE,
@@ -17882,6 +17909,12 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         final_data[CONF_EV_PROVIDER] = ev_input.get(
             CONF_EV_PROVIDER, EV_PROVIDER_FLEET_API
         )
+        final_data[CONF_EV_PAUSE_DURING_GRID_OUTAGE] = ev_input.get(
+            CONF_EV_PAUSE_DURING_GRID_OUTAGE, DEFAULT_EV_PAUSE_DURING_GRID_OUTAGE
+        )
+        final_data[CONF_EV_STOP_ALL_DURING_GRID_OUTAGE] = ev_input.get(
+            CONF_EV_STOP_ALL_DURING_GRID_OUTAGE, DEFAULT_EV_STOP_ALL_DURING_GRID_OUTAGE
+        )
         final_data[CONF_TESLA_BLE_ENTITY_PREFIX] = ev_input.get(
             CONF_TESLA_BLE_ENTITY_PREFIX, DEFAULT_TESLA_BLE_ENTITY_PREFIX
         )
@@ -17958,6 +17991,9 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
         # Add Sigenergy EV charger settings
         final_data[CONF_SIGENERGY_CHARGER_ENABLED] = ev_input.get(
             CONF_SIGENERGY_CHARGER_ENABLED, False
+        )
+        final_data[CONF_SIGENERGY_BACKUP_STOP_ENABLED] = ev_input.get(
+            CONF_SIGENERGY_BACKUP_STOP_ENABLED, False
         )
         final_data[CONF_SIGENERGY_CHARGER_TYPE] = ev_input.get(
             CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC

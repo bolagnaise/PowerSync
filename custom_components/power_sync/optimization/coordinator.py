@@ -36,7 +36,10 @@ from homeassistant.exceptions import ConfigEntryNotReady
 
 from .battery_controller import (
     TRUSTED_FOR_PERSIST,
+    is_reserve_hold_leftover,
     is_reserve_pulse_echo,
+    record_reserve_hold,
+    record_reserve_write,
     was_reserve_recently_written,
 )
 from .battery_efficiency import (
@@ -1239,6 +1242,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._pre_idle_backup_reserve,
                 f" ({context})" if context else "",
             )
+            held_reserve = getattr(self, "_idle_hold_reserve", None)
+            if (
+                held_reserve is not None
+                and getattr(self, "battery_system", None) == "tesla"
+            ):
+                # Tesla can report the held reserve again after the restore, so
+                # the recent-write window starts at the end of the hold.
+                record_reserve_write(getattr(self, "hass", None), held_reserve)
             self._pre_idle_backup_reserve = None
             self._idle_hold_reserve = None
             return True
@@ -1300,6 +1311,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         reserve = int(soc * 100)
         if reserve <= target:
             return False
+        record_reserve_hold(self.hass, self.entry_id, reserve)
         self._idle_reserve_adjustment = True
         try:
             result = await fenced_call(
@@ -2036,6 +2048,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Keep the existing hold floor if telemetry has slipped within the slot.
             # The pre-IDLE reserve remains the separate exit/cleanup target.
             reserve = min(max(soc_pct, getattr(self, "_idle_hold_reserve", None) or 0), 80)
+            # Before the write: an unconfirmed one can still reach the Powerwall.
+            record_reserve_hold(self.hass, self.entry_id, reserve)
             if await fenced_call(
                 self, lambda: battery.set_tesla_idle_hold(reserve), "set_tesla_idle_hold"
             ) is not True:
@@ -12004,6 +12018,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     preserve = bool(getattr(settings, "preserve_home_battery", False))
                     limit_grid = bool(getattr(settings, "limit_grid_import", False))
                     stop_at_floor_value = bool(getattr(settings, "stop_at_battery_floor", True))
+                    priority = getattr(
+                        settings, "priority", getattr(charging_plan, "priority", None)
+                    )
+                    must_reach = str(
+                        getattr(priority, "value", priority) or ""
+                    ).lower() == "time_critical"
                     for timestamp in schedule_timestamps:
                         comparison = timestamp
                         if comparison.tzinfo is None:
@@ -12016,14 +12036,24 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         slot_start_utc = comparison.astimezone(dt_util.UTC)
                         if slot_start_utc <= now_utc < slot_start_utc + slot_duration:
                             comparison = now.astimezone(comparison.tzinfo)
-                        active_window = next(
-                            (
-                                window
-                                for window_start, window_end, window in parsed_windows
-                                if window_start <= comparison < window_end
-                            ),
-                            None,
-                        )
+                        active_windows = [
+                            window
+                            for window_start, window_end, window in parsed_windows
+                            if window_start <= comparison < window_end
+                        ]
+                        active_window = next(iter(active_windows), None)
+                        if must_reach:
+                            # The car runs the grid window that tops up a
+                            # solar hour, so the LP must see its full rate.
+                            active_window = next(
+                                (
+                                    window for window in active_windows
+                                    if str(
+                                        getattr(window, "source", "") or ""
+                                    ).lower().startswith("grid")
+                                ),
+                                active_window,
+                            )
                         source = str(
                             getattr(active_window, "source", "") or ""
                         ).lower()
@@ -13970,8 +14000,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_executed_action = "idle"
         publish_optimizer_action(self, action, "runtime_target", "idle")
         _LOGGER.info(
-            "Optimizer: mains limit leaves no room to charge; holding the "
-            "battery so it does not supply the site load"
+            "Optimizer: no grid charge to command now; holding the battery "
+            "so it does not supply the site load"
         )
         return True
 
@@ -13984,10 +14014,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if not self._supports_target_charge_power():
             return False
-        if self._home_power_mains_charge_limit_w() is None:
+        mains_w = self._home_power_mains_charge_limit_w()
+        if mains_w is None:
             return False
         if self._charge_command_power_w(action) >= _MAINS_CHARGE_STEP_W:
             return False
+        if mains_w >= _MAINS_CHARGE_STEP_W:
+            # The plan itself is this small (Spread Import does this while a
+            # car charges). A forced charge would also cap solar charging.
+            _LOGGER.info(
+                "Optimizer: planned grid charge is below %.0fW with %.0fW of "
+                "mains room; not forcing a charge",
+                _MAINS_CHARGE_STEP_W,
+                mains_w,
+            )
+            return True
         _LOGGER.info(
             "Optimizer: Home Power mains limit leaves no room for battery grid "
             "charging; using self_consumption"
@@ -16840,6 +16881,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 current_reserve,
                                 reserve_pct,
                             )
+                            reserve_hold_leftover = (
+                                self._pre_idle_backup_reserve is None
+                                and self._idle_hold_reserve is None
+                                and is_reserve_hold_leftover(
+                                    self.hass,
+                                    getattr(self, "entry_id", None),
+                                    current_reserve,
+                                )
+                            )
                             # Only protect a lower reserve that matches the target
                             # PowerSync successfully wrote earlier in this runtime.
                             # The authoritative startup/manual hardware reserve is
@@ -16894,6 +16944,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                     and not was_reserve_recently_written(
                                         self.hass, current_reserve
                                     )
+                                    # Nor is the reserve of an ended hold, however
+                                    # long ago it was written: put the target back.
+                                    and not reserve_hold_leftover
                                 ):
                                     previous_reserve_pct = reserve_pct
                                     self._startup_backup_reserve = current_reserve
@@ -23164,12 +23217,24 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         identifiers: list[str],
     ) -> dict[str, str]:
         """Resolve Fleet/BLE aliases onto one electrical loadpoint key."""
-        from ..tesla_ble_mapping import canonical_tesla_vehicle_id
+        from ..tesla_ble_mapping import (
+            ble_only_vin_for_prefix,
+            canonical_tesla_vehicle_id,
+        )
 
         opts = {
             **getattr(self._entry, "data", {}),
             **getattr(self._entry, "options", {}),
         }
+
+        def ble_only_vin(identifier: str) -> str | None:
+            # Tesla's own schedules are read by VIN even when PowerSync only
+            # controls the car over BLE. Without the owner's explicit VIN
+            # mapping here, one car's demand was planned twice (#480).
+            if not identifier.startswith("ble_"):
+                return None
+            return ble_only_vin_for_prefix(opts, identifier[4:])
+
         fleet_vins = [
             identifier
             for identifier in identifiers
@@ -23178,7 +23243,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and not identifier.isdigit()
         ]
         return {
-            identifier: canonical_tesla_vehicle_id(
+            identifier: ble_only_vin(identifier)
+            or canonical_tesla_vehicle_id(
                 opts,
                 identifier,
                 fleet_vins,

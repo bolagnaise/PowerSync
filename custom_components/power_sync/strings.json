@@ -3115,11 +3115,15 @@
         "description": "Choose how PowerSync controls your Tesla, then open the section for each charger you use. Changes take effect immediately.",
         "data": {
           "ev_charging_enabled": "Enable Tesla EV charging",
-          "ev_provider": "Tesla control method"
+          "ev_provider": "Tesla control method",
+          "ev_pause_during_grid_outage": "Pause automatic car charging during a grid outage",
+          "ev_stop_all_during_grid_outage": "Stop all car charging during a grid outage"
         },
         "data_description": {
           "ev_charging_enabled": "Let PowerSync control charging for Tesla vehicles. Not needed for OCPP, Zaptec, generic or Sigenergy chargers; set those up in their sections below.",
-          "ev_provider": "Tesla Fleet API / Teslemetry = cloud API. Tesla BLE (ESPHome) = local Bluetooth through an ESPHome bridge. Tesla BLE (ha-tesla-ble integration) = local Bluetooth through the Tesla BLE integration (yoziru/ha-tesla-ble), detected automatically once your car is set up there. Teslemetry Bluetooth = local Bluetooth through the Teslemetry Bluetooth integration in Home Assistant, detected automatically. Both = the local Bluetooth options with Fleet API fallback; choose it when the car also has a Teslemetry or Tesla Fleet integration."
+          "ev_provider": "Tesla Fleet API / Teslemetry = cloud API. Tesla BLE (ESPHome) = local Bluetooth through an ESPHome bridge. Tesla BLE (ha-tesla-ble integration) = local Bluetooth through the Tesla BLE integration (yoziru/ha-tesla-ble), detected automatically once your car is set up there. Teslemetry Bluetooth = local Bluetooth through the Teslemetry Bluetooth integration in Home Assistant, detected automatically. Both = the local Bluetooth options with Fleet API fallback; choose it when the car also has a Teslemetry or Tesla Fleet integration.",
+          "ev_pause_during_grid_outage": "For homes with a Powerwall. While the Powerwall is off-grid, Scheduled, Price-Level and Smart Schedule charging do not start or wake a car, and stop a charge they are running. Manual charging, Solar Surplus, charges the car starts itself and PowerSync's own off-grid solar curtailment are not affected.",
+          "ev_stop_all_during_grid_outage": "For homes with a Powerwall. While the Powerwall is off-grid, PowerSync stops any car it sees charging at home, whoever started it: Solar Surplus, Boost, a manual start or the car's own schedule. It also refuses new starts, and pauses automatic charging even if the option above is off. PowerSync's own off-grid solar curtailment is not affected."
         },
         "sections": {
           "tesla_esphome_ble": {
@@ -3193,6 +3197,7 @@
             "description": "Sigenergy EVAC or EVDC charger controlled over Modbus.",
             "data": {
               "sigenergy_charger_enabled": "Enable Sigenergy EV charger",
+              "sigenergy_backup_stop_enabled": "Stop the Tesla at this charger when it can't be reached",
               "sigenergy_charger_type": "Sigenergy charger type",
               "sigenergy_charger_host": "Sigenergy charger Modbus host",
               "sigenergy_charger_port": "Sigenergy charger Modbus port",
@@ -3202,6 +3207,7 @@
             },
             "data_description": {
               "sigenergy_charger_enabled": "Use Sigenergy Modbus for EVAC/EVDC charger status and start/stop control.",
+              "sigenergy_backup_stop_enabled": "For one Tesla on a Sigenergy EVAC that no other car uses: PowerSync cannot tell which car is plugged in. If PowerSync wants the car stopped but cannot reach it, it stops the charger instead. You do not need Enable Sigenergy EV charger for this; set the host, port and slave ID below. PowerSync turns the charger back on before it next starts the car. To charge any other way after a backup stop, start the charger in the Sigenergy app.",
               "sigenergy_charger_type": "EVAC supports repeated starts. EVDC keeps conservative one-shot start protection; dynamic rate control is enabled when a charge power limit number entity is configured or detected.",
               "sigenergy_charger_host": "IP address of the Sigenergy Modbus endpoint. Defaults to the inverter Modbus host when blank.",
               "sigenergy_charger_port": "Modbus TCP port. Default: 502.",
