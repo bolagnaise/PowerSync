@@ -1871,9 +1871,11 @@ async def is_ev_plugged_in(
         if config_entry:
             from ..ha_tesla_ble import configured_vins, entry_config
 
-            return any(
+            if any(
                 _ha_tesla_ble_plugged_in(hass, config_entry, vin) is True
-                for vin in configured_vins(hass, entry_config(config_entry)))
+                for vin in configured_vins(hass, entry_config(config_entry))
+            ):
+                return True
 
     from ..sigenergy_backup_stop import unreachable_car_charging
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import logging
 import math
+import time
 from typing import Any
 
 from ..const import CONF_EV_PROVIDER, EV_PROVIDER_HA_TESLA_BLE
@@ -32,8 +33,10 @@ _LOGGER = logging.getLogger(__name__)
 # that check, one from the integration's normal polling is recent enough.
 _LIMITED_SITE_READING_SECONDS = 10
 _READING_SECONDS = 60
+# The car's own words for "already in that state".
+_ALREADY_DONE = {"start": "is_charging", "stop": "not_charging"}
 # The car's own reasons for refusing to start. Any other route gets the same.
-_CAR_REFUSAL_STATES = frozenset({"complete", "disconnected", "no_power"})
+_CAR_REFUSAL_STATES = frozenset({"complete", "disconnected", "nopower", "no_power"})
 
 
 def command_vehicle(hass: Any, entry: Any, params: dict[str, Any]) -> HaTeslaBleVehicle | None:
@@ -115,6 +118,7 @@ async def _send(
                 hass, "number", "set_value",
                 {"entity_id": entity_id, "value": value}, blocking=True)
 
+    sent_at = time.time()
     result = await async_send(hass, vehicle, operation, submit, value=value)
     if result.outcome == "accepted":
         _LOGGER.info("ha-tesla-ble: %s%s accepted by Tesla ...%s", operation,
@@ -127,11 +131,18 @@ async def _send(
     # Not sent, or answered with a refusal: the car did not apply it.
     actions._tesla_submission_mark_prewrite_rejection()
     if result.outcome == "refused" and operation in ("start", "stop"):
+        if _ALREADY_DONE[operation] in result.detail.lower():
+            return True
         await async_refresh(hass, vehicle, max_age=0, timeout=10, wake=False)
         reading = read_vehicle(hass, vehicle)
         if reading is not None and reading.age_seconds <= _READING_SECONDS:
-            if reading.is_charging if operation == "start" else stop_report(reading) is not None:
-                # Refused because the car is already in the requested state.
+            if operation == "start":
+                done_at = reading.observed_at.timestamp() if reading.is_charging else 0
+            else:
+                done_at = (stop_report(reading) or {}).get("timestamp", 0)
+            if done_at > sent_at:
+                # Refused because the car is already in the requested state. A
+                # report from before the command cannot show that.
                 return True
             if operation == "start" and reading.state_key in _CAR_REFUSAL_STATES:
                 reason = f"car refused Start: {reading.charging_state}"

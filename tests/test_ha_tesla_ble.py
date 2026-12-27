@@ -300,6 +300,56 @@ async def test_refused_because_already_charging_counts_as_started(make_car):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("answer,refreshes,result", [
+    ("failed (Infotainment action failed: not_charging (reason: 0))", False, True),
+    ("failed (denied)", True, True),
+    ("failed (denied)", False, False),
+])
+async def test_refused_stop_needs_proof_from_after_the_command(make_car, answer, refreshes, result):
+    """The last report may be older than a charge that has started since."""
+    car = make_car("both")
+    car.answer, car.applies = answer, False
+    if not refreshes:
+        car.hass.states.get(REFRESH).state = "unavailable"
+    assert (await _run(car, "stop"))[0][1] is result
+
+
+@pytest.mark.asyncio
+async def test_charger_without_power_is_the_cars_own_refusal(make_car):
+    car = make_car("both", charging_state="NoPower")
+    car.answer, car.applies = "failed (denied)", False
+    (handled, result), params = await _run(car, "start")
+    assert (handled, result) == (True, False)
+    assert params["_tesla_ble_car_refusal"] == "car refused Start: NoPower"
+
+
+@pytest.mark.parametrize("bridge,local", [("off", False), ("unavailable", True), (None, True)])
+def test_local_report_serves_a_car_whose_mapped_bridge_is_down(make_car, bridge, local):
+    from power_sync import native_rate_telemetry
+
+    car = make_car("both")
+    car.entry.data.update(
+        tesla_ble_entity_prefix="bridge", tesla_ble_vehicle_mapping=f"{VIN}=bridge")
+    if bridge:
+        car.hass.states._states["switch.bridge_charger"] = _State("switch.bridge_charger", bridge)
+    reading = native_rate_telemetry._ha_tesla_ble_reading(car.hass, car.entry, VIN)
+    assert (reading is not None) is local
+
+
+@pytest.mark.asyncio
+async def test_plug_check_without_a_car_still_asks_the_backup_charger(make_car, monkeypatch):
+    from power_sync import sigenergy_backup_stop
+
+    async def charging(*_args):
+        return True
+
+    monkeypatch.setattr(sigenergy_backup_stop, "unreachable_car_charging", charging)
+    monkeypatch.setitem(sys.modules, sigenergy_backup_stop.__name__, sigenergy_backup_stop)
+    car = make_car(charging_state="Disconnected")
+    assert await planner.is_ev_plugged_in(car.hass, car.entry) is True
+
+
+@pytest.mark.asyncio
 async def test_rate_is_kept_inside_the_cars_range_and_reported(make_car):
     car = make_car()
     _, params = await _run(car, "rate", 40)

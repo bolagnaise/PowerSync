@@ -349,9 +349,9 @@ def _ble_vehicle_report(hass, entry, vin, *, measured_draw=False):
 
 
 def _ha_tesla_ble_reading(hass, entry, vin):
-    """Return this car's ha-tesla-ble report when no ESPHome bridge is mapped.
+    """Return this car's ha-tesla-ble report when no ESPHome bridge serves it.
 
-    An explicitly mapped bridge keeps its place as the first local source.
+    An explicitly mapped bridge stays the first local source while it works.
     """
     try:
         from .ha_tesla_ble import entry_reading, uses_ha_tesla_ble
@@ -363,7 +363,12 @@ def _ha_tesla_ble_reading(hass, entry, vin):
             config.get(CONF_TESLA_BLE_VEHICLE_MAPPING)).get(str(vin).upper())
         if (config.get(CONF_EV_PROVIDER) == EV_PROVIDER_BOTH
                 and prefix is not None and prefix in configured_ble_prefixes(config)):
-            return None
+            from .automations.actions import _is_ble_available
+            from .tesla_ble import tesla_ble_vehicle_out_of_reach
+
+            if (_is_ble_available(hass, prefix)
+                    and not tesla_ble_vehicle_out_of_reach(hass, prefix)):
+                return None
         return entry_reading(hass, entry, vin)
     except Exception:
         return None
