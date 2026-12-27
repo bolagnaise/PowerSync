@@ -2028,6 +2028,77 @@ def test_ev_panel_shared_circuit_matches_the_app_and_saves_with_readback():
     ]
 
 
+def test_picked_run_for_time_is_saved_and_survives_reopening_the_dashboard():
+    """Ticket 272: the chips saved only the discharge select while the card
+    reads the charge select, so every new card went back to 30 minutes and the
+    Force Charge switch kept using 30 too."""
+    out = _run_board(r"""
+  const calls = [], states = {
+    'select.charge': { state: '30', attributes: { options: ['5', '30', '60', '120', '240'] } },
+    'select.discharge': { state: 'Custom', attributes: { options: ['5', '30', '60', '120', '240', 'Custom'] } },
+    'number.custom': { state: '1', attributes: { min: 1, max: 1440, step: 1 } },
+  };
+  let active = 0, overlapped = false;
+  const hass = { states, locale: {}, config: {}, callApi: async () => null,
+    callService: async (domain, service, data) => {
+      calls.push([service, data]);
+      if (service !== 'select_option') return;
+      overlapped ||= active > 0; active += 1;
+      await new Promise(r => setTimeout(r, 1));
+      states[data.entity_id] = { ...states[data.entity_id], state: data.option };
+      active -= 1;
+    } };
+  const open = () => { const c = new T.PsControlsCard();
+    c.config = { entities: { chargeDuration: 'select.charge', dischargeDuration: 'select.discharge', customDischarge: 'number.custom' } };
+    c.hass = hass; return c; };
+  const click = (c, selector, dataset) => c._onClick({ target: { closest: s => (s === selector ? { dataset } : null) } });
+  const wait = () => new Promise(r => setTimeout(r, 25));
+  (async () => {
+    const first = open();
+    click(first, 'button[data-min]', { min: '120' });
+    const label = first._timingRequest().label;
+    await wait();
+    const saved = [states['select.charge'].state, states['select.discharge'].state];
+    calls.length = 0;
+    const reopened = open();
+    for (const kind of ['charge', 'discharge', 'hold']) {
+      click(reopened, 'button[data-kind]', { kind }); click(reopened, 'button[data-kind]', { kind });
+    }
+    await wait();
+    const commands = calls.slice();
+    click(reopened, 'button[data-min]', { min: '60' });
+    click(reopened, 'button[data-min]', { min: '240' });
+    await wait();
+    console.log(JSON.stringify({ label, saved, commands, overlapped,
+      last: [states['select.charge'].state, states['select.discharge'].state] }));
+  })();
+""")
+    assert out["saved"] == ["120", "120"]
+    assert out["commands"] == [["force_charge", {"duration": "120"}],
+                               ["force_discharge", {"duration": "120"}],
+                               ["hold_battery_soc", {"duration": "120"}]]
+    assert out["last"] == ["240", "240"]
+    assert out["label"].startswith("for 2")
+    assert out["overlapped"] is False
+
+
+def test_run_for_follows_the_saved_duration_until_a_chip_is_picked():
+    out = _run_board(r"""
+  const card = new T.PsControlsCard(), seen = [];
+  card.config = { entities: { chargeDuration: 'select.charge' } };
+  const show = states => { card.hass = { states, locale: {}, config: {}, callApi: async () => null, callService: async () => {} };
+    seen.push(card._timingRequest().data.duration); };
+  const options = ['5', '30', '45', '60', '90'];
+  show({ 'select.charge': { state: 'unavailable', attributes: {} } });
+  show({ 'select.charge': { state: '60', attributes: { options } } });
+  show({ 'select.charge': { state: '45', attributes: { options } } });
+  card._onClick({ target: { closest: s => (s === 'button[data-min]' ? { dataset: { min: '720' } } : null) } });
+  show({ 'select.charge': { state: '90', attributes: { options } } });
+  console.log(JSON.stringify({ seen }));
+""")
+    assert out["seen"] == ["30", "60", "45", "720"]
+
+
 def test_custom_duration_plus_moves_one_minute():
     out = _run_board(r"""
   const card = new T.PsControlsCard(), calls = [];

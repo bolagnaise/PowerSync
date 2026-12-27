@@ -3622,8 +3622,9 @@ class PsControlsCard extends PsCardBase {
   }
 
   _defaultDuration() {
+    // Any saved option is valid here, including ones without their own chip (45, 90…).
     const v = Number(psState(this._hass, this.ents.chargeDuration)?.state);
-    return PS_DURATIONS.includes(v) ? v : 30;
+    return Number.isInteger(v) && v >= 1 && v <= 1440 ? v : 30;
   }
 
   _render() {
@@ -3633,7 +3634,6 @@ class PsControlsCard extends PsCardBase {
     this._initTiming();
     const focused = this.querySelector('[data-timing-input]:focus');
     const focus = focused ? { key: focused.dataset.timingInput, start: focused.selectionStart, end: focused.selectionEnd } : null;
-    if (this._duration == null) this._duration = this._defaultDuration();
     const data = this._api('power_sync/optimization');
     const monitoring = data ? !!data.monitoring_mode : psState(hass, en.monitoring)?.state === 'on';
     const modeState = psState(hass, en.mode);
@@ -3689,7 +3689,9 @@ class PsControlsCard extends PsCardBase {
   }
 
   _initTiming() {
-    if (this._duration == null) this._duration = this._defaultDuration();
+    // Follow the saved duration until a chip is picked: the entity can still be
+    // loading, or be changed elsewhere, after this card is created.
+    if (!this._durationPicked) this._duration = this._defaultDuration();
     if (this._customEnabled == null) {
       this._customEnabled = psState(this._hass, this.ents.dischargeDuration)?.state === 'Custom';
       const saved = Number(psState(this._hass, this.ents.customDischarge)?.state);
@@ -3747,6 +3749,27 @@ class PsControlsCard extends PsCardBase {
     if (entity_id && state?.attributes?.options?.includes(option) && state.state !== option) {
       this._call('select', 'select_option', { entity_id, option });
     }
+  }
+
+  // The chips apply to Charge and Discharge, so save both. One write at a time:
+  // overlapping option updates could consume a single skip-reload flag.
+  async _pickDuration(minutes) {
+    this._duration = minutes;
+    this._durationPicked = true;
+    this._customEnabled = false;
+    const option = String(minutes);
+    const save = async entity_id => {
+      const state = psState(this._hass, entity_id);
+      if (entity_id && state?.attributes?.options?.includes(option) && state.state !== option) {
+        await this._call('select', 'select_option', { entity_id, option });
+      }
+    };
+    this._durationSave = (this._durationSave || Promise.resolve()).then(async () => {
+      if (this._duration !== minutes) return;
+      await save(this.ents.dischargeDuration);
+      await save(this.ents.chargeDuration);
+    });
+    await this._durationSave;
   }
 
   _onTimingInput(e) {
@@ -3815,7 +3838,7 @@ class PsControlsCard extends PsCardBase {
     const hass = this._hass, en = this.ents;
     this._initTiming();
     const chip = e.target.closest('button[data-min]');
-    if (chip) { this._duration = Number(chip.dataset.min); this._setCustomEnabled(false); this._clearConfirm(); this._invalidate(); return; }
+    if (chip) { this._pickDuration(Number(chip.dataset.min)); this._clearConfirm(); this._invalidate(); return; }
     const timingMode = e.target.closest('[data-timing-mode]');
     if (timingMode) { this._timingMode = timingMode.dataset.timingMode; this._clearConfirm(); this._invalidate(); return; }
     if (e.target.closest('[data-custom-toggle]')) {
