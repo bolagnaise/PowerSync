@@ -26430,3 +26430,134 @@ def test_backup_stop_is_undone_only_as_the_car_start_is_sent(
     asyncio.run(scenario())
     assert evac.commands == expected
     assert bool(saved[backup.store_key("entry-1")]) is not admitted
+
+
+@pytest.mark.parametrize(
+    ("method", "basis"),
+    [("grid_based", None), ("direct", "includes_ev"), ("direct", "excludes_ev")],
+)
+def test_surplus_cuts_once_per_stale_site_reading(monkeypatch, method, basis):
+    """Ticket 244, 2026-12-27 14:21: one dip took a car 32 A -> 19 -> 9 -> 5 A.
+
+    The car reports each lower rate over Bluetooth within seconds, while the
+    site reading was measured before the first cut.
+    """
+    vin = "5YJ3E1EA1JF000001"
+    charging_entity = "sensor.test_vehicle_charging"
+    hass = _Hass([_State(charging_entity, "charging")])
+    clock = {}
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"] if tz else clock["now"].replace(tzinfo=None)
+
+    # A _Clock, so the controller's isinstance checks accept derived times.
+    start = clock["now"] = _Clock(2026, 12, 27, 3, 21, 38, tzinfo=timezone.utc)
+    monkeypatch.setattr(actions, "datetime", _Clock)
+    state = _solar_surplus_state(current_amps=32)
+    state["_ev_rate_changed_at"] = start - timedelta(minutes=20)
+    state["params"].update(
+        owner_mode="solar_surplus", vehicle_vin=vin, voltage=240, phases=1,
+        min_charge_amps=5, max_charge_amps=32, household_buffer_kw=0,
+        surplus_calculation=method, tesla_charging_state_entity=charging_entity,
+    )
+    monkeypatch.setitem(actions._dynamic_ev_state, "entry-1", {vin: state})
+    # The coordinator's own EV reading does not follow the car.
+    live = {
+        "battery_soc": 87, "battery_power": 0, "ev_power": 0,
+        "ev_power_at_site_sample": 0,
+    }
+    if basis:
+        live["home_load_basis"] = basis
+
+    def site(shortfall_kw, ev_kw, at):
+        home_kw = 1.0
+        load_kw = home_kw + (0 if basis == "excludes_ev" else ev_kw)
+        live.update(
+            grid_power=shortfall_kw * 1000, load_power=load_kw * 1000,
+            solar_power=(home_kw + ev_kw - shortfall_kw) * 1000, site_measured_at=at,
+        )
+
+    calls = _install_solar_surplus_runtime_stubs(monkeypatch, live)
+    monkeypatch.setattr(
+        actions, "_get_observed_ev_power_reading_kw",
+        AsyncMock(side_effect=lambda *a, **k: (state["current_amps"] * 0.24, True)),
+    )
+    monkeypatch.setattr(actions, "_ev_can_take_power", lambda *a, **k: True)
+    monkeypatch.setattr(actions, "_refresh_dynamic_tesla_charger_capability",
+                        AsyncMock(return_value=True))
+    _set_external_policy(hass, vin, "override")
+
+    def tick():
+        asyncio.run(actions._dynamic_ev_update_surplus(hass, _Entry(), "entry-1", vin))
+        clock["now"] += timedelta(seconds=10)
+
+    site(0, 7.68, start - timedelta(seconds=20))
+    tick()
+    assert calls == []
+
+    # One reading, 3.18 kW short. Three ticks see it; only the first may cut.
+    site(3.18, 7.68, start + timedelta(seconds=5))
+    for _ in range(3):
+        tick()
+    assert calls == [19]
+
+    # A new reading that includes the 19 A draw and is still short cuts again.
+    site(1.2, 4.56, clock["now"] - timedelta(seconds=1))
+    tick()
+    assert calls == [19, 14]
+    tick()
+    assert calls == [19, 14]
+
+    # A reading with real spare solar restores the rate once the car settled.
+    clock["now"] += timedelta(seconds=30)
+    site(-4.32, 3.36, clock["now"] - timedelta(seconds=1))
+    tick()
+    assert calls == [19, 14, 32]
+
+
+def test_missing_ev_draw_needs_a_stale_reading_and_a_measured_draw(monkeypatch):
+    now = datetime.now(timezone.utc)
+    at = lambda seconds: now - timedelta(seconds=seconds)
+    missing = actions._measured_draw_missing_from_site_sample_kw
+    # Two cuts after one reading: all of the fall is still in that reading.
+    history = [(at(40), 7.7), (at(20), 7.7), (at(10), 4.6)]
+    state = {"_ev_draw_history": list(history), "_ev_rate_changed_at": at(9)}
+    assert missing({"site_measured_at": at(30)}, state, 2.2) == pytest.approx(5.5)
+    # Taken between the cuts, so it may include the first: credit only the rest.
+    state = {"_ev_draw_history": list(history), "_ev_rate_changed_at": at(9)}
+    assert missing({"site_measured_at": at(15)}, state, 2.2) == pytest.approx(2.4)
+    for live, observed, changed in [
+        ({"site_measured_at": at(5)}, 2.2, at(9)),    # reading includes the cut
+        ({"site_measured_at": at(30)}, None, at(9)),  # no measured draw
+        ({"site_measured_at": at(30)}, 9.0, at(9)),   # the car went up
+        ({"site_measured_at": at(90)}, 2.2, at(9)),   # draw then is unknown
+        ({"site_measured_at": at(30)}, 2.2, None),    # rate never changed
+        ({}, 2.2, at(9)),
+    ]:
+        state = {"_ev_draw_history": list(history), "_ev_rate_changed_at": changed}
+        assert missing(live, state, observed) == 0
+
+
+@pytest.mark.parametrize(
+    ("observed_kw", "sampled_kw", "missing_kw", "expected"),
+    [
+        (7.0, 4.0, 0.0, 4.0),   # a rise the site has not seen stays discounted
+        (4.0, 7.0, 3.0, 7.0),   # both readings saw the same fall: counted once
+        (0.0, 0.0, 3.0, 10.0),  # only the car's own meter saw it
+        (0.0, 0.0, 0.0, 7.0),
+    ],
+)
+def test_missing_ev_draw_combines_with_the_site_ev_drift(
+    observed_kw, sampled_kw, missing_kw, expected
+):
+    live = {
+        "solar_power": 9000, "grid_power": 0, "battery_power": 0, "load_power": 0,
+        "ev_power": observed_kw * 1000, "ev_power_at_site_sample": sampled_kw * 1000,
+    }
+    current_kw = observed_kw or 7.0
+    assert actions._calculate_solar_surplus(
+        live, current_kw, {"surplus_calculation": "grid_based", "household_buffer_kw": 0},
+        ev_draw_missing_kw=missing_kw,
+    ) == pytest.approx(expected)

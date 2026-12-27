@@ -15017,6 +15017,51 @@ def _ev_rate_cut_missing_from_site_sample_kw(
     return max(0.0, min(shed_kw, fall_kw))
 
 
+_EV_DRAW_HISTORY_SECONDS = 600.0
+
+
+def _measured_draw_missing_from_site_sample_kw(
+    live_status: Optional[dict], state: dict, observed_ev_kw: Optional[float]
+) -> float:
+    """Record this car's measured draw and return the fall a stale site reading misses.
+
+    Solar Surplus adds the car's present draw back to the site reading. After a
+    rate cut the car reports its lower draw within seconds, while the cached
+    site reading can still include the old one for up to a minute, so every
+    tick saw the same shortfall again: one 3 kW dip took a car from 32 A to
+    19 A, 9 A and 5 A in 20 seconds (ticket 244).
+
+    Applies only while the reading predates the last rate change and only to
+    measured draws. Several cuts can follow one reading, so the reference is
+    the draw when it was taken, not the draw before the last cut. The lower of
+    the draws either side of the reading is used, to never overstate it.
+    """
+    now = datetime.now(dt_timezone.utc)
+    history = [
+        item for item in state.get("_ev_draw_history", ())
+        if (now - item[0]).total_seconds() <= _EV_DRAW_HISTORY_SECONDS
+    ]
+    if observed_ev_kw is None or not math.isfinite(observed_ev_kw):
+        state["_ev_draw_history"] = history
+        return 0.0
+    history.append((now, observed_ev_kw))
+    state["_ev_draw_history"] = history
+
+    changed_at = state.get("_ev_rate_changed_at")
+    measured_at = (live_status or {}).get("site_measured_at") or (live_status or {}).get(
+        "site_observed_at"
+    )
+    if not isinstance(changed_at, datetime) or not isinstance(measured_at, datetime):
+        return 0.0
+    if changed_at.tzinfo is None or measured_at.tzinfo is None or measured_at >= changed_at:
+        return 0.0
+    before = [kw for at, kw in history if at <= measured_at]
+    after = [kw for at, kw in history if at > measured_at]
+    if not before or not after:
+        return 0.0
+    return max(0.0, min(before[-1], after[0]) - observed_ev_kw)
+
+
 def _measured_ev_kw(observed_ev_power_kw: float) -> Optional[float]:
     """Return a measured EV draw, or None when the car reports none."""
     return observed_ev_power_kw if observed_ev_power_kw > 0.05 else None
@@ -15081,6 +15126,7 @@ def _calculate_solar_surplus(
     calibration_drain: bool = False,
     reserve_key: str | None = None,
     planned_battery_charge_kw: float | None = None,
+    ev_draw_missing_kw: float = 0.0,
 ) -> float:
     """
     Calculate available solar surplus for EV charging.
@@ -15102,6 +15148,8 @@ def _calculate_solar_surplus(
             no charge); the rest is solar the plan assigned to the car. Grid-fed
             battery charge stays withheld, and the result is never lower than
             without a plan.
+        ev_draw_missing_kw: EV power shed since the site reading was measured,
+            which that reading still includes.
 
     Returns:
         Available surplus in kW (always >= 0)
@@ -15189,6 +15237,13 @@ def _calculate_solar_surplus(
             ev_term_kw = min(
                 ev_term_kw, max(current_ev_power_kw, sampled_ev_kw, 0.0)
             )
+        # The drift above only sees the coordinator's own EV reading. A car read
+        # over Bluetooth can fall while that stays put. max() because both can
+        # describe the same fall; a rise the drift found stays discounted.
+        ev_term_kw = max(
+            ev_term_kw,
+            current_ev_power_kw - max(ev_drift_kw, 0.0) + ev_draw_missing_kw,
+        )
         # Subtract battery discharge: grid export from battery isn't solar surplus.
         # A Tesla calibration discharges the battery regardless of PowerSync, so
         # that export may go to the EV instead. The grid term still limits the EV
@@ -15221,7 +15276,7 @@ def _calculate_solar_surplus(
         real_household_load_kw = max(0.0, (
             load_kw
             if live_status.get("home_load_basis") == "excludes_ev"
-            else load_kw - current_ev_power_kw
+            else load_kw - current_ev_power_kw - ev_draw_missing_kw
         ))
         # Only the solar-fed part of the battery's charge is released; charge
         # the grid is supplying stays withheld so it never reads as solar.
@@ -19345,6 +19400,7 @@ async def _dynamic_ev_update_surplus(
 
     # Calculate TOTAL EV power from ALL active vehicles
     total_ev_power_kw = 0.0
+    ev_draw_missing_kw = 0.0
     all_vehicles = _dynamic_ev_state.get(entry_id, {})
     active_vehicles = [
         (vid, v_state)
@@ -19472,6 +19528,11 @@ async def _dynamic_ev_update_surplus(
             # never count an unobserved uncertain Start as reusable solar.
             actual_power_kw = 0.0
         total_ev_power_kw += actual_power_kw
+        ev_draw_missing_kw += _measured_draw_missing_from_site_sample_kw(
+            live_status,
+            v_state,
+            _measured_ev_kw(observed_power_kw) if observed_power_available else None,
+        )
         v_state["split_draw_kw"] = actual_power_kw
 
     restart_telemetry_pending = _tesla_restart_telemetry_pending(state)
@@ -19990,6 +20051,7 @@ async def _dynamic_ev_update_surplus(
         calibration_drain=calibration_drain,
         reserve_key=entry_id,
         planned_battery_charge_kw=smart_schedule_planned_battery_kw,
+        ev_draw_missing_kw=ev_draw_missing_kw,
     )
 
     # Check if parallel charging is possible below the battery floor. At this
