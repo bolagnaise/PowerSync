@@ -2560,6 +2560,68 @@ def test_sungrow_restore_repairs_low_soc_when_floor_and_bms_limit_are_unreadable
     assert fake_controller.discharge_rate_limits == [10.6]
 
 
+@pytest.mark.parametrize("cached_limit", [True, False])
+def test_sungrow_restore_repairs_blocked_discharge_behind_bms_limit(cached_limit):
+    """A BMS rating is not a readback of the writable discharge cap (#364)."""
+    SungrowEnergyCoordinator, restore = _load_sungrow_energy_coordinator()
+
+    async def run_restore_cycle():
+        fake_controller = _FakeSungrowController()
+        bms_limit = {
+            "bms_max_discharge_current_a": 30,
+            "discharge_rate_limit_kw": 10.2,
+            "discharge_rate_limit_source": "bms_current",
+        }
+        fake_controller.battery_data = {"charge_rate_limit_kw": 10.0, **bms_limit}
+        coordinator = _new_sungrow_coordinator(SungrowEnergyCoordinator, fake_controller)
+        coordinator.data = {
+            "battery_power": 0.0,
+            "grid_power": 1.86,
+            "load_power": 1.86,
+            "battery_level": 66.0,
+            "backup_reserve": 5.0,
+            "charge_rate_limit_kw": 10.0,
+        }
+        if cached_limit:
+            coordinator.data.update(bms_limit, battery_max_discharge_power=10.2)
+        return await coordinator.restore_normal(), fake_controller
+
+    try:
+        restore_result, fake_controller = asyncio.run(run_restore_cycle())
+    finally:
+        restore()
+
+    assert restore_result
+    assert fake_controller.discharge_rate_limits == [10.2]
+
+
+def test_sungrow_restore_leaves_bms_limited_battery_alone_when_discharging():
+    SungrowEnergyCoordinator, restore = _load_sungrow_energy_coordinator()
+
+    async def run_restore_cycle():
+        fake_controller = _FakeSungrowController()
+        coordinator = _new_sungrow_coordinator(SungrowEnergyCoordinator, fake_controller)
+        coordinator.data = {
+            "battery_power": 1.8,
+            "grid_power": 0.0,
+            "load_power": 1.8,
+            "battery_level": 66.0,
+            "backup_reserve": 5.0,
+            "bms_max_discharge_current_a": 30,
+            "discharge_rate_limit_kw": 10.2,
+            "discharge_rate_limit_source": "bms_current",
+        }
+        return await coordinator.restore_normal(), fake_controller
+
+    try:
+        restore_result, fake_controller = asyncio.run(run_restore_cycle())
+    finally:
+        restore()
+
+    assert restore_result
+    assert fake_controller.discharge_rate_limits == []
+
+
 def test_sungrow_restore_does_not_repair_when_bms_blocks_discharge():
     SungrowEnergyCoordinator, restore = _load_sungrow_energy_coordinator()
 

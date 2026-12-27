@@ -9135,12 +9135,22 @@ class SungrowEnergyCoordinator(DataUpdateCoordinator):
         )
 
     async def _read_current_discharge_limit_kw(self) -> float | None:
-        """Return the current Sungrow discharge cap from coordinator or live data."""
+        """Return the current Sungrow discharge cap from coordinator or live data.
+
+        A ``bms_current`` value is the battery's own rating, substituted when the
+        writable cap could not be read. It says nothing about a leftover 10 W
+        cap, so report the cap as unknown and let telemetry decide (#364).
+        """
         coord_data = getattr(self, "data", None) or {}
-        for value in (
-            coord_data.get("discharge_rate_limit_kw"),
-            coord_data.get("battery_max_discharge_power"),
-        ):
+        cached_values = (
+            ()
+            if coord_data.get("discharge_rate_limit_source") == "bms_current"
+            else (
+                coord_data.get("discharge_rate_limit_kw"),
+                coord_data.get("battery_max_discharge_power"),
+            )
+        )
+        for value in cached_values:
             try:
                 parsed = float(value)
             except (TypeError, ValueError):
@@ -9154,6 +9164,8 @@ class SungrowEnergyCoordinator(DataUpdateCoordinator):
             _LOGGER.debug("Could not read live Sungrow discharge cap for restore: %s", err)
             return None
 
+        if live_data.get("discharge_rate_limit_source") == "bms_current":
+            return None
         try:
             parsed = float(live_data.get("discharge_rate_limit_kw"))
         except (TypeError, ValueError):
