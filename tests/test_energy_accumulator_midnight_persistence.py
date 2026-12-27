@@ -921,3 +921,82 @@ def test_hardware_coverage_latch_respects_daily_materiality(
         assert summary["avg_cost_per_kwh_mtd"] is None
     else:
         assert summary["avg_cost_per_kwh_mtd"] == pytest.approx(-0.071)
+
+
+def _run_minutes(accumulator, clock, minutes, *, load=1.0, grid=1.0):
+    for _ in range(minutes):
+        clock.current += timedelta(minutes=1)
+        accumulator.update(0.0, grid, 0.0, load, 0.30, 0.05)
+
+
+def test_short_home_load_gap_keeps_average_cost_visible_across_restart():
+    """Ticket #480: a two-minute gap blanked the day and month averages."""
+    clock = _Clock(datetime(2026, 12, 27, 0, 0, 30))
+    store = _Store()
+    accumulator = _new_accumulator(clock, store)
+    accumulator.update(0.0, 1.0, 0.0, 1.0, 0.30, 0.05)
+    _run_minutes(accumulator, clock, 320)
+    _run_minutes(accumulator, clock, 2, load=None)
+    _run_minutes(accumulator, clock, 5)
+
+    asyncio.run(accumulator.async_flush())
+    restored = _new_accumulator(clock, store)
+    asyncio.run(restored.async_restore())
+    for acc in (accumulator, restored):
+        summary = acc.as_dict()
+        assert summary["avg_cost_per_kwh_today"] == pytest.approx(0.30, rel=0.02)
+        assert summary["avg_cost_per_kwh_mtd"] == pytest.approx(0.30, rel=0.02)
+        assert summary["home_load_coverage"] == "complete"
+        assert summary["home_load_coverage_mtd"] == "complete"
+    assert restored._load_gap_hours == pytest.approx(2 / 60, abs=1e-5)
+    assert restored._load_gap_kwh == pytest.approx(2 / 60, abs=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("minutes", "grid"),
+    [
+        (20, 0.0),  # Long gap whose power readings are empty too.
+        (3, 12.0),  # Short gap during a heavy load.
+    ],
+)
+def test_material_home_load_gap_still_withholds_average_cost(minutes, grid):
+    clock = _Clock(datetime(2026, 12, 27, 0, 0, 30))
+    accumulator = _new_accumulator(clock, _Store())
+    accumulator.update(0.0, 1.0, 0.0, 1.0, 0.30, 0.05)
+    _run_minutes(accumulator, clock, 320)
+    _run_minutes(accumulator, clock, minutes, load=None, grid=grid)
+
+    summary = accumulator.as_dict()
+    assert summary["avg_cost_per_kwh_today"] is None
+    assert summary["avg_cost_per_kwh_mtd"] is None
+    assert summary["home_load_coverage"] == "partial"
+    assert summary["home_load_coverage_mtd"] == "partial"
+
+    # The gap becomes immaterial to the month, and midnight clears the day.
+    _run_minutes(accumulator, clock, 36 * 60)
+    summary = accumulator.as_dict()
+    assert summary["avg_cost_per_kwh_today"] is not None
+    assert summary["avg_cost_per_kwh_mtd"] is not None
+
+
+def test_stored_home_load_latch_of_unknown_size_clears_only_at_rollover():
+    clock = _Clock(datetime(2026, 12, 31, 12, 0, 0))
+    store = _Store({
+        "date": "2026-12-31", "month": "2026-12", "price_coverage_schema": 5,
+        "load_kwh": 10.0, "mtd_load_kwh": 300.0,
+        "load_accounting_partial_today": True, "load_accounting_partial_mtd": True,
+    })
+    for _ in range(2):  # The marker also survives being saved in the new format.
+        accumulator = _new_accumulator(clock, store)
+        asyncio.run(accumulator.async_restore())
+        accumulator.update(0.0, 1.0, 0.0, 1.0, 0.30, 0.05)
+        _run_minutes(accumulator, clock, 30)
+        assert accumulator.as_dict()["avg_cost_per_kwh_today"] is None
+        assert accumulator.as_dict()["avg_cost_per_kwh_mtd"] is None
+        asyncio.run(accumulator.async_flush())
+
+    clock.current = datetime(2027, 1, 1, 0, 0, 30)
+    accumulator.update(0.0, 1.0, 0.0, 1.0, 0.30, 0.05)
+    _run_minutes(accumulator, clock, 30)
+    assert accumulator.as_dict()["avg_cost_per_kwh_today"] is not None
+    assert accumulator.as_dict()["avg_cost_per_kwh_mtd"] is not None

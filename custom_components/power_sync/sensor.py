@@ -3552,6 +3552,10 @@ class TeslaEnergySensor(PowerSyncCurrencyMixin, CoordinatorEntity, RestoredNumer
                 "excluded_costs": "other conditional plan credits, demand charges and bill adjustments",
                 "supply_charge_basis": "configured rates; unobserved month days use current rate",
             })
+        if self.entity_description.key == SENSOR_TYPE_DAILY_AVG_COST_PER_KWH:
+            attrs["home_load_coverage"] = energy_summary.get("home_load_coverage")
+        elif self.entity_description.key == SENSOR_TYPE_MTD_AVG_COST_PER_KWH:
+            attrs["home_load_coverage"] = energy_summary.get("home_load_coverage_mtd")
         if self.entity_description.key == SENSOR_TYPE_DAILY_IMPORT_COST:
             attrs.update(
                 {

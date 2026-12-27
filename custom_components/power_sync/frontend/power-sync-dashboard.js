@@ -4506,7 +4506,12 @@ class PsTodayCard extends PsCardBase {
       // average (for example a misconfigured supply charge) must stay visible.
       const avgMinor = psMinor(hass, en.avgCost);
       const mtdMinor = psMinor(hass, en.mtdAvgCost);
-      stats.push(stat('Average net energy cost', `${psFix(avgMinor)}<small>${unit}/kWh</small>`, `Net cost per kWh used at home${Number.isFinite(mtdMinor) ? ` · Month to date ${mtdMinor.toFixed(1)} ${unit}` : ''}`));
+      const incomplete = id => psState(hass, id)?.attributes?.home_load_coverage === 'partial';
+      const avgNote = !Number.isFinite(avgMinor) && incomplete(en.avgCost)
+        ? 'Home usage data incomplete today' : 'Net cost per kWh used at home';
+      const mtdNote = Number.isFinite(mtdMinor) ? ` · Month to date ${mtdMinor.toFixed(1)} ${unit}`
+        : (incomplete(en.mtdAvgCost) ? ' · Month to date: home usage data incomplete' : '');
+      stats.push(stat('Average net energy cost', `${psFix(avgMinor)}<small>${unit}/kWh</small>`, `${avgNote}${mtdNote}`));
     }
     if (en.netCost) {
       const attrs = psState(hass, en.netCost)?.attributes || {};

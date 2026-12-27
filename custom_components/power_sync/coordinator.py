@@ -514,7 +514,17 @@ class EnergyAccumulator:
         self._daily_cost_tracker: Any = None
         self.import_cost_covered_kwh: float = 0.0
         self.export_earnings_covered_kwh: float = 0.0
-        self._load_accounting_partial_today = False
+        # Home Load coverage is sized like priced coverage: how long, and
+        # roughly how much energy, was integrated without a Home Load reading.
+        self._load_measured_hours = 0.0
+        self._load_gap_hours = 0.0
+        self._load_gap_kwh = 0.0
+        self._mtd_load_measured_hours = 0.0
+        self._mtd_load_gap_hours = 0.0
+        self._mtd_load_gap_kwh = 0.0
+        # A latch stored before the gap was measured has no known size.
+        self._load_gap_unsized_today = False
+        self._load_gap_unsized_mtd = False
         self.mtd_solar_kwh: float = 0.0
         self.mtd_grid_import_kwh: float = 0.0
         self.mtd_grid_export_kwh: float = 0.0
@@ -541,7 +551,6 @@ class EnergyAccumulator:
         self._hardware_daily_export_coverage_partial = False
         self._mtd_hardware_import_coverage_partial = False
         self._mtd_hardware_export_coverage_partial = False
-        self._load_accounting_partial_mtd = False
         self._last_month: Any = None
         self._store: Store | None = None
         self._save_pending = False
@@ -551,6 +560,42 @@ class EnergyAccumulator:
                 ENERGY_ACC_STORE_VERSION,
                 f"power_sync.energy_acc.{store_key}",
             )
+
+    @property
+    def _load_accounting_partial_today(self) -> bool:
+        """Whether today's Home Load gap is too large to publish an average."""
+        return self._load_gap_unsized_today or self._load_coverage_is_partial(
+            self._load_measured_hours, self._load_gap_hours,
+            self.load_kwh, self._load_gap_kwh,
+        )
+
+    @property
+    def _load_accounting_partial_mtd(self) -> bool:
+        """Whether the month's Home Load gap is too large to publish."""
+        return self._load_gap_unsized_mtd or self._load_coverage_is_partial(
+            self._mtd_load_measured_hours, self._mtd_load_gap_hours,
+            self.mtd_load_kwh, self._mtd_load_gap_kwh,
+        )
+
+    def _load_coverage_is_partial(
+        self,
+        measured_hours: float,
+        gap_hours: float,
+        measured_kwh: float,
+        gap_kwh: float,
+    ) -> bool:
+        """Judge a Home Load gap by both time (2 %) and estimated energy.
+
+        Energy alone could miss a hole whose power readings were also absent;
+        time alone could miss a short hole during a very heavy load.  Time has
+        no absolute allowance, so a gap just after midnight withholds the
+        average until enough of the day has been measured.
+        """
+        return gap_hours > (
+            measured_hours + gap_hours
+        ) * 0.02 or self._priced_coverage_is_partial(
+            measured_kwh, measured_kwh + gap_kwh
+        )
 
     async def async_restore(self) -> None:
         """Restore accumulated energy from persistent storage."""
@@ -615,8 +660,15 @@ class EnergyAccumulator:
             ):
                 self.export_earnings_covered_kwh = self.grid_export_kwh
                 migrated_legacy_coverage = True
-            self._load_accounting_partial_today = bool(
-                data.get("load_accounting_partial_today", False)
+            self._load_measured_hours = float(data.get("load_measured_hours", 0.0))
+            self._load_gap_hours = float(data.get("load_gap_hours", 0.0))
+            self._load_gap_kwh = float(data.get("load_gap_kwh", 0.0))
+            # Payloads without a measured gap only recorded that one existed.
+            self._load_gap_unsized_today = bool(
+                data.get(
+                    "load_gap_unsized_today",
+                    data.get("load_accounting_partial_today", False),
+                )
             )
             self._hardware_daily_import_coverage_gap_kwh = max(
                 0.0, float(data.get("hardware_daily_import_coverage_gap_kwh", 0.0))
@@ -714,8 +766,16 @@ class EnergyAccumulator:
             # counters and fail closed rather than turn a partial total into a
             # false complete value.  The unambiguous key-absence migrations
             # above still recover payloads that predate the counters entirely.
-            self._load_accounting_partial_mtd = bool(
-                data.get("load_accounting_partial_mtd", False)
+            self._mtd_load_measured_hours = float(
+                data.get("mtd_load_measured_hours", 0.0)
+            )
+            self._mtd_load_gap_hours = float(data.get("mtd_load_gap_hours", 0.0))
+            self._mtd_load_gap_kwh = float(data.get("mtd_load_gap_kwh", 0.0))
+            self._load_gap_unsized_mtd = bool(
+                data.get(
+                    "load_gap_unsized_mtd",
+                    data.get("load_accounting_partial_mtd", False),
+                )
             )
             # Releases before v2.12.1153 latched the month's Home Load
             # accounting on samples that integrated nothing at all - the first
@@ -724,10 +784,9 @@ class EnergyAccumulator:
             # already-stored latch in place, and the latch clears only at month
             # rollover, so Avg Cost per kWh (Month) stayed Unknown for the rest
             # of the month even after updating.  Clear a latch written before
-            # this schema once; a genuine Home Load hole re-latches on the very
-            # next integrated sample that is missing load.
-            if stored_schema < 2 and self._load_accounting_partial_mtd:
-                self._load_accounting_partial_mtd = False
+            # this schema once; a material Home Load gap is measured afresh.
+            if stored_schema < 2 and self._load_gap_unsized_mtd:
+                self._load_gap_unsized_mtd = False
                 migrated_legacy_coverage = True
             # Persist the full year-month rather than only the numeric month;
             # January of a new year must not inherit December/January totals.
@@ -894,6 +953,14 @@ class EnergyAccumulator:
                 self._mtd_hardware_export_coverage_partial
             ),
             "load_accounting_partial_mtd": self._load_accounting_partial_mtd,
+            "load_measured_hours": round(self._load_measured_hours, 6),
+            "load_gap_hours": round(self._load_gap_hours, 6),
+            "load_gap_kwh": round(self._load_gap_kwh, 4),
+            "load_gap_unsized_today": self._load_gap_unsized_today,
+            "mtd_load_measured_hours": round(self._mtd_load_measured_hours, 6),
+            "mtd_load_gap_hours": round(self._mtd_load_gap_hours, 6),
+            "mtd_load_gap_kwh": round(self._mtd_load_gap_kwh, 4),
+            "load_gap_unsized_mtd": self._load_gap_unsized_mtd,
         }
 
     def update(
@@ -974,7 +1041,10 @@ class EnergyAccumulator:
             self._hardware_daily_export_coverage_partial = False
             self._mtd_hardware_import_coverage_partial = False
             self._mtd_hardware_export_coverage_partial = False
-            self._load_accounting_partial_mtd = False
+            self._mtd_load_measured_hours = 0.0
+            self._mtd_load_gap_hours = 0.0
+            self._mtd_load_gap_kwh = 0.0
+            self._load_gap_unsized_mtd = False
 
         # Reset at local midnight
         if self._last_date is not None and now.date() != self._last_date:
@@ -1015,7 +1085,10 @@ class EnergyAccumulator:
             self._hardware_daily_export_coverage_gap_kwh = 0.0
             self._hardware_daily_import_coverage_partial = False
             self._hardware_daily_export_coverage_partial = False
-            self._load_accounting_partial_today = False
+            self._load_measured_hours = 0.0
+            self._load_gap_hours = 0.0
+            self._load_gap_kwh = 0.0
+            self._load_gap_unsized_today = False
 
         if solar_changed:
             self._solar_partial_today = True
@@ -1079,10 +1152,17 @@ class EnergyAccumulator:
                     # Only an interval that was actually integrated can leave a
                     # hole in Home Load.  The first sample after a restart, and
                     # any sample beyond the 6-minute staleness guard, integrate
-                    # nothing — latching on those poisoned the month-to-date
-                    # average until the next month rollover for no lost energy.
-                    self._load_accounting_partial_today = True
-                    self._load_accounting_partial_mtd = True
+                    # nothing, so they add no gap either.  Estimate the missing
+                    # energy from the site balance; only a material gap
+                    # withholds the average.
+                    missing_kw = max(0.0, max(0.0, solar_kw or 0.0) + grid_kw + battery_kw)
+                    self._load_gap_hours += delta_h
+                    self._load_gap_kwh += missing_kw * delta_h
+                    self._mtd_load_gap_hours += mtd_delta_h
+                    self._mtd_load_gap_kwh += missing_kw * mtd_delta_h
+                else:
+                    self._load_measured_hours += delta_h
+                    self._mtd_load_measured_hours += mtd_delta_h
                 self._schedule_save()
 
         if self._daily_cost_tracker is not None:
@@ -1200,6 +1280,12 @@ class EnergyAccumulator:
             "mtd_export_earnings": mtd_export_earnings,
             "mtd_load_kwh": round(self.mtd_load_kwh, 3),
             "avg_cost_per_kwh_mtd": avg_mtd,
+            "home_load_coverage": (
+                "partial" if self._load_accounting_partial_today else "complete"
+            ),
+            "home_load_coverage_mtd": (
+                "partial" if self._load_accounting_partial_mtd else "complete"
+            ),
         }
         if self._solar_segment_seen:
             summary["solar_accounting_coverage"] = (
