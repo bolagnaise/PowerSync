@@ -61,6 +61,16 @@ class PowerSyncSupportCard extends HTMLElement {
     }
   }
   node(tag, text, parent) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; parent?.append(e); return e; }
+  // Browsers offer navigator.clipboard only over HTTPS or localhost, and many
+  // people open Home Assistant over plain HTTP. The older command works there.
+  // The field stays selected so a manual copy still works if both are refused.
+  async copyField(field) {
+    try { await navigator.clipboard.writeText(field.value); return true; }
+    catch {
+      field.focus(); field.select();
+      try { return document.execCommand('copy') === true; } catch { return false; }
+    }
+  }
   async diagnosticsApi(action, extra = {}) {
     return this._hass.callApi(action ? 'POST' : 'GET', 'power_sync/diagnostics', action ? { action, ...extra } : undefined);
   }
@@ -186,14 +196,9 @@ class PowerSyncSupportCard extends HTMLElement {
       identity.rows = 5;
       identity.spellcheck = false;
       button('Copy setup identity', async () => {
-        try {
-          await navigator.clipboard.writeText(identity.value);
-          copyStatus.textContent = 'Setup identity copied.';
-        } catch {
-          identity.focus();
-          identity.select();
-          copyStatus.textContent = 'Setup identity selected. Copy it and paste it into your private ticket.';
-        }
+        copyStatus.textContent = await this.copyField(identity)
+          ? 'Setup identity copied.'
+          : 'Setup identity selected. Copy it and paste it into your private ticket.';
       }, setup, '', true);
       const copyStatus = this.node('small', '', setup);
       copyStatus.setAttribute('role', 'status');
@@ -254,8 +259,9 @@ class PowerSyncSupportCard extends HTMLElement {
     reply.value = result.reply; reply.readOnly = true; reply.rows = 4; reply.spellcheck = false;
     const status = this.node('small', '', setup);
     button('Copy signed reply', async () => {
-      try { await navigator.clipboard.writeText(reply.value); status.textContent = 'Signed reply copied.'; }
-      catch { reply.focus(); reply.select(); status.textContent = 'Signed reply selected. Copy it and paste it into your private ticket.'; }
+      status.textContent = await this.copyField(reply)
+        ? 'Signed reply copied.'
+        : 'Signed reply selected. Copy it and paste it into your private ticket.';
     }, setup, '', true);
     status.setAttribute('role', 'status');
   }
@@ -399,8 +405,9 @@ class PowerSyncSupportCard extends HTMLElement {
         this.node('p', 'Send this code in the same private Discord ticket.', step);
         const code = field('Pairing code', 'input', step); code.type = 'text'; code.value = status.code; code.readOnly = true; code.className = 'code'; code.autocomplete = 'off'; code.spellcheck = false;
         button('Copy pairing code', async () => {
-          try { await navigator.clipboard.writeText(status.code); copyStatus.textContent = 'Pairing code copied.'; }
-          catch { code.focus(); code.select(); copyStatus.textContent = 'Code selected. Copy it and paste it into your private ticket.'; }
+          copyStatus.textContent = await this.copyField(code)
+            ? 'Pairing code copied.'
+            : 'Code selected. Copy it and paste it into your private ticket.';
         }, step, 'primary');
         const copyStatus = this.node('small', '', step); copyStatus.setAttribute('role', 'status');
         this.node('p', 'Waiting for support to claim your code. This card checks automatically; no access is granted yet.', step);

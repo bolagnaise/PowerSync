@@ -123,6 +123,15 @@ def test_support_card_requires_admin_and_reviewed_scope_before_confirmation():
     const code=nodes.find(x=>x.tag==='input'&&x.attributes['aria-label']==='Pairing code');
     assert.equal(code.value,'PAIRING');assert.equal(code.readOnly,true,'code is selectable without granting edit access');
     await nodes.find(x=>x.textContent==='Copy pairing code').onclick();assert.ok(code.focused&&code.selected,'clipboard failure selects the code for manual copy');
+    // Plain-HTTP dashboards have no navigator.clipboard (#499): the button must still copy.
+    const copyStatus=()=>card.shadowRoot.querySelectorAll().filter(x=>x.attributes.role==='status').map(x=>x.textContent);
+    const copyCode=()=>card.shadowRoot.querySelectorAll().find(x=>x.textContent==='Copy pairing code').onclick();
+    const secureNavigator=context.navigator,commands=[];context.navigator={};
+    context.document.execCommand=command=>{commands.push(command);return true;};
+    await copyCode();assert.deepEqual(commands,['copy']);assert.ok(copyStatus().includes('Pairing code copied.'));
+    context.document.execCommand=()=>false;
+    await copyCode();assert.ok(copyStatus().some(x=>x?.startsWith('Code selected.')),'a refused copy is never reported as copied');
+    delete context.document.execCommand;context.navigator=secureNavigator;
     assert.ok(!nodes.some(x=>x.textContent==='Approve read-only access'),'a code alone never permits approval');
     card.connectedCallback();assert.equal(timers.size,1);assert.equal([...timers.values()][0].delay,5000);
     card.disconnectedCallback();assert.equal(timers.size,0,'leaving the card cancels background refresh');

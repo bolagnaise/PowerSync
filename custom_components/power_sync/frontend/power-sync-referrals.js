@@ -18,8 +18,16 @@ class PowerSyncReferralsCard extends HTMLElement {
     finally {this._busy=false;this.render();}
   }
   async copy(value) {
-    try {await navigator.clipboard.writeText(value);this._notice='Copied.';}
-    catch {this._notice='Select and copy the code or link shown below.';}
+    let copied=false;
+    try {await navigator.clipboard.writeText(value);copied=true;}
+    catch {
+      // Plain HTTP has no navigator.clipboard; copy from a temporary field instead.
+      const field=this.node('textarea',undefined,this.shadowRoot);
+      field.value=value;field.readOnly=true;field.focus();field.select();
+      try {copied=document.execCommand('copy')===true;} catch {}
+      field.remove();
+    }
+    this._notice=copied?'Copied.':'Select and copy the code or link shown above.';
     this.render();
   }
   render() {
