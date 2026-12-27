@@ -1317,6 +1317,18 @@ async def get_ev_location(
         if await unreachable_car_charging(hass, config_entry, vehicle_vin):
             location = "home"
 
+    # A sleeping car has no location after a restart, but the home's Wall
+    # Connector still names the car plugged into it. Never remembered below:
+    # once the car unplugs, this must not keep saying it is home.
+    connector_presence = False
+    if location == "unknown":
+        from ..wall_connector_presence import home_wall_connector_reports_vehicle
+
+        if home_wall_connector_reports_vehicle(hass, config_entry, vehicle_vin):
+            location = "home"
+            connector_presence = True
+            _LOGGER.debug("EV is connected to the home Wall Connector, location=home")
+
     # Location caching: remember last known location per vehicle.
     # When car is asleep, all sensors are unavailable — cache lets us remember where it was.
     # This prevents falsely assuming a car asleep at a shopping centre is plugged in at home.
@@ -1327,7 +1339,7 @@ async def get_ev_location(
         if location == "unknown" and cache_key in cache and allow_cached:
             location = cache[cache_key]
             _LOGGER.debug(f"Using cached last known EV location for {cache_key}: {location}")
-        elif location != "unknown":
+        elif location != "unknown" and not connector_presence:
             cache[cache_key] = location
 
     # A VIN-matched tracker that exists but currently has no usable state is
@@ -7242,6 +7254,15 @@ class AutoScheduleExecutor:
                     ble_prefix,
                 )
                 break
+
+        # A current Wall Connector record naming this car. Not remembered.
+        if location == "unknown":
+            from ..wall_connector_presence import home_wall_connector_reports_vehicle
+
+            if home_wall_connector_reports_vehicle(
+                self.hass, self.config_entry, vehicle_vin
+            ):
+                return "home"
 
         # Method 3 (fallback): Use last known location from cache
         # If car is asleep and all sensors are unavailable, use where it was last seen.

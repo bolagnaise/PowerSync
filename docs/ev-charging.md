@@ -88,6 +88,8 @@ With **Prioritise switch-only charging in Price Level** enabled, the charger sta
 
 When Tesla command recovery holds a Scheduled start, PowerSync shows the vehicle as waiting and keeps control for the next eligible retry. Charging history begins once the car confirms charging. If the previous command has finished and the same vehicle and charging control are still available, PowerSync can set the permitted current before retrying Start.
 
+After a Home Assistant restart, a sleeping Tesla reports no location until it wakes. If your Powerwall site's Wall Connector is currently connected and names that car's VIN, PowerSync counts the car as home. This needs a reading from the last 5 minutes and an exact VIN match. A location reported by the car itself always takes priority, and the result isn't remembered once the car unplugs.
+
 A Tesla charging session that PowerSync still controls keeps adjusting the charging current and limit when its mode changes during the session, for example from Price Level to Solar Surplus. PowerSync continues only through the same vehicle and charging control that started the session, and only when no earlier command is still unresolved.
 
 EV charging history records the car’s state of charge at the start and end of a managed session when that reading is available. For dynamic charging, intervals with insufficient evidence to attribute the power source still count toward total energy. Those intervals are excluded from estimated solar and grid energy and cost.

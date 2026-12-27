@@ -14523,3 +14523,115 @@ def test_stop_all_repeats_a_failed_stop_for_a_car_without_a_location(
     site.clock[0] += 61
     site.sweep()
     assert len(site.sent) == stops
+
+
+_SLEEPING_VIN = "5YJTEST0000000301"
+_SLEEPING_TRACKER = "device_tracker.sleeping_location"
+
+
+def _sleeping_tesla_at_wall_connector(
+    monkeypatch, *, tracker="unknown", age=timedelta(seconds=60), success=True, raw=None, **record
+):
+    """Ticket 461: after a restart the sleeping car's tracker has no state."""
+    hass = _FakeHass(states={_SLEEPING_TRACKER: tracker, "binary_sensor.sleeping_charge_cable": "unknown"})
+    hass.device_registry = SimpleNamespace(devices={
+        "car": SimpleNamespace(id="car", identifiers={("tesla_fleet", _SLEEPING_VIN)}),
+    })
+    hass.entity_registry = SimpleNamespace(entities={
+        entity: SimpleNamespace(entity_id=entity, device_id="car")
+        for entity in (_SLEEPING_TRACKER, "binary_sensor.sleeping_charge_cable")
+    })
+    monkeypatch.setattr(_ha_dr, "async_get", lambda _hass: _hass.device_registry)
+    hass.states.get(_SLEEPING_TRACKER).last_reported = datetime.now(timezone.utc)
+    connector = {
+        "vin": _SLEEPING_VIN, "wall_connector_state": 4, "wall_connector_power": 0, **record,
+    }
+    coordinator = SimpleNamespace(
+        last_update_success=success,
+        data={
+            "site_measured_at": None if age is None else datetime.now(timezone.utc) - age,
+            "wall_connectors_raw": [connector] if raw is None else raw(connector),
+        },
+    )
+    hass.data["power_sync"]["entry-1"]["tesla_coordinator"] = coordinator
+    return hass, coordinator
+
+
+def _sleeping_location(hass, **kwargs):
+    return asyncio.run(
+        ev_planner.get_ev_location(hass, _FakeConfigEntry(), _SLEEPING_VIN, **kwargs)
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {},
+        {"wall_connector_state": 11},
+        {"wall_connector_state": 1, "wall_connector_power": 7000},
+        {"vin": None, "vehicle_vin": _SLEEPING_VIN.lower()},
+        {"raw": lambda connector: str([connector])},
+        {"tracker": "unavailable"},
+    ],
+)
+def test_sleeping_tesla_on_home_wall_connector_is_home(monkeypatch, case):
+    hass, _ = _sleeping_tesla_at_wall_connector(monkeypatch, **case)
+
+    assert _sleeping_location(hass) == "home"
+    assert _sleeping_location(hass, allow_cached=False) == "home"
+    assert asyncio.run(
+        ev_planner.is_ev_plugged_in(hass, _FakeConfigEntry(), _SLEEPING_VIN)
+    ) is True
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        # The connector can keep the last VIN after the car has left.
+        ({"wall_connector_state": 2}, "unavailable"),
+        ({"wall_connector_state": None}, "unavailable"),
+        ({"vin": "5YJTEST0000000302"}, "unavailable"),
+        ({"vin": None}, "unavailable"),
+        ({"age": timedelta(minutes=6)}, "unavailable"),
+        ({"age": timedelta(minutes=-2)}, "unavailable"),
+        ({"age": None}, "unavailable"),
+        ({"success": False}, "unavailable"),
+        ({"raw": lambda _connector: "not a list"}, "unavailable"),
+        # The car's own location always wins.
+        ({"tracker": "not_home"}, "not_home"),
+    ],
+)
+def test_wall_connector_without_live_exact_match_is_not_home(monkeypatch, case, expected):
+    hass, _ = _sleeping_tesla_at_wall_connector(monkeypatch, **case)
+
+    assert _sleeping_location(hass) == expected
+
+
+def test_wall_connector_presence_is_not_remembered_after_unplug(monkeypatch):
+    hass, coordinator = _sleeping_tesla_at_wall_connector(monkeypatch)
+    assert _sleeping_location(hass) == "home"
+
+    coordinator.data["wall_connectors_raw"][0]["wall_connector_state"] = 2
+
+    assert _sleeping_location(hass) == "unavailable"
+
+
+def test_wall_connector_presence_outranks_remembered_away(monkeypatch):
+    hass, coordinator = _sleeping_tesla_at_wall_connector(monkeypatch)
+    hass.data["power_sync"]["_ev_location_cache"] = {_SLEEPING_VIN: "not_home"}
+    assert _sleeping_location(hass) == "home"
+
+    coordinator.data["wall_connectors_raw"][0]["wall_connector_state"] = 2
+    assert _sleeping_location(hass) == "not_home"
+
+
+def test_auto_schedule_location_uses_live_wall_connector(monkeypatch):
+    hass, coordinator = _sleeping_tesla_at_wall_connector(monkeypatch)
+    executor = object.__new__(ev_planner.AutoScheduleExecutor)
+    executor.hass = hass
+    executor.config_entry = _FakeConfigEntry()
+
+    assert asyncio.run(executor._get_vehicle_location(_SLEEPING_VIN)) == "home"
+
+    coordinator.data["wall_connectors_raw"][0]["wall_connector_state"] = 2
+    assert asyncio.run(executor._get_vehicle_location(_SLEEPING_VIN)) == "unknown"
