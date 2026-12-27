@@ -21,6 +21,7 @@ from .const import (
     DOMAIN,
     EV_PROVIDER_BOTH,
     EV_PROVIDER_FLEET_API,
+    EV_PROVIDER_HA_TESLA_BLE,
     EV_PROVIDER_TESLA_BLE,
     EV_PROVIDER_TESLEMETRY_BT,
     SIGENERGY_CHARGER_EVAC,
@@ -153,12 +154,20 @@ async def car_unreachable(hass: Any, entry: Any, vehicle_vin: str | None) -> boo
 
     provider = _config(entry).get(CONF_EV_PROVIDER, EV_PROVIDER_FLEET_API)
     known = False
+    if provider in (EV_PROVIDER_HA_TESLA_BLE, EV_PROVIDER_BOTH):
+        from .ha_tesla_ble import command_available, configured_vehicle
+
+        vehicle = configured_vehicle(hass, _config(entry), vehicle_vin)
+        if command_available(hass, vehicle, "stop"):
+            return False
+        known = vehicle is not None
     if provider in (EV_PROVIDER_TESLA_BLE, EV_PROVIDER_BOTH):
         prefix = actions._resolve_ble_prefix_for_vehicle(hass, entry, vehicle_vin)
-        if not prefix:
+        # In Both, a car set up in ha-tesla-ble needs no ESPHome bridge.
+        if not prefix and not known:
             return False
         known = True
-        if (actions._is_ble_available(hass, prefix)
+        if (prefix and actions._is_ble_available(hass, prefix)
                 and not tesla_ble_vehicle_out_of_reach(hass, prefix)):
             return False
     if provider in (EV_PROVIDER_TESLEMETRY_BT, EV_PROVIDER_BOTH):

@@ -104,7 +104,7 @@ Surplus to charge from the grid.
 
 | Charger or vehicle | Connection |
 | --- | --- |
-| Tesla | Fleet API, Teslemetry, an ESPHome Tesla BLE bridge, Teslemetry Bluetooth, or a supported combined setup |
+| Tesla | Fleet API, Teslemetry, an ESPHome Tesla BLE bridge, the ha-tesla-ble integration, Teslemetry Bluetooth, or a supported combined setup |
 | OCPP | Charger entities exposed by the Home Assistant OCPP integration |
 | Zaptec | Zaptec integration entity or direct Zaptec Cloud API |
 | Generic | A writable HA switch and optional current-control number, with usable status or power telemetry |
@@ -353,7 +353,7 @@ The top of the form sets Tesla vehicle control. Each charger type has its own co
 | Field | Meaning / input | Fallback / limits |
 | --- | --- | --- |
 | Enable Tesla EV charging | Let PowerSync control charging for Tesla vehicles. Not needed for OCPP, Zaptec, generic or Sigenergy chargers; set those up in their sections below. | Saved/detected value or the form’s shown fallback |
-| Tesla control method | Tesla Fleet API / Teslemetry = cloud API. Tesla BLE (ESPHome) = local Bluetooth through an ESPHome bridge. Teslemetry Bluetooth = local Bluetooth through the Teslemetry Bluetooth integration in Home Assistant, detected automatically. Both = either local Bluetooth option with Fleet API fallback; choose it when the car also has a Teslemetry or Tesla Fleet integration. | Saved/detected value or the form’s shown fallback |
+| Tesla control method | Tesla Fleet API / Teslemetry = cloud API. Tesla BLE (ESPHome) = local Bluetooth through an ESPHome bridge. Tesla BLE (ha-tesla-ble integration) = local Bluetooth through Home Assistant's own adapter or proxies. Teslemetry Bluetooth = local Bluetooth through the Teslemetry Bluetooth integration in Home Assistant, detected automatically. Both = the local Bluetooth options with Fleet API fallback; choose it when the car also has a Teslemetry or Tesla Fleet integration. | Saved/detected value or the form’s shown fallback |
 | Pause automatic car charging during a grid outage | For homes with a Powerwall. While the Powerwall is off-grid, Scheduled, Price-Level and Smart Schedule charging do not start or wake a car, and stop a charge they are running. Manual charging, Solar Surplus, charges the car starts itself and PowerSync's own off-grid solar curtailment are not affected. | On |
 | Stop all car charging during a grid outage | For homes with a Powerwall. While the Powerwall is off-grid, PowerSync stops any car it sees charging at home, whoever started it: Solar Surplus, Boost, a manual start or the car's own schedule. It also refuses new starts, and pauses automatic charging even if the option above is off. PowerSync's own off-grid solar curtailment is not affected. | Off |
 

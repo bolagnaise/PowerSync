@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import sys
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
@@ -33,6 +34,8 @@ def _manual_plugged_in_method():
     assert len(methods) == 2
     namespace = {
         "DOMAIN": "power_sync",
+        "CONF_EV_PROVIDER": "ev_provider",
+        "EV_PROVIDER_HA_TESLA_BLE": "ha_tesla_ble",
         "dt_util": SimpleNamespace(utcnow=lambda: None),
         "get_tesla_ble_plug_state": lambda *_args: None,
         "_ble_prefix_for_vehicle": lambda *_args: None,
@@ -82,3 +85,24 @@ def test_manual_start_does_not_accept_another_or_disconnected_loadpoint():
     ])
 
     assert asyncio.run(method(view, VIN)) is False
+
+
+def test_manual_start_asks_ha_tesla_ble_about_a_car_with_no_report_yet(monkeypatch):
+    """A sleeping car has no plug entity yet; the entry's own reader decides."""
+    method, view = _view([])
+    entry = object()
+    view._get_powersync_config = lambda: {"ev_provider": "ha_tesla_ble"}
+    view._get_powersync_entry = lambda: entry
+    answers = {VIN: True, "5YJTEST0000000002": None}
+    planner = SimpleNamespace(
+        _ha_tesla_ble_plugged_in=lambda _hass, seen, vin: seen is entry and answers[vin],
+    )
+    method.__globals__["__package__"] = "readiness_pkg"
+    for name in ("readiness_pkg", "readiness_pkg.automations"):
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(__path__=[]))
+    monkeypatch.setitem(
+        sys.modules, "readiness_pkg.automations.ev_charging_planner", planner
+    )
+
+    assert asyncio.run(method(view, VIN)) is True
+    assert asyncio.run(method(view, "5YJTEST0000000002")) is False

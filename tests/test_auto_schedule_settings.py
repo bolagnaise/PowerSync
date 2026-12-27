@@ -2108,6 +2108,12 @@ async def test_target_sync_uses_exact_vehicle_reports_and_tracks_only_its_limit_
     actions._get_tesla_ev_entity = AsyncMock(return_value="number.blue_charge_limit")
     actions._resolve_ble_prefix_for_vehicle = lambda h, e, v: "right" if v == vin else "left"
     monkeypatch.setitem(sys.modules, actions.__name__, actions)
+    # No ha-tesla-ble car is installed, so its reader finds an empty registry.
+    registry = types.ModuleType("homeassistant.helpers.entity_registry")
+    registry.async_get = lambda _hass: types.SimpleNamespace(entities={})
+    monkeypatch.setitem(sys.modules, registry.__name__, registry)
+    monkeypatch.setattr(
+        sys.modules["homeassistant.helpers"], "entity_registry", registry, raising=False)
     track = Mock(return_value=Mock())
     monkeypatch.setattr(sys.modules["homeassistant.helpers.event"], "async_track_state_change_event", track, raising=False)
     manager = sync.TeslaTargetSync(hass, entry, executor, runtime["store"])

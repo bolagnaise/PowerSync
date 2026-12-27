@@ -30,6 +30,9 @@ def _load_engine_method(name: str, namespace: dict[str, Any]):
     finally:
         sys.modules.pop(spec.name, None)
     namespace["ble_quarantined"] = recovery.ble_quarantined
+    # test_ha_tesla_ble.py covers entries that use the ha-tesla-ble integration.
+    namespace.setdefault("is_sole_route", lambda _entry: False)
+    namespace.setdefault("trigger_state", lambda *_args: None)
     namespace.setdefault("DOMAIN", "power_sync")
     namespace.setdefault("CONF_ZAPTEC_STANDALONE_ENABLED", "zaptec_standalone_enabled")
     namespace.setdefault("CONF_ZAPTEC_USERNAME", "zaptec_username")
@@ -51,7 +54,9 @@ def _load_engine_method(name: str, namespace: dict[str, Any]):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
     )
     method.body = [node for node in method.body if not (
-        isinstance(node, ast.ImportFrom) and node.module == "tesla_ev_recovery"
+        isinstance(node, ast.ImportFrom) and node.module in (
+            "tesla_ev_recovery", "ha_tesla_ble_status", "ha_tesla_ble_commands",
+        )
     )]
     extracted = ast.ClassDef(
         name="_ExtractedEngine",

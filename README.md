@@ -187,6 +187,7 @@ Optional per-phase current protection additionally requires fresh mains-current 
 
 For Tesla BLE bridges, see [charging freshness and command confirmation](docs/tesla-ble.md#tesla-ble-reliability)
 for the PedroKTFC and yoziru firmware packages, recovery inspection, and held-command requirements.
+To control the car through Home Assistant's own Bluetooth instead of a bridge, see [the ha-tesla-ble integration](docs/tesla-ble.md#ha-tesla-ble).
 
 ### Custom tariff daily supply charge
 

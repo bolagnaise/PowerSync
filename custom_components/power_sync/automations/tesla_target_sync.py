@@ -278,6 +278,10 @@ class TeslaTargetSync:
                 value = None
             if observed_at and valid_target(value):
                 samples.append((observed_at.timestamp(), int(value)))
+        from ..ha_tesla_ble import entry_reading
+        reading = entry_reading(self.hass, self.entry, vin)
+        if reading and reading.observed_at and valid_target(reading.charge.get("charge_limit_soc")):
+            samples.append((reading.observed_at.timestamp(), int(reading.charge["charge_limit_soc"])))
         now = time.time()
         return max((s for s in samples if 0 <= now-s[0] <= MAX_SOURCE_AGE_SECONDS),
                    key=lambda s: (s[0], -s[1]), default=None)

@@ -218,6 +218,28 @@ class NativeRecoveryWorker:
             _LOGGER.info("Tesla EV commands for %s remain held: %s", vin, reason)
         return False
 
+    async def _expire_ha_tesla_ble(self, vin):
+        """Retire ha-tesla-ble commands the car's own newer report has settled."""
+        from .ha_tesla_ble import async_refresh, configured_vehicle, entry_config
+
+        if not self._writers_free(vin):
+            return False
+        settle_at = recovery.ha_tesla_ble_settle_at(self.hass, self.entry, vin)
+        if (settle_at is not None and time.time() > settle_at
+                and recovery.ha_tesla_ble_report_settles(
+                    self.hass, self.entry, vin, settle_at) is None):
+            vehicle = configured_vehicle(self.hass, entry_config(self.entry), vin)
+            if vehicle is not None:
+                # Free local read; a car that may be asleep is not woken.
+                await async_refresh(self.hass, vehicle, max_age=0, timeout=15, wake=False)
+        retired, reason = await recovery.async_expire_ha_tesla_ble_attempts(
+            self.hass, self.entry, vin, authorize=lambda: self._writers_free(vin))
+        if retired:
+            self.held_logged.pop(vin, None)
+            _LOGGER.info("Automatic Tesla EV recovery for %s: %s; normal control admission can resume",
+                         vin, reason)
+        return retired
+
     async def _recover_stock(self, vin):
         from .automations.ev_ownership import get_ev_ownership
         from .const import CONF_MONITORING_MODE
@@ -334,7 +356,8 @@ class NativeRecoveryWorker:
                     # Native and BLE uncertainty together: settle the BLE
                     # attempts first so the native recovery can follow.
                     self.stock_checked_at[vin] = time.time()
-                    await self._expire_settled_ble(vin)
+                    if not await self._expire_ha_tesla_ble(vin):
+                        await self._expire_settled_ble(vin)
                     return
                 if not route or route.get("reason") != "native_recovery":
                     continue

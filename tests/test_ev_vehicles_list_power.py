@@ -43,22 +43,28 @@ def vehicle_list(monkeypatch):
         package = types.ModuleType(name)
         package.__path__ = []
         monkeypatch.setitem(sys.modules, name, package)
+    const = types.ModuleType("power_sync.const")
+    const.DOMAIN = "power_sync"
+    const.CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH = "generic_charger_battery_capacity_kwh"
+    const.CONF_EV_PROVIDER = "ev_provider"
+    const.EV_PROVIDER_BOTH = "both"
+    const.EV_PROVIDER_HA_TESLA_BLE = "ha_tesla_ble"
+    const.HA_TESLA_BLE_DOMAIN = "tesla_ble"
+    monkeypatch.setitem(sys.modules, const.__name__, const)
     for relative_path, name in (
         ("ev_load.py", "power_sync.ev_load"),
         ("automations/ev_vehicle_capacity.py", "power_sync.automations.ev_vehicle_capacity"),
         # The view imports this lazily; load it here so the test does not
         # depend on an earlier test having left it in sys.modules.
         ("tesla_vehicle_capacity.py", "power_sync.tesla_vehicle_capacity"),
+        ("ha_tesla_ble.py", "power_sync.ha_tesla_ble"),
+        ("ha_tesla_ble_status.py", "power_sync.ha_tesla_ble_status"),
     ):
         spec = importlib.util.spec_from_file_location(name, COMPONENT / relative_path)
         module = importlib.util.module_from_spec(spec)
         monkeypatch.setitem(sys.modules, name, module)
         spec.loader.exec_module(module)
 
-    const = types.ModuleType("power_sync.const")
-    const.DOMAIN = "power_sync"
-    const.CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH = "generic_charger_battery_capacity_kwh"
-    monkeypatch.setitem(sys.modules, const.__name__, const)
     planner = types.ModuleType("power_sync.automations.ev_charging_planner")
 
     async def discover(hass, entry):
