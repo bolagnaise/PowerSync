@@ -746,6 +746,75 @@ def test_active_away_mode_scales_forecast_to_current_low_load(monkeypatch):
     assert max(forecast) < 700.0
 
 
+def _away_history(start, days_away, *, home, away):
+    """Half-hourly history: ``home(hour)`` before departure, ``away(hour)`` after."""
+    departed = start - timedelta(days=days_away)
+    history = []
+    timestamp = start - timedelta(days=30)
+    while timestamp < start:
+        watts = home(timestamp.hour) if timestamp < departed else away(timestamp.hour)
+        history.append((timestamp, float(watts)))
+        timestamp += timedelta(minutes=30)
+    return departed, history
+
+
+def _occupied(hour):
+    """300 W always-on load overnight and 1.5 kW while people are up."""
+    return 300.0 if hour < 6 or hour >= 23 else 1500.0
+
+
+@pytest.mark.parametrize("days_away", [2, 10, 20])
+def test_active_away_mode_keeps_always_on_overnight_load(monkeypatch, days_away):
+    """An empty house still draws its overnight base load (ticket-271).
+
+    One all-day ratio shrank the night by the drop in daytime use, and longer
+    trips were discounted twice because the pattern already held away days.
+    """
+    module = _load_estimator_module(monkeypatch)
+    estimator = module.LoadEstimator(SimpleNamespace(), "sensor.load", interval_minutes=30)
+    start = datetime(2026, 6, 2, 20, tzinfo=timezone.utc)
+    estimator.away_enabled_at, history = _away_history(
+        start, days_away, home=_occupied, away=lambda hour: 300.0,
+    )
+
+    forecast = estimator._forecast_from_history(history, start, 48)
+
+    assert min(forecast) > 255.0
+    assert max(forecast) < 420.0
+    assert estimator._recent_load_diagnostics["mode"] == "away_clock_time"
+
+
+def test_active_away_mode_keeps_normal_load_for_hours_not_yet_observed(monkeypatch):
+    """The first night away uses the normal overnight pattern."""
+    module = _load_estimator_module(monkeypatch)
+    estimator = module.LoadEstimator(SimpleNamespace(), "sensor.load", interval_minutes=30)
+    start = datetime(2026, 6, 2, 21, tzinfo=timezone.utc)
+    estimator.away_enabled_at, history = _away_history(
+        start, 14 / 24, home=_occupied, away=lambda hour: 300.0,
+    )
+
+    forecast = estimator._forecast_from_history(history, start, 48)
+
+    # 00:00-05:30 next day has not been seen while away.
+    assert min(forecast[6:17]) > 255.0
+    # 12:00-18:00 has, and was low.
+    assert max(forecast[31:42]) < 420.0
+
+
+def test_active_away_mode_uses_observed_history_without_a_normal_week(monkeypatch):
+    """A trip that fills the lookback forecasts from what was measured."""
+    module = _load_estimator_module(monkeypatch)
+    estimator = module.LoadEstimator(SimpleNamespace(), "sensor.load", interval_minutes=30)
+    start = datetime(2026, 6, 2, 20, tzinfo=timezone.utc)
+    estimator.away_enabled_at, history = _away_history(
+        start, 40, home=_occupied, away=lambda hour: 300.0,
+    )
+
+    forecast = estimator._forecast_from_history(history, start, 48)
+
+    assert forecast == pytest.approx([300.0] * 48)
+
+
 def test_history_outlier_does_not_dominate_bucket(monkeypatch):
     module = _load_estimator_module(monkeypatch)
     estimator = module.LoadEstimator(SimpleNamespace(), "sensor.load", interval_minutes=5)

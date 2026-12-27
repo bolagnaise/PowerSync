@@ -50,7 +50,6 @@ RECENT_LOAD_WINDOW_HOURS = 48
 RECENT_LOAD_BASELINE_EXCLUDE_HOURS = 48
 RECENT_LOAD_MIN_COVERAGE_HOURS = 12
 RECENT_LOAD_DEADBAND = 0.15
-RECENT_LOAD_BLEND = 0.7
 RECENT_LOAD_MIN_SCALE = 0.8
 RECENT_LOAD_MAX_SCALE = 2.5
 HISTORY_BUCKET_SECONDS = 30 * 60
@@ -58,8 +57,8 @@ HISTORY_BUCKET_MIN_COVERAGE_SECONDS = 25 * 60
 RECENT_LOAD_FULL_CONFIDENCE_SAMPLES = 2
 RECENT_LOAD_FULL_CONFIDENCE_DATES = 3
 RECENT_LOAD_MIN_EXPECTED_WH = 100.0
-ACTIVE_AWAY_LOAD_BLEND = 1.0
 ACTIVE_AWAY_LOAD_MIN_SCALE = 0.2
+ACTIVE_AWAY_BASELINE_MIN_DATES = 7
 
 
 @dataclass(frozen=True, slots=True)
@@ -689,20 +688,15 @@ class LoadEstimator:
         bucket_temp_averages: (dow, hour, half_hour) -> historical avg temp_c
         alpha: sensitivity coefficient — load changes alpha*100% per °C deviation
         """
-        # Group by (day_of_week, hour, half_hour)
-        pattern: dict[tuple[int, int, int], list[tuple[datetime, float]]] = defaultdict(list)
-        all_samples: list[tuple[datetime, float]] = []
+        away_profile = (
+            self._active_away_profile(history, start_time) if self.away_mode else None
+        )
+        if away_profile is not None:
+            # The away ratios are measured against the home as it runs when
+            # occupied, so the pattern they scale must not contain away days.
+            history = away_profile[0]
 
-        for timestamp, value in history:
-            # Convert UTC timestamps to local time for correct time-of-day matching
-            local_ts = dt_util.as_local(timestamp) if timestamp.tzinfo else timestamp
-            dow = local_ts.weekday()
-            hour = local_ts.hour
-            half_hour = 0 if local_ts.minute < 30 else 1
-            key = (dow, hour, half_hour)
-            sample = (timestamp, value)
-            pattern[key].append(sample)
-            all_samples.append(sample)
+        pattern, all_samples = self._history_pattern(history)
 
         # Build hourly forecast-temp lookup (slot_local_hour -> temp_c) for O(1) per slot
         temp_map: dict[datetime, float] = {}
@@ -745,18 +739,29 @@ class LoadEstimator:
             forecast.append(base)
             current_time += timedelta(minutes=self.interval_minutes)
 
-        # Apply smoothing
-        forecast = self._smooth_forecast(forecast)
-
         if self.away_mode:
-            recent_scale = self._recent_load_scale(history, start_time)
-            if recent_scale is not None:
-                forecast = [value * recent_scale for value in forecast]
+            scale_by_slot = away_profile[1] if away_profile is not None else {}
+            scales = []
+            for index in range(n_intervals):
+                slot_time = start_time + timedelta(minutes=self.interval_minutes * index)
+                if slot_time.tzinfo:
+                    slot_time = dt_util.as_local(slot_time)
+                slot = self._clock_slot(slot_time)
+                # A missing half-hour borrows the other half of its hour.
+                scales.append(scale_by_slot.get(slot, scale_by_slot.get(slot ^ 1, 1.0)))
+            # Scale before smoothing: smoothing first would spread occupied
+            # evening load into neighbouring slots that have other ratios.
+            forecast = self._smooth_forecast(
+                [value * scale for value, scale in zip(forecast, scales)]
+            )
             self._recent_load_diagnostics = {
-                "mode": "away_global",
-                "global_scale": round(recent_scale or 1.0, 3),
+                "mode": "away_clock_time",
+                "local_scale_min": round(min(scales, default=1.0), 3),
+                "local_scale_max": round(max(scales, default=1.0), 3),
+                "observed_slot_count": len(scale_by_slot),
             }
         else:
+            forecast = self._smooth_forecast(forecast)
             horizon_starts = [
                 start_time + timedelta(minutes=self.interval_minutes * index)
                 for index in range(n_intervals)
@@ -976,118 +981,118 @@ class LoadEstimator:
                     best_temperature = temperature
         return best_temperature
 
-    def _recent_load_scale(
+    @staticmethod
+    def _clock_slot(local_time: datetime) -> int:
+        """Return the half-hour of the day (0-47)."""
+        return local_time.hour * 2 + (1 if local_time.minute >= 30 else 0)
+
+    @staticmethod
+    def _history_pattern(
+        history: list[tuple[datetime, float]],
+    ) -> tuple[
+        dict[tuple[int, int, int], list[tuple[datetime, float]]],
+        list[tuple[datetime, float]],
+    ]:
+        """Group history by local (day_of_week, hour, half_hour)."""
+        pattern: dict[tuple[int, int, int], list[tuple[datetime, float]]] = defaultdict(list)
+        all_samples: list[tuple[datetime, float]] = []
+        for timestamp, value in history:
+            # Convert UTC timestamps to local time for correct time-of-day matching
+            local_ts = dt_util.as_local(timestamp) if timestamp.tzinfo else timestamp
+            key = (local_ts.weekday(), local_ts.hour, 0 if local_ts.minute < 30 else 1)
+            sample = (timestamp, value)
+            pattern[key].append(sample)
+            all_samples.append(sample)
+        return pattern, all_samples
+
+    def _active_away_profile(
         self,
         history: list[tuple[datetime, float]],
         start_time: datetime,
-    ) -> float | None:
-        """Return a recent-regime multiplier when load has clearly shifted.
+    ) -> tuple[list[tuple[datetime, float]], dict[int, float]] | None:
+        """Return pre-departure history and per-half-hour away load ratios.
 
-        The day/time pattern and weather model are deliberately still the base
-        forecast. This multiplier catches step changes such as the first cold
-        snap of winter where the 30-day history is too slow to move.
+        An empty house loses its daytime and evening use but keeps its
+        always-on load, so one all-day ratio would understate the night and
+        make the optimizer sell energy the home still needs. Each half-hour is
+        therefore scaled only by what was measured at that time while away;
+        hours not yet observed keep the normal forecast.
+
+        Returns None, leaving the measured history to speak for itself, until
+        enough of the trip has been observed or when too little occupied
+        history remains in the lookback.
         """
-        if not history:
+        if not history or self.away_enabled_at is None:
             return None
 
-        ref_time = dt_util.as_local(start_time) if start_time.tzinfo else start_time
-        recent_end = ref_time
-        active_away = self.away_mode and self.away_enabled_at is not None
-        if not active_away:
-            return None
-        away_start = (
-            dt_util.as_local(self.away_enabled_at)
-            if self.away_enabled_at.tzinfo
-            else self.away_enabled_at
-        )
+        def local(value: datetime) -> datetime:
+            return dt_util.as_local(value) if value.tzinfo else value
+
+        ref_time = local(start_time)
+        away_start = local(self.away_enabled_at)
         if ref_time.tzinfo and not away_start.tzinfo:
             away_start = away_start.replace(tzinfo=ref_time.tzinfo)
         elif away_start.tzinfo and not ref_time.tzinfo:
             away_start = away_start.replace(tzinfo=None)
         recent_start = max(
             away_start,
-            recent_end - timedelta(hours=RECENT_LOAD_WINDOW_HOURS),
+            ref_time - timedelta(hours=RECENT_LOAD_WINDOW_HOURS),
         )
-        baseline_end = away_start
 
-        older_pattern: dict[tuple[int, int, int], list[tuple[datetime, float]]] = defaultdict(list)
-        recent_samples: list[tuple[datetime, float]] = []
-        actual_values: list[float] = []
-        expected_values: list[float] = []
-        matched_timestamps: list[datetime] = []
+        baseline: list[tuple[datetime, float]] = []
+        baseline_dates = set()
+        observed: list[tuple[datetime, float]] = []
+        for timestamp, value in history:
+            sample_time = local(timestamp)
+            if sample_time < away_start:
+                baseline.append((timestamp, value))
+                baseline_dates.add(sample_time.date())
+            elif recent_start <= sample_time <= ref_time:
+                observed.append((sample_time, value))
 
-        # Single pass over the full history: bucket the older baseline samples
-        # and collect the (much smaller) recent window. Converting each timestamp
-        # to local time is the per-point cost, so doing it once here rather than
-        # in two separate full scans halves the work on a large history.
-        for ts, value in history:
-            sample_time = dt_util.as_local(ts) if ts.tzinfo else ts
-            if sample_time < baseline_end:
-                key = (
-                    sample_time.weekday(),
-                    sample_time.hour,
-                    0 if sample_time.minute < 30 else 1,
-                )
-                older_pattern[key].append((ts, value))
-            elif recent_start <= sample_time <= recent_end:
-                recent_samples.append((sample_time, value))
+        if not observed or len(baseline_dates) < ACTIVE_AWAY_BASELINE_MIN_DATES:
+            return None
+        observed_times = [sample_time for sample_time, _ in observed]
+        coverage_hours = (
+            max(observed_times) - min(observed_times)
+        ).total_seconds() / 3600.0
+        if coverage_hours < RECENT_LOAD_MIN_COVERAGE_HOURS:
+            return None
 
-        for sample_time, value in recent_samples:
-            key = (
+        pattern, all_samples = self._history_pattern(baseline)
+        actual_w: dict[int, float] = defaultdict(float)
+        expected_w: dict[int, float] = defaultdict(float)
+        for sample_time, value in observed:
+            slot = self._clock_slot(sample_time)
+            actual_w[slot] += value
+            expected_w[slot] += self._history_bucket_forecast(
+                pattern,
+                all_samples,
                 sample_time.weekday(),
                 sample_time.hour,
                 0 if sample_time.minute < 30 else 1,
+                sample_time,
             )
-            exact_samples = self._clip_outliers(older_pattern.get(key, []))
-            if len(exact_samples) < MIN_EXACT_BUCKET_SAMPLES:
-                continue
 
-            expected = self._weighted_average(exact_samples, sample_time)
-            if expected is None or expected <= 0:
-                continue
-
-            actual_values.append(value)
-            expected_values.append(expected)
-            matched_timestamps.append(sample_time)
-
-        matched_coverage = 0.0
-        if len(matched_timestamps) > 1:
-            matched_coverage = (
-                max(matched_timestamps) - min(matched_timestamps)
-            ).total_seconds() / 3600.0
-
-        if not actual_values or matched_coverage < RECENT_LOAD_MIN_COVERAGE_HOURS:
-            return None
-
-        ratios = [
-            actual / expected
-            for actual, expected in zip(actual_values, expected_values)
+        scale_by_slot = {
+            slot: max(
+                ACTIVE_AWAY_LOAD_MIN_SCALE,
+                min(RECENT_LOAD_MAX_SCALE, actual_w[slot] / expected),
+            )
+            for slot, expected in expected_w.items()
             if expected > 0
-        ]
-        if not ratios:
+        }
+        if not scale_by_slot:
             return None
-
-        recent_avg = sum(actual_values) / len(actual_values)
-        baseline_avg = sum(expected_values) / len(expected_values)
-        ratio = self._median(ratios)
-        if abs(ratio - 1.0) < RECENT_LOAD_DEADBAND:
-            return None
-
-        blend = ACTIVE_AWAY_LOAD_BLEND if active_away else RECENT_LOAD_BLEND
-        min_scale = ACTIVE_AWAY_LOAD_MIN_SCALE if active_away else RECENT_LOAD_MIN_SCALE
-        scale = 1.0 + (ratio - 1.0) * blend
-        scale = max(min_scale, min(RECENT_LOAD_MAX_SCALE, scale))
         _LOGGER.info(
-            "%sload regime adjustment: recent=%.0fW over %.1fh, "
-            "matched_history=%.0fW, median_ratio=%.2fx, scale=%.2fx",
-            "Away mode " if active_away else "Recent ",
-            recent_avg,
-            matched_coverage,
-            baseline_avg,
-            ratio,
-            scale,
+            "Away mode load adjustment: observed=%.1fh, half-hours=%d, "
+            "scale=%.2f-%.2fx",
+            coverage_hours,
+            len(scale_by_slot),
+            min(scale_by_slot.values()),
+            max(scale_by_slot.values()),
         )
-        return scale
+        return baseline, scale_by_slot
 
     def _history_bucket_forecast(
         self,
