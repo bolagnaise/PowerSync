@@ -13986,8 +13986,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_executed_action = "idle"
         publish_optimizer_action(self, action, "runtime_target", "idle")
         _LOGGER.info(
-            "Optimizer: mains limit leaves no room to charge; holding the "
-            "battery so it does not supply the site load"
+            "Optimizer: no grid charge to command now; holding the battery "
+            "so it does not supply the site load"
         )
         return True
 
@@ -14000,10 +14000,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if not self._supports_target_charge_power():
             return False
-        if self._home_power_mains_charge_limit_w() is None:
+        mains_w = self._home_power_mains_charge_limit_w()
+        if mains_w is None:
             return False
         if self._charge_command_power_w(action) >= _MAINS_CHARGE_STEP_W:
             return False
+        if mains_w >= _MAINS_CHARGE_STEP_W:
+            # The plan itself is this small (Spread Import does this while a
+            # car charges). A forced charge would also cap solar charging.
+            _LOGGER.info(
+                "Optimizer: planned grid charge is below %.0fW with %.0fW of "
+                "mains room; not forcing a charge",
+                _MAINS_CHARGE_STEP_W,
+                mains_w,
+            )
+            return True
         _LOGGER.info(
             "Optimizer: Home Power mains limit leaves no room for battery grid "
             "charging; using self_consumption"
