@@ -13077,7 +13077,20 @@ class BatteryOptimizer:
                 elif action.action == "charge":
                     discharge_w = 0.0
                 elif action.action in ("export", "discharge"):
-                    charge_w = 0.0
+                    # Export slots never charge, except a manual discharge that
+                    # stores the surplus solar its export limit keeps on site.
+                    slot_limit_kw = self._grid_export_limit_kw_for_range(idx, idx + 1)
+                    if (
+                        action.control_source == "manual"
+                        and slot_limit_kw is not None
+                        and discharge_w <= ACTION_THRESHOLD_W
+                    ):
+                        charge_w = min(
+                            charge_w,
+                            max(0.0, solar_surplus_w - slot_limit_kw * 1000.0),
+                        )
+                    else:
+                        charge_w = 0.0
                 elif action.action in ("self_consumption", "consume"):
                     # Natural operation can serve local imbalance only; it must
                     # not hide an unlabelled battery export or grid top-up.

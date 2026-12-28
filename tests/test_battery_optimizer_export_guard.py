@@ -6926,7 +6926,9 @@ def test_manual_discharge_above_site_export_limit_stays_feasible(
 
 
 def _manual_discharge_with_solar(module, *, solar, soc, stores_solar, reserve=0.05,
-                                 highs=True, monkeypatch=None):
+                                 highs=True, monkeypatch=None,
+                                 capacity_wh=13_500, publish=False):
+    """Solve a manual discharge; ``publish`` adds the coordinator's final pass."""
     from power_sync.optimization.manual_control import (
         build_manual_control_projection,
     )
@@ -6937,7 +6939,7 @@ def _manual_discharge_with_solar(module, *, solar, soc, stores_solar, reserve=0.
     start = datetime(2026, 12, 27, 23, 10, tzinfo=timezone.utc)
     timestamps = [start + timedelta(minutes=5 * idx) for idx in range(n)]
     optimizer = module.BatteryOptimizer(
-        capacity_wh=13_500, max_charge_w=5_000, max_discharge_w=11_500,
+        capacity_wh=capacity_wh, max_charge_w=5_000, max_discharge_w=11_500,
         max_grid_export_w=5_000, backup_reserve=reserve,
         hardware_reserve=reserve, efficiency=0.89, interval_minutes=5,
         horizon_hours=8, terminal_weight=0.3, allow_greedy_fallback=not highs,
@@ -6947,18 +6949,69 @@ def _manual_discharge_with_solar(module, *, solar, soc, stores_solar, reserve=0.
             "active": True, "type": "discharge", "source": "user",
             "expires_at": start + timedelta(hours=4), "power_w": 11_500,
         },
-        timestamps, current_soc=soc, capacity_wh=13_500, max_charge_w=5_000,
+        timestamps, current_soc=soc, capacity_wh=capacity_wh, max_charge_w=5_000,
         max_discharge_w=11_500, hardware_reserve=reserve, efficiency=0.89,
         interval_minutes=5, stores_solar_above_export_limit=stores_solar,
     )
     solar_kw = solar if isinstance(solar, list) else [solar] * n
-    return optimizer.optimize(
+    result = optimizer.optimize(
         import_prices=[0.17] * n, export_prices=[0.05] * n,
         solar_forecast=solar_kw, load_forecast=[1.4] * n, current_soc=soc,
         allow_battery_export=[True] * n, allow_grid_charge=True,
         grid_charge_allowed=[True] * n, schedule_timestamps=timestamps,
         manual_control=projection.optimizer_payload(),
     )
+    if not publish:
+        return result
+    return optimizer.reconcile_result_with_schedule(
+        result, result.schedule, import_prices=[0.17] * n,
+        export_prices=[0.05] * n, solar=solar_kw, load=[1.4] * n,
+        initial_soc=soc,
+    )
+
+
+@pytest.mark.parametrize("highs", [True, False])
+def test_published_manual_discharge_keeps_solar_above_the_export_limit(
+    battery_optimizer_module, monkeypatch, highs,
+):
+    """Ticket 271: the final schedule pass must not drop the stored solar."""
+    if highs and not battery_optimizer_module.HIGHS_AVAILABLE:
+        pytest.skip("requires HiGHS LP solver")
+    # 3 h with surplus above the 5 kW limit, then 1 h that leaves room under it.
+    solar = [8.4] * 36 + [3.4] * 60
+    kwargs = dict(
+        solar=solar, soc=0.54, stores_solar=True, highs=highs,
+        monkeypatch=monkeypatch, capacity_wh=14_100,
+    )
+    solved = _manual_discharge_with_solar(battery_optimizer_module, **kwargs)
+    result = _manual_discharge_with_solar(
+        battery_optimizer_module, publish=True, **kwargs,
+    )
+
+    actions = result.schedule.actions
+    # 8.4 kW solar - 1.4 kW home - 5 kW export limit leaves 2 kW to store.
+    assert actions[0].action == "export"
+    assert actions[0].battery_charge_w == pytest.approx(2_000, abs=1)
+    assert actions[35].soc == pytest.approx(0.54 + 6 * 0.89 / 14.1, abs=0.005)
+    assert result.grid_export_w[:36] == pytest.approx([5_000] * 36, abs=1)
+    assert actions[36].battery_charge_w == 0
+    assert actions[36].battery_discharge_w == pytest.approx(3_000, abs=1)
+    assert [a.soc for a in actions[:48]] == pytest.approx(
+        [a.soc for a in solved.schedule.actions[:48]], abs=0.005
+    )
+
+
+def test_published_manual_discharge_never_charges_other_systems(
+    battery_optimizer_module,
+):
+    if not battery_optimizer_module.HIGHS_AVAILABLE:
+        pytest.skip("requires HiGHS LP solver")
+    result = _manual_discharge_with_solar(
+        battery_optimizer_module, solar=8.4, soc=0.54, stores_solar=False,
+        publish=True,
+    )
+
+    assert all(a.battery_charge_w == 0 for a in result.schedule.actions[:48])
 
 
 @pytest.mark.parametrize("highs", [True, False])
