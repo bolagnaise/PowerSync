@@ -41,7 +41,7 @@ def test_solar_string_v1r_path_uses_local_ttl_and_skips_loopback():
     assert "not is_loopback_host(local_ip)" in method_source
     assert "_sign_in_thread, 300" in method_source
     assert "if not allow_cloud or not fleet_token" in method_source
-    assert "_b64.b64encode(signed_cloud)" in method_source
+    assert "device_command_body(fleet_base, din, signed_cloud)" in method_source
 
 
 FLEET_SPACING = {

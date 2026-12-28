@@ -63,7 +63,8 @@ _LAST_DISPATCH_REFUSAL: contextvars.ContextVar[dict[str, Any] | None] = contextv
 # google.rpc PERMISSION_DENIED: "authorized client: operation 1770 not granted".
 _PERMISSION_DENIED = 7
 # Fleet relay answers that mean the command never reached the gateway.
-_RELAY_REJECTED_STATUSES = frozenset({400, 401, 403, 404, 422})
+# 402 is Teslemetry's "out of credits".
+_RELAY_REJECTED_STATUSES = frozenset({400, 401, 402, 403, 404, 422})
 
 
 def manual_backup_matches_window(snapshot, end_ts, fingerprint=None):

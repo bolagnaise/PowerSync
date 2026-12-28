@@ -11,6 +11,7 @@ import base64
 import json
 import logging
 from typing import Any
+from urllib.parse import urlsplit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -424,6 +425,25 @@ def normalize_legacy_pvac_strings(data: dict[str, Any]) -> dict[str, Any] | None
 _SIGNATURE_TYPE_RSA = 7
 _DOMAIN_ENERGY_DEVICE = 7
 _TAG_END = 0xFF
+
+_TESLEMETRY_HOST = "api.teslemetry.com"
+
+
+def device_command_body(api_base: str, din: str, signed: bytes) -> dict[str, Any]:
+    """Build the ``device_command`` JSON body for the provider behind ``api_base``.
+
+    Tesla Fleet, and the PowerSync proxy in front of it, want the fields inside
+    ``data``. Teslemetry takes them flat and adds Tesla's ``data`` wrapper
+    itself, so sending it there would nest the command where nothing reads it.
+    """
+    body: dict[str, Any] = {
+        "target_id": din,
+        "routable_message": base64.b64encode(signed).decode("ascii"),
+        "identifier_type": 1,  # gateway DIN
+    }
+    if urlsplit(api_base).hostname == _TESLEMETRY_HOST:
+        return body
+    return {"data": {**body, "command_timeout_s": 10}}
 
 
 def build_signed_routable_message(
