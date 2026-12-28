@@ -25140,6 +25140,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "reason": "disabled",
                 },
             )
+        if getattr(getattr(self, "_load_estimator", None), "away_mode", False):
+            # An empty home needs less stored energy, so export runs to the
+            # reserve instead of stopping at the day's costs. The saved Cost
+            # Neutral choice applies again when Away Mode ends.
+            return (
+                None,
+                {
+                    "enabled": True,
+                    "effective_mode": "standard",
+                    "reason": "paused_for_away_mode",
+                    "paused_for_away_mode": True,
+                },
+            )
 
         n = min(
             len(timestamps),
@@ -26151,7 +26164,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         queued = getattr(self, "_economic_replan_pending", False)
         if not queued and started_at is None:
             return None
-        if self.cost_neutral_enabled:
+        if self.cost_neutral_enabled and not self.away_mode:
             mode = "cost_neutral"
         else:
             mode = "profit_max" if self.profit_max_mode else "standard"

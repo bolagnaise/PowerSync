@@ -1957,6 +1957,7 @@ const PS_PROFIT_MAX_REQ = {
 
 // Cost Neutral progress for today, from the latest plan.
 const PS_COST_NEUTRAL_STATUS = {
+  paused_for_away_mode: 'Paused while Away Mode is on. The plan exports down to your reserve whenever it pays.',
   pending_solve: 'Waiting for the next plan.',
   covered: 'Planned battery exports cover the rest of today’s costs.',
   already_covered_by_measured_or_natural_export: 'Today’s costs are already covered, so no battery export is needed.',

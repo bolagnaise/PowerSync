@@ -205,6 +205,14 @@ and two-day plans. Solar headroom, export limits and separate daily budgets can
 still make some lower-rate exports useful; Cost Neutral is not a battery-life
 optimization mode.
 
+### Cost Neutral and Away Mode
+
+Cost Neutral pauses while Away Mode is on. An empty home needs less stored
+energy, so the plan runs as Standard and exports down to the export floor
+whenever it pays, instead of stopping once the day's costs are covered. The
+reserve, Auto-Apply, export limits and Block battery export still apply. Your
+Cost Neutral choice stays saved and applies again when you turn Away Mode off.
+
 ### Cost Neutral daily target
 
 By default Cost Neutral aims to cover the daily supply charge plus the day's
