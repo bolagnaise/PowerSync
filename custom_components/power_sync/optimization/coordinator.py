@@ -8526,34 +8526,34 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 and capacity == discharge_run["capacity_wh"]
                 and target_kwh <= discharge_run["opening_total"] + 1e-6
             ):
-                # Export spends solar first and the rest of a discharge draws
-                # every origin proportionally, so the whole continuous discharge
-                # is the opening mix, less the exported solar, scaled to the
-                # current SOC. Reconciling each lagging SOC step separately
-                # re-added measured energy as unknown and then trimmed it again,
-                # moving solar and grid origin into unknown on every step.
-                exported_solar = min(
-                    discharge_run["exported_solar"],
-                    discharge_run["opening_solar"],
-                    max(0.0, discharge_run["opening_total"] - target_kwh),
+                # The run keeps the mix left after its measured deductions, in
+                # the order they happened. Reconciling each lagging SOC step
+                # separately re-added measured energy as unknown and then
+                # trimmed it again, moving solar and grid origin into unknown
+                # on every step. Energy the SOC has not released yet comes
+                # from the opening mix instead, so no origin can ever grow.
+                mix_total = sum(
+                    discharge_run[key] for key in ("solar", "grid", "unknown")
                 )
-                remaining_total = discharge_run["opening_total"] - exported_solar
-                fraction = (
-                    max(0.0, min(1.0, target_kwh / remaining_total))
-                    if remaining_total > 1e-9 else 0.0
-                )
-                self._battery_provenance_solar_kwh = (
-                    discharge_run["opening_solar"] - exported_solar
-                ) * fraction
-                self._battery_provenance_grid_kwh = (
-                    discharge_run["opening_grid"] * fraction
-                )
-                self._battery_provenance_unknown_kwh = (
-                    discharge_run["opening_unknown"] * fraction
-                )
-                self._battery_provenance_grid_cost = (
-                    discharge_run["opening_cost"] * fraction
-                )
+                pending = discharge_run["opening_total"] - mix_total
+                restore = scale = 0.0
+                if target_kwh >= mix_total:
+                    scale = 1.0
+                    if pending > 1e-9:
+                        restore = min(1.0, (target_kwh - mix_total) / pending)
+                elif mix_total > 1e-9:
+                    scale = target_kwh / mix_total
+
+                def _reconciled(key: str) -> float:
+                    left = discharge_run[key]
+                    return left * scale + restore * (
+                        discharge_run[f"opening_{key}"] - left
+                    )
+
+                self._battery_provenance_solar_kwh = _reconciled("solar")
+                self._battery_provenance_grid_kwh = _reconciled("grid")
+                self._battery_provenance_unknown_kwh = _reconciled("unknown")
+                self._battery_provenance_grid_cost = _reconciled("cost")
             else:
                 self._battery_provenance_discharge_run = None
 
@@ -8612,10 +8612,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # A solar-backed export must spend its measured source, rather than
         # retaining a proportional solar credit to promise again next solve.
         # Spend it even across a gap; any replacement SOC is then unknown.
+        measured_discharge = discharge
+        battery_export = _nonnegative_finite_number(battery_export_kwh) or 0.0
         solar_export = min(
             self._battery_provenance_solar_kwh,
             discharge,
-            _nonnegative_finite_number(battery_export_kwh) or 0.0,
+            battery_export,
         )
         opening_solar = self._battery_provenance_solar_kwh
         opening_total = self._battery_provenance_total_kwh()
@@ -8645,9 +8647,25 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "opening_grid": self._battery_provenance_grid_kwh,
                     "opening_unknown": self._battery_provenance_unknown_kwh,
                     "opening_cost": self._battery_provenance_grid_cost,
-                    "exported_solar": 0.0,
+                    "solar": opening_solar,
+                    "grid": self._battery_provenance_grid_kwh,
+                    "unknown": self._battery_provenance_unknown_kwh,
+                    "cost": self._battery_provenance_grid_cost,
                 }
-            discharge_run["exported_solar"] += solar_export
+            # Exported energy spends the solar left in this mix first; the
+            # rest of the discharge draws on every origin in proportion.
+            run_solar_export = min(
+                discharge_run["solar"], battery_export, measured_discharge
+            )
+            discharge_run["solar"] -= run_solar_export
+            run_total = sum(discharge_run[key] for key in ("solar", "grid", "unknown"))
+            if run_total > 1e-9:
+                run_ratio = max(
+                    0.0,
+                    1.0 - (measured_discharge - run_solar_export) / run_total,
+                )
+                for key in ("solar", "grid", "unknown", "cost"):
+                    discharge_run[key] *= run_ratio
         if discharge <= 1e-9 and solar_export <= 1e-9 and solar_charge + grid_charge > 1e-9:
             charge_run = getattr(self, "_battery_provenance_charge_run", None)
             if charge_run is None or charge_run["capacity_wh"] != capacity_wh:

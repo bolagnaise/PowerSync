@@ -159,3 +159,22 @@ def test_stepped_soc_never_adds_unknown_energy_while_discharging(
     # 25 kWh out: exported solar is gone first, the rest is proportional.
     if export_share == 1.0:
         assert coordinator._battery_provenance_solar_kwh == pytest.approx(0.0, abs=0.01)
+
+
+def test_export_after_home_use_does_not_bring_back_used_solar(opt_module):
+    """10 kWh feeds the home, then the last 5 kWh of solar is exported."""
+    coordinator = _provenance_coordinator(opt_module)
+    coordinator._battery_provenance_available = True
+    coordinator._battery_provenance_solar_kwh = 10.0
+    coordinator._battery_provenance_grid_kwh = 10.0
+    coordinator._battery_provenance_grid_cost = 5.0
+    for discharge, export, left in ((10.0, 0.0, 10.0), (5.0, 5.0, 5.0)):
+        coordinator._record_battery_provenance_interval(
+            solar_charge_kwh=0.0, grid_charge_kwh=0.0, grid_charge_cost=0.0,
+            discharge_kwh=discharge, battery_export_kwh=export,
+            current_soc=left / 54, capacity_wh=CAPACITY_WH, telemetry_gap=False,
+        )
+    assert coordinator._battery_provenance_solar_kwh == pytest.approx(0.0)
+    assert coordinator._battery_provenance_grid_kwh == pytest.approx(5.0)
+    assert coordinator._battery_provenance_grid_cost == pytest.approx(2.5)
+    assert coordinator._battery_provenance_unknown_kwh == pytest.approx(0.0)
