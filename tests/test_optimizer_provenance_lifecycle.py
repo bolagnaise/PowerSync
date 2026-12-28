@@ -215,6 +215,7 @@ def test_optimizer_solves_preserve_origin_until_soc_catches_up(opt_module, monke
              "data": {"battery_level": 50.0, "battery_power": power,
                       "solar_power": max(0.0, -power), "grid_power": 0.0}}
     coordinator = _charging_solve_coordinator(opt_module, monkeypatch, clock)
+    coordinator._config.backup_reserve = 0.0  # price the whole ledger, none held in reserve
     _run_to_acquisition_cost(coordinator)
     coordinator._battery_provenance_available = True
     coordinator._battery_provenance_solar_kwh = 4.5

@@ -8675,6 +8675,24 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self._schedule_battery_provenance_save()
 
+    def _acquisition_reserve_ratio(self) -> float:
+        """Return the lowest level any export floor can reach in this plan."""
+        reserve = self._reserve_ratio(
+            getattr(self._config, "backup_reserve", None), 0.0
+        ) or 0.0
+        if self.auto_apply_reserve_enabled:
+            # Pre-refill easing can lower the Auto-Apply floor to this minimum.
+            reserve = min(
+                reserve,
+                self._reserve_ratio(
+                    getattr(self, "_manual_backup_reserve", None), reserve
+                ),
+            )
+        calibration_floor = getattr(self, "_calibration_reserve_override", None)
+        if calibration_floor is not None:
+            reserve = min(reserve, calibration_floor)
+        return max(0.0, reserve)
+
     def _acquisition_cost_for_run(
         self,
         *,
@@ -8849,12 +8867,32 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             persistent_total_kwh = solar_kwh + persistent_grid_kwh + unknown_kwh
             if persistent_total_kwh > 1e-6:
+                # Forced export never goes below the reserve, so energy of
+                # unknown origin is counted there first and only the rest can
+                # be sold. Averaging all of it in raised the cost as exports
+                # spent the cheap energy, and one cent over the export price
+                # then cancelled the whole evening's export.
+                exportable_unknown_kwh = max(
+                    0.0,
+                    unknown_kwh
+                    - self._acquisition_reserve_ratio()
+                    * max(0.0, float(capacity_wh))
+                    / 1000.0,
+                )
+                exportable_kwh = (
+                    solar_kwh + persistent_grid_kwh + exportable_unknown_kwh
+                )
+                if exportable_kwh <= 1e-6:
+                    exportable_unknown_kwh = unknown_kwh
+                    exportable_kwh = persistent_total_kwh
                 return _finish(
                     (
-                        persistent_grid_cost + unknown_kwh * median_import_cost
+                        persistent_grid_cost
+                        + exportable_unknown_kwh * median_import_cost
                     )
-                    / persistent_total_kwh,
+                    / exportable_kwh,
                     "persistent_provenance",
+                    unknown_carry_over_kwh=exportable_unknown_kwh,
                     persistent_solar_kwh=solar_kwh,
                     persistent_grid_kwh=persistent_grid_kwh,
                     persistent_grid_cost=persistent_grid_cost,
