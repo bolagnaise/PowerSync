@@ -126,3 +126,36 @@ def test_battery_of_only_unknown_energy_keeps_the_import_price(opt_module):
     coordinator._battery_provenance_grid_cost = 0.0
     assert _cost(coordinator, soc=5 / 54) == pytest.approx(IMPORT)
     assert coordinator._last_acquisition_cost_known_zero is False
+
+
+@pytest.mark.parametrize("export_share", [0.0, 0.001, 0.85, 1.0])
+def test_stepped_soc_never_adds_unknown_energy_while_discharging(
+    opt_module, export_share,
+):
+    """SOC arrives in steps behind the meter; the gap is not new energy."""
+    coordinator = _provenance_coordinator(opt_module)
+    coordinator._battery_provenance_available = True
+    coordinator._battery_provenance_solar_kwh = 20.0
+    coordinator._battery_provenance_grid_kwh = 20.0
+    coordinator._battery_provenance_unknown_kwh = 1.0
+    energy = 41.0
+    coordinator._reconcile_battery_provenance(
+        energy / 54, CAPACITY_WH, reason="startup"
+    )
+    previous = coordinator._battery_provenance_unknown_kwh
+    for _ in range(300):
+        energy -= 10 / 120  # 10 kW for 30 seconds
+        shown = min(41.0, (int(energy / 0.27) + 1) * 0.27)  # 0.5% SOC steps
+        coordinator._record_battery_provenance_interval(
+            solar_charge_kwh=0.0, grid_charge_kwh=0.0, grid_charge_cost=0.0,
+            discharge_kwh=10 / 120, battery_export_kwh=export_share * 10 / 120,
+            current_soc=shown / 54, capacity_wh=CAPACITY_WH, telemetry_gap=False,
+        )
+        # Scaling back to a lagging SOC may restore part of the opening mix,
+        # but never more than was there before the discharge.
+        assert coordinator._battery_provenance_unknown_kwh <= 1.0 + 1e-9
+        assert coordinator._battery_provenance_total_kwh() <= shown + 0.3
+    assert coordinator._battery_provenance_unknown_kwh <= previous
+    # 25 kWh out: exported solar is gone first, the rest is proportional.
+    if export_share == 1.0:
+        assert coordinator._battery_provenance_solar_kwh == pytest.approx(0.0, abs=0.01)
