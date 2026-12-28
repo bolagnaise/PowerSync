@@ -3294,9 +3294,14 @@ def test_configured_optimizer_builds_and_publishes_without_solar_runtime(
             coordinator._last_controlled_calibration = {
                 "phase": "draining", "reserve_override_active": False,
             }
+            coordinator._calibration_reserve_override = 0.05
             return drain_ceilings, refill_floors
 
         coordinator._controlled_calibration_targets = calibration_targets
+        # The energy below the normal reserve becomes exportable in this solve.
+        coordinator._acquisition_cost_for_run = lambda **kwargs: (
+            0.31 if coordinator._acquisition_reserve_ratio() <= 0.05 else 0.20
+        )
     coordinator._should_spread_import_schedule = lambda: False
     coordinator._should_spread_export_schedule = lambda: False
     coordinator._should_apply_offgrid_overlay = lambda: False
@@ -3384,6 +3389,7 @@ def test_configured_optimizer_builds_and_publishes_without_solar_runtime(
         args = solve_calls[0]
         status = coordinator._last_controlled_calibration
         assert drain_ceilings in args and refill_floors in args
+        assert args[6] == 0.31  # priced against the floor this solve uses
         # Cost Neutral is paused for the drain; the effective goal remains.
         assert not any(isinstance(arg, cost_neutral.CostNeutralPlan) for arg in args)
         assert status.get("cost_neutral_paused", False) is with_cost_neutral

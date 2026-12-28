@@ -8536,17 +8536,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     discharge_run[key] for key in ("solar", "grid", "unknown")
                 )
                 pending = discharge_run["opening_total"] - mix_total
-                restore = scale = 0.0
+                restore = 0.0
                 if target_kwh >= mix_total:
-                    scale = 1.0
                     if pending > 1e-9:
                         restore = min(1.0, (target_kwh - mix_total) / pending)
                 elif mix_total > 1e-9:
-                    scale = target_kwh / mix_total
+                    # SOC fell further than the meter measured. Keep that trim
+                    # in the run, or later exports would spend solar that has
+                    # already left the battery.
+                    for key in ("solar", "grid", "unknown", "cost"):
+                        discharge_run[key] *= target_kwh / mix_total
 
                 def _reconciled(key: str) -> float:
                     left = discharge_run[key]
-                    return left * scale + restore * (
+                    return left + restore * (
                         discharge_run[f"opening_{key}"] - left
                     )
 
@@ -9789,10 +9792,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Use measured grid cost for grid-charged energy, blend measured
             # solar charging with conservative unknown carry-over, and use the
             # median import proxy when today's provenance is unavailable.
+            acquisition_reference_prices = (
+                self._acquisition_reference_prices_for_run(import_prices)
+            )
+            acquisition_reserve = self._acquisition_reserve_ratio()
             acq_cost = self._acquisition_cost_for_run(
-                import_prices=self._acquisition_reference_prices_for_run(
-                    import_prices
-                ),
+                import_prices=acquisition_reference_prices,
                 current_soc=soc,
                 capacity_wh=capacity,
             )
@@ -10182,6 +10187,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 grid_charge_allowed=grid_charge_allowed,
             )
             await self._async_save_controlled_calibration_state()
+            if self._acquisition_reserve_ratio() != acquisition_reserve:
+                # Calibration just moved the floor this solve can export to.
+                acq_cost = self._acquisition_cost_for_run(
+                    import_prices=acquisition_reference_prices,
+                    current_soc=soc,
+                    capacity_wh=capacity,
+                )
             if self._calibration_pauses_cost_neutral(
                 cost_neutral_plan, calibration_soc_ceilings, cost_neutral_status,
             ):

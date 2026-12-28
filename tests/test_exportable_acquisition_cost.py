@@ -161,14 +161,22 @@ def test_stepped_soc_never_adds_unknown_energy_while_discharging(
         assert coordinator._battery_provenance_solar_kwh == pytest.approx(0.0, abs=0.01)
 
 
-def test_export_after_home_use_does_not_bring_back_used_solar(opt_module):
-    """10 kWh feeds the home, then the last 5 kWh of solar is exported."""
+@pytest.mark.parametrize("metered_home_use", [10.0, 5.0])
+def test_export_after_home_use_does_not_bring_back_used_solar(
+    opt_module, metered_home_use,
+):
+    """10 kWh feeds the home, then the last 5 kWh of solar is exported.
+
+    The battery level is right even when the meter misses part of the use.
+    """
     coordinator = _provenance_coordinator(opt_module)
     coordinator._battery_provenance_available = True
     coordinator._battery_provenance_solar_kwh = 10.0
     coordinator._battery_provenance_grid_kwh = 10.0
     coordinator._battery_provenance_grid_cost = 5.0
-    for discharge, export, left in ((10.0, 0.0, 10.0), (5.0, 5.0, 5.0)):
+    for discharge, export, left in (
+        (metered_home_use, 0.0, 10.0), (5.0, 5.0, 5.0),
+    ):
         coordinator._record_battery_provenance_interval(
             solar_charge_kwh=0.0, grid_charge_kwh=0.0, grid_charge_cost=0.0,
             discharge_kwh=discharge, battery_export_kwh=export,
