@@ -5007,9 +5007,13 @@ class BatteryOptimizer:
                 continue
             blocked = idx < len(block_battery_charge) and block_battery_charge[idx]
             if not blocked:
-                # During a profitable-export slot the battery exports rather
-                # than charges, so it adds no recovery headroom.
-                blocked = export_profitable or priority_export
+                # While export is allowed the battery exports rather than
+                # charges, so the slot adds no recovery headroom. A slot still
+                # below its floor cannot export, so its charging does count.
+                # Skipping it whenever export merely looked profitable left
+                # nothing to recover with once stored energy cost less than
+                # every feed-in price, and cancelled all export (ticket 244).
+                blocked = recovered[-1]
             if blocked:
                 continue
             solar_only_charge_kw = self._charge_limit_kw(load[idx], solar[idx], False)
