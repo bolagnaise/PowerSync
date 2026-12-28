@@ -429,6 +429,11 @@ _TAG_END = 0xFF
 _TESLEMETRY_HOST = "api.teslemetry.com"
 
 
+def is_teslemetry_base(api_base: str) -> bool:
+    """Whether this API base is Teslemetry rather than Tesla Fleet or the proxy."""
+    return urlsplit(api_base).hostname == _TESLEMETRY_HOST
+
+
 def device_command_body(api_base: str, din: str, signed: bytes) -> dict[str, Any]:
     """Build the ``device_command`` JSON body for the provider behind ``api_base``.
 
@@ -441,7 +446,7 @@ def device_command_body(api_base: str, din: str, signed: bytes) -> dict[str, Any
         "routable_message": base64.b64encode(signed).decode("ascii"),
         "identifier_type": 1,  # gateway DIN
     }
-    if urlsplit(api_base).hostname == _TESLEMETRY_HOST:
+    if is_teslemetry_base(api_base):
         return body
     return {"data": {**body, "command_timeout_s": 10}}
 

@@ -253,6 +253,39 @@ def test_each_provider_gets_the_device_command_body_it_reads(monkeypatch, base, 
         assert body == {"data": {**fields, "command_timeout_s": 10}}
 
 
+def test_teslemetry_pairing_check_uses_its_decoded_client_list(monkeypatch):
+    import aiohttp
+
+    client_mod = importlib.import_module(f"{_PKG}.powerwall_local.client")
+    client = client_mod.PowerwallLocalClient.__new__(client_mod.PowerwallLocalClient)
+    client._fleet_api_base, client._fleet_api_token, client._energy_site_id = _TESLEMETRY, "token", 123
+    ours = base64.b64encode(b"our-key").decode()
+    urls = []
+
+    class Reply:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def json(self):
+            return {"response": {"clients": [
+                {"public_key": base64.b64encode(b"other").decode(), "state": 2},
+                {"public_key": ours, "state": 3}]}}
+
+    class Session(Reply):
+        def get(self, url, **_kwargs):
+            urls.append(url)
+            return Reply()
+
+    monkeypatch.setattr(aiohttp, "ClientSession", Session)
+    assert asyncio.run(client._verify_pairing_cloud(ours)) == 3
+    assert urls == [f"{_TESLEMETRY}/api/1/energy_sites/123/command/authorized_clients"]
+
+
 @async_test
 async def test_an_unacknowledged_cloud_command_stays_uncertain():
     """A 5xx or empty reply may follow a command the gateway ran: no refusal is invented."""

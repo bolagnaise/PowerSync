@@ -100,6 +100,8 @@ sys.modules[f"{LOCAL_PKG}.exceptions"] = exceptions_stub
 fleet_stub = types.ModuleType(f"{LOCAL_PKG}.fleet_api_bms")
 fleet_stub.build_device_controller_query_envelope = lambda din: b""
 fleet_stub.parse_device_controller_response = lambda b: None
+fleet_stub.device_command_body = lambda base, din, signed: {}
+fleet_stub.is_teslemetry_base = lambda base: False
 sys.modules[f"{LOCAL_PKG}.fleet_api_bms"] = fleet_stub
 
 # Stub signaling.

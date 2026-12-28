@@ -62,6 +62,7 @@ from .coordinator import PowerwallLocalCoordinator
 from .curtailment_fallback import get_fallback as _get_curtailment_fallback
 from .exceptions import PowerwallLocalError, PowerwallPairingError, PowerwallUnreachableError
 from ..powerwall_host import local_battery_dispatch_configured, normalize_powerwall_gateway_host
+from .gateway_lookup import find_gateway_address
 from .pairing import PowerwallPairingManager
 from .route_lock import BatteryRouteLock
 from .transport import get_insecure_ssl_context
@@ -610,8 +611,14 @@ class PowerwallPairStartView(HomeAssistantView):
 
         from ..powerwall_control_http import controlled_session
         session = controlled_session(self._hass, async_get_clientsession(self._hass), entry_id=entry.entry_id)
+        provider = entry.data.get(CONF_TESLA_API_PROVIDER, TESLA_PROVIDER_TESLEMETRY)
 
         async def _on_success(result):
+            found_ip = None
+            if provider == TESLA_PROVIDER_TESLEMETRY and not _has_gateway_ip(entry):
+                found_ip = await find_gateway_address(
+                    async_get_clientsession(self._hass), api_base=base, token=token,
+                    site_id=result.energy_site_id)
             # Native control may have acquired a restore owner while the
             # asynchronous pairing handshake waited for its physical toggle.
             async with _pairing_configuration_change(self._hass, entry):
@@ -627,6 +634,10 @@ class PowerwallPairStartView(HomeAssistantView):
                     CONF_POWERWALL_LOCAL_DIN: result.din,
                     CONF_POWERWALL_LOCAL_ENERGY_SITE_ID: result.energy_site_id,
                 }
+                # The owner may have entered an address while the lookup ran.
+                if found_ip and not _has_gateway_ip(entry):
+                    updated[CONF_POWERWALL_LOCAL_IP] = found_ip
+                    _LOGGER.info("Found the Powerwall gateway on the home network at %s", found_ip)
                 self._hass.config_entries.async_update_entry(entry, data=updated)
                 _schedule_local_coordinator_warmup(self._hass, entry)
 
@@ -634,7 +645,7 @@ class PowerwallPairStartView(HomeAssistantView):
             session,
             base,
             token,
-            provider=entry.data.get(CONF_TESLA_API_PROVIDER, TESLA_PROVIDER_TESLEMETRY),
+            provider=provider,
             energy_site_id=site_id,
             window_seconds=POWERWALL_PAIRING_WINDOW_SECONDS,
             on_success=_on_success,

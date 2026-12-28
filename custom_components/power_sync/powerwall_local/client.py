@@ -30,6 +30,7 @@ from .exceptions import (
 from .fleet_api_bms import (
     build_device_controller_query_envelope,
     device_command_body,
+    is_teslemetry_base,
     parse_device_controller_response,
 )
 from ..powerwall_host import normalize_powerwall_gateway_host
@@ -37,7 +38,7 @@ from .normalization import (
     native_grid_charging_reading,
     normalize_local_soc_percent,
 )
-from .pairing import _authorization_command_payload
+from .pairing import _authorization_command_payload, _extract_teslemetry_client_state
 from .signaling import TeslaSignalingClient
 from .transport import TEDAPIv1rTransport
 
@@ -392,19 +393,29 @@ class PowerwallLocalClient:
             "list_authorized_clients_request",
             {"list_authorized_clients_request": {}},
         )
+        teslemetry = is_teslemetry_base(self._fleet_api_base)
 
         try:
             async with aiohttp.ClientSession() as sess:
-                async with sess.post(
-                    url, json=payload, headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=15),
-                ) as resp:
+                timeout = aiohttp.ClientTimeout(total=15)
+                # Teslemetry has its own decoded route for this read.
+                request = (
+                    sess.get(f"{url}/authorized_clients", headers=headers, timeout=timeout)
+                    if teslemetry
+                    else sess.post(url, json=payload, headers=headers, timeout=timeout)
+                )
+                async with request as resp:
                     if resp.status != 200:
                         return None
                     data = await resp.json()
         except Exception as err:
             _LOGGER.warning("verify_pairing: request failed: %s", err)
             return None
+
+        if teslemetry:
+            state = _extract_teslemetry_client_state(data, base64.b64decode(our_pubkey_b64))
+            _LOGGER.info("verify_pairing: our key via Teslemetry — state=%s", state)
+            return state
 
         # Extract clients list from response
         clients: list[dict] = []
