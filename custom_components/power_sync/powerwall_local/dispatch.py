@@ -87,6 +87,7 @@ async def write_config_confirmed(
         try:
             result = await transport.write_config(
                 din, updates, before_write=before_write, before_submit=stage,
+                raise_rejected=True,
             )
         except BaseException as err:
             if completed is not None:

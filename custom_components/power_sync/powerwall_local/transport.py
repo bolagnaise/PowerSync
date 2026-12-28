@@ -114,6 +114,12 @@ def backup_window_available(snapshot, start, end):
     return True
 
 
+# Status codes that mean the gateway did not apply a settings update: invalid
+# argument, not found, already exists, permission denied, failed precondition,
+# aborted, out of range, unimplemented and unauthenticated.
+_CONFIG_WRITE_REJECTED_CODES = frozenset({3, 5, 6, 7, 9, 10, 11, 12, 16})
+
+
 def _mutation_label(envelope_bytes: bytes) -> str | None:
     """Exempt proven read envelopes; unknown wire messages are mutations.
 
@@ -613,25 +619,39 @@ class TEDAPIv1rTransport:
     async def write_config(self, din: str, updates: dict[str, Any], *, before_write: Callable[[], None] | None = None,
                            validate_config: Callable[[dict[str, Any]], bool] | None = None,
                            before_submit: Callable[[int], Awaitable[None]] | None = None,
-                           validate_document=None, strict_json=False) -> bool:
-        """Serialize the full config read/merge/write across one physical site."""
+                           validate_document=None, strict_json=False,
+                           raise_rejected: bool = False) -> bool:
+        """Serialize the full config read/merge/write across one physical site.
+
+        With ``raise_rejected``, a gateway error that proves this update was
+        not applied raises ``PowerwallWriteRejected`` instead of returning
+        ``False``, so its caller can retire the pending submission.
+        """
+        rejected: list[int] = []
         async def transaction():
             return await self._write_config(din, updates, before_write=before_write,
                                            validate_config=validate_config, before_submit=before_submit,
                                            **({"validate_document": validate_document} if validate_document is not None else {}),
-                                           **({"strict_json": True} if strict_json else {}))
+                                           **({"strict_json": True} if strict_json else {}),
+                                           **({"rejected": rejected} if raise_rejected else {}))
         site = getattr(self, "_site_control", None)
         if site is not None:
-            return await site.run_write("local_config_transaction", transaction,
-                                        is_current=getattr(self, "_control_current", None),
-                                        identity=getattr(self, "_control_identity", None),
-                                        entry_id=getattr(self, "_control_entry_id", None))
-        return await transaction()
+            result = await site.run_write("local_config_transaction", transaction,
+                                          is_current=getattr(self, "_control_current", None),
+                                          identity=getattr(self, "_control_identity", None),
+                                          entry_id=getattr(self, "_control_entry_id", None))
+        else:
+            result = await transaction()
+        # Raised after the site receipt settles: a refusal is a known result.
+        if rejected:
+            raise PowerwallWriteRejected(f"Gateway error {rejected[0]}")
+        return result
 
     async def _write_config(self, din: str, updates: dict[str, Any], *, before_write: Callable[[], None] | None = None,
                             validate_config: Callable[[dict[str, Any]], bool] | None = None,
                             before_submit: Callable[[int], Awaitable[None]] | None = None,
-                            validate_document=None, strict_json=False) -> bool:
+                            validate_document=None, strict_json=False,
+                            rejected: list[int] | None = None) -> bool:
         """Read-modify-write ``config.json`` via FileStore updateFileRequest.
 
         ``updates`` keys use dotted paths, eg ``site_info.default_real_mode``.
@@ -709,14 +729,37 @@ class TEDAPIv1rTransport:
         }:
             raise PowerwallWriteRejected(write_resp.fault_name)
         if not write_resp.ok or not write_resp.inner_bytes:
+            _LOGGER.warning(
+                "Powerwall settings update reply had no result: ok=%s http=%s fault=%s",
+                write_resp.ok, write_resp.http_status, write_resp.fault_name,
+            )
             return False
         try:
             wenv = transport_pb2.MessageEnvelope()
             wenv.ParseFromString(write_resp.inner_bytes)
-            return (wenv.HasField("filestore")
-                    and wenv.filestore.WhichOneof("message") == "update_file_response")
+            if (wenv.HasField("filestore")
+                    and wenv.filestore.WhichOneof("message") == "update_file_response"):
+                return True
+            status = (wenv.common.error_response.status
+                      if wenv.HasField("common") and wenv.common.HasField("error_response") else None)
+            code = status.code if status is not None else None
+            message = (" ".join(status.message.replace(din, "[gateway]").split())[:160]
+                       if status is not None else None)
+            _LOGGER.warning(
+                "Powerwall settings update not confirmed by gateway: envelope_fields=%s "
+                "filestore_message=%s error_code=%s message=%r",
+                [field.name for field, _value in wenv.ListFields()][:16],
+                wenv.filestore.WhichOneof("message"), code, message,
+            )
         except Exception:
+            _LOGGER.warning("Powerwall settings update received a malformed gateway reply")
             return False
+        # The gateway answered this exact request with an error that means it
+        # was not applied (for example a changed config hash). Unknown,
+        # timeout, internal and unavailable errors stay unresolved.
+        if rejected is not None and code in _CONFIG_WRITE_REJECTED_CODES:
+            rejected.append(code)
+        return False
 
     async def set_island_mode(
         self,

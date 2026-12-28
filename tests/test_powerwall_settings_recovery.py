@@ -505,7 +505,7 @@ async def test_terminal_receipt_keeps_incident_retained_for_another_pairing():
     ns, runtime, saved, _, _, call = integrated_fixture()
     await call(accept(await call({"operation": "inspect"})))
 
-    async def write_config(din, updates, *, before_submit, before_write):
+    async def write_config(din, updates, *, before_submit, before_write, **_kwargs):
         await before_submit(1)
         before_write()
         # The gateway is re-paired while this request is still in flight.

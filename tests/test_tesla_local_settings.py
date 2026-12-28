@@ -545,7 +545,7 @@ async def test_manual_setting_waits_for_owned_restore_and_retains_its_request(ou
 
 
 def staged_transport(write_result=True, *, submitted=None, release=None, error=None):
-    async def write(din, updates, *, before_write, before_submit):
+    async def write(din, updates, *, before_write, before_submit, **_kwargs):
         await before_submit(int(time.time()) + 1)
         before_write()
         if submitted:
@@ -986,7 +986,7 @@ async def test_store_save_swallowed_failure_cannot_release_or_submit_local_write
     saved.clear()
     runtime["powerwall_settings_pending"] = None
     sent = []
-    async def write(din, updates, *, before_submit, before_write):
+    async def write(din, updates, *, before_submit, before_write, **_kwargs):
         await before_submit(int(time.time())+12)
         before_write()
         sent.append(updates)
@@ -1150,7 +1150,7 @@ async def test_recovery_revokes_an_old_rpc_before_its_actual_send():
     ns, runtime, saved = recovery_context({"force_mode_state": {"saved_operation_mode": "backup"}})
     staged, release = asyncio.Event(), asyncio.Event()
     sent = []
-    async def write(din, updates, *, before_submit, before_write):
+    async def write(din, updates, *, before_submit, before_write, **_kwargs):
         await before_submit(int(time.time()) + 12)
         staged.set()
         await release.wait()
@@ -1429,7 +1429,7 @@ async def test_late_remote_full_file_commit_is_not_misreported_as_settled_by_clo
     ns, runtime, saved = recovery_context({"force_mode_state": {"saved_operation_mode": "backup"}})
     accepted, commit = asyncio.Event(), asyncio.Event()
     gateway = {"default_real_mode": "backup", "export": "pv_only"}
-    async def write(din, updates, *, before_submit, before_write):
+    async def write(din, updates, *, before_submit, before_write, **_kwargs):
         old_snapshot = {**gateway, **updates}
         await before_submit(int(time.time()) + 12)
         before_write()
@@ -1524,7 +1524,7 @@ async def test_lost_signed_response_retains_obligation_across_reload_and_expiry(
 async def test_permission_loss_at_actual_send_is_failure_and_clears_unsent_record():
     allowed = True
     ns, runtime = settings_context()
-    async def write(din, updates, *, before_write, before_submit):
+    async def write(din, updates, *, before_write, before_submit, **_kwargs):
         nonlocal allowed
         await before_submit(int(time.time())+1)
         allowed = False
@@ -2023,7 +2023,7 @@ async def test_new_dcq_with_missing_config_cannot_discard_recent_setting_readbac
     assert "operation_mode" not in runtime["powerwall_setting_observations"]
 
 
-def wire_transport(config, *, fault=None):
+def wire_transport(config, *, fault=None, error_code=None):
     """Real signing and response parsing, with only the HTTP boundary faked."""
     import json
     from test_powerwall_v1r_teslemetry_parity import transport_mod, transport_pb2, _private_key_pem
@@ -2035,6 +2035,11 @@ def wire_transport(config, *, fault=None):
     rejected = signed.RoutableMessage()
     if fault:
         rejected.signed_message_status.message_fault = getattr(signed, fault)
+    if error_code is not None:
+        refusal = transport_pb2.MessageEnvelope()
+        refusal.common.error_response.status.code = error_code
+        refusal.common.error_response.status.message = "file hash changed on din"
+        rejected.protobuf_message_as_bytes = refusal.SerializeToString()
     responses = [read_outer.SerializeToString(), rejected.SerializeToString()]
     class Session:
         def __init__(self):
@@ -2061,6 +2066,41 @@ def use_wire_exception_types(ns, transport_module):
                  "PowerwallAuthError", "PowerwallWriteRejected"):
         ns[name] = getattr(exceptions, name)
     ns["_LOCAL_FALLBACK_EXC"] = (exceptions.PowerwallLocalError, asyncio.TimeoutError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_code,retained", [
+    (3, False), (7, False), (9, False), (10, False),
+    # Unknown, deadline, internal and unavailable do not prove a rejection.
+    (0, True), (2, True), (4, True), (13, True), (14, True),
+])
+async def test_gateway_error_reply_does_not_latch_a_definite_settings_rejection(
+    error_code, retained, caplog,
+):
+    """ticket-206: a refused self-consumption write blocked every later write."""
+    transport, session, mod = wire_transport({"default_real_mode": "backup"}, error_code=error_code)
+    ns, runtime, saved, call = restore_context()
+    use_wire_exception_types(ns, mod)
+    ns["get_local_transport"] = lambda *args: transport
+    load_submission_recorder(ns)
+    cloud = AsyncMock(return_value=True)
+    with caplog.at_level(logging.WARNING):
+        assert await ns["dispatch_powerwall_setting"](ns["hass"], ns["entry"], site_id="site",
+            updates={"default_real_mode": "self_consumption"}, cloud_call=cloud,
+            before_submit=ns["_record_tesla_settings_submission"], is_current=lambda: True,
+            deadline=time.monotonic()+1, label="self-consumption operation mode")
+    assert len(session.posts) == 2
+    cloud.assert_awaited_once()
+    assert bool(saved.get("tesla_settings_pending")) is retained
+    assert bool(runtime.get("powerwall_settings_pending")) is retained
+    assert f"error_code={error_code} message='file hash changed on [gateway]'" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_gateway_error_reply_stays_a_false_result_for_other_config_writers():
+    transport, session, mod = wire_transport({"default_real_mode": "backup"}, error_code=10)
+    assert await transport.write_config("din", {"default_real_mode": "autonomous"}) is False
+    assert len(session.posts) == 2
 
 
 @pytest.mark.asyncio
