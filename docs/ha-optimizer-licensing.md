@@ -1,8 +1,10 @@
 # Home Assistant optimiser access
 
 PowerSync Home Assistant optimiser access is separate from PowerSync Cloud.
-The subscription covers one active Home Assistant installation; multiple
-PowerSync battery entries on that installation share access. Cloud subscriptions do not
+Each subscription or sponsorship covers one Home Assistant server; multiple
+PowerSync battery entries on that server share access. For a second site, choose
+**Add a server** on the [HA account page](https://powersync.cc/app/ha), pay
+A$4/month for it on the same login, then pair that server. Cloud subscriptions do not
 grant HA optimiser access.
 
 ## Subscribe and pair Home Assistant

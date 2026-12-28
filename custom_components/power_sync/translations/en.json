@@ -1530,7 +1530,7 @@
       "optimizer_pairing_no_code": "There is no pairing code in this dialog. If the original HA dialog is still open, choose Finish pairing there. Otherwise choose Start pairing here, approve the new code in your account, then choose Finish pairing in this dialog within ten minutes.",
       "optimizer_pairing_not_completed": "Pairing could not finish. If you previously disconnected this HA server on your PowerSync account page, choose Reset pairing in HA, then Start pairing. Approve the new code in your account and choose Finish pairing in this HA dialog. Otherwise, contact support before resetting.",
       "optimizer_pairing_pending_or_expired": "Approve the code in your PowerSync account, then choose Finish pairing here. If the code is over ten minutes old, choose Start pairing to get a new one.",
-      "optimizer_installation_slot_in_use": "Check the connected installation on your PowerSync account page. One HA server can be connected at a time. Contact support if you cannot identify the connected installation.",
+      "optimizer_installation_slot_in_use": "Check the connected installation on your PowerSync account page. Each HA server needs its own subscription. There, add a server to your account, or disconnect a connected installation you no longer use, then start pairing again.",
       "optimizer_access_unavailable": "Unable to complete activation. Check your account, pairing code, subscription and any pending restoration, then retry.",
       "tesla_force_discharge_prices_invalid": "Enter finite Tesla force-discharge prices from $0 to $99/kWh, with the sell price higher than the buy price.",
       "invalid_flow_power_plan": "Choose a Flow Power plan and a region supported by that plan.",
