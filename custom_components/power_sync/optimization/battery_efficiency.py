@@ -10,9 +10,10 @@ application are owned by the coordinator.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import math
+from statistics import median
 from typing import Any
 
 
@@ -49,6 +50,29 @@ MIN_PENDING_ANCHOR_SPAN = 2 * MIN_SOC_EXCURSION
 MAX_UPWARD_ONE_WAY_STEP = 0.002
 MAX_DOWNWARD_ONE_WAY_STEP = 0.004
 ONE_WAY_QUANTUM = 0.001
+
+# Overnight loss: energy the battery uses while serving a small load, beyond
+# what the applied conversion efficiency already explains.
+IDLE_LOSS_MIN_NIGHTS = 5
+IDLE_LOSS_FULL_CONFIDENCE_NIGHTS = 7
+IDLE_LOSS_MAX_NIGHTS = 30
+IDLE_LOSS_MIN_HOURS = 3.0
+IDLE_LOSS_MAX_HOURS = 16.0
+IDLE_LOSS_MIN_SOC_DROP = 0.05
+IDLE_LOSS_START_SOC_MAX = 0.97
+# Serving more than this share of capacity per hour is not a small load.
+IDLE_LOSS_MAX_LOAD_C_RATE = 0.05
+IDLE_LOSS_MIN_POWER_KW = 0.02
+IDLE_LOSS_CHARGE_POWER_KW = 0.05
+# A kettle or a brief grid hand-over does not end a night's measurement.
+IDLE_LOSS_MAX_INTERRUPTION = timedelta(minutes=15)
+IDLE_LOSS_MAX_SOC_RISE = 0.015
+# Never plan for more than this, whatever was measured.
+IDLE_LOSS_MAX_KW = 0.3
+IDLE_LOSS_MAX_CAPACITY_SHARE = 0.02
+# A larger reading means a wrong capacity or a recalibrated charge level.
+IDLE_LOSS_IMPLAUSIBLE_FACTOR = 2.0
+IDLE_LOSS_DEADBAND_KW = 0.02
 
 
 def _finite(value: Any) -> float | None:
@@ -338,6 +362,292 @@ class _ActiveCycle:
 
 
 @dataclass(frozen=True)
+class IdleLossSample:
+    """One night's low-power discharge, kept as raw measurements.
+
+    The loss is derived when it is used, against the discharge efficiency the
+    plan applies at that time, so energy that efficiency already accounts for
+    is never counted twice.
+    """
+
+    timestamp: str
+    night: str
+    soc_drop: float
+    discharge_kwh: float
+    duration_hours: float
+    capacity_kwh: float
+
+    def loss_kw(self, discharge_efficiency: float) -> float:
+        """Return AC-equivalent power lost beyond the conversion efficiency."""
+        available_kwh = self.capacity_kwh * self.soc_drop * discharge_efficiency
+        return (available_kwh - self.discharge_kwh) / self.duration_hours
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "IdleLossSample | None":
+        if not isinstance(data, dict):
+            return None
+        timestamp = _parse_datetime(data.get("timestamp"))
+        night = data.get("night")
+        numbers = [
+            _finite(data.get(key))
+            for key in ("soc_drop", "discharge_kwh", "duration_hours", "capacity_kwh")
+        ]
+        if (
+            timestamp is None
+            or not isinstance(night, str)
+            or not night
+            or any(value is None or value <= 0 for value in numbers)
+            or numbers[0] > 1.0
+        ):
+            return None
+        return cls(timestamp.isoformat(), night, *numbers)
+
+
+@dataclass
+class _IdleLossSegment:
+    """An open low-power discharge.
+
+    ``end`` values describe the last low-power reading. Energy measured during
+    an interruption is held in ``pending_kwh`` until the low load resumes.
+    """
+
+    start: datetime
+    start_soc: float
+    capacity_kwh: float
+    last: datetime
+    last_power_kw: float
+    end: datetime
+    end_soc: float
+    discharge_kwh: float = 0.0
+    pending_kwh: float = 0.0
+
+
+@dataclass
+class IdleLossLearner:
+    """Learn the battery loss that a round-trip efficiency cannot describe.
+
+    A battery serving a small load for hours loses roughly constant power to
+    its own electronics. One proportional efficiency understates that loss, so
+    a plan based on it runs out of energy before sunrise.
+    """
+
+    nights: list[IdleLossSample] = field(default_factory=list)
+    _segment: _IdleLossSegment | None = field(default=None, init=False, repr=False)
+
+    def reset(self) -> None:
+        self.nights.clear()
+        self._segment = None
+
+    def observe(
+        self,
+        *,
+        timestamp: datetime,
+        soc: float,
+        power_kw: float,
+        capacity_kwh: float,
+    ) -> bool:
+        """Observe one valid reading; return whether a night was recorded."""
+        low_load = (
+            IDLE_LOSS_MIN_POWER_KW
+            <= power_kw
+            <= capacity_kwh * IDLE_LOSS_MAX_LOAD_C_RATE
+        )
+        segment = self._segment
+        recorded = False
+        if segment is not None:
+            gap = (timestamp - segment.last).total_seconds()
+            if 0 <= gap < MIN_SAMPLE_GAP_SECONDS:
+                return False
+            if (
+                not 0 <= gap <= MAX_SAMPLE_GAP_SECONDS
+                or power_kw < -IDLE_LOSS_CHARGE_POWER_KW
+                or soc > segment.end_soc + IDLE_LOSS_MAX_SOC_RISE
+                or timestamp - segment.end > IDLE_LOSS_MAX_INTERRUPTION
+                or timestamp - segment.start > timedelta(hours=IDLE_LOSS_MAX_HOURS)
+            ):
+                recorded = self._close()
+                segment = None
+            else:
+                _, discharged = _integrate_directional_energy(
+                    segment.last_power_kw, power_kw, gap / 3600.0
+                )
+                segment.pending_kwh += discharged
+                segment.last = timestamp
+                segment.last_power_kw = power_kw
+                if low_load:
+                    segment.discharge_kwh += segment.pending_kwh
+                    segment.pending_kwh = 0.0
+                    segment.end = timestamp
+                    segment.end_soc = soc
+        if segment is None and low_load and soc <= IDLE_LOSS_START_SOC_MAX:
+            self._segment = _IdleLossSegment(
+                start=timestamp,
+                start_soc=soc,
+                capacity_kwh=capacity_kwh,
+                last=timestamp,
+                last_power_kw=power_kw,
+                end=timestamp,
+                end_soc=soc,
+            )
+        return recorded
+
+    def _close(self) -> bool:
+        """End the open discharge and keep it if it measured enough."""
+        segment, self._segment = self._segment, None
+        if segment is None:
+            return False
+        hours = (segment.end - segment.start).total_seconds() / 3600.0
+        drop = segment.start_soc - segment.end_soc
+        if (
+            hours < IDLE_LOSS_MIN_HOURS
+            or drop + 1e-9 < IDLE_LOSS_MIN_SOC_DROP
+            or segment.discharge_kwh <= 0
+        ):
+            return False
+        sample = IdleLossSample(
+            timestamp=segment.end.isoformat(),
+            # Evening and early morning belong to the same night.
+            night=(segment.end - timedelta(hours=12)).date().isoformat(),
+            soc_drop=drop,
+            discharge_kwh=segment.discharge_kwh,
+            duration_hours=hours,
+            capacity_kwh=segment.capacity_kwh,
+        )
+        if (
+            abs(sample.loss_kw(DEFAULT_ONE_WAY_EFFICIENCY))
+            > self._limit_kw(sample.capacity_kwh) * IDLE_LOSS_IMPLAUSIBLE_FACTOR
+        ):
+            return False
+        same_night = next(
+            (item for item in self.nights if item.night == sample.night), None
+        )
+        if same_night is not None:
+            # One night is one piece of evidence: keep its longest reading.
+            if same_night.duration_hours >= sample.duration_hours:
+                return False
+            self.nights.remove(same_night)
+        self.nights = [*self.nights, sample][-IDLE_LOSS_MAX_NIGHTS:]
+        return True
+
+    @staticmethod
+    def _limit_kw(capacity_kwh: float) -> float:
+        return min(IDLE_LOSS_MAX_KW, capacity_kwh * IDLE_LOSS_MAX_CAPACITY_SHARE)
+
+    def _recent(self, now: datetime) -> list[IdleLossSample]:
+        cutoff = now - timedelta(days=HISTORY_DAYS)
+        return [
+            sample
+            for sample in self.nights
+            if (at := _parse_datetime(sample.timestamp)) is not None and at >= cutoff
+        ]
+
+    def measured_kw(self, discharge_efficiency: float, now: datetime) -> float | None:
+        """Return the median nightly loss, or None before any night."""
+        losses = [s.loss_kw(discharge_efficiency) for s in self._recent(now)]
+        return median(losses) if losses else None
+
+    def applied_kw(self, discharge_efficiency: float, now: datetime) -> float:
+        """Return the loss to plan for; zero until enough nights agree."""
+        recent = self._recent(now)
+        if len(recent) < IDLE_LOSS_MIN_NIGHTS:
+            return 0.0
+        measured = self.measured_kw(discharge_efficiency, now) or 0.0
+        confidence = min(1.0, len(recent) / IDLE_LOSS_FULL_CONFIDENCE_NIGHTS)
+        loss = min(measured * confidence, self._limit_kw(recent[-1].capacity_kwh))
+        return round(loss, 3) if loss >= IDLE_LOSS_DEADBAND_KW else 0.0
+
+    def diagnostics(self, applied_kw: float, efficiency: float, now: datetime) -> dict[str, Any]:
+        measured = self.measured_kw(efficiency, now)
+        return {
+            "applied_kw": round(applied_kw, 3),
+            "measured_kw": round(measured, 3) if measured is not None else None,
+            "nights": len(self._recent(now)),
+            "nights_needed": IDLE_LOSS_MIN_NIGHTS,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"nights": [asdict(sample) for sample in self.nights]}
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "IdleLossLearner":
+        raw = data.get("nights") if isinstance(data, dict) else None
+        if not isinstance(raw, list):
+            return cls()
+        return cls(nights=[
+            sample
+            for item in raw[-IDLE_LOSS_MAX_NIGHTS:]
+            if (sample := IdleLossSample.from_dict(item)) is not None
+        ])
+
+
+def idle_loss_series(
+    load_kw: list[float],
+    solar_kw: list[float],
+    loss_kw: float,
+    max_grid_import_kw: float | None = None,
+) -> list[float]:
+    """Return the battery loss to plan for in each slot.
+
+    It applies while the home needs more than solar provides, which is when a
+    battery serves it. It never lifts demand past a configured import limit.
+    """
+    series: list[float] = []
+    for index, load in enumerate(load_kw):
+        net_kw = float(load or 0.0) - (
+            float(solar_kw[index] or 0.0) if index < len(solar_kw) else 0.0
+        )
+        loss = max(0.0, loss_kw) if net_kw > 0.0 else 0.0
+        if max_grid_import_kw is not None:
+            loss = min(loss, max(0.0, max_grid_import_kw - net_kw))
+        series.append(loss)
+    return series
+
+
+def remove_idle_loss_from_result(result: Any, loss_kw: list[float] | None) -> Any:
+    """Report real home use after a solve that planned for battery loss.
+
+    The solver sees the loss as demand. Published powers and commands must
+    describe the home alone, while charge levels keep the loss.
+    """
+    if not loss_kw or not any(loss_kw):
+        return result
+    schedule = result.schedule
+    actions = list(schedule.actions or [])
+    consumed_w = schedule.battery_consume_w
+    grid_import_w = list(result.grid_import_w or [])
+    for index, action in enumerate(actions):
+        loss_w = loss_kw[index] * 1000.0 if index < len(loss_kw) else 0.0
+        if loss_w <= 0.0:
+            continue
+        if action.grid_import_target_w is not None:
+            # This target is a command: the site meter must see home use only.
+            action = actions[index] = replace(
+                action,
+                grid_import_target_w=round(
+                    max(0.0, action.grid_import_target_w - loss_w), 1
+                ),
+            )
+        from_battery_w = min(loss_w, max(0.0, consumed_w[index]))
+        if from_battery_w > 0.0:
+            discharge_w = round(action.battery_discharge_w - from_battery_w, 1)
+            changes = {"battery_discharge_w": discharge_w}
+            if action.action not in ("export", "discharge"):
+                changes["power_w"] = round(
+                    max(0.0, action.power_w - from_battery_w), 1
+                )
+            actions[index] = replace(action, **changes)
+        if index < len(grid_import_w):
+            grid_import_w[index] = max(
+                0.0, grid_import_w[index] - (loss_w - from_battery_w)
+            )
+    return replace(
+        result,
+        schedule=replace(schedule, actions=actions),
+        grid_import_w=grid_import_w,
+    )
+
+
+@dataclass(frozen=True)
 class ObservationResult:
     changed: bool
     accepted_cycle: bool = False
@@ -354,6 +664,7 @@ class BatteryEfficiencyLearner:
     topology_fingerprint: str | None = None
     last_accepted_cycle: str | None = None
     last_rejection_reason: str | None = None
+    idle_loss: IdleLossLearner = field(default_factory=IdleLossLearner)
     _active: _ActiveCycle | None = field(default=None, init=False, repr=False)
     _pending_anchor_soc: float | None = field(default=None, init=False, repr=False)
     _pending_last_soc: float | None = field(default=None, init=False, repr=False)
@@ -400,6 +711,7 @@ class BatteryEfficiencyLearner:
         if self.topology_fingerprint == topology_fingerprint:
             return False
         self.history.clear()
+        self.idle_loss.reset()
         self.applied_one_way_efficiency = DEFAULT_ONE_WAY_EFFICIENCY
         self.topology_fingerprint = topology_fingerprint
         self._active = None
@@ -594,6 +906,34 @@ class BatteryEfficiencyLearner:
         if topology_changed and previous_topology is not None:
             return ObservationResult(True, False, "topology_changed")
 
+        night_recorded = self.idle_loss.observe(
+            timestamp=timestamp,
+            soc=soc_value,
+            power_kw=power_kw,
+            capacity_kwh=capacity,
+        )
+        result = self._observe_cycle(
+            timestamp=timestamp,
+            soc_value=soc_value,
+            power_kw=power_kw,
+            capacity=capacity,
+            topology_fingerprint=topology_fingerprint,
+            energy_source=energy_source,
+        )
+        # A completed night must be saved even when no cycle is open.
+        return replace(result, changed=True) if night_recorded else result
+
+    def _observe_cycle(
+        self,
+        *,
+        timestamp: datetime,
+        soc_value: float,
+        power_kw: float,
+        capacity: float,
+        topology_fingerprint: str,
+        energy_source: str,
+    ) -> ObservationResult:
+        """Advance the closed-cycle measurement with one valid reading."""
         self._prune(timestamp)
         active = self._active
         if (
@@ -871,6 +1211,20 @@ class BatteryEfficiencyLearner:
             battery_efficiency_candidate_rte=candidate,
         )
 
+    def planned_idle_loss_kw(
+        self,
+        parameters: ResolvedOptimizerParameters,
+        *,
+        application_enabled: bool = True,
+        now: datetime | None = None,
+    ) -> float:
+        """Return the AC-equivalent loss to plan for beside ``parameters``."""
+        if not application_enabled:
+            return 0.0
+        return self.idle_loss.applied_kw(
+            parameters.discharge_efficiency, now or datetime.now(timezone.utc)
+        )
+
     def diagnostics(
         self,
         *,
@@ -924,6 +1278,13 @@ class BatteryEfficiencyLearner:
                 else None
             ),
             "rejections": dict(self.rejections.most_common(MAX_REJECTION_REASONS)),
+            "overnight_loss": self.idle_loss.diagnostics(
+                self.planned_idle_loss_kw(
+                    applied, application_enabled=application_enabled, now=now
+                ),
+                applied.discharge_efficiency,
+                now,
+            ),
             "energy_source": "integrated_ac_power",
             "measurement_boundary": "ac_system",
             "topology_fingerprint": self.topology_fingerprint,
@@ -943,6 +1304,7 @@ class BatteryEfficiencyLearner:
             "last_accepted_cycle": self.last_accepted_cycle,
             "last_rejection_reason": self.last_rejection_reason,
             "active_cycle": self._active.to_dict() if self._active is not None else None,
+            "idle_loss": self.idle_loss.to_dict(),
             "pending_anchor_soc": self._pending_anchor_soc,
             "pending_anchor_since": (
                 self._pending_since.isoformat()
@@ -1001,6 +1363,7 @@ class BatteryEfficiencyLearner:
                 if data.get("last_rejection_reason")
                 else None
             ),
+            idle_loss=IdleLossLearner.from_dict(data.get("idle_loss")),
         )
         learner._active = _ActiveCycle.from_dict(
             data.get("active_cycle"), learner.topology_fingerprint

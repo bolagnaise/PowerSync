@@ -72,6 +72,8 @@ class NearTermSnapshot:
     price_rows: list[dict[str, Any]] = field(default_factory=list)
     optimizer_template: Any = None
     plan_revision: int = 0
+    # Battery loss already included in ``load_kw``.
+    idle_loss_kw: list[float] = field(default_factory=list)
 
 
 def _parse_time(value: Any) -> datetime | None:

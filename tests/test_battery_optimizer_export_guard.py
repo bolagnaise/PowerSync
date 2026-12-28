@@ -7154,3 +7154,81 @@ def test_grid_charge_slot_does_not_hide_solar_refill_from_priority_export(
     assert with_charge.schedule.actions[5].soc == pytest.approx(
         without_charge.schedule.actions[5].soc, abs=0.01
     )
+
+
+def test_planning_for_overnight_loss_keeps_the_battery_going_until_solar(
+    battery_optimizer_module,
+):
+    """Ticket #271: the evening sale must leave energy for the battery's own loss."""
+    efficiency_module = importlib.import_module(
+        "power_sync.optimization.battery_efficiency"
+    )
+    slots, loss_kw, capacity = 14 * 12, 0.12, 14.5
+    evening = 2 * 12
+    solar_start = 12 * 12
+    solar = [0.0] * solar_start + [4.0] * (slots - solar_start)
+    load = [0.25] * slots
+    export_prices = [0.35] * evening + [0.02] * (slots - evening)
+
+    def plan(planned_loss_kw):
+        optimizer = battery_optimizer_module.BatteryOptimizer(
+            capacity_wh=capacity * 1000,
+            max_charge_w=5000,
+            max_discharge_w=5000,
+            backup_reserve=0.0,
+            hardware_reserve=0.0,
+            interval_minutes=5,
+            horizon_hours=14,
+        )
+        series = efficiency_module.idle_loss_series(load, solar, planned_loss_kw)
+        result = optimizer.optimize(
+            import_prices=[0.45] * slots,
+            export_prices=export_prices,
+            solar_forecast=solar,
+            load_forecast=[a + b for a, b in zip(load, series, strict=True)],
+            current_soc=0.9,
+            allow_battery_export=True,
+            allow_grid_charge=False,
+        )
+        assert result.feasible and result.solver_used == "highs"
+        published = efficiency_module.remove_idle_loss_from_result(result, series)
+        return optimizer, result, published
+
+    def charge_left_at_sunrise(result, efficiency):
+        """Drain the evening's remaining charge as the real battery does."""
+        soc = result.schedule.actions[evening - 1].soc
+        drain_kw = (load[0] + loss_kw) / efficiency
+        return soc - drain_kw * (solar_start - evening) / 12 / capacity
+
+    optimizer, without, untouched = plan(0.0)
+    assert untouched is without
+    assert charge_left_at_sunrise(without, optimizer.efficiency) < -0.05
+
+    optimizer, solved, published = plan(loss_kw)
+    assert charge_left_at_sunrise(solved, optimizer.efficiency) >= -0.005
+    # Sales shrink; they do not stop.
+    assert 0 < sum(solved.battery_to_grid_w) < sum(without.battery_to_grid_w)
+
+    midnight = evening + 12
+    action = published.schedule.actions[midnight]
+    assert action.battery_discharge_w == pytest.approx(250.0, abs=1.0)
+    assert action.power_w == pytest.approx(250.0, abs=1.0)
+    assert action.soc == solved.schedule.actions[midnight].soc
+    selling = max(range(evening), key=lambda i: published.battery_to_grid_w[i])
+    before, after = (
+        plan_.schedule.actions[selling] for plan_ in (solved, published)
+    )
+    assert after.power_w == before.power_w
+    assert before.battery_discharge_w - after.battery_discharge_w == pytest.approx(
+        loss_kw * 1000, abs=0.2
+    )
+    for index, action in enumerate(published.schedule.actions):
+        balance_w = (
+            published.grid_import_w[index]
+            - published.grid_export_w[index]
+            + solar[index] * 1000
+            + action.battery_discharge_w
+            - action.battery_charge_w
+            - load[index] * 1000
+        )
+        assert balance_w == pytest.approx(0.0, abs=2.0)

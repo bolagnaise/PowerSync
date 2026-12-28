@@ -275,6 +275,22 @@ assumption. Once sufficient evidence exists, the planning value moves gradually;
 it can differ from the measured estimate. Higher measured efficiency does not
 relax the optimizer's conservative arbitrage margin.
 
+### Overnight battery loss
+
+A battery also uses some energy to run itself. When it supplies a small load for
+hours, that loss is larger than the round-trip efficiency suggests, and the
+battery can run out before sunrise. **Learn battery efficiency** measures this
+from steady, low-power discharge of at least three hours. After five nights
+within 30 days, plans keep enough extra charge to cover it before selling. The
+allowance reaches its full size after seven nights and is limited to the lower of
+0.3 kW and 2% of battery capacity per hour. Expect less evening export on
+batteries with a noticeable loss.
+
+The forecast home use, planned battery power and commands do not include this
+loss; the planned charge level does. The `overnight_loss` value in the Battery
+Power Forecast sensor's `efficiency_learning` attribute shows the nights
+measured, the measured loss and the loss used in the plan.
+
 Accepted cycles are retained for 30 days. Home Assistant can resume an unfinished
 cycle after a quick restart when the next fresh battery reading arrives within
 15 minutes of the last saved reading and the battery configuration still matches.

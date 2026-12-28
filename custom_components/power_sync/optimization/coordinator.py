@@ -44,6 +44,8 @@ from .battery_controller import (
 )
 from .battery_efficiency import (
     BatteryEfficiencyLearner,
+    idle_loss_series,
+    remove_idle_loss_from_result,
     ResolvedOptimizerParameters,
 )
 from .battery_optimizer import (
@@ -10006,6 +10008,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         float(native_home_load_w[0] or 0.0)
                         - (load_before_anchor - load_forecast[0]) * 1000.0,
                     )
+            # Plan for the battery's own overnight loss as extra demand, so the
+            # solver keeps enough charge before selling. The house-only series
+            # stays authoritative for costs, display and published powers.
+            house_load_forecast = load_forecast
+            # The solver enforces this limit, including the battery's own.
+            max_import_w = self._effective_charge_and_import_limits()[1]
+            idle_loss_kw = idle_loss_series(
+                load_forecast,
+                solar_forecast,
+                self._battery_efficiency_learner.planned_idle_loss_kw(
+                    resolved_parameters,
+                    application_enabled=self.battery_efficiency_learning_enabled,
+                    now=solve_timestamp,
+                ),
+                max_import_w / 1000.0 if max_import_w is not None else None,
+            )
+            if any(idle_loss_kw):
+                load_forecast = [
+                    load_kw + loss_kw
+                    for load_kw, loss_kw in zip(load_forecast, idle_loss_kw, strict=True)
+                ]
             profit_max_solar_export_slots = self._profit_max_solar_export_slots(
                 import_prices,
                 export_prices,
@@ -10089,7 +10112,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     import_bonus_prices=self._last_zerocharge_bonus_prices,
                     import_bonus_cap_kwh=self._last_zerocharge_bonus_cap_kwh,
                     solar=solar_forecast,
-                    load=load_forecast,
+                    load=house_load_forecast,
                     current_soc=soc,
                 )
             )
@@ -10774,6 +10797,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 avoided_import_prices=cost_neutral_import_prices,
                 now=solve_timestamp,
             )
+            result = remove_idle_loss_from_result(result, idle_loss_kw)
             # Commit once, without an await between the matching plan fields.
             # A failed/cancelled rerun leaves the previous committed plan intact.
             if not self._enabled:
@@ -10805,6 +10829,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 export_prices=export_prices,
                 solar_kw=solar_forecast,
                 load_kw=load_forecast,
+                idle_loss_kw=idle_loss_kw,
                 acquisition_cost_kwh=acq_cost,
                 battery_export_allowed=battery_export_allowed,
                 battery_charge_blocked=battery_charge_blocked,
@@ -10831,9 +10856,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if (getattr(self, "_regression_recorder", None) is None
                     and getattr(self, "_ev_return_decisions", None)
                     and hasattr(self, "_maybe_ask_ev_return")):
+                async def _run_published_basis(*args, **kwargs) -> OptimizerResult:
+                    # Compare like with like: the plan no longer carries the loss.
+                    return remove_idle_loss_from_result(
+                        await _run_optimizer_once(*args, **kwargs), idle_loss_kw
+                    )
+
                 try:
                     await self._maybe_ask_ev_return(
-                        _run_optimizer_once, result, import_prices, export_prices,
+                        _run_published_basis, result, import_prices, export_prices,
                         load_forecast, ev_charge_plan, schedule_timestamps,
                         solve_reserve_override,
                     )
@@ -11008,7 +11039,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # source rather than positive wattage.
             self._record_solar_forecast_availability(solar_forecast)
             self._last_solar_forecast = solar_forecast
-            self._last_load_forecast = load_forecast
+            self._last_load_forecast = house_load_forecast
             provenance = derive_solar_forecast_provenance(
                 raw_solar_forecast,
                 adjusted_solar_forecast,
@@ -11218,6 +11249,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         export_prices: list[float],
         solar_kw: list[float],
         load_kw: list[float],
+        idle_loss_kw: list[float],
         acquisition_cost_kwh: float,
         battery_export_allowed: bool | list[bool],
         battery_charge_blocked: list[bool],
@@ -11250,6 +11282,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 export_prices=list(export_prices),
                 solar_kw=list(solar_kw),
                 load_kw=list(load_kw),
+                idle_loss_kw=list(idle_loss_kw),
                 cost_function=self._cost_function.value,
                 acquisition_cost_kwh=float(acquisition_cost_kwh or 0.0),
                 battery_export_allowed=(
@@ -11398,6 +11431,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # A newer full plan or a settings change won while this solved.
             return False
         start = inputs.start
+        result = remove_idle_loss_from_result(
+            result, snapshot.idle_loss_kw[start : start + inputs.window]
+        )
         previous = self._current_schedule.actions[start]
         schedule = patch_schedule(
             self._current_schedule,

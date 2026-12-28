@@ -749,3 +749,174 @@ def test_pending_midpoint_expires_when_cycling_pattern_narrows():
     assert learner.diagnostics()["pending_anchor_soc"] is None
     assert learner.state == "anchored"
     assert learner.diagnostics()["anchor_soc"] == pytest.approx(0.30)
+
+
+IDLE_TOPOLOGY = "idle|integrated_ac_power|ac_system|14500"
+IDLE_START = datetime(2026, 12, 1, 21, tzinfo=timezone.utc)
+
+
+def _record_night(learner, day, *, loss_kw=0.12, load_kw=0.25, hours=9, spike=False):
+    """Serve a small load overnight, then charge from morning solar."""
+    capacity, efficiency = 14.5, 0.92
+    start = IDLE_START + timedelta(days=day)
+    soc = 0.60
+    for step in range(hours * 12 + 1):
+        power = 2.0 if spike and step in (30, 31) else load_kw
+        if step:
+            soc -= (previous + power) / 2 / 12 / efficiency / capacity
+            soc -= loss_kw / 12 / efficiency / capacity
+        previous = power
+        learner.observe(
+            timestamp=start + timedelta(minutes=5 * step),
+            soc=soc,
+            battery_power_kw=power,
+            capacity_kwh=capacity,
+            topology_fingerprint=IDLE_TOPOLOGY,
+        )
+    end = start + timedelta(hours=hours, minutes=5)
+    result = learner.observe(
+        timestamp=end,
+        soc=soc,
+        battery_power_kw=-2.0,
+        capacity_kwh=capacity,
+        topology_fingerprint=IDLE_TOPOLOGY,
+    )
+    return end, result
+
+
+def _planned_loss(learner, now, **kwargs):
+    parameters = learner.resolved_parameters(now=now, **kwargs)
+    return learner.planned_idle_loss_kw(parameters, now=now, **kwargs)
+
+
+def test_overnight_loss_applies_only_after_enough_nights():
+    learner = BatteryEfficiencyLearner()
+    for day in range(4):
+        now, result = _record_night(learner, day)
+        assert result.changed
+        assert _planned_loss(learner, now) == 0.0
+
+    now, _ = _record_night(learner, 4)
+    assert _planned_loss(learner, now) == pytest.approx(
+        0.12 * 5 / 7, abs=0.003
+    )
+    for day in range(5, 7):
+        now, _ = _record_night(learner, day)
+    assert _planned_loss(learner, now) == pytest.approx(
+        0.12, abs=0.003
+    )
+    assert _planned_loss(learner, now, application_enabled=False) == 0.0
+    later = now + timedelta(days=31)
+    assert _planned_loss(learner, later) == 0.0
+
+
+def test_overnight_loss_excludes_energy_the_efficiency_already_covers():
+    learner = BatteryEfficiencyLearner()
+    for day in range(7):
+        now, _ = _record_night(learner, day)
+
+    # The same nights leave less unexplained loss at a lower efficiency.
+    at_default = learner.idle_loss.applied_kw(0.92, now)
+    at_lower = learner.idle_loss.applied_kw(0.892, now)
+    assert at_default == pytest.approx(0.12, abs=0.003)
+    assert at_lower == pytest.approx((0.37 / 0.92) * 0.892 - 0.25, abs=0.003)
+
+
+@pytest.mark.parametrize(
+    "night",
+    [
+        {"loss_kw": 0.0},
+        {"loss_kw": -0.05},
+        {"hours": 2},
+        {"loss_kw": 1.2, "hours": 4},
+        {"load_kw": 1.4, "hours": 4},
+    ],
+)
+def test_unsuitable_or_lossless_nights_never_reserve_energy(night):
+    learner = BatteryEfficiencyLearner()
+    for day in range(7):
+        now, _ = _record_night(learner, day, **night)
+    assert _planned_loss(learner, now) == 0.0
+
+
+def test_brief_load_spike_does_not_end_the_night_and_history_survives_restart():
+    learner = BatteryEfficiencyLearner()
+    for day in range(7):
+        now, _ = _record_night(learner, day, spike=True)
+    assert len(learner.idle_loss.nights) == 7
+
+    restored = BatteryEfficiencyLearner.from_dict(
+        json.loads(json.dumps(learner.to_dict()))
+    )
+    assert _planned_loss(restored, now) == pytest.approx(
+        0.12, abs=0.003
+    )
+    diagnostics = restored.diagnostics(now=now)["overnight_loss"]
+    assert diagnostics["nights"] == 7
+    assert diagnostics["applied_kw"] == pytest.approx(0.12, abs=0.003)
+
+    restored.ensure_topology("different battery")
+    assert restored.idle_loss.nights == []
+
+
+def test_store_without_overnight_loss_still_restores_cycles():
+    learner = BatteryEfficiencyLearner()
+    _record_cycle(learner, datetime(2026, 7, 1, tzinfo=timezone.utc))
+    data = learner.to_dict()
+    del data["idle_loss"]
+    restored = BatteryEfficiencyLearner.from_dict(data)
+    assert len(restored.history) == 1
+    assert restored.idle_loss.nights == []
+
+
+def test_idle_loss_series_covers_only_unmet_load_and_respects_import_limit():
+    series = MODULE.idle_loss_series(
+        [0.3, 0.3, 2.95, 4.0, 0.3], [0.0, 1.0, 0.0, 0.0], 0.1, 3.0
+    )
+    assert series == pytest.approx([0.1, 0.0, 0.05, 0.0, 0.1])
+    assert MODULE.idle_loss_series([0.3], [0.0], 0.1) == [0.1]
+
+
+def test_removing_planned_loss_corrects_grid_powers_and_site_import_target():
+    from dataclasses import dataclass
+
+    @dataclass
+    class Action:
+        action: str
+        power_w: float
+        battery_discharge_w: float
+        grid_import_target_w: float | None = None
+
+    @dataclass
+    class Schedule:
+        actions: list
+
+        @property
+        def battery_consume_w(self):
+            return [
+                a.battery_discharge_w if a.action == "self_consumption" else 0.0
+                for a in self.actions
+            ]
+
+    @dataclass
+    class Result:
+        schedule: Schedule
+        grid_import_w: list
+
+    original = Result(
+        Schedule([
+            Action("charge", 2000.0, 0.0, 2620.0),
+            Action("self_consumption", 370.0, 370.0),
+            Action("idle", 0.0, 0.0),
+            Action("self_consumption", 500.0, 500.0),
+        ]),
+        [2620.0, 0.0, 370.0, 0.0],
+    )
+    published = MODULE.remove_idle_loss_from_result(original, [0.12, 0.12, 0.12, 0.0])
+
+    # A spread import commands the site meter, so the loss must not reach it.
+    assert published.schedule.actions[0] == Action("charge", 2000.0, 0.0, 2500.0)
+    assert published.schedule.actions[1] == Action("self_consumption", 250.0, 250.0)
+    assert published.schedule.actions[3] == original.schedule.actions[3]
+    assert published.grid_import_w == pytest.approx([2500.0, 0.0, 250.0, 0.0])
+    assert original.schedule.actions[0].grid_import_target_w == 2620.0

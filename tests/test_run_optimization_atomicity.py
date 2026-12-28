@@ -191,6 +191,8 @@ def _publication_pipeline(*, reference_override=True):
                      cost_neutral_fixed_cost_allowance=None, cost_neutral_plan=None,
                      cost_neutral_status={}, acq_cost=0.0, grid_export_limits_w=None,
                      manual_control_payload=None, time=time, cycle_started=time.monotonic(),
+                     idle_loss_kw=[],
+                     remove_idle_loss_from_result=lambda result, loss_kw: result,
                      solve_timestamp=None, _LOGGER=logging.getLogger(__name__),
                      dt_util=SimpleNamespace(now=lambda: datetime(2026, 1, 1, tzinfo=timezone.utc)))
     exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])),
@@ -334,3 +336,18 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(
                 assert expected.reserve_recommendation["applied_optimizer_reserve_percent"] == 20
 
     asyncio.run(run())
+
+
+def test_planned_battery_loss_stays_inside_the_solve():
+    """Limits match the solver; costs, display and comparisons exclude the loss."""
+    source = _run_optimization_source()
+    overlay = source.index("idle_loss_kw = idle_loss_series(")
+    # The battery's own import limit binds the solve, not only the user's.
+    assert source.index("max_import_w = self._effective_charge_and_import_limits()") < overlay
+    assert overlay < source.index("async def _run_optimizer_once(")
+    assert "load=house_load_forecast" in source
+    assert "self._last_load_forecast = house_load_forecast" in source
+    removal = source.index("result = remove_idle_loss_from_result(result, idle_loss_kw)")
+    assert removal < source.index("self._current_schedule = result.schedule")
+    question = source[source.index("await self._maybe_ask_ev_return("):]
+    assert question.split("(", 1)[1].lstrip().startswith("_run_published_basis,")

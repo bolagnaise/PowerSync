@@ -3015,6 +3015,7 @@ def test_current_action_execution_failure_still_publishes_new_plan(opt_module):
         "calibration_standard",
         "calibration_profit_max",
         "calibration_profit_max_cost_neutral",
+        "overnight_loss",
     ],
 )
 def test_configured_optimizer_builds_and_publishes_without_solar_runtime(
@@ -3064,6 +3065,10 @@ def test_configured_optimizer_builds_and_publishes_without_solar_runtime(
 
         def resolved_parameters(self, **kwargs):
             return object()
+
+        def planned_idle_loss_kw(self, parameters, **kwargs):
+            assert kwargs["application_enabled"] is True
+            return 0.2 if runtime_state == "overnight_loss" else 0.0
 
         def allowance_kwh(self, source):
             return 0.0
@@ -3262,6 +3267,18 @@ def test_configured_optimizer_builds_and_publishes_without_solar_runtime(
     coordinator._priority_export_slots_for_run = lambda count, prices: [False] * count
     coordinator._spread_export_prices_for_run = lambda exports: exports
     coordinator._cost_neutral_solve_inputs = lambda **kwargs: (None, {})
+    removed_losses = []
+    if runtime_state == "overnight_loss":
+        # Solar covers the home only in the first slot.
+        async def evening_solar():
+            return [2000.0, 0.0, 0.0]
+
+        coordinator._get_solar_forecast = evening_solar
+        monkeypatch.setattr(
+            opt_module,
+            "remove_idle_loss_from_result",
+            lambda result, loss_kw: removed_losses.append(list(loss_kw)) or result,
+        )
     calibration_run = runtime_state.startswith("calibration_")
     with_cost_neutral = runtime_state.endswith("cost_neutral")
     with_profit_max = "profit_max" in runtime_state
@@ -3385,6 +3402,11 @@ def test_configured_optimizer_builds_and_publishes_without_solar_runtime(
     result = asyncio.run(run_optimization(coordinator))
     assert result is True, errors
     assert len(solve_calls) == 1
+    if runtime_state == "overnight_loss":
+        # The solver plans for the loss; the published home forecast omits it.
+        assert solve_calls[0][3] == pytest.approx([0.5, 0.7, 0.7])
+        assert coordinator._last_load_forecast == [0.5, 0.5, 0.5]
+        assert removed_losses == [[0.0, 0.2, 0.2]]
     if calibration_run:
         args = solve_calls[0]
         status = coordinator._last_controlled_calibration

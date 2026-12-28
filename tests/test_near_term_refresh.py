@@ -448,6 +448,33 @@ def test_applied_repair_replaces_only_the_window(opt_module, modules, monkeypatc
     asyncio.run(scenario())
 
 
+def test_repair_publishes_home_use_without_the_planned_battery_loss(
+    opt_module, modules, monkeypatch
+):
+    async def scenario():
+        published = {}
+        for loss_kw in (0.0, 0.2):
+            coordinator, _plan_result = _applying_coordinator(
+                opt_module, modules, monkeypatch
+            )
+            # The snapshot's 1 kW load already contains the planned loss.
+            coordinator._near_term_snapshot = replace(
+                coordinator._near_term_snapshot, idle_loss_kw=[loss_kw] * SLOTS
+            )
+            assert await coordinator._apply_near_term_refresh(reason="price_update")
+            published[loss_kw] = coordinator._current_schedule.actions
+
+        with_loss, without = published[0.2], published[0.0]
+        assert with_loss[0].action == "export"
+        assert with_loss[0].power_w == without[0].power_w
+        # The next slot serves the home: 0.8 kW of real use, same charge level.
+        assert without[1].battery_discharge_w == pytest.approx(1000.0, abs=0.2)
+        assert with_loss[1].battery_discharge_w == pytest.approx(800.0, abs=0.2)
+        assert with_loss[1].soc == without[1].soc
+
+    asyncio.run(scenario())
+
+
 def test_a_newer_full_plan_wins_over_an_in_flight_repair(opt_module, modules, monkeypatch):
     def commit_newer_plan(coordinator):
         coordinator._plan_revision += 1
