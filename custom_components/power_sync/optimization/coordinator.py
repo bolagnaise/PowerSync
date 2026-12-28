@@ -8526,28 +8526,37 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 and capacity == discharge_run["capacity_wh"]
                 and target_kwh <= discharge_run["opening_total"] + 1e-6
             ):
-                # Discharge draws every origin proportionally, so the whole
-                # continuous discharge is the opening mix scaled to the current
-                # SOC. Reconciling each lagging SOC step separately re-added
-                # measured energy as unknown and then trimmed it again, moving
-                # solar and grid origin into unknown on every step.
-                opening_total = discharge_run["opening_total"]
-                fraction = (
-                    max(0.0, min(1.0, target_kwh / opening_total))
-                    if opening_total > 1e-9 else 0.0
+                # The run keeps the mix left after its measured deductions, in
+                # the order they happened. Reconciling each lagging SOC step
+                # separately re-added measured energy as unknown and then
+                # trimmed it again, moving solar and grid origin into unknown
+                # on every step. Energy the SOC has not released yet comes
+                # from the opening mix instead, so no origin can ever grow.
+                mix_total = sum(
+                    discharge_run[key] for key in ("solar", "grid", "unknown")
                 )
-                self._battery_provenance_solar_kwh = (
-                    discharge_run["opening_solar"] * fraction
-                )
-                self._battery_provenance_grid_kwh = (
-                    discharge_run["opening_grid"] * fraction
-                )
-                self._battery_provenance_unknown_kwh = (
-                    discharge_run["opening_unknown"] * fraction
-                )
-                self._battery_provenance_grid_cost = (
-                    discharge_run["opening_cost"] * fraction
-                )
+                pending = discharge_run["opening_total"] - mix_total
+                restore = 0.0
+                if target_kwh >= mix_total:
+                    if pending > 1e-9:
+                        restore = min(1.0, (target_kwh - mix_total) / pending)
+                elif mix_total > 1e-9:
+                    # SOC fell further than the meter measured. Keep that trim
+                    # in the run, or later exports would spend solar that has
+                    # already left the battery.
+                    for key in ("solar", "grid", "unknown", "cost"):
+                        discharge_run[key] *= target_kwh / mix_total
+
+                def _reconciled(key: str) -> float:
+                    left = discharge_run[key]
+                    return left + restore * (
+                        discharge_run[f"opening_{key}"] - left
+                    )
+
+                self._battery_provenance_solar_kwh = _reconciled("solar")
+                self._battery_provenance_grid_kwh = _reconciled("grid")
+                self._battery_provenance_unknown_kwh = _reconciled("unknown")
+                self._battery_provenance_grid_cost = _reconciled("cost")
             else:
                 self._battery_provenance_discharge_run = None
 
@@ -8606,11 +8615,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # A solar-backed export must spend its measured source, rather than
         # retaining a proportional solar credit to promise again next solve.
         # Spend it even across a gap; any replacement SOC is then unknown.
+        measured_discharge = discharge
+        battery_export = _nonnegative_finite_number(battery_export_kwh) or 0.0
         solar_export = min(
             self._battery_provenance_solar_kwh,
             discharge,
-            _nonnegative_finite_number(battery_export_kwh) or 0.0,
+            battery_export,
         )
+        opening_solar = self._battery_provenance_solar_kwh
+        opening_total = self._battery_provenance_total_kwh()
         self._battery_provenance_solar_kwh -= solar_export
         discharge -= solar_export
         if telemetry_gap:
@@ -8623,21 +8636,39 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         solar_charge = _nonnegative_finite_number(solar_charge_kwh) or 0.0
         grid_charge = _nonnegative_finite_number(grid_charge_kwh) or 0.0
         grid_cost = _nonnegative_finite_number(grid_charge_cost) or 0.0
-        if solar_export > 1e-9 or solar_charge + grid_charge > 1e-9:
-            # Charging or a solar-specific export changes the origin mix, so
-            # a proportional discharge episode cannot span it.
+        if solar_charge + grid_charge > 1e-9:
+            # Charging changes the origin mix, so a discharge episode cannot
+            # span it.
             self._battery_provenance_discharge_run = None
-        elif discharge > 1e-9:
+        elif discharge > 1e-9 or solar_export > 1e-9:
             discharge_run = getattr(self, "_battery_provenance_discharge_run", None)
             if discharge_run is None or discharge_run["capacity_wh"] != capacity_wh:
-                self._battery_provenance_discharge_run = {
+                discharge_run = self._battery_provenance_discharge_run = {
                     "capacity_wh": capacity_wh,
-                    "opening_total": self._battery_provenance_total_kwh(),
-                    "opening_solar": self._battery_provenance_solar_kwh,
+                    "opening_total": opening_total,
+                    "opening_solar": opening_solar,
                     "opening_grid": self._battery_provenance_grid_kwh,
                     "opening_unknown": self._battery_provenance_unknown_kwh,
                     "opening_cost": self._battery_provenance_grid_cost,
+                    "solar": opening_solar,
+                    "grid": self._battery_provenance_grid_kwh,
+                    "unknown": self._battery_provenance_unknown_kwh,
+                    "cost": self._battery_provenance_grid_cost,
                 }
+            # Exported energy spends the solar left in this mix first; the
+            # rest of the discharge draws on every origin in proportion.
+            run_solar_export = min(
+                discharge_run["solar"], battery_export, measured_discharge
+            )
+            discharge_run["solar"] -= run_solar_export
+            run_total = sum(discharge_run[key] for key in ("solar", "grid", "unknown"))
+            if run_total > 1e-9:
+                run_ratio = max(
+                    0.0,
+                    1.0 - (measured_discharge - run_solar_export) / run_total,
+                )
+                for key in ("solar", "grid", "unknown", "cost"):
+                    discharge_run[key] *= run_ratio
         if discharge <= 1e-9 and solar_export <= 1e-9 and solar_charge + grid_charge > 1e-9:
             charge_run = getattr(self, "_battery_provenance_charge_run", None)
             if charge_run is None or charge_run["capacity_wh"] != capacity_wh:
@@ -8674,6 +8705,24 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             current_soc, capacity_wh, reason="measured_interval"
         )
         self._schedule_battery_provenance_save()
+
+    def _acquisition_reserve_ratio(self) -> float:
+        """Return the lowest level any export floor can reach in this plan."""
+        reserve = self._reserve_ratio(
+            getattr(self._config, "backup_reserve", None), 0.0
+        ) or 0.0
+        if self.auto_apply_reserve_enabled:
+            # Pre-refill easing can lower the Auto-Apply floor to this minimum.
+            reserve = min(
+                reserve,
+                self._reserve_ratio(
+                    getattr(self, "_manual_backup_reserve", None), reserve
+                ),
+            )
+        calibration_floor = getattr(self, "_calibration_reserve_override", None)
+        if calibration_floor is not None:
+            reserve = min(reserve, calibration_floor)
+        return max(0.0, reserve)
 
     def _acquisition_cost_for_run(
         self,
@@ -8849,12 +8898,32 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             persistent_total_kwh = solar_kwh + persistent_grid_kwh + unknown_kwh
             if persistent_total_kwh > 1e-6:
+                # Forced export never goes below the reserve, so energy of
+                # unknown origin is counted there first and only the rest can
+                # be sold. Averaging all of it in raised the cost as exports
+                # spent the cheap energy, and one cent over the export price
+                # then cancelled the whole evening's export.
+                exportable_unknown_kwh = max(
+                    0.0,
+                    unknown_kwh
+                    - self._acquisition_reserve_ratio()
+                    * max(0.0, float(capacity_wh))
+                    / 1000.0,
+                )
+                exportable_kwh = (
+                    solar_kwh + persistent_grid_kwh + exportable_unknown_kwh
+                )
+                if exportable_kwh <= 1e-6:
+                    exportable_unknown_kwh = unknown_kwh
+                    exportable_kwh = persistent_total_kwh
                 return _finish(
                     (
-                        persistent_grid_cost + unknown_kwh * median_import_cost
+                        persistent_grid_cost
+                        + exportable_unknown_kwh * median_import_cost
                     )
-                    / persistent_total_kwh,
+                    / exportable_kwh,
                     "persistent_provenance",
+                    unknown_carry_over_kwh=exportable_unknown_kwh,
                     persistent_solar_kwh=solar_kwh,
                     persistent_grid_kwh=persistent_grid_kwh,
                     persistent_grid_cost=persistent_grid_cost,
@@ -9723,10 +9792,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Use measured grid cost for grid-charged energy, blend measured
             # solar charging with conservative unknown carry-over, and use the
             # median import proxy when today's provenance is unavailable.
+            acquisition_reference_prices = (
+                self._acquisition_reference_prices_for_run(import_prices)
+            )
+            acquisition_reserve = self._acquisition_reserve_ratio()
             acq_cost = self._acquisition_cost_for_run(
-                import_prices=self._acquisition_reference_prices_for_run(
-                    import_prices
-                ),
+                import_prices=acquisition_reference_prices,
                 current_soc=soc,
                 capacity_wh=capacity,
             )
@@ -10116,6 +10187,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 grid_charge_allowed=grid_charge_allowed,
             )
             await self._async_save_controlled_calibration_state()
+            if self._acquisition_reserve_ratio() != acquisition_reserve:
+                # Calibration just moved the floor this solve can export to.
+                acq_cost = self._acquisition_cost_for_run(
+                    import_prices=acquisition_reference_prices,
+                    current_soc=soc,
+                    capacity_wh=capacity,
+                )
             if self._calibration_pauses_cost_neutral(
                 cost_neutral_plan, calibration_soc_ceilings, cost_neutral_status,
             ):

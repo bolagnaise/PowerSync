@@ -4610,6 +4610,7 @@ def test_charging_solves_preserve_measured_origin_before_pricing(
                  "grid_power": 6.0, "solar_power": 4.0},
     }
     coordinator = _charging_solve_coordinator(opt_module, monkeypatch, clock)
+    coordinator._config.backup_reserve = 0.0  # price the whole ledger, none held in reserve
     _run_to_acquisition_cost(coordinator)
     coordinator._track_actual_cost()  # end-of-solve initialization
     opening_kwh = 0.123 * 27
@@ -4783,6 +4784,7 @@ def test_timestamped_gap_keeps_unobserved_charge_unknown(opt_module, monkeypatch
         "grid_power": 0.0, "solar_power": 6.0, "last_update": opening,
     }}
     coordinator = _charging_solve_coordinator(opt_module, monkeypatch, clock)
+    coordinator._config.backup_reserve = 0.0  # price the whole ledger, none held in reserve
     coordinator._battery_provenance_available = True
     coordinator._battery_provenance_solar_kwh = 13.5
     _run_to_acquisition_cost(coordinator)
@@ -4899,6 +4901,7 @@ def test_persistent_provenance_restores_after_midnight_and_blends_cost(opt_modul
         }
     )
     coordinator = _provenance_coordinator(opt_module, store)
+    coordinator._config.backup_reserve = 0.0  # price the whole ledger, none held in reserve
 
     asyncio.run(coordinator._restore_battery_provenance())
     coordinator._reconcile_battery_provenance(0.8, 10_000, reason="startup")
@@ -5053,6 +5056,7 @@ def test_persistent_provenance_discharge_reduces_energy_and_grid_cost_proportion
     opt_module,
 ):
     coordinator = _provenance_coordinator(opt_module)
+    coordinator._config.backup_reserve = 0.0  # price the whole ledger, none held in reserve
     coordinator._battery_provenance_available = True
     coordinator._battery_provenance_solar_kwh = 4.0
     coordinator._battery_provenance_grid_kwh = 4.0
