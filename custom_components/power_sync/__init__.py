@@ -10599,6 +10599,7 @@ class BatteryHealthView(HomeAssistantView):
         from .powerwall_local.fleet_api_bms import (
             build_device_controller_query_envelope,
             build_signed_routable_message,
+            device_command_body,
             parse_device_controller_response,
         )
         from .powerwall_local.bms_health import (
@@ -10721,14 +10722,7 @@ class BatteryHealthView(HomeAssistantView):
                 "Authorization": f"Bearer {fleet_token}",
                 "Content-Type": "application/json",
             }
-            fleet_payload = {
-                "data": {
-                    "target_id": din,
-                    "routable_message": _b64.b64encode(signed_cloud).decode(),
-                    "command_timeout_s": 10,
-                    "identifier_type": 1,
-                }
-            }
+            fleet_payload = device_command_body(fleet_base, din, signed_cloud)
             try:
                 async with _aio.ClientSession() as sess:
                     async with sess.post(
@@ -11090,6 +11084,7 @@ class BatteryHealthView(HomeAssistantView):
             build_device_controller_query_envelope,
             build_pw3_components_query_envelope,
             build_signed_routable_message,
+            device_command_body,
             normalize_legacy_pvac_strings,
             normalize_pw3_components_strings,
             parse_device_controller_response,
@@ -11188,14 +11183,7 @@ class BatteryHealthView(HomeAssistantView):
                 "Authorization": f"Bearer {fleet_token}",
                 "Content-Type": "application/json",
             }
-            fleet_payload = {
-                "data": {
-                    "target_id": din,
-                    "routable_message": _b64.b64encode(signed_cloud).decode(),
-                    "command_timeout_s": 10,
-                    "identifier_type": 1,
-                }
-            }
+            fleet_payload = device_command_body(fleet_base, din, signed_cloud)
             try:
                 async with _aio.ClientSession() as sess:
                     async with sess.post(

@@ -29,6 +29,8 @@ from .exceptions import (
 )
 from .fleet_api_bms import (
     build_device_controller_query_envelope,
+    device_command_body,
+    is_teslemetry_base,
     parse_device_controller_response,
 )
 from ..powerwall_host import normalize_powerwall_gateway_host
@@ -36,7 +38,7 @@ from .normalization import (
     native_grid_charging_reading,
     normalize_local_soc_percent,
 )
-from .pairing import _authorization_command_payload
+from .pairing import _authorization_command_payload, _extract_teslemetry_client_state
 from .signaling import TeslaSignalingClient
 from .transport import TEDAPIv1rTransport
 
@@ -391,19 +393,29 @@ class PowerwallLocalClient:
             "list_authorized_clients_request",
             {"list_authorized_clients_request": {}},
         )
+        teslemetry = is_teslemetry_base(self._fleet_api_base)
 
         try:
             async with aiohttp.ClientSession() as sess:
-                async with sess.post(
-                    url, json=payload, headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=15),
-                ) as resp:
+                timeout = aiohttp.ClientTimeout(total=15)
+                # Teslemetry has its own decoded route for this read.
+                request = (
+                    sess.get(f"{url}/authorized_clients", headers=headers, timeout=timeout)
+                    if teslemetry
+                    else sess.post(url, json=payload, headers=headers, timeout=timeout)
+                )
+                async with request as resp:
                     if resp.status != 200:
                         return None
                     data = await resp.json()
         except Exception as err:
             _LOGGER.warning("verify_pairing: request failed: %s", err)
             return None
+
+        if teslemetry:
+            state = _extract_teslemetry_client_state(data, base64.b64decode(our_pubkey_b64))
+            _LOGGER.info("verify_pairing: our key via Teslemetry — state=%s", state)
+            return state
 
         # Extract clients list from response
         clients: list[dict] = []
@@ -843,7 +855,6 @@ class PowerwallLocalClient:
         if not self._transport or not self._din:
             return False
 
-        import base64
         import aiohttp
 
         action = "off_grid" if off_grid else "on_grid"
@@ -865,7 +876,6 @@ class PowerwallLocalClient:
             _LOGGER.error("signed_device_command: failed to build signed bytes: %s", err)
             return False
 
-        msg_b64 = base64.b64encode(signed_bytes).decode()
         actual_mode = mode_override if mode_override is not None else (6 if off_grid else 1)
         _LOGGER.info(
             "signed_device_command: %s — setIslandMode(mode=%d) %d bytes",
@@ -876,14 +886,7 @@ class PowerwallLocalClient:
         # Discovered via mitmproxy capture of Tesla app — the gateway
         # processes signed RoutableMessage bytes when sent via this field
         # and verifies the RSA signature from the paired key.
-        payload = {
-            "data": {
-                "target_id": self._din,
-                "routable_message": msg_b64,
-                "command_timeout_s": 10,
-                "identifier_type": 1,
-            }
-        }
+        payload = device_command_body(self._fleet_api_base, self._din, signed_bytes)
 
         try:
             async with aiohttp.ClientSession() as sess:
@@ -921,17 +924,11 @@ class PowerwallLocalClient:
         pending recovery refuses it before anything is sent. ``before_send``
         is the caller's final fence; by default the signature expiry is checked.
         """
-        import base64
         import aiohttp
 
         url = f"{fleet_base}/api/1/energy_sites/{site_id}/device_command"
         headers = {"Authorization": f"Bearer {fleet_token}", "Content-Type": "application/json"}
-        payload = {"data": {
-            "target_id": self._din,
-            "routable_message": base64.b64encode(signed_bytes).decode(),
-            "command_timeout_s": 10,
-            "identifier_type": 1,
-        }}
+        payload = device_command_body(fleet_base, self._din, signed_bytes)
         async with aiohttp.ClientSession() as sess:
             control_session = getattr(self, "_control_session", None)
             if control_session is not None:
@@ -973,7 +970,6 @@ class PowerwallLocalClient:
             _LOGGER.error("fetch_device_controller_json: failed to build signed bytes: %s", err)
             return None
 
-        msg_b64 = base64.b64encode(signed).decode()
         url = (
             f"{self._fleet_api_base}/api/1/energy_sites/"
             f"{self._energy_site_id}/device_command"
@@ -982,14 +978,7 @@ class PowerwallLocalClient:
             "Authorization": f"Bearer {self._fleet_api_token}",
             "Content-Type": "application/json",
         }
-        payload = {
-            "data": {
-                "target_id": self._din,
-                "routable_message": msg_b64,
-                "command_timeout_s": 10,
-                "identifier_type": 1,
-            }
-        }
+        payload = device_command_body(self._fleet_api_base, self._din, signed)
 
         try:
             async with aiohttp.ClientSession() as sess:

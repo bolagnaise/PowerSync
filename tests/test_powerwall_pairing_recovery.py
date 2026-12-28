@@ -70,6 +70,8 @@ def fixture(monkeypatch, *, journal=None, runtime=None, load_error=False):
         "normalize_powerwall_gateway_host": lambda value: value or "",
         "_get_fleet_api_context": lambda *a: ("token", "base", "123"),
         "async_get_clientsession": lambda h: object(),
+        "find_gateway_address": AsyncMock(return_value=None),
+        "_has_gateway_ip": lambda e: bool(e.data.get("powerwall_local_ip")),
         "_schedule_local_coordinator_warmup": lambda *a: warmups.append(True),
         "POWERWALL_PAIRING_WINDOW_SECONDS": 120, "TESLA_PROVIDER_TESLEMETRY": "teslemetry",
         "CONF_TESLA_API_PROVIDER": "tesla_api_provider",
@@ -179,3 +181,31 @@ async def test_reload_during_pairing_prevents_stale_callback_from_replacing_keys
     with pytest.raises(RuntimeError, match="superseded"):
         await f.managers[0].on_success(result)
     assert f.entry.data == before and not f.warmups
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider, existing, typed_during_lookup, expected", [
+    ("teslemetry", None, None, "192.168.1.50"),
+    ("teslemetry", "192.0.2.1", None, "192.0.2.1"),
+    ("teslemetry", None, "192.0.2.9", "192.0.2.9"),
+    ("powersync", None, None, None),
+])
+async def test_pairing_fills_in_only_a_missing_gateway_address(
+        monkeypatch, provider, existing, typed_during_lookup, expected):
+    f = fixture(monkeypatch)
+    f.request.json.return_value = {}
+    f.entry.data = {"tesla_energy_site_id": "123", "tesla_api_provider": provider}
+    if existing:
+        f.entry.data["powerwall_local_ip"] = existing
+
+    async def lookup(*_args, **_kwargs):
+        if typed_during_lookup:
+            f.entry.data = {**f.entry.data, "powerwall_local_ip": typed_during_lookup}
+        return "192.168.1.50"
+
+    f.ns["find_gateway_address"] = lookup
+    assert (await f.ns["PowerwallPairStartView"](f.hass).post(f.request)).status == 200
+    result = SimpleNamespace(private_key_pem=b"p", public_key_der=b"k", din="gateway", energy_site_id=123)
+    await f.managers[0].on_success(result)
+    assert f.entry.data["powerwall_local_paired"] is True
+    assert f.entry.data.get("powerwall_local_ip") == expected

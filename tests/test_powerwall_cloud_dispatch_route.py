@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
@@ -171,6 +172,118 @@ async def test_a_failed_relay_reports_the_local_refusal_without_blaming_remote_a
     assert _refusal()["route"] == "local"
     assert relay.remote_access_refused is False
     assert relay.available() is False
+
+
+@async_test
+async def test_a_provider_out_of_credits_falls_back_instead_of_staying_uncertain():
+    transport, relay, _sent, _clock = _transport(cloud_replies=[(402, '{"error":"insufficient_credits"}')])
+
+    assert await transport.dispatch_battery_power(DIN, -2000, 30) is False
+    assert _refusal()["route"] == "local"
+    assert relay.available() is False
+
+
+def _posted_body(monkeypatch, call):
+    """The (url, JSON body) one PowerwallLocalClient cloud call posts."""
+    import aiohttp
+
+    posts = []
+
+    class Reply:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def text(self):
+            return '{"response": {}}'
+
+        async def json(self):
+            return {"response": {}}
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        def post(self, url, *, json, headers, timeout):
+            posts.append((url, json))
+            return Reply()
+
+    monkeypatch.setattr(aiohttp, "ClientSession", Session)
+    asyncio.run(call())
+    assert len(posts) == 1
+    return posts[0]
+
+
+_WRAPPED_BASES = ("https://api.powersync.cc/api/proxy", "https://fleet-api.prd.eu.vn.cloud.tesla.com")
+_TESLEMETRY = "https://api.teslemetry.com"
+
+
+@pytest.mark.parametrize("base", (_TESLEMETRY, *_WRAPPED_BASES))
+@pytest.mark.parametrize("command", ("dispatch", "off_grid", "bms"))
+def test_each_provider_gets_the_device_command_body_it_reads(monkeypatch, base, command):
+    """Teslemetry adds Tesla's ``data`` wrapper itself; Fleet and the proxy need it sent."""
+    client_mod = importlib.import_module(f"{_PKG}.powerwall_local.client")
+    client = client_mod.PowerwallLocalClient.__new__(client_mod.PowerwallLocalClient)
+    client._din = DIN
+    client._fleet_api_base, client._fleet_api_token, client._energy_site_id = base, "token", 123
+    client._transport = SimpleNamespace(
+        build_signed_island_mode=lambda *_a, **_k: b"signed",
+        build_signed_bytes=lambda *_a, **_k: b"signed",
+        check_signed_expiry=lambda _signed: None)
+    calls = {
+        "dispatch": lambda: client.post_cloud_routable_message(
+            b"signed", fleet_base=base, fleet_token="token", site_id=123),
+        "off_grid": lambda: client._send_signed_device_command(off_grid=True),
+        "bms": client.fetch_device_controller_json,
+    }
+    url, body = _posted_body(monkeypatch, calls[command])
+
+    assert url == f"{base}/api/1/energy_sites/123/device_command"
+    fields = {"target_id": DIN, "routable_message": base64.b64encode(b"signed").decode(), "identifier_type": 1}
+    if base == _TESLEMETRY:
+        assert body == fields
+    else:
+        assert body == {"data": {**fields, "command_timeout_s": 10}}
+
+
+def test_teslemetry_pairing_check_uses_its_decoded_client_list(monkeypatch):
+    import aiohttp
+
+    client_mod = importlib.import_module(f"{_PKG}.powerwall_local.client")
+    client = client_mod.PowerwallLocalClient.__new__(client_mod.PowerwallLocalClient)
+    client._fleet_api_base, client._fleet_api_token, client._energy_site_id = _TESLEMETRY, "token", 123
+    ours = base64.b64encode(b"our-key").decode()
+    urls = []
+
+    class Reply:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def json(self):
+            return {"response": {"clients": [
+                {"public_key": base64.b64encode(b"other").decode(), "state": 2},
+                {"public_key": ours, "state": 3}]}}
+
+    class Session(Reply):
+        def get(self, url, **_kwargs):
+            urls.append(url)
+            return Reply()
+
+    monkeypatch.setattr(aiohttp, "ClientSession", Session)
+    assert asyncio.run(client._verify_pairing_cloud(ours)) == 3
+    assert urls == [f"{_TESLEMETRY}/api/1/energy_sites/123/command/authorized_clients"]
 
 
 @async_test

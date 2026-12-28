@@ -76,7 +76,7 @@ def test_battery_health_uses_separate_local_and_cloud_v1r_ttls():
     assert "_sign_in_thread, 12" in method_source
     assert "data=signed_local" in method_source
     assert "_sign_in_thread, 300" in method_source
-    assert "_b64.b64encode(signed_cloud)" in method_source
+    assert "device_command_body(fleet_base, din, signed_cloud)" in method_source
 
 
 def test_site_info_corrects_intermittent_relay_pack_undercount_after_degradation():
