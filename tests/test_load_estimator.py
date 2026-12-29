@@ -2281,3 +2281,144 @@ def test_temporary_weather_forecast_failure_is_retried(monkeypatch):
 
     assert _run(estimator._fetch_forecast_temperatures(24)) == []
     assert _run(estimator._fetch_forecast_temperatures(24)) == [(now, 38.0)]
+
+
+class _TemperatureStore:
+    def __init__(self, data=None, load_error=None):
+        self.data = data
+        self.load_error = load_error
+        self.saves = 0
+
+    async def async_load(self):
+        if self.load_error:
+            raise self.load_error
+        return self.data
+
+    async def async_save(self, data):
+        self.saves += 1
+        self.data = data
+
+
+_TEMP_NOW = datetime(2026, 5, 9, tzinfo=timezone.utc)
+
+
+def _temperature_rows(start, end, temperature=20.0, unit="°C"):
+    rows = []
+    while start < end:
+        rows.append(SimpleNamespace(
+            state="sunny",
+            attributes={"temperature": temperature, "temperature_unit": unit},
+            last_changed=start, last_updated=start,
+        ))
+        start += timedelta(minutes=30)
+    return rows
+
+
+def _saving_estimator(module, store, unit="°C", entity_id="weather.home"):
+    hass = SimpleNamespace(states=SimpleNamespace(
+        get=lambda _: SimpleNamespace(attributes={"temperature_unit": unit})
+    ))
+    return module.LoadEstimator(
+        hass, "sensor.load", weather_entity_id=entity_id, temperature_store=store
+    )
+
+
+def _month_of_temperatures(estimator):
+    return _run(estimator._get_temperature_history(
+        _TEMP_NOW - timedelta(days=30), _TEMP_NOW
+    ))
+
+
+def _saved(days_ago, temperature, entity_id="weather.home", unit="°C"):
+    slot = int((_TEMP_NOW - timedelta(days=days_ago)).timestamp())
+    return {"entity_id": entity_id, "unit": unit, "readings": [[slot, temperature]]}
+
+
+def test_saved_temperatures_outlive_the_recorder_and_a_restart(monkeypatch):
+    module = _load_estimator_module(monkeypatch)
+    store = _TemperatureStore()
+    old = _temperature_rows(
+        _TEMP_NOW - timedelta(days=20), _TEMP_NOW - timedelta(days=10), 31.0
+    )
+    _install_weather_recorder(monkeypatch, old)
+    assert len(_month_of_temperatures(_saving_estimator(module, store))) == 480
+
+    recent = _temperature_rows(_TEMP_NOW - timedelta(days=10), _TEMP_NOW, 18.0)
+    _install_weather_recorder(monkeypatch, recent)
+    restarted = _saving_estimator(module, store)
+    temps = _month_of_temperatures(restarted)
+
+    assert temps == [
+        (row.last_updated, row.attributes["temperature"]) for row in old + recent
+    ]
+    assert len(store.data["readings"]) == 960
+    # Nothing new was recorded, so nothing is written.
+    _month_of_temperatures(restarted)
+    assert store.saves == 2
+
+
+def test_saved_temperatures_drop_readings_older_than_the_load_history(monkeypatch):
+    module = _load_estimator_module(monkeypatch)
+    store = _TemperatureStore(_saved(31, 12.0))
+    _install_weather_recorder(
+        monkeypatch, _temperature_rows(_TEMP_NOW - timedelta(days=1), _TEMP_NOW)
+    )
+    assert len(_month_of_temperatures(_saving_estimator(module, store))) == 48
+    assert len(store.data["readings"]) == 48
+
+
+def test_recorder_reading_replaces_saved_one_and_detail_is_averaged(monkeypatch):
+    module = _load_estimator_module(monkeypatch)
+    slot = _TEMP_NOW - timedelta(days=2)
+    rows = _temperature_rows(slot, slot + timedelta(minutes=30), 20.0)
+    rows += _temperature_rows(
+        slot + timedelta(minutes=10), slot + timedelta(minutes=40), 22.0
+    )
+    _install_weather_recorder(monkeypatch, rows)
+    store = _TemperatureStore(_saved(2, 5.0))
+    assert _month_of_temperatures(_saving_estimator(module, store)) == [(slot, 21.0)]
+
+
+@pytest.mark.parametrize("saved", [
+    _saved(15, 35.0, entity_id="weather.other"),
+    _saved(15, 95.0, unit="°F"),
+    {"entity_id": "weather.home", "unit": "°C", "readings": [None, [1], ["x", 2]]},
+    {"entity_id": "weather.home", "unit": "°C", "readings": None},
+    ["unexpected"],
+])
+def test_unusable_saved_temperatures_are_not_mixed_in(monkeypatch, saved):
+    module = _load_estimator_module(monkeypatch)
+    recent = _temperature_rows(_TEMP_NOW - timedelta(days=1), _TEMP_NOW)
+    fahrenheit = _temperature_rows(
+        _TEMP_NOW - timedelta(days=2), _TEMP_NOW - timedelta(days=1), 68.0, "°F"
+    )
+    _install_weather_recorder(monkeypatch, fahrenheit + recent)
+    store = _TemperatureStore(saved)
+    temps = _month_of_temperatures(_saving_estimator(module, store))
+    assert [temp for _, temp in temps] == [20.0] * 48
+    assert store.data["entity_id"] == "weather.home"
+
+
+def test_failed_load_does_not_overwrite_saved_temperatures(monkeypatch):
+    module = _load_estimator_module(monkeypatch)
+    _install_weather_recorder(
+        monkeypatch, _temperature_rows(_TEMP_NOW - timedelta(days=1), _TEMP_NOW)
+    )
+    store = _TemperatureStore(_saved(15, 35.0), load_error=OSError("busy"))
+    estimator = _saving_estimator(module, store)
+    assert len(_month_of_temperatures(estimator)) == 48
+    assert store.saves == 0
+
+    store.load_error = None
+    assert len(_month_of_temperatures(estimator)) == 49
+    assert len(store.data["readings"]) == 49
+
+
+def test_saved_temperatures_are_used_when_the_recorder_has_none(monkeypatch):
+    module = _load_estimator_module(monkeypatch)
+    _install_weather_recorder(monkeypatch, [])
+    store = _TemperatureStore(_saved(15, 35.0))
+    assert _month_of_temperatures(_saving_estimator(module, store)) == [
+        (_TEMP_NOW - timedelta(days=15), 35.0)
+    ]
+    assert store.saves == 0

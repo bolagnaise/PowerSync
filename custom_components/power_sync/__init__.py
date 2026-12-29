@@ -57914,3 +57914,9 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         await Store(hass, 1, store_key(entry.entry_id)).async_remove()
     except Exception:
         _LOGGER.debug("Sigenergy backup stop record could not be removed", exc_info=True)
+    try:
+        from homeassistant.helpers.storage import Store
+
+        await Store(hass, 1, f"power_sync.outdoor_temperature.{entry.entry_id}").async_remove()
+    except Exception:
+        _LOGGER.debug("Saved outdoor temperatures could not be removed", exc_info=True)

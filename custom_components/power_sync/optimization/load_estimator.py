@@ -116,6 +116,7 @@ class LoadEstimator:
         load_entity_id: str | None = None,
         interval_minutes: int = 5,
         weather_entity_id: str | None = None,
+        temperature_store: Any | None = None,
     ):
         """
         Initialize the load estimator.
@@ -125,6 +126,8 @@ class LoadEstimator:
             load_entity_id: Entity ID for load sensor (e.g., sensor.power_sync_home_load)
             interval_minutes: Forecast interval in minutes
             weather_entity_id: Optional HA weather entity for temperature-aware forecasting
+            temperature_store: Optional HA Store that keeps past temperatures
+                for longer than the recorder does
         """
         self.hass = hass
         self.load_entity_id = load_entity_id
@@ -151,6 +154,14 @@ class LoadEstimator:
         self._temp_alpha_fitted: bool = False  # True once fitting has run (even if α=None)
         self._temp_cache_time: datetime | None = None
         self._get_forecasts_unsupported: bool = False  # Latched when entity has no usable forecast
+
+        # Weather entities have no long-term statistics, so the recorder often
+        # holds far fewer days of temperature than of load. Keep our own copy:
+        # half-hour slot (UTC epoch seconds) -> mean temperature.
+        self._temperature_store = temperature_store
+        self._saved_temps: dict[int, float] = {}
+        self._saved_temps_unit: str | None = None
+        self._saved_temps_loaded: bool = False
 
     @property
     def away_mode(self) -> bool:
@@ -1268,7 +1279,7 @@ class LoadEstimator:
         hist_start = min(ts for ts, _ in history)
         hist_end = max(ts for ts, _ in history)
 
-        temp_history = await self._fetch_historical_temperatures(hist_start, hist_end)
+        temp_history = await self._get_temperature_history(hist_start, hist_end)
         if not temp_history:
             self._temp_alpha = None
             self._temp_bucket_averages = None
@@ -1296,12 +1307,111 @@ class LoadEstimator:
         forecast_temps = await self._fetch_forecast_temperatures(horizon_hours)
         return forecast_temps or None, bucket_temp_avgs, alpha, temp_history
 
-    async def _fetch_historical_temperatures(
+    async def _get_temperature_history(
         self,
         start: datetime,
         end: datetime,
     ) -> list[tuple[datetime, float]]:
-        """Query recorder for outdoor temperature from the configured weather entity."""
+        """Return half-hourly temperatures from the recorder and our saved copy.
+
+        The recorder wins wherever both have a reading. Everything is reduced to
+        one value per half hour so that days the recorder still holds in full
+        detail do not outweigh older saved days in the bucket averages.
+        """
+        now = dt_util.utcnow()
+        cutoff = now - timedelta(days=HISTORY_LOOKBACK_DAYS)
+        state = self.hass.states.get(self.weather_entity_id)
+        unit = state.attributes.get("temperature_unit") if state else None
+
+        await self._load_saved_temperatures()
+        if unit and self._saved_temps_unit and unit != self._saved_temps_unit:
+            # Never mix Celsius and Fahrenheit readings.
+            self._saved_temps = {}
+        unit = unit or self._saved_temps_unit
+
+        # Read up to now, not just to the end of the load history, so days that
+        # are currently left out of it are saved before the recorder purges them.
+        recorded = await self._fetch_historical_temperatures(
+            min(start, cutoff), now, unit
+        )
+        slots: dict[int, list[float]] = defaultdict(list)
+        for ts, temp in recorded:
+            if math.isfinite(temp):
+                epoch = int(ts.timestamp())
+                slots[epoch - epoch % HISTORY_BUCKET_SECONDS].append(temp)
+
+        oldest = min(start, cutoff).timestamp() - HISTORY_BUCKET_SECONDS
+        merged = {
+            slot: temp
+            for slot, temp in {
+                **self._saved_temps,
+                **{slot: round(sum(v) / len(v), 2) for slot, v in slots.items()},
+            }.items()
+            if oldest <= slot <= now.timestamp()
+        }
+        await self._save_temperatures(merged, unit)
+
+        first = start.timestamp() - HISTORY_BUCKET_SECONDS
+        last = end.timestamp()
+        return [
+            (datetime.fromtimestamp(slot, timezone.utc), merged[slot])
+            for slot in sorted(merged)
+            if first <= slot <= last
+        ]
+
+    async def _load_saved_temperatures(self) -> None:
+        """Load the saved temperatures once, ignoring another entity's data."""
+        if self._temperature_store is None or self._saved_temps_loaded:
+            return
+        try:
+            data = await self._temperature_store.async_load()
+        except Exception as e:
+            # Stay unloaded: saving now would replace good history with less.
+            _LOGGER.warning("Could not load saved outdoor temperatures: %s", e)
+            return
+        self._saved_temps_loaded = True
+        if not isinstance(data, dict) or data.get("entity_id") != self.weather_entity_id:
+            return
+        readings = data.get("readings")
+        for reading in readings if isinstance(readings, list) else []:
+            try:
+                slot, temp = int(reading[0]), float(reading[1])
+            except (IndexError, KeyError, OverflowError, TypeError, ValueError):
+                continue
+            if math.isfinite(temp) and slot % HISTORY_BUCKET_SECONDS == 0:
+                self._saved_temps[slot] = temp
+        self._saved_temps_unit = data.get("unit")
+
+    async def _save_temperatures(
+        self, temps: dict[int, float], unit: str | None
+    ) -> None:
+        """Save the temperatures when they have changed."""
+        if self._temperature_store is None or not self._saved_temps_loaded:
+            return
+        if temps == self._saved_temps and unit == self._saved_temps_unit:
+            return
+        try:
+            await self._temperature_store.async_save({
+                "entity_id": self.weather_entity_id,
+                "unit": unit,
+                "readings": [[slot, temps[slot]] for slot in sorted(temps)],
+            })
+        except Exception as e:
+            _LOGGER.warning("Could not save outdoor temperatures: %s", e)
+            return
+        self._saved_temps = temps
+        self._saved_temps_unit = unit
+
+    async def _fetch_historical_temperatures(
+        self,
+        start: datetime,
+        end: datetime,
+        unit: str | None = None,
+    ) -> list[tuple[datetime, float]]:
+        """Query recorder for outdoor temperature from the configured weather entity.
+
+        When ``unit`` is given, readings recorded in a different unit are skipped.
+        """
         if not self.weather_entity_id:
             return []
         try:
@@ -1327,6 +1437,9 @@ class LoadEstimator:
             result = []
             for state in history[self.weather_entity_id]:
                 temp = state.attributes.get("temperature")
+                row_unit = state.attributes.get("temperature_unit")
+                if unit and row_unit and row_unit != unit:
+                    continue
                 if temp is not None:
                     try:
                         # last_changed only moves with the condition.

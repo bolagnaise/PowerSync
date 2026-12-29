@@ -6890,6 +6890,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             load_entity_id=load_entity,
             interval_minutes=self._config.interval_minutes,
             weather_entity_id=weather_entity,
+            temperature_store=Store(
+                self.hass, 1, f"power_sync.outdoor_temperature.{self.entry_id}"
+            ) if weather_entity else None,
         )
 
         # Restore away mode timestamps from config entry (persisted across HA restarts)
