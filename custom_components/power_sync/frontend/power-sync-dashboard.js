@@ -1581,8 +1581,8 @@ class PsKvCard extends PsCardBase {
 const PS_SETTING_FIELDS = {
   auto_update_time: { label: 'Scheduled update time', type: 'time', help: 'Home Assistant local time. PowerSync may restart Home Assistant after installing an update.' },
   backup_reserve: { label: 'Manual export floor', unit: '%', min: 0, max: 100, ratio: true, help: 'Used when the recommended reserve is not applied.' },
-  daily_supply_charge: { label: 'Daily supply charge', dailyUnit: true, min: 0, step: '0.01', help: 'Daily fixed charge in your tariff currency, not cents. For example, enter 1.67 for 166.67 c/day.' },
-  cost_neutral_daily_target: { label: 'Cost Neutral daily target (optional)', dailyUnit: true, min: 0, max: 20, step: '0.01', nullable: true, help: 'Leave blank to use the daily supply charge. Set a lower amount to count a credit you expect, for example ZeroHero: 1.64 less the 1.00 credit = 0.64. A missed credit is not made up the next day.' },
+  daily_supply_charge: { label: 'Daily supply charge', dailyUnit: true, min: 0, step: 'any', help: 'Daily fixed charge in your tariff currency, not cents. For example, enter 1.67 for 166.67 c/day.' },
+  cost_neutral_daily_target: { label: 'Cost Neutral daily target (optional)', dailyUnit: true, min: 0, max: 20, step: '0.0001', nullable: true, help: 'Leave blank to use the daily supply charge. Set a lower amount to count a credit you expect, for example ZeroHero: 1.64 less the 1.00 credit = 0.64. A missed credit is not made up the next day.' },
   charge_by_time_target_soc: { label: 'Target charge level', unit: '%', min: 0, max: 100, ratio: true },
   charge_by_time_target_time: { label: 'Target time', type: 'time', help: 'Home Assistant local time.' },
   battery_capacity_wh: { label: 'Usable battery capacity', unit: 'Wh', min: 1 },

@@ -1804,6 +1804,29 @@ def test_cost_neutral_supply_charge_label_shows_major_currency_per_day():
     assert "not cents" in out["AUD"]
 
 
+def test_daily_amount_fields_accept_sub_cent_values():
+    """Ticket 244: a 0.01 step made the browser reject a 0.6745 supply charge."""
+    out = _run_board(r"""
+  const out = {};
+  for (const key of ['daily_supply_charge', 'cost_neutral_daily_target']) {
+    const dialog = new T.PsSettingsDialog();
+    dialog._hass = { config: { currency: 'AUD' } };
+    dialog._fields = [key];
+    dialog._values = { [key]: 0.67 };
+    dialog.querySelector = () => ({ value: '0.6745' });
+    out[key] = { html: dialog._fieldHtml(key), ...dialog._changes() };
+  }
+  console.log(JSON.stringify(out));
+""")
+    # The target is stored to four decimals, so a finer step would fail readback.
+    steps = {"daily_supply_charge": "any", "cost_neutral_daily_target": "0.0001"}
+    assert out.keys() == steps.keys()
+    for key, field in out.items():
+        assert f'step="{steps[key]}"' in field["html"]
+        assert 'min="0"' in field["html"]
+        assert field["patch"] == {key: 0.6745}
+
+
 def test_settings_save_requires_successful_write_and_matching_readback():
     out = _run_board(r"""
   (async () => {
