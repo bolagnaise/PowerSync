@@ -1239,7 +1239,7 @@ class NativeMaxChargeAdapter:
             return (self._matches(baseline["forcing_tariff"], observed)
                     or amber_normal(observed) or self._own_force_tariff(observed))
 
-        # Optimizer refreshes may shorten the journal's stop deadline without
+        # Optimizer refreshes may move the journal's stop deadline without
         # extending or replacing its durable site lease. Pin that exact lease
         # throughout cleanup, and require it to contain the earlier stop time.
         cleanup_claim = deepcopy(self.budget.native_max_claim(self.site))

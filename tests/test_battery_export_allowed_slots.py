@@ -12444,6 +12444,35 @@ def test_bridged_export_gap_keeps_optimizer_force_active(opt_module):
     assert coordinator._last_executed_action == "export"
 
 
+@pytest.mark.parametrize("soc,held", [(0.80, True), (0.205, False)])
+def test_bridged_gap_keeps_a_long_running_targetless_export(opt_module, soc, held):
+    """After 20 minutes a one-slot gap must not cycle every Tesla setting."""
+    now = datetime(2026, 5, 3, 18, 30, tzinfo=timezone.utc)
+    opt_module.dt_util.now = lambda *args, **kwargs: now
+    opt_module.dt_util.utcnow = lambda *args, **kwargs: now
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=soc)
+    coordinator.battery_system = "tesla"
+    coordinator._supports_target_export_power = lambda: False
+    actions = [
+        SimpleNamespace(action="export", power_w=9000, timestamp=now - timedelta(minutes=5)),
+        SimpleNamespace(action="self_consumption", power_w=1200, timestamp=now),
+        SimpleNamespace(action="export", power_w=7000, timestamp=now + timedelta(minutes=5)),
+    ]
+    coordinator._current_schedule = SimpleNamespace(actions=actions)
+    coordinator._bridge_short_export_gaps(coordinator._current_schedule, [0.45] * 3)
+    if not held:
+        actions[1].action = "export"
+        actions[1]._optimizer_bridged_export_gap = True
+    coordinator._set_optimizer_force_state("discharge", 60, 5000)
+    coordinator._optimizer_force_state["started_at"] = now - timedelta(minutes=21)
+    coordinator._last_executed_action = "export"
+
+    asyncio.run(coordinator._execute_optimizer_action(actions[1]))
+
+    assert (battery.restore_normal_calls == 0) is held
+
+
 def test_bridged_sungrow_gap_preserves_committed_force_power(opt_module):
     """A bridged gap must not refresh a committed 10 kW export at LP gap power."""
     now = datetime(2026, 5, 3, 18, 30, tzinfo=timezone.utc)

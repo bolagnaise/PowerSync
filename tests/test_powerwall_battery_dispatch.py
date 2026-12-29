@@ -518,7 +518,8 @@ def load_routing(monitored=False, paired=True, **options):
     upload_spec = importlib.util.spec_from_file_location('tariff_upload_probe', ROOT/'custom_components/power_sync/tesla_tariff_upload.py')
     uploads = importlib.util.module_from_spec(upload_spec); upload_spec.loader.exec_module(uploads)
     from test_powerwall_control_method import policy
-    ns = dict(NativeMaxChargeError=type("NativeMaxChargeError", (Exception,), {}), PowerwallUnreachableError=type("PowerwallUnreachableError", (Exception,), {}),runtime_route=policy.runtime_route, control_method=policy.control_method,
+    ns = dict(NativeMaxChargeError=type("NativeMaxChargeError", (Exception,), {}), NativeMaxRestorePending=type("NativeMaxRestorePending", (Exception,), {}),
+              NATIVE_EXPORT_WINDOW_MARGIN_MINUTES=30, NATIVE_EXPORT_MAX_WINDOW_MINUTES=720, PowerwallUnreachableError=type("PowerwallUnreachableError", (Exception,), {}),runtime_route=policy.runtime_route, control_method=policy.control_method,
               LOCAL_EXPORT_MIN_SOC_PERCENT=policy.LOCAL_EXPORT_MIN_SOC_PERCENT,
               optimizer_low_soc_export=policy.optimizer_low_soc_export,
               reserve_tariff_upload=uploads.reserve_tariff_upload,
@@ -1649,7 +1650,7 @@ async def test_native_max_drains_inflight_price_upload_before_capturing_restore_
     ns['hass'].data['power_sync']['_tesla_tou_uploads'] = {('provider', 'provider', 'site'): slot}
     observed = {'code': 'old-price-tariff'}
     captured = []
-    async def start(seconds, *, deadline):
+    async def start(seconds, *, deadline, renewable_until=None):
         captured.append(observed['code'])
         return {'expires_at': deadline}
     session = SimpleNamespace(pending=False,
@@ -1953,7 +1954,7 @@ async def test_duplicate_optimizer_native_action_retains_owner_and_original_dead
     expiry=__import__('time').time()+120
     native=SimpleNamespace(pending=True,record={'phase':phase,'expires_at':expiry},
         adapter=SimpleNamespace(direction='charge',guard=AsyncMock(return_value=True)),
-        start=AsyncMock(),stop=AsyncMock(),shorten=AsyncMock(return_value={'expires_at':expiry}))
+        start=AsyncMock(),stop=AsyncMock(),renew=AsyncMock(return_value={'expires_at':expiry}))
     ns['entry'].options={'tesla_control_method':'auto'}
     ns['_powerwall_prefers_native_tariff'] = lambda direction='discharge': True
     runtime['powerwall_native_max_charge']=native
@@ -2036,16 +2037,65 @@ async def test_repeated_optimizer_request_persists_shorter_native_deadline():
         _site_info_cache={'nameplate_power':21040},_site_info_last_fetch=__import__('time').monotonic()))
     native=SimpleNamespace(pending=True,record={'phase':'active','expires_at':now+3600},
         adapter=SimpleNamespace(direction='discharge',guard=AsyncMock(return_value=True)),
-        start=AsyncMock(),stop=AsyncMock(),shorten=AsyncMock(return_value={'expires_at':now+480}))
+        start=AsyncMock(),stop=AsyncMock(),renew=AsyncMock(return_value={'expires_at':now+480}))
     ns['entry'].options={'tesla_control_method':'auto'}
     ns['_powerwall_prefers_native_tariff'] = lambda direction='discharge': True
     runtime['powerwall_native_max_charge']=native
     ns['entry'].options={'tesla_control_method':'auto'}
     ns.update(_native_max_context={'targetless':True},_get_tesla_site_configs=lambda *_:[('site','token','provider')])
     result=await ns['_try_local_powerwall_force']('discharge',call(source='optimizer',power_w=0),8,21000)
-    native.shorten.assert_awaited_once_with(now+480)
+    native.renew.assert_awaited_once_with(now+480)
     assert result['expires_at']==now+480
     native.start.assert_not_called();client.dispatch_battery_power.assert_not_called()
+
+
+def _planned_export_routing(planned):
+    from datetime import datetime,timezone
+    ns,c,client,_=load_routing()
+    now=__import__('time').time()
+    replans=[]
+    ns['_local_powerwall_runtime'].update(battery_route_requested_at=now,
+        tesla_coordinator=SimpleNamespace(_site_info_cache={'nameplate_power':21040},
+            _site_info_last_fetch=__import__('time').monotonic()),
+        optimization_coordinator=SimpleNamespace(planned_export_minutes_remaining=lambda:planned,
+            _schedule_settings_reoptimization=lambda:replans.append(1)))
+    ns['entry'].options={'tesla_control_method':'auto'}
+    ns['_powerwall_prefers_native_tariff']=lambda direction='discharge':True
+    windows=[]
+    def tariff(minutes):
+        windows.append(minutes)
+        return {'code':'discharge'},datetime.fromtimestamp(now+minutes*60,timezone.utc)
+    native=SimpleNamespace(pending=False,record=None,adapter=SimpleNamespace(direction='discharge',
+        guard=AsyncMock(return_value=True)),stop=AsyncMock(),
+        start=AsyncMock(return_value={'expires_at':now+600}))
+    ns.update(_native_max_context={},_get_native_max_charge=AsyncMock(return_value=native),
+        _get_tesla_site_configs=lambda *_:[('site','token','provider')],
+        gateway_fault_active=lambda runtime:False,_create_discharge_tariff=tariff)
+    return ns,native,windows,now
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('planned,window',[(190,220),(0,10),(1400,720)])
+async def test_planned_export_window_covers_the_block_but_keeps_the_safe_deadline(planned,window):
+    ns,native,windows,now=_planned_export_routing(planned)
+    await ns['_try_local_powerwall_force']('discharge',call(source='optimizer',power_w=0),10,21000)
+    assert windows==[window]
+    kwargs=native.start.await_args.kwargs
+    assert native.start.await_args.args==(600,) and kwargs['deadline']==now+600
+    assert kwargs['renewable_until']==(pytest.approx(now+window*60,abs=1) if planned else None)
+
+
+@pytest.mark.asyncio
+async def test_export_refused_while_settling_is_marked_for_a_prompt_replan():
+    ns,native,_,_=_planned_export_routing(60)
+    pending=ns['NativeMaxRestorePending']
+    native.pending=True
+    native.stop=AsyncMock(side_effect=pending('settling'))
+    ns['_local_powerwall_runtime'].pop('native_export_waiting_for_settling',None)
+    with pytest.raises(pending):
+        await ns['_try_local_powerwall_force']('discharge',call(source='optimizer',power_w=0),10,21000)
+    assert ns['_local_powerwall_runtime']['native_export_waiting_for_settling'] is True
+    native.start.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -3463,3 +3513,30 @@ async def test_a_refused_charge_is_admitted_on_retry_once_a_car_reservation_appe
         assert result['battery_power_w'] == -4600
     finally:
         await c.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('waiting', [True, False])
+async def test_settled_native_session_replans_only_a_waiting_export(waiting):
+    """The refused export restarts on settling, not on the next plan interval."""
+    import ast
+    tree = ast.parse((ROOT / 'custom_components/power_sync/__init__.py').read_text())
+    factory = next(n for n in ast.walk(tree)
+                   if isinstance(n, ast.AsyncFunctionDef) and n.name == '_get_native_max_charge_locked')
+    node = next(n for n in factory.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'changed')
+    replans = []
+    runtime = {'optimization_coordinator': SimpleNamespace(
+        _schedule_settings_reoptimization=lambda: replans.append(1))}
+    if waiting:
+        runtime['native_export_waiting_for_settling'] = True
+    ns = dict(_local_powerwall_generation_current=lambda: True, adapter=SimpleNamespace(direction='discharge'),
+              force_charge_state={}, force_discharge_state={'native_tariff_force': True},
+              _native_max_parked_seen=[False], _local_powerwall_runtime=runtime,
+              _native_max_context={'call': None}, _native_max_commitment_eligible=lambda *a: False,
+              persist_force_mode_state=AsyncMock(), async_dispatcher_send=lambda *a: None,
+              hass=None, DOMAIN='power_sync')
+    exec(compile(ast.Module([node], []), 'changed', 'exec'), ns)
+    await ns['changed']({'active': False, 'restore_pending': False})
+    assert replans == ([1] if waiting else [])
+    await ns['changed']({'active': False, 'restore_pending': False})
+    assert len(replans) == int(waiting)

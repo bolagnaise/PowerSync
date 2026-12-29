@@ -374,6 +374,12 @@ class BatteryControllerWrapper:
                 record("force_discharge", None)
             return True
 
+        except NativeMaxRestorePending as e:
+            # The service re-plans as soon as the previous session settles.
+            _LOGGER.info("Optimizer: export waits for the previous session to settle")
+            if (record := getattr(self, "_record_command_result", None)) is not None:
+                record("force_discharge", str(e))
+            return False
         except Exception as e:
             _LOGGER.error(f"Force discharge failed: {e}", exc_info=True)
             if (record := getattr(self, "_record_command_result", None)) is not None:

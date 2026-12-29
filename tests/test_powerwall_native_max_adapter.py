@@ -1595,7 +1595,7 @@ async def test_amber_cleanup_after_optimizer_shortens_active_deadline(setup, res
     s = setup
     recovered, fresh = await live_amber_recovery(s)
     original_claim = deepcopy(s.budget.native_max_claim('site'))
-    await s.session.shorten(s.state.at + 30)
+    await s.session.renew(s.state.at + 30)
     assert s.session.record['expires_at'] < original_claim['expires_at']
     assert s.budget.native_max_claim('site') == original_claim
     if expired:
@@ -1611,8 +1611,28 @@ async def test_amber_cleanup_after_optimizer_shortens_active_deadline(setup, res
         await s.session._cancel_watch()
 
 
-async def live_amber_recovery(s):
-    await s.session.start(120)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('restart', [False, True])
+async def test_amber_cleanup_after_optimizer_extends_active_deadline(setup, restart):
+    s = setup
+    recovered, fresh = await live_amber_recovery(s, renewable_until=s.state.at + 1800)
+    claim = deepcopy(s.budget.native_max_claim('site'))
+    await s.session.renew(s.state.at + 900)
+    assert s.session.record['expires_at'] == s.state.at + 900
+    assert s.budget.native_max_claim('site') == claim
+    s.state.at += 1000
+    controller = recovered if restart else s.session
+    try:
+        assert await controller.stop()
+        assert s.state.tariff == fresh and s.store.data is None
+        assert s.budget.native_max_claim('site') is None
+    finally:
+        await controller._cancel_watch()
+        await s.session._cancel_watch()
+
+
+async def live_amber_recovery(s, **start):
+    await s.session.start(120, **start)
     await s.session._cancel_watch()
     s.state.events.clear()
     fresh = {'code': 'POWER_SYNC:AMBER', 'name': 'Current Amber schedule'}

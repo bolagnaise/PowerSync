@@ -461,10 +461,10 @@ async def test_shorter_optimizer_deadline_is_durable_without_restarting_force():
     s,a,store,clock=setup()
     await s.start(600)
     events=list(a.events)
-    result=await s.shorten(1120)
+    result=await s.renew(1120)
     assert result['expires_at']==1120 and store.data['expires_at']==1120
     assert a.events==events
-    assert (await s.shorten(1500))['expires_at']==1120
+    assert (await s.renew(1500))['expires_at']==1120
     await s._cancel_watch()
     recovered=m.NativeMaxChargeSession(a,store,clock=lambda:clock.now,monotonic=lambda:clock.now)
     assert await recovered.recover()
@@ -472,9 +472,40 @@ async def test_shorter_optimizer_deadline_is_durable_without_restarting_force():
 
 
 @pytest.mark.asyncio
+async def test_renewed_plan_moves_the_deadline_later_only_inside_the_uploaded_window():
+    s,a,store,clock=setup()
+    claims=[];claim=a.claim
+    async def record(token,deadline):
+        claims.append(deadline);return await claim(token,deadline)
+    a.claim=record
+    await s.start(600,renewable_until=4000)
+    events=list(a.events)
+    assert set(claims)=={4000} and s.record['expires_at']==1600
+    assert (await s.renew(2500))['expires_at']==2500 and store.data['expires_at']==2500
+    clock.now=1700;await asyncio.sleep(.04)
+    assert s.status()['active'] and a.events==events
+    assert (await s.renew(1800))['expires_at']==1800
+    assert (await s.renew(9000))['expires_at']==4000
+    clock.now=4001
+    with pytest.raises(m.NativeMaxChargeError,match='expired'):
+        await s.renew(9000)
+    assert not s.pending and store.data is None
+    assert a.events.count('apply_tariff')==1
+
+
+@pytest.mark.asyncio
+async def test_restarted_renewable_session_is_restored_not_resumed():
+    s,a,store,clock=setup()
+    await s.start(600,renewable_until=4000);await s.renew(3000);await s._cancel_watch()
+    recovered=m.NativeMaxChargeSession(a,store,clock=lambda:clock.now,monotonic=lambda:clock.now)
+    assert await recovered.recover()
+    assert store.data is None and a.events.count('apply_tariff')==1
+
+
+@pytest.mark.asyncio
 async def test_shortened_deadline_expires_original_session():
     s,a,store,clock=setup();await s.start(600)
-    await s.shorten(1001);clock.now=1002
+    await s.renew(1001);clock.now=1002
     await asyncio.sleep(.04)
     assert not s.pending and store.data is None
     assert a.events.count('apply_tariff')==1
@@ -484,7 +515,7 @@ async def test_shortened_deadline_expires_original_session():
 async def test_shortened_deadline_save_failure_stops_forcing():
     s,a,store,clock=setup();await s.start(600)
     store.fail_save=True
-    with pytest.raises(OSError):await s.shorten(1120)
+    with pytest.raises(OSError):await s.renew(1120)
     assert s._generation>1
     store.fail_save=False
     assert await s.stop()
