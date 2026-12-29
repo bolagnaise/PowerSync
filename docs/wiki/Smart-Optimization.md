@@ -350,8 +350,12 @@ attribute carries the same values.
 
 ### Hardware backup reserve
 
-The battery's own backup reserve. PowerSync restores this value after temporary
-hold or force-control modes.
+Set this to match the backup reserve currently set in your battery
+manufacturer's app. Saving it in PowerSync does not change the battery's own
+setting. To make the battery stop powering the house at a different level, change
+the reserve in the manufacturer's app first, then enter the same value here.
+PowerSync uses this value when it restores the reserve after temporary hold or
+force-control modes.
 
 For Tesla sites, restoration also requires the normal tariff upload to verify.
 If an upload is throttled or a setting cannot be confirmed, PowerSync retains
