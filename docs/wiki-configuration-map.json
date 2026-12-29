@@ -9,13 +9,13 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "9acbe8738e754ea3f589116e34c507bc4696221e112c8b36ca1575774921be91",
-      "const.py": "8225bea7fee4bbb0e8b3e74c688894d8d1e1d8063b0ce78935ccb9954804fe9f",
+      "config_flow.py": "cb974d7a8c8121a5857d38f2248459096603459fc04a8b41adf2455d7b3a7d5e",
+      "const.py": "c6288ef231c9906d797a975384a90b104e3250c6b0acdd27c3f52038ecaabe64",
       "battery_backend/profiles.py": "b8f6ca5c51957de5b35222d4dd23eeaa5e815babb3ec086aa5ae8c108ec5ae61",
       "battery_backend/discovery.py": "93d1076c674c458dcfb4a180501e6e86087de5f4c4715b94fee8614783440e79",
       "settings_metadata.py": "d2443be19209667762cf7750dd90099525d4cdbde5cce453eefdfafb6cf5a743",
-      "strings.json": "371d6ee87e35dc5c2bfe6d6635bee8eaecdadaddbc3e6ab4a2ce1476e276492f",
-      "translations/en.json": "371d6ee87e35dc5c2bfe6d6635bee8eaecdadaddbc3e6ab4a2ce1476e276492f",
+      "strings.json": "372e5ca42308753b101334fcad8491b5cbd6b5ec3d93a1eeec2782a25756d5fb",
+      "translations/en.json": "372e5ca42308753b101334fcad8491b5cbd6b5ec3d93a1eeec2782a25756d5fb",
       "services.yaml": "92092e530c289053b66eb846351a0cee1ba9b3e5e771ef651f3e5268b3be7bf0",
       "switch.py": "17b340731c377abc00135504a3a0208b08bb901a01ad196d451953793e6a74de",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
@@ -430,6 +430,7 @@
       "config.ml_options.optimization_disable_idle": "Disable idle mode",
       "config.ml_options.optimization_enabled": "Enable Smart Optimization",
       "config.ml_options.optimization_ev_integration": "PowerSync EV charger plans",
+      "config.ml_options.optimization_export_limit_enforced": "Export limit is enforced by my network or inverter",
       "config.ml_options.optimization_grid_charge_blackout_windows": "Grid charge blackout windows",
       "config.ml_options.optimization_grid_charge_soc_cap": "Grid charge SOC cap",
       "config.ml_options.optimization_load_entity": "Historical load sensor",
@@ -948,6 +949,7 @@
       "options.optimization.optimization_disable_idle": "Disable idle mode",
       "options.optimization.optimization_enabled": "Enable Smart Optimization",
       "options.optimization.optimization_ev_integration": "PowerSync EV charger plans",
+      "options.optimization.optimization_export_limit_enforced": "Export limit is enforced by my network or inverter",
       "options.optimization.optimization_grid_charge_blackout_windows": "Grid charge blackout windows",
       "options.optimization.optimization_grid_charge_soc_cap": "Grid charge SOC cap",
       "options.optimization.optimization_load_entity": "Historical load sensor",
@@ -5938,6 +5940,16 @@
       "form": "optimization",
       "field": "optimization_max_grid_export_w",
       "label": "Maximum grid export",
+      "page": "Optimization-Settings.md",
+      "source_line": 13167,
+      "group": "Site limits & dispatch",
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "optimization",
+      "field": "optimization_export_limit_enforced",
+      "label": "Export limit is enforced by my network or inverter",
       "page": "Optimization-Settings.md",
       "source_line": 13167,
       "group": "Site limits & dispatch",
@@ -10984,6 +10996,10 @@
       "page": "Optimization-Settings",
       "status": "documented"
     },
+    "config.ml_options.optimization_export_limit_enforced": {
+      "status": "source_text_only",
+      "reason": "Shared label text; the field is only rendered in existing-install options."
+    },
     "config.ml_options.optimization_max_grid_export_w": {
       "page": "Optimization-Settings",
       "status": "documented"
@@ -12993,6 +13009,10 @@
       "status": "documented"
     },
     "options.optimization.optimization_max_grid_charge_price": {
+      "page": "Optimization-Settings",
+      "status": "documented"
+    },
+    "options.optimization.optimization_export_limit_enforced": {
       "page": "Optimization-Settings",
       "status": "documented"
     },

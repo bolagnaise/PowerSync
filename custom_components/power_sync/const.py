@@ -2203,6 +2203,8 @@ CONF_OPTIMIZATION_MAX_CHARGE_W = "optimization_max_charge_w"
 CONF_OPTIMIZATION_MAX_DISCHARGE_W = "optimization_max_discharge_w"
 CONF_OPTIMIZATION_MAX_GRID_IMPORT_W = "optimization_max_grid_import_w"
 CONF_OPTIMIZATION_MAX_GRID_EXPORT_W = "optimization_max_grid_export_w"
+# The user confirms their network or inverter holds export to the limit above.
+CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED = "optimization_export_limit_enforced"
 CONF_OPTIMIZATION_ALLOW_GRID_CHARGE = "optimization_allow_grid_charge"
 # Hard stop on intentional battery-to-grid export (solar export unaffected).
 CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT = "optimization_block_battery_export"

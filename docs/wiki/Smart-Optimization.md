@@ -412,6 +412,14 @@ Powerwall's own site export limit is set and is not higher than PowerSync's
 **Maximum grid export**. Under tariff control, PowerSync's setting alone cannot stop
 the battery from exporting faster than the limit.
 
+If your network or inverter enforces the limit and the Powerwall has none set,
+turn on **Export limit is enforced by my network or inverter** under
+Configure → Smart Optimization → Site limits & dispatch, next to **Maximum grid
+export**. It is off by default, and it only appears when PowerSync cannot find a
+Powerwall limit that already covers your setting. Turn it on only if something
+outside PowerSync really holds export to that value: if not, the battery can
+export above it.
+
 ### Powerwall export at low SOC
 
 At or below **20% usable SOC**, optimiser-planned Powerwall export uses tariff

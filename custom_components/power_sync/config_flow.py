@@ -611,6 +611,7 @@ from .const import (
     CONF_OPTIMIZATION_MAX_DISCHARGE_W,
     CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
     CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
+    CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED,
     CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE,
     CONF_OPTIMIZATION_MIN_EXPORT_PRICE,
     CONF_OPTIMIZATION_GRID_CHARGE_SOC_CAP,
@@ -8574,6 +8575,7 @@ OPTIMIZATION_SECTION_FIELDS: dict[str, frozenset[str]] = {
     }),
     "site_dispatch": frozenset({
         CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
+        CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED,
         CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
         CONF_TESLA_FORCE_DISCHARGE_BUY_PRICE,
         CONF_TESLA_FORCE_DISCHARGE_SELL_PRICE,
@@ -13572,6 +13574,11 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                         new_options[CONF_OPTIMIZATION_MAX_GRID_EXPORT_W] = (
                             max_grid_export_w
                         )
+                if CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED in submitted_fields:
+                    new_options[CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED] = (
+                        user_input.get(CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED)
+                        is True
+                    )
                 if CONF_OPTIMIZATION_MAX_GRID_IMPORT_W in submitted_fields:
                     max_grid_import_w = _form_optional_kw_to_w(
                     user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
@@ -13971,6 +13978,25 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             CONF_OPTIMIZATION_SPREAD_IMPORT_ENABLED,
             self.config_entry.data.get(CONF_OPTIMIZATION_SPREAD_IMPORT_ENABLED, False),
         )
+        current_export_limit_enforced = (
+            self._get_option(CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED, False) is True
+        )
+        export_limit_enforced_field = (
+            {
+                vol.Required(
+                    CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED,
+                    default=current_export_limit_enforced,
+                ): BooleanSelector(),
+            }
+            if is_tesla
+            and (
+                current_export_limit_enforced
+                or not self._powerwall_export_limit_detected(
+                    current_max_grid_export_kw
+                )
+            )
+            else {}
+        )
         current_disable_idle = self._get_option(
             CONF_OPTIMIZATION_DISABLE_IDLE,
             self.config_entry.data.get(CONF_OPTIMIZATION_DISABLE_IDLE, False),
@@ -14166,6 +14192,9 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             current_form_values[CONF_OPTIMIZATION_MAX_GRID_EXPORT_W] = (
                 current_max_grid_export_kw
             )
+        current_form_values[CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED] = (
+            current_export_limit_enforced
+        )
         if supports_spread:
             current_form_values[CONF_OPTIMIZATION_SPREAD_EXPORT_ENABLED] = bool(
                 current_spread_export_enabled
@@ -14370,6 +14399,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     min=0, max=100, step=0.1, unit_of_measurement="kW",
                     mode=NumberSelectorMode.BOX,
                 )),
+                **export_limit_enforced_field,
                 vol.Optional(
                         CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
                         description=(
@@ -14555,6 +14585,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             },
             "site_dispatch": {
                 CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
+                CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED,
                 CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
                 CONF_TESLA_FORCE_DISCHARGE_BUY_PRICE,
                 CONF_TESLA_FORCE_DISCHARGE_SELL_PRICE,
@@ -14634,6 +14665,19 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                     "Configured" if current_ai_key_configured else "Not configured"
                 ),
             },
+        )
+
+    def _powerwall_export_limit_detected(self, configured_kw: float | None) -> bool:
+        """Return True if the Powerwall's own limit already covers the setting."""
+        coordinator = (
+            self.hass.data.get(DOMAIN, {})
+            .get(self.config_entry.entry_id, {})
+            .get("optimization_coordinator")
+        )
+        read_limit = getattr(coordinator, "_powerwall_gateway_export_limit_kw", None)
+        gateway_kw = read_limit() if callable(read_limit) else None
+        return gateway_kw is not None and (
+            configured_kw is None or gateway_kw <= configured_kw + 0.001
         )
 
     async def async_step_solar_accounting(

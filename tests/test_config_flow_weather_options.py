@@ -4072,3 +4072,43 @@ def test_generic_confirmation_timeout_validation_rejects_unbounded_saved_input()
     for value in (None, True, "invalid", 29, 301, float("nan"), float("inf")):
         with pytest.raises(ValueError):
             validate(value)
+
+
+@pytest.mark.parametrize(
+    ("gateway_kw", "configured_kw", "detected"),
+    [
+        (None, 5.0, False),
+        (5.0, 5.0, True),
+        (5.0, None, True),
+        (10.0, 5.0, False),  # a looser Powerwall limit does not cover the setting
+    ],
+)
+def test_export_limit_confirmation_is_offered_only_without_a_powerwall_limit(
+    gateway_kw, configured_kw, detected,
+):
+    method = _options_flow_method("_powerwall_export_limit_detected")
+    namespace = {"DOMAIN": "power_sync"}
+    exec(compile(ast.Module(body=[method], type_ignores=[]), "flow", "exec"), namespace)
+    coordinator = SimpleNamespace(
+        _powerwall_gateway_export_limit_kw=lambda: gateway_kw)
+    entry_data = {"optimization_coordinator": coordinator}
+    flow = SimpleNamespace(
+        hass=SimpleNamespace(data={"power_sync": {"e": entry_data}}),
+        config_entry=SimpleNamespace(entry_id="e"),
+    )
+
+    check = namespace["_powerwall_export_limit_detected"]
+    assert check(flow, configured_kw) is detected
+    entry_data.clear()  # optimiser not running: nothing was detected
+    assert check(flow, configured_kw) is False
+
+
+def test_export_limit_confirmation_is_off_by_default_and_saved_only_when_shown():
+    source = ast.get_source_segment(
+        CONFIG_FLOW_PATH.read_text(), _options_flow_method("_async_step_optimization"))
+    key = "CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED"
+    assert f"self._get_option({key}, False) is True" in source
+    assert f"if {key} in submitted_fields:" in source
+    fields = source.split("**export_limit_enforced_field", 1)
+    assert fields[0].rindex("CONF_OPTIMIZATION_MAX_GRID_EXPORT_W") > fields[0].rindex(
+        "CONF_OPTIMIZATION_MAX_DISCHARGE_W")

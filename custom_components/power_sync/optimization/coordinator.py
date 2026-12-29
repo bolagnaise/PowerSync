@@ -5095,18 +5095,49 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
     def _powerwall_solar_fill_export_limit_kw(self) -> float | None:
-        """Return the gateway export limit a tariff export fills from solar.
+        """Return the enforced export limit a tariff export fills from solar.
 
-        Under tariff control only the gateway's own limit holds an export back,
-        so an unset or unknown limit must not turn solar-only slots into
-        full-rate battery exports. Local V1R fixes battery watts instead, which
-        leaves solar above the limit unused, so it is excluded.
+        Under tariff control only a limit enforced outside PowerSync holds an
+        export back: the gateway's own, or one the user confirmed their network
+        or inverter enforces. An unset or unknown limit must not turn solar-only
+        slots into full-rate battery exports. Local V1R fixes battery watts
+        instead, which leaves solar above the limit unused, so it is excluded.
         """
         if (
             getattr(self, "battery_system", None) != "tesla"
             or not self._powerwall_plan_uses_tariff("discharge")
         ):
             return None
+        limits = [
+            limit
+            for limit in (
+                self._powerwall_gateway_export_limit_kw(),
+                self._confirmed_external_export_limit_kw(),
+            )
+            if limit is not None
+        ]
+        return min(limits, default=None)
+
+    def _confirmed_external_export_limit_kw(self) -> float | None:
+        """Return the saved export limit if the user confirmed it is enforced."""
+        from ..const import (
+            CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED,
+            CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
+        )
+
+        entry = getattr(self, "_entry", None)
+        saved = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
+        # Only the user's own number was confirmed, not a detected limit.
+        if (
+            saved.get(CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED) is not True
+            or saved.get(CONF_OPTIMIZATION_MAX_GRID_EXPORT_W) is None
+        ):
+            return None
+        limit_w = self._resolve_max_grid_export_w()
+        return None if limit_w is None else limit_w / 1000.0
+
+    def _powerwall_gateway_export_limit_kw(self) -> float | None:
+        """Return the Powerwall's own site export limit, or None if unknown."""
         from types import SimpleNamespace
 
         from ..powerwall_local.hybrid_policy import routing_site_info

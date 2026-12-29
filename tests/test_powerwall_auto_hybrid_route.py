@@ -22,7 +22,8 @@ METHODS = (
     "_powerwall_remaining_block", "_powerwall_auto_fast_window", "_live_current_prices_c",
     "_powerwall_price_flip", "_on_price_update", "_live_export_below_min_price",
     "_live_current_export_row", "_live_current_export_c", "_as_utc_datetime",
-    "_powerwall_solar_fill_export_limit_kw", "_powerwall_block_has_solar_fill",
+    "_powerwall_solar_fill_export_limit_kw", "_powerwall_gateway_export_limit_kw",
+    "_confirmed_external_export_limit_kw", "_powerwall_block_has_solar_fill",
 )
 NOW = datetime(2026, 12, 4, 13, 2, tzinfo=timezone.utc)
 
@@ -47,6 +48,8 @@ def _harness(method="auto", paired=True, low_soc=False):
     assert {n.name for n in body} == set(METHODS)
     namespace = {
         "math": math, "time": time, "datetime": datetime, "timedelta": timedelta, "Any": object,
+        "CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED": "enforced",
+        "CONF_OPTIMIZATION_MAX_GRID_EXPORT_W": "export_w",
         "DOMAIN": "power_sync", "_LOGGER": logging.getLogger("hybrid-test"),
         "CHARGE_ACTIONS": {"charge"}, "EXPORT_ACTIONS": {"discharge", "export"},
         "POWERWALL_AUTO_FAST_WINDOW": _constant(tree, "POWERWALL_AUTO_FAST_WINDOW"),
@@ -179,6 +182,40 @@ def test_solar_fill_needs_the_gateways_own_export_limit(
             None if cloud_limit is None
             else {"min_site_meter_power_ac": cloud_limit}),
     )
+
+    assert obj._powerwall_solar_fill_export_limit_kw() == expected
+
+
+@pytest.mark.parametrize(
+    ("confirmed", "configured_w", "gateway_kw", "change", "expected"),
+    [
+        (None, 5000, None, None, None),  # off by default
+        (False, 5000, None, None, None),
+        ("true", 5000, None, None, None),  # only an explicit confirmation counts
+        (True, 5000, None, None, 5.0),
+        (True, 5000, 10.0, None, 5.0),
+        (True, 5000, 3.0, None, 3.0),
+        (True, None, None, None, None),  # nothing was confirmed
+        (False, 5000, 5.0, None, 5.0),
+        (True, 5000, None, "local_route", None),
+        (True, 5000, None, "other_brand", None),
+    ],
+)
+def test_solar_fill_accepts_a_confirmed_external_export_limit(
+    confirmed, configured_w, gateway_kw, change, expected,
+):
+    obj, _ = _harness()
+    if confirmed is not None:
+        obj._entry.options["enforced"] = confirmed
+    if configured_w is not None:
+        obj._entry.options["export_w"] = configured_w
+    # A detected value must not stand in for the number the user confirmed.
+    obj._resolve_max_grid_export_w = lambda: configured_w or 7000
+    obj._powerwall_gateway_export_limit_kw = lambda: gateway_kw
+    if change == "local_route":
+        obj._powerwall_plan_uses_tariff = lambda direction: False
+    if change == "other_brand":
+        obj.battery_system = "sungrow"
 
     assert obj._powerwall_solar_fill_export_limit_kw() == expected
 
