@@ -4715,6 +4715,10 @@ _LOGGER = logging.getLogger(__name__)
 # physical settling before it gives up (live 2026-12-21).
 NATIVE_SETTLING_RETRY_SECONDS = 10
 NATIVE_SETTLING_MAX_WAIT_SECONDS = 120
+# How far a native export's tariff window may outlast its first stop time, so a
+# later plan can keep exporting without a Tesla settings cycle.
+NATIVE_EXPORT_WINDOW_MARGIN_MINUTES = 30
+NATIVE_EXPORT_MAX_WINDOW_MINUTES = 12 * 60
 _LOGGER.addFilter(SensitiveDataFilter())
 
 
@@ -39540,6 +39544,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 state.pop("native_max_charge", None)
                 state.pop("native_tariff_force", None)
                 _local_powerwall_runtime.pop("native_max_recovery_unavailable", None)
+                if _local_powerwall_runtime.pop("native_export_waiting_for_settling", None):
+                    # A planned export was refused while this session settled.
+                    # Re-plan now instead of losing up to a whole interval.
+                    replan = getattr(_local_powerwall_runtime.get("optimization_coordinator"),
+                                     "_schedule_settings_reoptimization", None)
+                    if callable(replan):
+                        replan()
             await persist_force_mode_state()
             async_dispatcher_send(hass, f"{DOMAIN}_force_{direction}_state", {
                 "active": active, "expires_at": state["expires_at"].isoformat()
@@ -39951,7 +39962,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     raise HomeAssistantError("Native Powerwall tariff policy changed")
                 if controller.record["phase"] != "active":
                     raise HomeAssistantError("Native Powerwall tariff handoff is already in progress")
-                status = await controller.shorten(deadline)
+                status = await controller.renew(deadline)
                 return {"success": True, "control_path": "powerwall_native_tariff",
                         "expires_at": status["expires_at"], "physical_effect_confirmed": False}
             await _stop_local_powerwall_dispatch()
@@ -39994,10 +40005,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             notify = update_native_charge_alert if direction == "charge" else update_native_discharge_alert
             notify(hass, entry.entry_id, None)
             from uuid import uuid4
+            renewable_until = None
             if direction == "charge":
                 tariff, _ = _create_charge_tariff(duration)
             else:
-                tariff, _ = _create_discharge_tariff(duration)
+                window = duration
+                if targetless:
+                    # The reserve-safe duration is recalculated every plan and
+                    # usually grows. Cover the whole planned block so renewals
+                    # move the stop time instead of ending the export; the
+                    # session's own deadline still stops it.
+                    planned = getattr(_local_powerwall_runtime.get("optimization_coordinator"),
+                                      "planned_export_minutes_remaining", None)
+                    if callable(planned) and (planned_minutes := planned()) > 0:
+                        window = min(NATIVE_EXPORT_MAX_WINDOW_MINUTES,
+                                     max(duration, planned_minutes + NATIVE_EXPORT_WINDOW_MARGIN_MINUTES))
+                        window = max(window, duration)
+                tariff, window_end = _create_discharge_tariff(window)
+                if window > duration:
+                    renewable_until = window_end.timestamp()
             tariff["code"] = f"{direction.upper()}_NATIVE_MAX_{uuid4().hex}"
             controller.adapter.forcing_tariff = tariff
             _cancel_all_force_timers("native Tesla tariff force")
@@ -40016,7 +40042,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         timeout=max(0, deadline - dt_util.utcnow().timestamp())) as owner:
                     _local_powerwall_runtime["native_max_tariff_upload"] = (upload_key, owner)
                     try:
-                        status = await controller.start(duration * 60, deadline=deadline)
+                        status = await controller.start(
+                            duration * 60, deadline=deadline, renewable_until=renewable_until)
                     finally:
                         _local_powerwall_runtime.pop("native_max_tariff_upload", None)
             except TariffUploadReservationError as error:
@@ -40074,6 +40101,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     raise PowerwallUnreachableError("gateway poll is still stale")
                 native = await _try_native_powerwall_force(mode, call, duration, requested_at + duration * 60)
             except Exception as error:
+                from .powerwall_local.native_max_charge import NativeMaxRestorePending
+                if (isinstance(error, NativeMaxRestorePending) and mode == "discharge"
+                        and _control_call_source(call) == "optimizer"):
+                    _local_powerwall_runtime["native_export_waiting_for_settling"] = True
                 if not _native_gateway_unreadable(error):
                     raise
                 _LOGGER.warning(

@@ -164,6 +164,9 @@ class NativeMaxChargeSession:
                         or receipt.get("token") != data["id"]
                         or type(receipt.get("confirmed")) is not bool):
                     raise NativeMaxChargeError("Native Max pairing recovery journal is invalid")
+                renewable = data.get("renewable_until", data["expires_at"])
+                if type(renewable) not in (int, float) or not math.isfinite(renewable):
+                    raise NativeMaxChargeError("Native Max renewal limit is invalid")
                 until = data.get("local_acceptance_until", 0)
                 if (type(until) not in (int, float) or not math.isfinite(until) or until < 0
                         or data.get("tariff_intent") not in (None, "forcing", "baseline")):
@@ -338,7 +341,14 @@ class NativeMaxChargeSession:
             raise NativeMaxChargeError("Unknown Native Max mutation intent")
         await self._save()
 
-    async def start(self, duration_seconds, *, deadline=None):
+    async def start(self, duration_seconds, *, deadline=None, renewable_until=None):
+        """Start forcing until ``deadline``.
+
+        ``renewable_until`` is the end of the uploaded forcing tariff window. The
+        site lease covers it, so a fresh plan may move the stop time later up to
+        that point without another Tesla write. Without it the stop time can
+        only move earlier.
+        """
         if type(duration_seconds) is not int or not 1 <= duration_seconds <= 86400:
             raise ValueError("Native Max duration must be an integer from 1 to 86400 seconds")
         latest_deadline = self.clock() + duration_seconds
@@ -347,6 +357,10 @@ class NativeMaxChargeSession:
         if (isinstance(deadline, bool) or not isinstance(deadline, (int, float))
                 or not math.isfinite(deadline) or deadline > latest_deadline):
             raise ValueError("Native Max deadline cannot extend the original request")
+        if renewable_until is None or renewable_until < deadline:
+            renewable_until = deadline
+        elif type(renewable_until) not in (int, float) or not math.isfinite(renewable_until):
+            raise ValueError("Native Max renewal limit is invalid")
         self._generation += 1
         generation = self._generation
         await self.load()
@@ -385,10 +399,12 @@ class NativeMaxChargeSession:
             self.record = {"version": 1, "id": token, "identity": self.adapter.identity,
                            "phase": "prepared", "expires_at": deadline,
                            "baseline": deepcopy(baseline)}
+            if renewable_until > deadline:
+                self.record["renewable_until"] = renewable_until
             try:
                 # Durable baseline and original deadline precede even admission.
                 await self._save()
-                if await self._claim(token, deadline, preparing=preparation) is not True:
+                if await self._claim(token, renewable_until, preparing=preparation) is not True:
                     raise NativeMaxChargeError("Native Max site admission was denied")
                 fence = await self._authorize(token, generation, preparing=preparation)
                 # Record possible mutation before the first provider command.
@@ -408,7 +424,7 @@ class NativeMaxChargeSession:
                         # A fresh full guard and exact-token claim upgrade must
                         # complete before any kick/resume/tariff write.
                         await self._authorize(token, generation)
-                        if await self._claim(token, deadline) is not True:
+                        if await self._claim(token, renewable_until) is not True:
                             raise NativeMaxChargeError("Native Max coexistence admission was denied")
                     post_prepare = getattr(self.adapter, "prepare_after_claim", None)
                     if post_prepare is not None and await post_prepare(
@@ -692,14 +708,21 @@ class NativeMaxChargeSession:
         finally:
             self._clearing = False
 
-    async def shorten(self, deadline):
-        """Persist an earlier safety deadline without replaying a force command."""
+    async def renew(self, deadline):
+        """Persist a fresh plan's stop time without replaying a force command.
+
+        It may move earlier freely, and later only inside the uploaded forcing
+        tariff window that this session's site lease already covers. A session
+        that reached its stop time is over and is never revived.
+        """
         if type(deadline) not in (int, float) or not math.isfinite(deadline):
             raise ValueError("Native Max deadline is invalid")
         async with self._lock:
             if not self.record or self.record["phase"] != "active":
                 raise NativeMaxChargeError("Native Max session is not active")
-            if deadline < self.record["expires_at"]:
+            limit = self.record.get("renewable_until", self.record["expires_at"])
+            deadline = min(deadline, limit)
+            if deadline != self.record["expires_at"] and self.clock() < self.record["expires_at"]:
                 self.record["expires_at"] = deadline
                 try:
                     await self._save()

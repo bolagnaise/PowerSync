@@ -4012,6 +4012,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         return min(requested, safe_minutes), hardware_projected_soc
 
+    def planned_export_minutes_remaining(self) -> int:
+        """Return minutes left in the planned export block, before reserve limits."""
+        action = self._get_current_action()
+        if getattr(action, "action", None) not in {"discharge", "export"}:
+            return 0
+        return self._force_duration_for_action_window(
+            action, {"discharge", "export"},
+            allow_boundary_overrun=False, minimum_minutes=1,
+        )
+
     def tesla_tariff_export_safe_duration(self, duration_minutes: int) -> int:
         """Bound a waiting Tesla discharge by the current plan and reserve."""
         if (not self._enabled or self._monitoring_mode_active()
@@ -13270,6 +13280,22 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             OPTIMIZER_FORCE_DISCHARGE_MIN_COMMITMENT
             - (dt_util.utcnow() - started_at)
         )
+        if (
+            getattr(action, "_optimizer_bridged_export_gap", False)
+            and not self._supports_target_export_power()
+        ):
+            # Stopping a targetless export restores every Tesla setting and
+            # waits for the battery to settle, so honoring a bridged one-slot
+            # gap would cost longer than the gap itself. Hold for that slot;
+            # the price, reserve and export blocks below still release it.
+            remaining = max(
+                remaining,
+                # One minute over, so the next slot is always in reach of the
+                # future-export check below.
+                timedelta(minutes=1 + max(
+                    1, int(getattr(self._config, "interval_minutes", 5) or 5)
+                )),
+            )
         if remaining <= timedelta(0):
             return None
 

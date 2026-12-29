@@ -78,7 +78,7 @@ From v2.12.1544, Automatic native discharge also supports a gateway and a valid 
 
 From v2.12.1488, PowerSync also validates the fresh export-limit snapshot used to capture the restore baseline. Missing, null or malformed capture evidence blocks the action. Invalid saved limits or restoration readback retain cleanup for retry, rather than being treated as an external edit or a completed restore. Sites without a software export cap retain their existing native-limit behavior.
 
-The kick and tariff share one restoration owner and saved settings. Stop, expiry, restart or a changed direction revokes pending forcing writes, releases local dispatch if necessary and restores owned settings. Battery Mode exposes `control_path`, `command_status`, `startup_kick_w` and `handoff_phase`. These describe requests and acknowledgements; Battery Power and Grid Power establish the physical result. Discharge cleanup also waits for fresh power observations before releasing ownership. A repeated optimiser action can shorten the durable native deadline without another startup command or tariff upload; it cannot extend that deadline. Restart restores the retained action rather than replaying it.
+The kick and tariff share one restoration owner and saved settings. Stop, expiry, restart or a changed direction revokes pending forcing writes, releases local dispatch if necessary and restores owned settings. Battery Mode exposes `control_path`, `command_status`, `startup_kick_w` and `handoff_phase`. These describe requests and acknowledgements; Battery Power and Grid Power establish the physical result. Discharge cleanup also waits for fresh power observations before releasing ownership. A repeated optimiser action can move the durable native deadline earlier without another startup command or tariff upload. For a planned export it can also move it later, up to the end of the uploaded tariff window. That window covers the planned export block plus 30 minutes, rounded up to the half hour, while the shorter reserve-safe deadline still stops the export. It never extends past the window or revives a session that reached its deadline. A planned export refused only because the previous session is still settling is re-planned as soon as it settles. Restart restores the retained action rather than replaying it.
 
 ## Native Max charging (from v2.12.1482)
 
@@ -98,8 +98,8 @@ A local HTTP timeout does not expire a signed gateway command. PowerSync records
 
 Before native Max captures its restore tariff, PowerSync waits for an earlier price-tariff upload and its readback to finish. New price uploads defer during this handoff, so a PowerSync price refresh cannot replace the saved baseline during acquisition. The original request deadline still applies, and tariffs changed by another controller remain protected.
 
-When an optimiser refresh shortens a Native Max stop time, cleanup retains the
-original site lease and accepts the earlier deadline. The session, site, pairing
+When an optimiser refresh moves a Native Max stop time, cleanup retains the
+original site lease and accepts any deadline inside it. The session, site, pairing
 and direction must still match, and the lease cannot change during cleanup. This
 also allows an already retained shortened session to recover after restart.
 
