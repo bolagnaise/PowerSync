@@ -504,7 +504,8 @@ validated manual stepped-tariff fallback.
 SolarMax allowances are settled from measured PCC energy, not from the
 optimizer schedule. Select cumulative `total_increasing` import and export
 energy sensors where possible. Power-integrated estimates are accepted only
-while telemetry remains continuous. A telemetry gap or a first setup without a
+while telemetry remains continuous, allowing gaps of up to 10 minutes. A longer
+telemetry gap or a first setup without a
 valid tariff-day baseline marks quota confidence unknown and disables quota
 bonus optimization until the next reset.
 
