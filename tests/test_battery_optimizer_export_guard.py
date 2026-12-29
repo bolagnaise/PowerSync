@@ -6225,6 +6225,39 @@ def test_projection_failure_record_includes_ev_plan_for_replay(
     assert record["solve_inputs"]["import_prices"] == pytest.approx([0.4, 0.1, 0.3])
 
 
+@pytest.mark.parametrize("above_floor_kwh", [0.0, 0.005, 0.02])
+def test_battery_may_rest_just_above_a_car_battery_floor(
+    battery_optimizer_module, above_floor_kwh,
+):
+    """Ticket 480: levels within 10 Wh above the car's floor were infeasible."""
+    module = battery_optimizer_module
+    if not module.HIGHS_AVAILABLE:
+        pytest.skip("highspy unavailable")
+    ev_module = sys.modules["power_sync.optimization.ev_load_plan"]
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=40_000, max_charge_w=10_000, max_discharge_w=10_000,
+        backup_reserve=0.20, hardware_reserve=0.05,
+        interval_minutes=60, horizon_hours=3, efficiency=1.0, terminal_weight=0.0,
+    )
+    plan = ev_module.normalize_ev_charge_plan(
+        ev_module.EVChargePlan(
+            vehicle_id="car", max_power_kw=(0.0, 0.0, 5.0), energy_needed_kwh=4.0,
+            allow_grid=(False,) * 3, allow_battery=(False,) * 3,
+            battery_floor_soc=(0.8,) * 3, stop_at_battery_floor=(True,) * 3,
+        ),
+        3,
+    )
+    result = optimizer._solve_lp(
+        3, [0.3] * 3, [0.02] * 3, [0.0] * 3, [0.0] * 3,
+        0.8 + above_floor_kwh / 40, "cost", 0.0,
+        allow_battery_export=[False] * 3, block_battery_charge=[True] * 3,
+        ev_plan=[plan],
+    )
+    assert result.solver_used == "highs"
+    assert "mode_projection_failure_status" not in result.lp_stats
+    assert sum(result.ev_charge_by_vehicle_w.get("car", [0.0])) == 0
+
+
 def test_projection_failure_record_accepts_per_vehicle_ev_plan_list(
     battery_optimizer_module, monkeypatch, caplog,
 ):

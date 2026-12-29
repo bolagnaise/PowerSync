@@ -304,6 +304,12 @@ class BatteryControllerWrapper:
                 record("force_charge", None)
             return True
 
+        except NativeMaxRestorePending as e:
+            # The service re-plans as soon as the previous session settles.
+            _LOGGER.info("Optimizer: charge waits for the previous session to settle")
+            if (record := getattr(self, "_record_command_result", None)) is not None:
+                record("force_charge", str(e))
+            return False
         except Exception as e:
             _LOGGER.error(f"Force charge failed: {e}", exc_info=True)
             if (record := getattr(self, "_record_command_result", None)) is not None:

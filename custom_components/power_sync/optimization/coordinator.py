@@ -4022,6 +4022,71 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             allow_boundary_overrun=False, minimum_minutes=1,
         )
 
+    def planned_charge_window_minutes(self, margin_minutes: int) -> int:
+        """Return minutes a native charge tariff may cover for later renewals.
+
+        The planned charge block plus up to ``margin_minutes``. The margin stays
+        inside slots that cost no more than the block and are outside a demand
+        window, because the tariff outlives Home Assistant if it stops.
+        """
+        action = self._get_current_action()
+        if getattr(action, "action", None) not in CHARGE_ACTIONS:
+            return 0
+        block = self._force_duration_for_action_window(
+            action, CHARGE_ACTIONS,
+            allow_boundary_overrun=False, minimum_minutes=1,
+        )
+        prices = self._last_import_prices
+        start = self._as_utc_datetime(getattr(action, "timestamp", None))
+        if not prices or start is None:
+            return block
+        interval = timedelta(
+            minutes=max(1, int(getattr(self._config, "interval_minutes", 5) or 5))
+        )
+        demand = configured_demand_window(self._entry)
+        valid = self._last_optimizer_price_valid_slots
+        highest: float | None = None
+        in_block = True
+        block_end = span_end = start
+        for scheduled in getattr(self._current_schedule, "actions", None) or []:
+            stamp = self._as_utc_datetime(getattr(scheduled, "timestamp", None))
+            if stamp is None or stamp < start:
+                continue
+            if stamp != span_end:
+                break
+            index = self._current_price_index_for_action(len(prices), scheduled)
+            if index is None:
+                break
+            in_block = in_block and scheduled.action in CHARGE_ACTIONS
+            price = float(prices[index])
+            if in_block:
+                highest = price if highest is None else max(highest, price)
+                block_end = stamp + interval
+            elif (
+                price > highest + 1e-6
+                or (valid is not None and not (index < len(valid) and valid[index]))
+                or (
+                    demand is not None
+                    and demand.overlaps(stamp, int(interval.total_seconds() // 60))
+                )
+            ):
+                break
+            span_end = stamp + interval
+            if span_end >= block_end + timedelta(minutes=margin_minutes + 30):
+                break
+        # Tesla windows end on the half hour, so only extend to a half hour that
+        # the cheap span reaches.
+        end = min(span_end, block_end + timedelta(minutes=margin_minutes + 29))
+        local_end = dt_util.as_local(end)
+        end -= timedelta(
+            minutes=local_end.minute % 30,
+            seconds=local_end.second,
+            microseconds=local_end.microsecond,
+        )
+        if end <= block_end:
+            return block
+        return max(block, int((end - dt_util.utcnow()).total_seconds() // 60))
+
     def tesla_tariff_export_safe_duration(self, duration_minutes: int) -> int:
         """Bound a waiting Tesla discharge by the current plan and reserve."""
         if (not self._enabled or self._monitoring_mode_active()
@@ -13219,6 +13284,34 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "scope": "optimizer",
         }
 
+    def _one_slot_charge_gap(self, action: Any) -> bool:
+        """Return whether a Tesla plan pauses charging for one no-dearer slot."""
+        if getattr(self, "battery_system", None) != "tesla":
+            return False
+        if float(getattr(action, "ev_charge_w", 0.0) or 0.0) > 0:
+            # The plan may have given this slot's import capacity to a car.
+            return False
+        actions = getattr(getattr(self, "_current_schedule", None), "actions", None) or []
+        stamp = self._as_utc_datetime(getattr(action, "timestamp", None))
+        prices = getattr(self, "_last_import_prices", None)
+        if stamp is None or not prices:
+            return False
+        following = next(
+            (item for item in actions
+             if (when := self._as_utc_datetime(getattr(item, "timestamp", None)))
+             is not None and when > stamp),
+            None,
+        )
+        if getattr(following, "action", None) not in CHARGE_ACTIONS:
+            return False
+        gap_price = self._current_import_price_for_action(prices, action)
+        next_price = self._current_import_price_for_action(prices, following)
+        return (
+            gap_price is not None
+            and next_price is not None
+            and gap_price <= next_price + 1e-6
+        )
+
     def _optimizer_force_charge_commitment_remaining(
         self,
         force_state: dict[str, Any],
@@ -13245,6 +13338,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             OPTIMIZER_FORCE_CHARGE_MIN_COMMITMENT
             - (dt_util.utcnow() - started_at)
         )
+        if self._one_slot_charge_gap(action):
+            # Stopping a tariff charge restores every Tesla setting and runs
+            # the house from the battery until it settles, which costs more
+            # than the gap. One minute over keeps the next slot in reach of
+            # the future-charge check below.
+            remaining = max(remaining, timedelta(minutes=1 + max(
+                1, int(getattr(self._config, "interval_minutes", 5) or 5)
+            )))
         if remaining <= timedelta(0):
             return None
 

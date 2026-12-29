@@ -519,7 +519,7 @@ def load_routing(monitored=False, paired=True, **options):
     uploads = importlib.util.module_from_spec(upload_spec); upload_spec.loader.exec_module(uploads)
     from test_powerwall_control_method import policy
     ns = dict(NativeMaxChargeError=type("NativeMaxChargeError", (Exception,), {}), NativeMaxRestorePending=type("NativeMaxRestorePending", (Exception,), {}),
-              NATIVE_EXPORT_WINDOW_MARGIN_MINUTES=30, NATIVE_EXPORT_MAX_WINDOW_MINUTES=720, PowerwallUnreachableError=type("PowerwallUnreachableError", (Exception,), {}),runtime_route=policy.runtime_route, control_method=policy.control_method,
+              NATIVE_FORCE_WINDOW_MARGIN_MINUTES=30, NATIVE_FORCE_MAX_WINDOW_MINUTES=720, PowerwallUnreachableError=type("PowerwallUnreachableError", (Exception,), {}),runtime_route=policy.runtime_route, control_method=policy.control_method,
               LOCAL_EXPORT_MIN_SOC_PERCENT=policy.LOCAL_EXPORT_MIN_SOC_PERCENT,
               optimizer_low_soc_export=policy.optimizer_low_soc_export,
               reserve_tariff_upload=uploads.reserve_tariff_upload,
@@ -1920,7 +1920,7 @@ async def test_large_site_tariff_route_never_starts_renewable_local_dispatch(dir
     ns['_powerwall_prefers_native_tariff'] = lambda direction='discharge': True
     ns.update(_native_max_context={'call':None},_get_native_max_charge=AsyncMock(return_value=native),
         _get_tesla_site_configs=lambda *_:[('site','token','provider')],
-        _create_charge_tariff=lambda minutes:({'code':'charge'},None),
+        _create_charge_tariff=lambda minutes:({'code':'charge'},_window_end(minutes)),
         _create_discharge_tariff=lambda minutes:({'code':'discharge'},None))
     result=await ns['_try_local_powerwall_force'](direction,call(source=source,power_w=0),15,20000)
     assert result['control_path']=='powerwall_native_tariff'
@@ -2049,6 +2049,11 @@ async def test_repeated_optimizer_request_persists_shorter_native_deadline():
     native.start.assert_not_called();client.dispatch_battery_power.assert_not_called()
 
 
+def _window_end(minutes):
+    from datetime import datetime,timedelta,timezone
+    return datetime.now(timezone.utc)+timedelta(minutes=minutes)
+
+
 def _planned_export_routing(planned):
     from datetime import datetime,timezone
     ns,c,client,_=load_routing()
@@ -2085,16 +2090,41 @@ async def test_planned_export_window_covers_the_block_but_keeps_the_safe_deadlin
     assert kwargs['renewable_until']==(pytest.approx(now+window*60,abs=1) if planned else None)
 
 
+def _planned_charge_routing(planned):
+    ns,native,windows,now=_planned_export_routing(0)
+    margins=[]
+    native.adapter.direction='charge'
+    ns['_local_powerwall_runtime']['optimization_coordinator'].planned_charge_window_minutes=(
+        lambda margin:margins.append(margin) or planned)
+    ns['_create_charge_tariff']=ns['_create_discharge_tariff']
+    return ns,native,windows,now,margins
+
+
 @pytest.mark.asyncio
-async def test_export_refused_while_settling_is_marked_for_a_prompt_replan():
-    ns,native,_,_=_planned_export_routing(60)
+@pytest.mark.parametrize('source,planned,window',[
+    ('optimizer',65,65),('optimizer',0,30),('optimizer',1400,720),('user',65,30)])
+async def test_planned_charge_window_lets_later_plans_move_the_stop_time(source,planned,window):
+    """Ticket 480: a 30-minute charge ended while the plan still wanted to charge."""
+    ns,native,windows,now,margins=_planned_charge_routing(planned)
+    await ns['_try_local_powerwall_force']('charge',call(source=source,power_w=0),30,21000)
+    assert windows==[window] and margins==([30] if source=='optimizer' else [])
+    kwargs=native.start.await_args.kwargs
+    assert native.start.await_args.args==(1800,) and kwargs['deadline']==now+1800
+    assert kwargs['renewable_until']==(
+        pytest.approx(now+window*60,abs=1) if source=='optimizer' else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('direction',['charge','discharge'])
+async def test_force_refused_while_settling_is_marked_for_a_prompt_replan(direction):
+    ns,native,_,_,_=_planned_charge_routing(60)
     pending=ns['NativeMaxRestorePending']
     native.pending=True
     native.stop=AsyncMock(side_effect=pending('settling'))
-    ns['_local_powerwall_runtime'].pop('native_export_waiting_for_settling',None)
+    ns['_local_powerwall_runtime'].pop('native_force_waiting_for_settling',None)
     with pytest.raises(pending):
-        await ns['_try_local_powerwall_force']('discharge',call(source='optimizer',power_w=0),10,21000)
-    assert ns['_local_powerwall_runtime']['native_export_waiting_for_settling'] is True
+        await ns['_try_local_powerwall_force'](direction,call(source='optimizer',power_w=0),10,21000)
+    assert ns['_local_powerwall_runtime']['native_force_waiting_for_settling'] is True
     native.start.assert_not_called()
 
 
@@ -3107,7 +3137,7 @@ async def test_gateway_fault_hold_suppresses_the_native_startup_pulse(direction)
     ns['_powerwall_prefers_native_tariff'] = lambda direction='discharge': True
     ns.update(_native_max_context={'call':None},_get_native_max_charge=AsyncMock(return_value=native),
         _get_tesla_site_configs=lambda *_:[('site','token','provider')],
-        _create_charge_tariff=lambda minutes:({'code':'charge'},None),
+        _create_charge_tariff=lambda minutes:({'code':'charge'},_window_end(minutes)),
         _create_discharge_tariff=lambda minutes:({'code':'discharge'},None))
     result=await ns['_try_local_powerwall_force'](direction,call(source='optimizer',power_w=0),15,20000)
     assert result['control_path']=='powerwall_native_tariff'
@@ -3528,7 +3558,7 @@ async def test_settled_native_session_replans_only_a_waiting_export(waiting):
     runtime = {'optimization_coordinator': SimpleNamespace(
         _schedule_settings_reoptimization=lambda: replans.append(1))}
     if waiting:
-        runtime['native_export_waiting_for_settling'] = True
+        runtime['native_force_waiting_for_settling'] = True
     ns = dict(_local_powerwall_generation_current=lambda: True, adapter=SimpleNamespace(direction='discharge'),
               force_charge_state={}, force_discharge_state={'native_tariff_force': True},
               _native_max_parked_seen=[False], _local_powerwall_runtime=runtime,

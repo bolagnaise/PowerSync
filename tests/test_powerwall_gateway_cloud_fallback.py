@@ -7,6 +7,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 
+def _window_end():
+    from datetime import datetime, timedelta, timezone
+    return datetime.now(timezone.utc) + timedelta(minutes=30)
+
+
 def _routing(start_error=None, guard=True, guard_error=None, reason=None, pending=False):
     from test_powerwall_battery_dispatch import load_routing
     ns, local, client, _ = load_routing(tesla_control_method='auto')
@@ -26,7 +31,7 @@ def _routing(start_error=None, guard=True, guard_error=None, reason=None, pendin
               _get_tesla_site_configs=lambda *_: [('site', 'token', 'provider')],
               _get_native_max_charge=AsyncMock(return_value=session),
               _create_discharge_tariff=lambda _: ({'code': 'temporary'}, None),
-              _create_charge_tariff=lambda _: ({'code': 'temporary'}, None))
+              _create_charge_tariff=lambda _: ({'code': 'temporary'}, _window_end()))
     ns['_local_powerwall_runtime']['powerwall_native_max_charge'] = session
     return ns, local, client, session
 

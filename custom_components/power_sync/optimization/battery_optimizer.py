@@ -7256,8 +7256,10 @@ class BatteryOptimizer:
                     # EV floor. This lets grid fallback remain feasible below
                     # the floor while still preventing battery-attributed EV
                     # draw from crossing it.
+                    # Both sides meet exactly at the floor. A gap between
+                    # them is a battery level no plan may pass through, and
+                    # fixed self-use can land in it (#480).
                     floor_energy = raw_floor * cap
-                    floor_epsilon = min(0.001 * cap, 0.01)
                     A_ub[len(b_ub), energy_var(t)] = 1.0
                     A_ub[
                         len(b_ub), ev_battery_available_var(vehicle, t)
@@ -7268,7 +7270,7 @@ class BatteryOptimizer:
                     A_ub[
                         len(b_ub), ev_battery_available_var(vehicle, t)
                     ] = cap
-                    b_ub.append(cap - floor_energy - floor_epsilon)
+                    b_ub.append(cap - floor_energy)
 
                     A_ub[
                         len(b_ub), ev_battery_source_var(vehicle, t)

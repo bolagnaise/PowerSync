@@ -4715,10 +4715,10 @@ _LOGGER = logging.getLogger(__name__)
 # physical settling before it gives up (live 2026-12-21).
 NATIVE_SETTLING_RETRY_SECONDS = 10
 NATIVE_SETTLING_MAX_WAIT_SECONDS = 120
-# How far a native export's tariff window may outlast its first stop time, so a
-# later plan can keep exporting without a Tesla settings cycle.
-NATIVE_EXPORT_WINDOW_MARGIN_MINUTES = 30
-NATIVE_EXPORT_MAX_WINDOW_MINUTES = 12 * 60
+# How far a native action's tariff window may outlast its first stop time, so a
+# later plan can keep it running without a Tesla settings cycle.
+NATIVE_FORCE_WINDOW_MARGIN_MINUTES = 30
+NATIVE_FORCE_MAX_WINDOW_MINUTES = 12 * 60
 _LOGGER.addFilter(SensitiveDataFilter())
 
 
@@ -39544,8 +39544,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 state.pop("native_max_charge", None)
                 state.pop("native_tariff_force", None)
                 _local_powerwall_runtime.pop("native_max_recovery_unavailable", None)
-                if _local_powerwall_runtime.pop("native_export_waiting_for_settling", None):
-                    # A planned export was refused while this session settled.
+                if _local_powerwall_runtime.pop("native_force_waiting_for_settling", None):
+                    # A planned action was refused while this session settled.
                     # Re-plan now instead of losing up to a whole interval.
                     replan = getattr(_local_powerwall_runtime.get("optimization_coordinator"),
                                      "_schedule_settings_reoptimization", None)
@@ -40007,7 +40007,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             from uuid import uuid4
             renewable_until = None
             if direction == "charge":
-                tariff, _ = _create_charge_tariff(duration)
+                window = duration
+                if targetless:
+                    # A plan that keeps charging must be able to move the
+                    # stop time later, or the charge ends at its first
+                    # deadline and the battery runs the house meanwhile.
+                    planned = getattr(_local_powerwall_runtime.get("optimization_coordinator"),
+                                      "planned_charge_window_minutes", None)
+                    if callable(planned):
+                        window = max(duration, min(
+                            NATIVE_FORCE_MAX_WINDOW_MINUTES,
+                            planned(NATIVE_FORCE_WINDOW_MARGIN_MINUTES)))
+                tariff, window_end = _create_charge_tariff(window)
+                if targetless:
+                    renewable_until = window_end.timestamp()
             else:
                 window = duration
                 if targetless:
@@ -40018,8 +40031,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     planned = getattr(_local_powerwall_runtime.get("optimization_coordinator"),
                                       "planned_export_minutes_remaining", None)
                     if callable(planned) and (planned_minutes := planned()) > 0:
-                        window = min(NATIVE_EXPORT_MAX_WINDOW_MINUTES,
-                                     max(duration, planned_minutes + NATIVE_EXPORT_WINDOW_MARGIN_MINUTES))
+                        window = min(NATIVE_FORCE_MAX_WINDOW_MINUTES,
+                                     max(duration, planned_minutes + NATIVE_FORCE_WINDOW_MARGIN_MINUTES))
                         window = max(window, duration)
                 tariff, window_end = _create_discharge_tariff(window)
                 if window > duration:
@@ -40102,9 +40115,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 native = await _try_native_powerwall_force(mode, call, duration, requested_at + duration * 60)
             except Exception as error:
                 from .powerwall_local.native_max_charge import NativeMaxRestorePending
-                if (isinstance(error, NativeMaxRestorePending) and mode == "discharge"
+                if (isinstance(error, NativeMaxRestorePending)
                         and _control_call_source(call) == "optimizer"):
-                    _local_powerwall_runtime["native_export_waiting_for_settling"] = True
+                    _local_powerwall_runtime["native_force_waiting_for_settling"] = True
                 if not _native_gateway_unreadable(error):
                     raise
                 _LOGGER.warning(

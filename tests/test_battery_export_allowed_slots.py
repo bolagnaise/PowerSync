@@ -12473,6 +12473,69 @@ def test_bridged_gap_keeps_a_long_running_targetless_export(opt_module, soc, hel
     assert (battery.restore_normal_calls == 0) is held
 
 
+def _charge_plan(opt_module, actions, prices, now, car_w=0.0):
+    opt_module.dt_util.now = lambda *args, **kwargs: now
+    opt_module.dt_util.utcnow = lambda *args, **kwargs: now
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.68)
+    step = timedelta(minutes=5)
+    coordinator._price_timestamps = lambda n: [now + step * i for i in range(n)]
+    coordinator._last_import_prices = list(prices)
+    coordinator._last_optimizer_price_valid_slots = None
+    coordinator._current_schedule = SimpleNamespace(actions=[
+        SimpleNamespace(action=name, power_w=0, timestamp=now + step * i,
+                        ev_charge_w=car_w if i == 0 else 0.0)
+        for i, name in enumerate(actions)
+    ])
+    return coordinator, battery
+
+
+@pytest.mark.parametrize("gap,next_action,gap_price,car_w,held", [
+    ("idle", "charge", 0.08, 0.0, True),
+    ("self_consumption", "charge", 0.08, 0.0, True),
+    ("idle", "idle", 0.08, 0.0, False),
+    ("idle", "charge", 0.30, 0.0, False),
+    ("idle", "charge", 0.08, 5000.0, False),
+])
+def test_one_slot_gap_keeps_a_long_running_tariff_charge(
+    opt_module, gap, next_action, gap_price, car_w, held,
+):
+    """Ticket 480: at 04:20 a one-slot idle cancelled the charge until 04:25."""
+    now = datetime(2026, 12, 29, 18, 20, tzinfo=timezone.utc)
+    coordinator, battery = _charge_plan(
+        opt_module, [gap, next_action, next_action, "idle"],
+        [gap_price, 0.08, 0.08, 0.08], now, car_w,
+    )
+    coordinator._set_optimizer_force_state("charge", 30, 0)
+    coordinator._optimizer_force_state["started_at"] = now - timedelta(minutes=25)
+    coordinator._last_executed_action = "charge"
+
+    asyncio.run(coordinator._execute_optimizer_action(
+        coordinator._current_schedule.actions[0]))
+
+    assert (battery.restore_normal_calls == 0) is held
+
+
+@pytest.mark.parametrize("cheap_slots,valid_slots,expected", [
+    (19, 36, 65),   # 04:25 to 05:30: the block to 04:55 plus the margin
+    (9, 36, 35),    # cheap until 05:10: only the 05:00 half hour is safe
+    (6, 36, 30),    # dearer as soon as the block ends
+    (19, 8, 35),    # prices past 05:05 are not published yet
+])
+def test_charge_window_margin_stays_in_cheap_slots(
+    opt_module, cheap_slots, valid_slots, expected,
+):
+    now = datetime(2026, 12, 29, 18, 25, tzinfo=timezone.utc)
+    coordinator, _ = _charge_plan(
+        opt_module, ["charge"] * 6 + ["idle"] * 30,
+        [0.08] * cheap_slots + [0.32] * (36 - cheap_slots), now,
+    )
+    opt_module.dt_util.as_local = lambda value: value
+    coordinator._get_current_action = lambda: coordinator._current_schedule.actions[0]
+    coordinator._last_optimizer_price_valid_slots = [i < valid_slots for i in range(36)]
+    assert coordinator.planned_charge_window_minutes(30) == expected
+
+
 def test_bridged_sungrow_gap_preserves_committed_force_power(opt_module):
     """A bridged gap must not refresh a committed 10 kW export at LP gap power."""
     now = datetime(2026, 5, 3, 18, 30, tzinfo=timezone.utc)

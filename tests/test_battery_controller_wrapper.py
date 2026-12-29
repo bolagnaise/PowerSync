@@ -256,6 +256,23 @@ def test_native_restore_settling_keeps_false_result_without_error_traceback(capl
         restore()
 
 
+def test_force_charge_waiting_for_settling_is_not_logged_as_a_failure(caplog):
+    """Ticket 480: the 04:55 wait was logged twice as an error with a traceback."""
+    import logging
+    module, restore = _load_controller_module()
+    try:
+        async def async_call(*args, **kwargs):
+            raise module.NativeMaxRestorePending('physical settling is pending')
+        controller = module.BatteryControllerWrapper(
+            SimpleNamespace(services=SimpleNamespace(async_call=async_call)), 'tesla')
+        caplog.set_level(logging.INFO, logger=module.__name__)
+        assert asyncio.run(controller.force_charge(30, 0)) is False
+        assert 'charge waits for the previous session to settle' in caplog.text
+        assert not any(r.levelno >= logging.WARNING or r.exc_info for r in caplog.records)
+    finally:
+        restore()
+
+
 def test_only_solax_routes_total_battery_discharge_to_service():
     module, restore = _load_controller_module()
     try:
