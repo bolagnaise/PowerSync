@@ -786,7 +786,12 @@ class CovaUQuotaRuntime:
                     continue
 
                 if grid_power_kw is None:
-                    self.ledger.mark_unknown("PCC power telemetry unavailable")
+                    # A missed poll is harmless while the next reading can still
+                    # settle the whole interval within the continuity allowance.
+                    if not self.ledger.power_gap_is_continuous(
+                        direction, observed_at
+                    ):
+                        self.ledger.mark_unknown("PCC power telemetry unavailable")
                     continue
                 direction_kw = (
                     max(0.0, grid_power_kw)

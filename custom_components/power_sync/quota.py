@@ -287,6 +287,20 @@ class QuotaLedger:
         self._restore_availability_if_ready(direction)
         return settled
 
+    def power_gap_is_continuous(
+        self,
+        direction: Direction,
+        observed_at: datetime,
+    ) -> bool:
+        """Return whether a missing power reading is still a tolerable gap."""
+        observed_at = _aware(observed_at)
+        self._rollover_if_needed(observed_at)
+        previous_at = _parse_datetime(self.state.last_sample_at[direction])
+        return (
+            previous_at is not None
+            and (observed_at - previous_at).total_seconds() <= self.continuity_seconds
+        )
+
     def remaining_kwh(self, rule_id: str) -> float:
         rule = self._rule(rule_id)
         return max(0.0, rule.daily_cap_kwh - self.state.settled_kwh.get(rule_id, 0.0))

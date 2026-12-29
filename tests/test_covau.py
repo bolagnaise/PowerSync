@@ -524,6 +524,80 @@ def test_standalone_runtime_recovers_transient_missing_meter_before_quota_window
     assert runtime.ledger.bucket(COVAU_IMPORT_RULE_ID).effective_price_c_per_kwh == 0
 
 
+def _power_runtime(reading: dict) -> CovaUQuotaRuntime:
+    return CovaUQuotaRuntime(
+        types.SimpleNamespace(states=types.SimpleNamespace(get=lambda _entity: None)),
+        types.SimpleNamespace(entry_id="entry"),
+        normalize_covau_plan(_raw("COV1117616MRE2@EME"), "COV1117616MRE2@EME"),
+        grid_power_kw_getter=lambda: reading["kw"],
+    )
+
+
+def test_brief_missing_power_reading_keeps_daily_allowance_verified() -> None:
+    reading = {"kw": 6.0}
+    runtime = _power_runtime(reading)
+    start = datetime(2026, 7, 14, 0, 1, tzinfo=ZoneInfo("Australia/Adelaide"))
+
+    def sample(minutes: float) -> None:
+        asyncio.run(runtime.async_sample(now=start + timedelta(minutes=minutes)))
+
+    sample(0)
+    for minute in range(5, 12 * 60, 5):
+        sample(minute)
+    before = runtime.ledger.state.settled_kwh[COVAU_IMPORT_RULE_ID]
+    assert runtime.ledger.state.confidence == "estimated"
+
+    # One missed 30-second poll is inside the ledger's continuity allowance.
+    reading["kw"] = None
+    sample(12 * 60 - 4.5)
+    assert runtime.ledger.state.confidence == "estimated"
+
+    # The next reading settles the whole interval since the last good sample.
+    reading["kw"] = 6.0
+    sample(12 * 60)
+    assert runtime.ledger.state.confidence == "estimated"
+    assert runtime.ledger.state.settled_kwh[COVAU_IMPORT_RULE_ID] == pytest.approx(
+        before + 0.5
+    )
+    schedule = runtime.contract(now=start + timedelta(hours=12))["tariff_schedule"]
+    assert schedule["unavailable_quota_windows"] == {}
+    assert schedule["buy_prices"]["PERIOD_12_00"] == 0
+
+
+def test_long_missing_power_reading_still_disables_allowance_for_the_day() -> None:
+    reading = {"kw": 1.0}
+    runtime = _power_runtime(reading)
+    start = datetime(2026, 7, 14, 0, 1, tzinfo=ZoneInfo("Australia/Adelaide"))
+    asyncio.run(runtime.async_sample(now=start))
+    assert runtime.ledger.state.confidence == "estimated"
+
+    reading["kw"] = None
+    asyncio.run(runtime.async_sample(now=start + timedelta(minutes=10)))
+    assert runtime.ledger.state.confidence == "estimated"
+    asyncio.run(runtime.async_sample(now=start + timedelta(minutes=10, seconds=30)))
+    assert runtime.ledger.state.confidence == "unknown"
+    assert runtime.ledger.state.reason == "PCC power telemetry unavailable"
+
+    reading["kw"] = 1.0
+    for minute in (11, 12):
+        asyncio.run(runtime.async_sample(now=start + timedelta(minutes=minute)))
+    assert runtime.ledger.state.confidence == "unknown"
+
+
+def test_first_reading_after_missing_power_does_not_reuse_previous_day() -> None:
+    reading = {"kw": 1.0}
+    runtime = _power_runtime(reading)
+    late = datetime(2026, 7, 14, 23, 59, 45, tzinfo=ZoneInfo("Australia/Adelaide"))
+    asyncio.run(runtime.async_sample(now=late))
+    reading["kw"] = None
+    asyncio.run(runtime.async_sample(now=late + timedelta(seconds=30)))
+    assert runtime.ledger.state.tariff_day == "2026-07-15"
+    assert runtime.ledger.state.confidence == "unknown"
+    reading["kw"] = 1.0
+    asyncio.run(runtime.async_sample(now=late + timedelta(seconds=60)))
+    assert runtime.ledger.state.confidence == "estimated"
+
+
 def test_covau_startup_contract_and_translations_are_wired() -> None:
     integration_source = (
         ROOT / "custom_components" / "power_sync" / "__init__.py"
