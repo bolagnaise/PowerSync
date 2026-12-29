@@ -150,7 +150,7 @@ class LoadEstimator:
         self._temp_history: list[tuple[datetime, float]] = []
         self._temp_alpha_fitted: bool = False  # True once fitting has run (even if α=None)
         self._temp_cache_time: datetime | None = None
-        self._get_forecasts_unsupported: bool = False  # Latched when service is missing
+        self._get_forecasts_unsupported: bool = False  # Latched when entity has no usable forecast
 
     @property
     def away_mode(self) -> bool:
@@ -1309,12 +1309,17 @@ class LoadEstimator:
             from homeassistant.components.recorder.history import get_significant_states
 
             instance = get_instance(self.hass)
+            # A weather entity's state is its condition; the temperature is an
+            # attribute. The recorder drops attribute-only updates by default.
             history = await instance.async_add_executor_job(
-                get_significant_states,
-                self.hass,
-                start,
-                end,
-                [self.weather_entity_id],
+                functools.partial(
+                    get_significant_states,
+                    self.hass,
+                    start,
+                    end,
+                    [self.weather_entity_id],
+                    significant_changes_only=False,
+                )
             )
             if not history or self.weather_entity_id not in history:
                 return []
@@ -1324,7 +1329,8 @@ class LoadEstimator:
                 temp = state.attributes.get("temperature")
                 if temp is not None:
                     try:
-                        result.append((state.last_changed, float(temp)))
+                        # last_changed only moves with the condition.
+                        result.append((state.last_updated, float(temp)))
                     except (ValueError, TypeError):
                         continue
             return sorted(result, key=lambda x: x[0])
@@ -1396,11 +1402,12 @@ class LoadEstimator:
                     continue
             return result
         except Exception as e:
+            # Often temporary: the weather integration may still be loading after
+            # a restart, or its provider may be offline. Try again next time.
             _LOGGER.debug(
-                "weather.get_forecasts unsupported for %s — temperature forecast disabled: %s",
+                "weather.get_forecasts failed for %s — no temperature forecast this time: %s",
                 self.weather_entity_id, e,
             )
-            self._get_forecasts_unsupported = True
             return []
 
     def _compute_bucket_temp_averages(

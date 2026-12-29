@@ -2162,3 +2162,122 @@ def test_removing_no_solar_confirmation_restores_forecast_and_missing_warning(mo
     assert _run(forecaster.get_forecast(horizon_hours=1)) == [0.0, 0.0]
     assert forecaster.last_forecast_source is None
     assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
+def _install_weather_recorder(monkeypatch, rows):
+    """Fake recorder with Home Assistant's default attribute-only filtering.
+
+    ``weather`` is not one of the recorder's significant domains, so rows whose
+    condition did not change are dropped unless the caller opts out.
+    """
+    def get_significant_states(
+        hass, start_time, end_time=None, entity_ids=None, filters=None,
+        include_start_time_state=True, significant_changes_only=True,
+    ):
+        kept = [
+            row for row in rows
+            if start_time <= row.last_updated <= end_time
+            and (not significant_changes_only or row.last_changed == row.last_updated)
+        ]
+        return {entity_ids[0]: kept} if kept else {}
+
+    _install_fake_recorder(monkeypatch, {}, {})
+    sys.modules["homeassistant.components.recorder"].get_instance = (
+        lambda hass: SimpleNamespace(async_add_executor_job=_fake_executor)
+    )
+    sys.modules[
+        "homeassistant.components.recorder.history"
+    ].get_significant_states = get_significant_states
+
+
+def _sunny_spell(now):
+    """Ten days of hourly temperatures under one unchanged ``sunny`` condition.
+
+    Load rises 4% per degree above 25 C; the last three days are 8 C hotter.
+    """
+    start = now - timedelta(days=10)
+    temps, load = [], []
+    for half_hour in range(10 * 48):
+        ts = start + timedelta(minutes=30 * half_hour)
+        temperature = 25.0 + (8.0 if half_hour >= 7 * 48 else 0.0)
+        load.append((ts, 1000.0 * (1 + 0.04 * (temperature - 25.0))))
+        if half_hour % 2 == 0:
+            temps.append(SimpleNamespace(
+                state="sunny", attributes={"temperature": temperature},
+                last_changed=start, last_updated=ts,
+            ))
+    return temps, load
+
+
+def test_temperature_history_keeps_updates_while_condition_is_unchanged(monkeypatch):
+    module = _load_estimator_module(monkeypatch)
+    now = datetime(2026, 5, 9, tzinfo=timezone.utc)
+    rows, load = _sunny_spell(now)
+    _install_weather_recorder(monkeypatch, rows)
+    estimator = module.LoadEstimator(
+        SimpleNamespace(), "sensor.load", weather_entity_id="weather.home"
+    )
+
+    temps = _run(estimator._fetch_historical_temperatures(now - timedelta(days=10), now))
+
+    assert temps == [(row.last_updated, row.attributes["temperature"]) for row in rows]
+    _, alpha = estimator._compute_temperature_fit(load, temps)
+    assert alpha == pytest.approx(0.035, abs=0.01)
+
+
+def test_hot_forecast_raises_load_after_a_long_sunny_spell(monkeypatch):
+    module = _load_estimator_module(monkeypatch)
+    now = datetime(2026, 5, 9, tzinfo=timezone.utc)
+    rows, load = _sunny_spell(now)
+    _install_weather_recorder(monkeypatch, rows)
+
+    def forecast(temperature):
+        async def async_call(*args, **kwargs):
+            return {"weather.home": {"forecast": [
+                {"datetime": (now + timedelta(hours=hour)).isoformat(),
+                 "temperature": temperature}
+                for hour in range(24)
+            ]}}
+
+        hass = SimpleNamespace(
+            states=SimpleNamespace(get=lambda entity_id: SimpleNamespace(
+                attributes={"supported_features": 2})),
+            services=SimpleNamespace(async_call=async_call),
+            async_add_executor_job=_fake_executor,
+        )
+        estimator = module.LoadEstimator(
+            hass, "sensor.load", interval_minutes=30, weather_entity_id="weather.home"
+        )
+
+        async def history():
+            return load
+
+        estimator._get_load_history = history
+        return sum(_run(estimator.get_forecast(24, now)))
+
+    assert forecast(38.0) > forecast(25.0) * 1.2
+
+
+def test_temporary_weather_forecast_failure_is_retried(monkeypatch):
+    module = _load_estimator_module(monkeypatch)
+    now = datetime(2026, 5, 9, tzinfo=timezone.utc)
+    calls = []
+
+    async def async_call(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("Action weather.get_forecasts not found")
+        return {"weather.home": {"forecast": [
+            {"datetime": now.isoformat(), "temperature": 38.0},
+        ]}}
+
+    hass = SimpleNamespace(
+        states=SimpleNamespace(get=lambda entity_id: None),
+        services=SimpleNamespace(async_call=async_call),
+    )
+    estimator = module.LoadEstimator(
+        hass, "sensor.load", weather_entity_id="weather.home"
+    )
+
+    assert _run(estimator._fetch_forecast_temperatures(24)) == []
+    assert _run(estimator._fetch_forecast_temperatures(24)) == [(now, 38.0)]
