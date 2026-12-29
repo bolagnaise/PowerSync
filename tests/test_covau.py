@@ -598,6 +598,80 @@ def test_first_reading_after_missing_power_does_not_reuse_previous_day() -> None
     assert runtime.ledger.state.confidence == "estimated"
 
 
+def _daily_meter_runtime() -> tuple[CovaUQuotaRuntime, dict]:
+    totals = {"import": 8.0, "export": 12.0}
+
+    def get(entity_id):
+        direction = "import" if "import" in entity_id else "export"
+        return types.SimpleNamespace(
+            state=str(totals[direction]),
+            attributes={"unit_of_measurement": "kWh"},
+        )
+
+    runtime = CovaUQuotaRuntime(
+        types.SimpleNamespace(states=types.SimpleNamespace(get=get)),
+        types.SimpleNamespace(entry_id="entry"),
+        normalize_covau_plan(_raw("COV1117616MRE2@EME"), "COV1117616MRE2@EME"),
+        grid_power_kw_getter=lambda: None,
+        import_energy_entity="sensor.sigen_plant_daily_grid_import_energy",
+        export_energy_entity="sensor.sigen_plant_daily_grid_export_energy",
+    )
+    return runtime, totals
+
+
+@pytest.mark.parametrize("reset_minutes", [1, 31, 61])
+def test_daily_grid_meters_keep_allowances_after_their_midnight_reset(
+    reset_minutes: int,
+) -> None:
+    runtime, totals = _daily_meter_runtime()
+    midnight = datetime(2026, 12, 30, tzinfo=ZoneInfo("Australia/Adelaide"))
+
+    def sample(**offset) -> None:
+        asyncio.run(runtime.async_sample(now=midnight + timedelta(**offset)))
+
+    # The first poll of the day still sees yesterday's closing totals.
+    sample(seconds=20)
+    assert runtime.ledger.state.confidence == "authoritative"
+    totals.update({"import": 0.0, "export": 0.0})
+    sample(minutes=reset_minutes)
+    assert runtime.ledger.state.confidence == "authoritative"
+    assert runtime.ledger.state.reason is None
+
+    totals["import"] = 1.0
+    sample(hours=11)
+    totals["import"] = 7.0
+    sample(hours=12)
+    assert runtime.ledger.remaining_kwh(COVAU_IMPORT_RULE_ID) == pytest.approx(44.0)
+    schedule = runtime.contract(now=midnight + timedelta(hours=12))["tariff_schedule"]
+    assert schedule["unavailable_quota_windows"] == {}
+    assert schedule["buy_prices"]["PERIOD_11_00"] == 0
+
+
+def test_daily_meter_reset_during_eligible_window_stays_unverified() -> None:
+    runtime, totals = _daily_meter_runtime()
+    midnight = datetime(2026, 12, 30, tzinfo=ZoneInfo("Australia/Adelaide"))
+    asyncio.run(runtime.async_sample(now=midnight + timedelta(seconds=20)))
+    totals["import"] = 9.0
+    asyncio.run(runtime.async_sample(now=midnight + timedelta(hours=11, minutes=30)))
+    totals["import"] = 0.0
+    asyncio.run(runtime.async_sample(now=midnight + timedelta(hours=11, minutes=31)))
+    assert runtime.ledger.state.confidence == "unknown"
+    assert runtime.ledger.state.reason == "cumulative energy meter reset or decreased"
+
+
+def test_meter_restart_does_not_clear_an_earlier_fault() -> None:
+    runtime, totals = _daily_meter_runtime()
+    midnight = datetime(2026, 12, 30, tzinfo=ZoneInfo("Australia/Adelaide"))
+    asyncio.run(runtime.async_sample(now=midnight + timedelta(seconds=20)))
+    totals["import"] = 7.9
+    asyncio.run(runtime.async_sample(now=midnight + timedelta(minutes=1)))
+    assert runtime.ledger.state.confidence == "unknown"
+    totals["import"] = 0.0
+    asyncio.run(runtime.async_sample(now=midnight + timedelta(minutes=2)))
+    assert runtime.ledger.state.confidence == "unknown"
+    assert runtime.ledger.state.last_meter_kwh["import"] == 0.0
+
+
 def test_covau_startup_contract_and_translations_are_wired() -> None:
     integration_source = (
         ROOT / "custom_components" / "power_sync" / "__init__.py"

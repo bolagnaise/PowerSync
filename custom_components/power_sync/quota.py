@@ -182,6 +182,15 @@ class QuotaLedger:
             self._restore_availability_if_ready(direction)
             return 0.0
         if total_kwh < previous_total - 1e-9:
+            if self._is_safe_counter_restart(
+                direction, previous_total, previous_at, total_kwh, observed_at
+            ):
+                # Settled usage stays valid; measure on from the new cycle. An
+                # earlier fault remains because its baseline flags are cleared.
+                self.state.last_sample_at[direction] = observed_at.isoformat()
+                self.state.last_meter_kwh[direction] = total_kwh
+                self._restore_availability_if_ready(direction)
+                return 0.0
             self._mark_unknown("cumulative energy meter reset or decreased")
             return 0.0
 
@@ -483,6 +492,26 @@ class QuotaLedger:
             None
             if all_authoritative
             else "quota settlement includes integrated power"
+        )
+
+    def _is_safe_counter_restart(
+        self,
+        direction: Direction,
+        previous_total: float,
+        previous_at: datetime,
+        total_kwh: float,
+        observed_at: datetime,
+    ) -> bool:
+        """Return whether a meter began a new cycle without hiding quota usage.
+
+        Home Assistant treats a ``total_increasing`` drop of more than 10% as a
+        new cycle, which is how daily grid meters reset. That is only safe here
+        when no eligible window overlaps the interval since the last reading.
+        """
+        return total_kwh < previous_total * 0.9 and not any(
+            rule.direction == direction
+            and _window_overlap_seconds(previous_at, observed_at, rule) > 0
+            for rule in self.rules
         )
 
     def _rule(self, rule_id: str) -> QuotaRule:
