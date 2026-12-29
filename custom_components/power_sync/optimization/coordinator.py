@@ -28031,6 +28031,24 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 rerun_after_settings = True
 
+        if "export_limit_enforced" in settings and self._entry:
+            from ..const import (
+                CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED,
+                DOMAIN as _SKIP_DOM,
+            )
+
+            # Only an explicit true confirms something else holds the limit.
+            enforced = settings["export_limit_enforced"] is True
+            new_options = dict(self._entry.options)
+            if (new_options.get(CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED) is True) != enforced:
+                new_options[CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED] = enforced
+                self.hass.data.get(_SKIP_DOM, {}).get(self.entry_id, {})["_skip_reload"] = True
+                self.hass.config_entries.async_update_entry(
+                    self._entry, options=new_options
+                )
+                response["changes"].append(f"export_limit_enforced: {enforced}")
+                rerun_after_settings = True
+
         if "battery_efficiency_learning_enabled" in settings:
             new_val = bool(settings["battery_efficiency_learning_enabled"])
             changed = self.set_battery_efficiency_learning_enabled(new_val)

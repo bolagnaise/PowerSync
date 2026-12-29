@@ -15957,6 +15957,31 @@ def test_set_settings_persists_block_battery_export_ticket_483(
     assert background_tasks == ["powersync_settings_reoptimize"]
 
 
+@pytest.mark.parametrize(
+    ("before", "payload", "expected"),
+    [(False, True, True), (False, "true", False), (True, False, False), (True, True, True)],
+)
+def test_set_settings_persists_export_limit_enforced_ticket_244(
+    opt_module, before, payload, expected
+):
+    """The dashboard saves through the running optimiser, not the entry."""
+    key = "optimization_export_limit_enforced"
+    sys.modules["power_sync.const"].CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED = key
+    coordinator = _coordinator(opt_module, "octopus", profit_max=False)
+    updates, _, background_tasks = _prepare_enabled_settings_coordinator(coordinator)
+    coordinator._entry.options = {**coordinator._entry.options, key: before}
+
+    result = asyncio.run(coordinator.set_settings({"export_limit_enforced": payload}))
+
+    assert result["success"] is True
+    if before is expected:
+        assert updates == []
+        assert background_tasks == []
+    else:
+        assert updates[-1]["options"][key] is expected
+        assert background_tasks == ["powersync_settings_reoptimize"]
+
+
 def test_block_battery_export_reports_blocked_price_policy_ticket_483(opt_module):
     coordinator = _execution_coordinator(opt_module, _FakeBattery(), soc=0.8)
     coordinator._config.min_export_price = 0.0

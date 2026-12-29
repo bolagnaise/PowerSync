@@ -4087,7 +4087,14 @@ def test_export_limit_confirmation_is_offered_only_without_a_powerwall_limit(
     gateway_kw, configured_kw, detected,
 ):
     method = _options_flow_method("_powerwall_export_limit_detected")
-    namespace = {"DOMAIN": "power_sync"}
+    namespace = {"DOMAIN": "power_sync", "Any": object}
+    helper = next(
+        node
+        for node in ast.parse(
+            (CONFIG_FLOW_PATH.parent / "tesla_export_limit.py").read_text()).body
+        if getattr(node, "name", None) == "powerwall_limit_covers"
+    )
+    exec(compile(ast.Module(body=[helper], type_ignores=[]), "helper", "exec"), namespace)
     exec(compile(ast.Module(body=[method], type_ignores=[]), "flow", "exec"), namespace)
     coordinator = SimpleNamespace(
         _powerwall_gateway_export_limit_kw=lambda: gateway_kw)

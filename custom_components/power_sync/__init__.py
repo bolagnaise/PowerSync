@@ -1393,6 +1393,7 @@ from .const import (
     CONF_OPTIMIZATION_GRID_CHARGE_SOC_CAP,
     CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS,
     CONF_OPTIMIZATION_SPREAD_EXPORT_ENABLED,
+    CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED,
     CONF_OPTIMIZATION_SPREAD_IMPORT_ENABLED,
     CONF_OPTIMIZATION_DISABLE_IDLE,
     CONF_OPTIMIZATION_BATTERY_EFFICIENCY_LEARNING,
@@ -55539,6 +55540,10 @@ class OptimizationSettingsView(HomeAssistantView):
 
         from .powerwall_host import local_battery_dispatch_configured
         local_power_control = bool(config_entry and local_battery_dispatch_configured(config_entry.data))
+        from .tesla_export_limit import export_limit_confirmation_settings
+        export_limit_settings = export_limit_confirmation_settings(
+            config_entry, opt_coordinator
+        )
 
         def _entry_nonnegative_float_setting(key: str) -> float:
             if not config_entry:
@@ -55750,6 +55755,7 @@ class OptimizationSettingsView(HomeAssistantView):
             return web.json_response({
                 "success": True,
                 **_optimization_ai_settings(self._hass, config_entry),
+                **export_limit_settings,
                 "enabled": bool(
                     config_entry
                     and config_entry.options.get(CONF_OPTIMIZATION_ENABLED, False)
@@ -56033,6 +56039,7 @@ class OptimizationSettingsView(HomeAssistantView):
         return web.json_response({
             "success": True,
             **_optimization_ai_settings(self._hass, config_entry),
+            **export_limit_settings,
             "enabled": opt_coordinator.enabled,
             "optimiser_available": opt_coordinator.optimiser_available,
             "cost_function": opt_coordinator._cost_function.value,
@@ -56863,6 +56870,12 @@ class OptimizationSettingsView(HomeAssistantView):
                     if export_cap_w is not None and export_cap_w >= 0:
                         new_options[CONF_OPTIMIZATION_MAX_GRID_EXPORT_W] = export_cap_w
                         changes.append(f"Set max_grid_export_w to {export_cap_w}")
+
+            if "export_limit_enforced" in settings:
+                # Only an explicit true confirms something else holds the limit.
+                enforced = settings["export_limit_enforced"] is True
+                new_options[CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED] = enforced
+                changes.append(f"Set export_limit_enforced to {enforced}")
 
             if "max_grid_import_limit_w" in settings:
                 # None clears the limit (battery's own limit); 0 W means no grid import.

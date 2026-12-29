@@ -97,6 +97,19 @@ def test_optimizer_schema_is_versioned_and_legacy_groups_remain_compatible():
         assert field not in schema["fields"]
 
 
+def test_export_limit_confirmation_sits_with_the_export_limit_ticket_244():
+    module = _load_module()
+    field = module.optimizer_settings_schema()["fields"]["export_limit_enforced"]
+    assert field["group"] == "site_dispatch"
+    assert field["visible_if"] == {"battery_system": "tesla"}
+    # Both branches of the settings GET, and the no-optimiser POST, know it.
+    source = INIT_PATH.read_text()
+    view = source[source.index("class OptimizationSettingsView"):]
+    view = view[:view.index("class OptimizationChatGPTView")]
+    assert view.count("**export_limit_settings,") == 2
+    assert 'settings["export_limit_enforced"] is True' in view
+
+
 def test_section_merge_uses_live_hidden_values_not_rendered_values():
     module = _load_module()
     rendered = {"monitoring_mode": False, "backup_reserve": 20}

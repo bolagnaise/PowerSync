@@ -83,6 +83,7 @@ _GROUP_OVERRIDES = {
     "min_export_price": "battery_export",
     "max_grid_import_w": "site_dispatch",
     "max_grid_export_w": "site_dispatch",
+    "export_limit_enforced": "site_dispatch",
 }
 
 
@@ -261,6 +262,13 @@ def _optimizer_settings_schema_v2(*, local_power_control: bool = False) -> dict[
                 "section": "grid_site_constraints",
                 "order": 71,
             },
+            "export_limit_enforced": {
+                "category": "advanced",
+                "owner": "optimizer",
+                "section": "grid_site_constraints",
+                "order": 72,
+                "visible_if": {"battery_system": "tesla"},
+            },
             "max_grid_charge_price": {
                 "category": "advanced",
                 "owner": "optimizer",
@@ -367,6 +375,7 @@ def optimizer_settings_groups() -> dict[str, Any]:
                 "grid_charge_blackout_windows",
                 "max_grid_import_w",
                 "max_grid_export_w",
+                "export_limit_enforced",
                 "spread_import_enabled",
                 "spread_export_enabled",
                 "disable_idle_enabled",

@@ -414,8 +414,9 @@ the battery from exporting faster than the limit.
 
 If your network or inverter enforces the limit and the Powerwall has none set,
 turn on **Export limit is enforced by my network or inverter** under
-Configure → Smart Optimization → Site limits & dispatch, next to **Maximum grid
-export**. It is off by default, and it only appears when PowerSync cannot find a
+Configure → Smart Optimization → Site limits & dispatch, or in the PowerSync
+dashboard's Smart Optimization settings, next to **Maximum grid export**. It is
+not in the mobile app yet. It is off by default, and it only appears when PowerSync cannot find a
 Powerwall limit that already covers your setting. Turn it on only if something
 outside PowerSync really holds export to that value: if not, the battery can
 export above it.

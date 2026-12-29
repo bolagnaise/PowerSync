@@ -66,6 +66,7 @@ from .tesla_ble_mapping import (
     configured_ble_prefixes,
     parse_tesla_ble_vehicle_mapping,
 )
+from .tesla_export_limit import powerwall_limit_covers
 from .settings_metadata import (
     merge_optimization_section_input,
     submitted_live_settings,
@@ -14674,11 +14675,7 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
             .get(self.config_entry.entry_id, {})
             .get("optimization_coordinator")
         )
-        read_limit = getattr(coordinator, "_powerwall_gateway_export_limit_kw", None)
-        gateway_kw = read_limit() if callable(read_limit) else None
-        return gateway_kw is not None and (
-            configured_kw is None or gateway_kw <= configured_kw + 0.001
-        )
+        return powerwall_limit_covers(coordinator, configured_kw) is not None
 
     async def async_step_solar_accounting(
         self, user_input: dict[str, Any] | None = None

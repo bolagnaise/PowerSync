@@ -9,6 +9,7 @@ that a zero-export Powerwall site otherwise hides from surplus charging.
 from __future__ import annotations
 
 import importlib.util
+import sys
 import time
 import types
 
@@ -39,6 +40,7 @@ def harness_coordinator_module():
     return harness._PS_MODULES[0]
 from power_sync.tesla_export_limit import (
     export_limit_clamped,
+    export_limit_confirmation_settings,
     export_limit_fields,
     native_export_limit_kw,
 )
@@ -244,3 +246,34 @@ def test_blocked_export_stays_known_while_the_battery_discharges():
     off_grid = export_limit_fields(None, **values, grid_connected=False, export_rule="never")
     assert off_grid["tesla_export_blocked"] is False
     assert coordinator_data_to_ev_live_status({})["tesla_export_blocked"] is False
+
+
+@pytest.mark.parametrize(
+    ("data", "options", "gateway_kw", "expected"),
+    [
+        ({"battery_system": "tesla"}, {"optimization_max_grid_export_w": 5000}, None,
+         {"export_limit_enforced": False, "powerwall_export_limit_kw": None}),
+        ({"battery_system": "tesla"}, {"optimization_max_grid_export_w": 5000}, 5.0,
+         {"export_limit_enforced": False, "powerwall_export_limit_kw": 5.0}),
+        ({}, {"optimization_max_grid_export_w": 5000,
+              "optimization_export_limit_enforced": True}, 10.0,
+         {"export_limit_enforced": True, "powerwall_export_limit_kw": None}),
+        ({"battery_system": "sigenergy"}, {}, None, {}),
+    ],
+)
+def test_settings_clients_get_the_export_limit_confirmation_ticket_244(
+    monkeypatch, data, options, gateway_kw, expected,
+):
+    const = types.SimpleNamespace(
+        BATTERY_SYSTEM_TESLA="tesla",
+        CONF_BATTERY_SYSTEM="battery_system",
+        CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED="optimization_export_limit_enforced",
+        CONF_OPTIMIZATION_MAX_GRID_EXPORT_W="optimization_max_grid_export_w",
+    )
+    monkeypatch.setitem(sys.modules, "power_sync.const", const)
+    entry = types.SimpleNamespace(data=data, options=options)
+    coordinator = types.SimpleNamespace(
+        _powerwall_gateway_export_limit_kw=lambda: gateway_kw)
+
+    assert export_limit_confirmation_settings(entry, coordinator) == expected
+    assert export_limit_confirmation_settings(None, coordinator) == {}

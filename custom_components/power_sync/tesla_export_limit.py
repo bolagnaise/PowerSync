@@ -63,6 +63,52 @@ def native_export_limit_kw(snapshot: Any) -> float | None:
     return round(limit_kw, 3)
 
 
+def powerwall_limit_covers(
+    coordinator: Any, configured_kw: float | None
+) -> float | None:
+    """Return the Powerwall's own export limit if it covers the setting.
+
+    None means no such limit was found, so the user may need to confirm that
+    their network or inverter enforces the configured value instead.
+    """
+    read_limit = getattr(coordinator, "_powerwall_gateway_export_limit_kw", None)
+    gateway_kw = read_limit() if callable(read_limit) else None
+    if gateway_kw is None or (
+        configured_kw is not None and gateway_kw > configured_kw + 0.001
+    ):
+        return None
+    return gateway_kw
+
+
+def export_limit_confirmation_settings(entry: Any, coordinator: Any) -> dict[str, Any]:
+    """Return the export limit confirmation for settings clients.
+
+    Empty for anything but a Powerwall. The saved value is always reported, so
+    a client can confirm a save; ``powerwall_export_limit_kw`` tells it when the
+    Powerwall's own limit already does the job.
+    """
+    from .const import (
+        BATTERY_SYSTEM_TESLA,
+        CONF_BATTERY_SYSTEM,
+        CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED,
+        CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
+    )
+
+    if entry is None:
+        return {}
+    saved = {**entry.data, **entry.options}
+    if saved.get(CONF_BATTERY_SYSTEM, BATTERY_SYSTEM_TESLA) != BATTERY_SYSTEM_TESLA:
+        return {}
+    limit_w = saved.get(CONF_OPTIMIZATION_MAX_GRID_EXPORT_W)
+    return {
+        "export_limit_enforced": saved.get(CONF_OPTIMIZATION_EXPORT_LIMIT_ENFORCED)
+        is True,
+        "powerwall_export_limit_kw": powerwall_limit_covers(
+            coordinator, None if limit_w is None else float(limit_w) / 1000.0
+        ),
+    }
+
+
 def export_limit_clamped(
     *,
     limit_kw: float | None,

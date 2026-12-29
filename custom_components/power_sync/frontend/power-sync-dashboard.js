@@ -1590,6 +1590,7 @@ const PS_SETTING_FIELDS = {
   max_discharge_w: { label: 'Maximum battery discharge power', unit: 'W', min: 1 },
   max_grid_import_w: { label: 'Maximum grid import', unit: 'W', min: 0, blankIsZero: true, help: 'Blank or zero uses the system default.' },
   max_grid_export_w: { label: 'Maximum grid export', unit: 'W', min: 0, nullable: true, help: 'Leave blank to use the system limit. Zero prevents planned export.' },
+  export_limit_enforced: { label: 'Export limit is enforced by my network or inverter', type: 'checkbox', coveredBy: 'powerwall_export_limit_kw', help: 'Leave this off unless your network or inverter physically holds export to the Maximum grid export value above. If it does not, the battery can export above that value.' },
   allow_grid_charge: { label: 'Allow optimiser to charge from grid', type: 'checkbox', help: 'Lets Smart Optimization plan battery charging from the grid. Separate from your battery’s own grid charging setting.' },
   max_grid_charge_price: { label: 'Maximum grid charge price', tariffUnit: true, min: 0, max: 5000, step: 'any', help: 'Never grid-charge the battery above this import price. Zero turns the cap off.' },
   min_export_price: { label: 'Minimum battery export price', tariffUnit: true, min: 0, max: 500, step: 'any', help: 'Never export from the battery below this feed-in price. Solar export is unchanged. Zero turns the floor off.' },
@@ -1612,7 +1613,7 @@ const PS_SETTING_FIELDS = {
 };
 const PS_SETTING_EDITORS = {
   auto_update: { path: 'power_sync/auto_update/settings', entityScoped: true, fields: ['auto_update_time'] },
-  optimizer: { path: 'power_sync/optimization/settings', fields: ['daily_supply_charge', 'cost_neutral_daily_target', 'charge_by_time_target_soc', 'charge_by_time_target_time', 'backup_reserve', 'battery_capacity_wh', 'max_charge_w', 'max_discharge_w', 'ev_integration', 'use_historical_ev_data', 'battery_efficiency_learning_enabled', 'allow_grid_charge', 'max_grid_charge_price', 'grid_charge_soc_cap', 'block_battery_export', 'min_export_price', 'max_grid_import_w', 'max_grid_export_w'] },
+  optimizer: { path: 'power_sync/optimization/settings', fields: ['daily_supply_charge', 'cost_neutral_daily_target', 'charge_by_time_target_soc', 'charge_by_time_target_time', 'backup_reserve', 'battery_capacity_wh', 'max_charge_w', 'max_discharge_w', 'ev_integration', 'use_historical_ev_data', 'battery_efficiency_learning_enabled', 'allow_grid_charge', 'max_grid_charge_price', 'grid_charge_soc_cap', 'block_battery_export', 'min_export_price', 'max_grid_import_w', 'max_grid_export_w', 'export_limit_enforced'] },
   reserve: { path: 'power_sync/optimization/settings', fields: ['backup_reserve'] },
   cost_neutral: { path: 'power_sync/optimization/settings', fields: ['daily_supply_charge', 'cost_neutral_daily_target'] },
   charge_by_time: { path: 'power_sync/optimization/settings', fields: ['charge_by_time_target_soc', 'charge_by_time_target_time'] },
@@ -1692,17 +1693,28 @@ class PsSettingsDialog extends HTMLElement {
       this._values = psSettingValues(data);
       const schema = data.settings_schema?.fields;
       this._fields = this._editor.fields.filter(key => key in this._values && (!schema || key in schema));
+      const limitKw = this._values.powerwall_export_limit_kw;
+      const limitCovers = this._fields.some(key => this._isCovered(key));
+      this._fields = this._fields.filter(key => !this._isCovered(key));
       const { fields, hidden } = await this._gateFields(this._fields);
       if (!this.isConnected) return;
       this._fields = fields;
       const carHint = hidden ? '<p class="hint">Car charging settings appear here once a vehicle or charger is set up.</p>' : '';
+      const limitHint = limitCovers ? `<p class="hint">Your Powerwall holds export to its own ${psEsc(+Number(limitKw).toFixed(2))} kW limit, so you do not need to confirm that your network or inverter enforces it. That option appears here if the Powerwall limit is removed.</p>` : '';
       this.querySelector('[data-body]').innerHTML = this._fields.length
-        ? `<form id="ps-settings-form" class="settings-fields">${psGroupedFieldsHtml(this._fields, data.settings_schema, key => this._fieldHtml(key))}${carHint}</form>`
+        ? `<form id="ps-settings-form" class="settings-fields">${psGroupedFieldsHtml(this._fields, data.settings_schema, key => this._fieldHtml(key))}${limitHint}${carHint}</form>`
         : '<p class="hint">No configurable options are available for this system.</p>';
       this.querySelector('[data-body]').removeAttribute('role');
       this.querySelector('form')?.addEventListener('submit', e => { e.preventDefault(); this._save(); });
       this.querySelector('[data-save]').disabled = !this._fields.length;
     } catch (err) { this.querySelector('[data-body]').textContent = ''; this._error(`Could not load settings: ${err?.body?.error || err?.body?.message || err.message || err}`); }
+  }
+
+  // The Powerwall's own limit already does this setting's job. A setting that
+  // is on stays visible so it can still be turned off.
+  _isCovered(key) {
+    const source = PS_SETTING_FIELDS[key]?.coveredBy;
+    return !!source && this._values[source] != null && !this._values[key];
   }
 
   // Drop inputs whose prerequisite is missing. A setting that is already on

@@ -1899,6 +1899,62 @@ def test_settings_save_accepts_an_unset_grid_import_limit():
     assert "could not be confirmed" in out["stale"]["errors"][0]
 
 
+def test_settings_offer_the_export_limit_confirmation_ticket_244():
+    """The dashboard shows and saves it, or says why it is not needed."""
+    out = _run_board(r"""
+  (async () => {
+    const results = {};
+    for (const [name, saved, gateway, tesla] of [
+      ['offered', false, null, true], ['covered', false, 5, true],
+      ['onAndCovered', true, 5, true], ['otherBattery', undefined, undefined, false],
+    ]) {
+      const dialog = new T.PsSettingsDialog();
+      const posts = [], errors = [], nodes = {};
+      let closed = false, value = saved;
+      dialog.isConnected = true;
+      dialog._busy = () => {};
+      dialog._error = message => errors.push(message);
+      const opener = { closest: () => ({}), getRootNode: () => ({}) };
+      dialog.querySelectorAll = () => [];
+      dialog.querySelector = sel => {
+        const field = sel.match(/name="(.*?)"/)?.[1];
+        if (field === 'export_limit_enforced') return { checked: !saved };
+        if (field) return { value: '5000' };
+        return nodes[sel] ||= {
+          addEventListener() {}, removeAttribute() {}, showModal() {}, focus() {},
+          close() { closed = true; }, reportValidity: () => true, getRootNode: () => ({}),
+        };
+      };
+      const hass = { callApi: async (method, path, data) => {
+        if (method === 'POST') { posts.push(data); value = data.export_limit_enforced; return { success: true }; }
+        return { success: true, config: { max_grid_export_w: 5000 },
+          ...(tesla ? { export_limit_enforced: value, powerwall_export_limit_kw: gateway } : {}) };
+      } };
+      await dialog.open(hass, { editor: 'optimizer', label: 'Smart Optimization' }, opener);
+      const html = nodes['[data-body]'].innerHTML;
+      await dialog._save();
+      results[name] = { posts, errors, closed, shown: html.includes('name="export_limit_enforced"'),
+        hint: html.includes('own 5 kW limit') };
+    }
+    console.log(JSON.stringify(results));
+  })().catch(err => { console.error(err); process.exit(1); });
+""")
+    assert out["offered"] == {
+        "posts": [{"export_limit_enforced": True}], "errors": [], "closed": True,
+        "shown": True, "hint": False,
+    }
+    assert out["covered"] == {
+        "posts": [], "errors": [], "closed": True, "shown": False, "hint": True,
+    }
+    # Turning it off hides the field on reload; the save must still confirm.
+    assert out["onAndCovered"] == {
+        "posts": [{"export_limit_enforced": False}], "errors": [], "closed": True,
+        "shown": True, "hint": False,
+    }
+    assert out["otherBattery"]["shown"] is False
+    assert out["otherBattery"]["hint"] is False
+
+
 def test_settings_toggle_keeps_entity_index_when_an_earlier_row_is_missing():
     out = _run_board(r"""
   const card = new T.PsSettingsCard();
