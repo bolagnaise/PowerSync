@@ -54,15 +54,19 @@ STATE_FIELDS = (
     "pre_window_soc_target", "pre_window_solar_buffer_soc",
     "pre_window_solar_credit_factor", "pre_window_solar_error_margin_kwh",
     "pre_window_solar_learning_confidence", "resolved_parameters",
+    "solar_fill_export_limit_kw",
     "suppress_reserve_warning", "target_charge_power_supported", "terminal_weight",
     "use_per_kwh_terminal",
 )
 OPTIONAL_STATE = frozenset((
     "_acquisition_cost_known_zero", "_initial_solar_energy_kwh", "_relaxing",
     "_soc_target_bounds", "allow_greedy_fallback", "ev_shared_circuit_kw",
+    "solar_fill_export_limit_kw",
 ))
 # These are intentionally mutated by optimize(), not concurrent configuration.
-SOLVE_MUTATIONS = (OPTIONAL_STATE - {"allow_greedy_fallback", "ev_shared_circuit_kw"}) | {
+SOLVE_MUTATIONS = (OPTIONAL_STATE - {
+    "allow_greedy_fallback", "ev_shared_circuit_kw", "solar_fill_export_limit_kw",
+}) | {
     "_last_grid_export_limits_w", "_below_reserve_recovery_target",
 }
 CLASS_FIELDS = {

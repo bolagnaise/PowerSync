@@ -22,6 +22,7 @@ METHODS = (
     "_powerwall_remaining_block", "_powerwall_auto_fast_window", "_live_current_prices_c",
     "_powerwall_price_flip", "_on_price_update", "_live_export_below_min_price",
     "_live_current_export_row", "_live_current_export_c", "_as_utc_datetime",
+    "_powerwall_solar_fill_export_limit_kw", "_powerwall_block_has_solar_fill",
 )
 NOW = datetime(2026, 12, 4, 13, 2, tzinfo=timezone.utc)
 
@@ -50,6 +51,7 @@ def _harness(method="auto", paired=True, low_soc=False):
         "CHARGE_ACTIONS": {"charge"}, "EXPORT_ACTIONS": {"discharge", "export"},
         "POWERWALL_AUTO_FAST_WINDOW": _constant(tree, "POWERWALL_AUTO_FAST_WINDOW"),
         "POWERWALL_PRICE_FLIP_CENTS": _constant(tree, "POWERWALL_PRICE_FLIP_CENTS"),
+        "SOLAR_FILLS_EXPORT_LIMIT_REASON": "solar_fills_export_limit",
         "control_method": lambda config: config.get("tesla_control_method", "tariff"),
         "local_battery_dispatch_configured": lambda config: bool(config.get("powerwall_local_paired")),
         "optimizer_low_soc_export": lambda runtime: low_soc,
@@ -122,6 +124,63 @@ def test_fast_window_keeps_existing_route_when_local_is_not_safe(change):
         runtime["network_export_guard"] = object()
     assert obj._powerwall_auto_fast_window("discharge", power) is False
     assert obj._powerwall_service_power("discharge", power) == 0
+
+
+def test_solar_filled_export_never_uses_the_short_local_block():
+    """Local V1R would hold the battery at 0 W, wasting solar above the limit."""
+    obj, _ = _harness()
+    _plan(obj, ["export", "self_consumption"])
+    assert obj._powerwall_service_power("discharge", 15000) == 15000
+    obj._get_current_action().reason = "solar_fills_export_limit"
+    assert obj._powerwall_service_power("discharge", 15000) == 0
+    # A battery export that runs into a solar-only slot keeps one route.
+    _plan(obj, ["export", "export", "self_consumption"])
+    obj._current_schedule.actions[1].reason = "solar_fills_export_limit"
+    assert obj._powerwall_service_power("discharge", 15000) == 0
+
+
+@pytest.mark.parametrize(
+    ("change", "local_limit", "cloud_limit", "expected"),
+    [
+        (None, -5, None, 5.0),
+        (None, -1_000_000_000, -5, None),  # the fresh gateway read wins
+        ("stale", -5, -5, 5.0),
+        ("stale", -5, -1_000_000_000, None),
+        ("stale", -5, None, None),
+        ("local_route", -5, -5, None),
+        ("other_brand", -5, -5, None),
+    ],
+)
+def test_solar_fill_needs_the_gateways_own_export_limit(
+    change, local_limit, cloud_limit, expected,
+):
+    path = SOURCE.parents[1] / "tesla_export_limit.py"
+    source = path.read_text().replace(
+        "from .solar_surplus_config import BATTERY_FULL_RESERVE_BYPASS_SOC",
+        "BATTERY_FULL_RESERVE_BYPASS_SOC = 99",
+    )
+    helper = {}
+    exec(compile(source, str(path), "exec"), helper)
+    obj, runtime = _harness()
+    coordinator = runtime["powerwall_local"]["coordinator"]
+    coordinator.data = SimpleNamespace(
+        raw={"config": {"site_info": {"min_site_meter_power_ac": local_limit}}})
+    if change == "stale":
+        coordinator.last_success_monotonic = time.monotonic() - 600
+    if change == "local_route":
+        obj._powerwall_plan_uses_tariff = lambda direction: False
+    if change == "other_brand":
+        obj.battery_system = "sungrow"
+    method_globals = type(obj)._powerwall_solar_fill_export_limit_kw.__globals__
+    method_globals.update(
+        SimpleNamespace=SimpleNamespace,
+        native_export_limit_kw=helper["native_export_limit_kw"],
+        routing_site_info=lambda energy: (
+            None if cloud_limit is None
+            else {"min_site_meter_power_ac": cloud_limit}),
+    )
+
+    assert obj._powerwall_solar_fill_export_limit_kw() == expected
 
 
 def test_disabled_export_guard_does_not_keep_short_exports_on_tariff():

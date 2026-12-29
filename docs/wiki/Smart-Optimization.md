@@ -401,6 +401,17 @@ the site's export allowance. The effective gateway limit does not overwrite
 your saved settings, and command acceptance still requires separate power
 readings to establish what the battery actually did.
 
+When solar alone fills that limit during a planned high-price export window,
+the plan stays in **Export** instead of switching to self-consumption, where a
+Powerwall stores solar before selling it. Solar fills the limit and only the
+excess charges the battery. These slots have the action reason
+`solar_fills_export_limit`.
+
+This applies to tariff control, above your reserve, and only when the
+Powerwall's own site export limit is set and is not higher than PowerSync's
+**Maximum grid export**. Under tariff control, PowerSync's setting alone cannot stop
+the battery from exporting faster than the limit.
+
 ### Powerwall export at low SOC
 
 At or below **20% usable SOC**, optimiser-planned Powerwall export uses tariff

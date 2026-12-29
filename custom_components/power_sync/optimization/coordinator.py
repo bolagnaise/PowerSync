@@ -57,6 +57,7 @@ from .battery_optimizer import (
     OptimizerResult,
 )
 from .negative_import import NEGATIVE_IMPORT_GRID_ONLY_REASON
+from .solar_fill_export import SOLAR_FILLS_EXPORT_LIMIT_REASON
 from ..demand_charge_config import configured_demand_window, demand_import_objective_prices
 from .cost_neutral import (
     CostNeutralBudget,
@@ -4802,6 +4803,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         interval = max(1, int(getattr(self._config, "interval_minutes", 5) or 5))
         return max(timedelta(0), final_ts + timedelta(minutes=interval) - dt_util.now())
 
+    def _powerwall_block_has_solar_fill(self) -> bool:
+        """True when the current export block still holds a solar-only slot."""
+        actions = getattr(getattr(self, "_current_schedule", None), "actions", None) or []
+        current = self._get_current_action()
+        start = next((i for i, a in enumerate(actions) if a is current), None)
+        if start is None:
+            return False
+        for action in actions[start:]:
+            if getattr(action, "action", None) not in EXPORT_ACTIONS:
+                return False
+            if getattr(action, "reason", None) == SOLAR_FILLS_EXPORT_LIMIT_REASON:
+                return True
+        return False
+
     def _powerwall_auto_fast_window(self, direction, requested_w) -> bool:
         """Automatic: run a short planned block on local V1R watts.
 
@@ -4824,6 +4839,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # A gateway that just failed a local action gets no short local block either.
             return False
         if direction == "discharge":
+            if self._powerwall_block_has_solar_fill():
+                # Local watts would hold the battery at 0 W instead of letting
+                # it store the solar above the export limit.
+                return False
             from ..powerwall_local.control_method import optimizer_low_soc_export
             if optimizer_low_soc_export(runtime):
                 return False
@@ -5071,6 +5090,34 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             strict_grid_import_limit=import_limit_w == 0,
         )
         self._optimizer.ev_shared_circuit_kw = self._ev_shared_circuit_kw()
+        self._optimizer.solar_fill_export_limit_kw = (
+            self._powerwall_solar_fill_export_limit_kw()
+        )
+
+    def _powerwall_solar_fill_export_limit_kw(self) -> float | None:
+        """Return the gateway export limit a tariff export fills from solar.
+
+        Under tariff control only the gateway's own limit holds an export back,
+        so an unset or unknown limit must not turn solar-only slots into
+        full-rate battery exports. Local V1R fixes battery watts instead, which
+        leaves solar above the limit unused, so it is excluded.
+        """
+        if (
+            getattr(self, "battery_system", None) != "tesla"
+            or not self._powerwall_plan_uses_tariff("discharge")
+        ):
+            return None
+        from types import SimpleNamespace
+
+        from ..powerwall_local.hybrid_policy import routing_site_info
+        from ..tesla_export_limit import native_export_limit_kw
+
+        if self._powerwall_local_telemetry_fresh():
+            snapshot = self._powerwall_runtime()["powerwall_local"]["coordinator"].data
+        else:
+            snapshot = SimpleNamespace(raw={"config": {"site_info": routing_site_info(
+                getattr(self, "energy_coordinator", None))}})
+        return native_export_limit_kw(snapshot)
 
     def _ev_shared_circuit_kw(self) -> float | None:
         """Return the shared charger circuit limit as power, or None when off."""
@@ -12574,6 +12621,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             ev_charge_w=getattr(action, "ev_charge_w", 0.0),
                         )
                     )
+                    if (
+                        getattr(action, "reason", None)
+                        == SOLAR_FILLS_EXPORT_LIMIT_REASON
+                    ):
+                        new_actions[-1].reason = SOLAR_FILLS_EXPORT_LIMIT_REASON
                 soc_cursor = next_soc
                 continue
             changed = True

@@ -7103,6 +7103,123 @@ def test_manual_discharge_never_charges_other_systems(battery_optimizer_module):
     assert all(a.battery_charge_w == 0 for a in result.schedule.actions[:48])
 
 
+def _priority_window_with_solar(module, surplus_kw, *, enforced_kw=5.0, soc=0.5,
+                                limit_w=5_000, priority=True, acquisition=0.0,
+                                import_c=0.12, block_charge=False):
+    """One hour of high-price export, solar surplus set for the middle slots."""
+    n = 48
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=54_000, max_charge_w=16_000, max_discharge_w=16_000,
+        max_grid_export_w=limit_w, backup_reserve=0.15, hardware_reserve=0.0,
+        interval_minutes=5, horizon_hours=4, terminal_weight=0.3,
+    )
+    optimizer.solar_fill_export_limit_kw = enforced_kw
+    solar = [4.0] * 4 + [1.0 + surplus_kw] * 4 + [4.0] * 4 + [0.0] * 36
+    load = [1.0] * n
+    export_prices = [0.17] * 12 + [0.02] * 36
+    import_prices = [max(0.45, import_c)] * 12 + [import_c] * 36
+    slots = [priority] * 12 + [False] * 36
+    result = optimizer.optimize(
+        import_prices=import_prices, export_prices=export_prices,
+        solar_forecast=solar, load_forecast=load, current_soc=soc,
+        allow_battery_export=slots, priority_export_slots=slots,
+        priority_export_enabled=True, acquisition_cost_kwh=acquisition,
+        block_battery_charge=[block_charge and slot for slot in slots],
+    )
+    reconciled = optimizer.reconcile_result_with_schedule(
+        result, result.schedule, import_prices=import_prices,
+        export_prices=export_prices, solar=solar, load=load, initial_soc=soc,
+    )
+    return module, reconciled
+
+
+@pytest.mark.parametrize(
+    ("surplus_kw", "charge_w", "export_w"),
+    [(4.95, 0, 4_950), (5.05, 50, 5_000), (8.0, 3_000, 5_000)],
+)
+def test_priority_export_continues_when_solar_fills_the_limit(
+    battery_optimizer_module, surplus_kw, charge_w, export_w,
+):
+    """Ticket 244: self-consumption would store this solar instead of selling it."""
+    if not battery_optimizer_module.HIGHS_AVAILABLE:
+        pytest.skip("requires HiGHS LP solver")
+    module, result = _priority_window_with_solar(battery_optimizer_module, surplus_kw)
+
+    assert (result.lp_stats or {}).get("fallback_reason") is None
+    actions = result.schedule.actions
+    assert [action.action for action in actions[:12]] == ["export"] * 12
+    for idx in range(4, 8):
+        assert actions[idx].reason == module.SOLAR_FILLS_EXPORT_LIMIT_REASON
+        assert actions[idx].battery_discharge_w == 0
+        assert actions[idx].battery_charge_w == pytest.approx(charge_w, abs=1)
+        assert result.grid_export_w[idx] == pytest.approx(export_w, abs=1)
+    assert actions[0].reason is None
+    assert actions[0].battery_discharge_w == pytest.approx(2_000, abs=1)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"enforced_kw": None},  # gateway limit unset or unknown
+        {"enforced_kw": 10.0},  # software limit tighter than the gateway's
+        {"soc": 0.10},  # below the optimizer reserve
+        {"priority": False},  # outside a planned export window
+        # selling stored energy here would lose money
+        {"soc": 0.16, "acquisition": 0.60, "import_c": 0.60},
+    ],
+)
+def test_solar_only_slots_are_not_commanded_without_every_safeguard(
+    battery_optimizer_module, overrides,
+):
+    if not battery_optimizer_module.HIGHS_AVAILABLE:
+        pytest.skip("requires HiGHS LP solver")
+    module, result = _priority_window_with_solar(
+        battery_optimizer_module, 8.0, **overrides
+    )
+
+    for action in result.schedule.actions[4:8]:
+        assert action.action == "self_consumption"
+        assert action.reason != module.SOLAR_FILLS_EXPORT_LIMIT_REASON
+
+
+def test_solar_filled_export_stores_the_excess_when_charging_is_blocked(
+    battery_optimizer_module,
+):
+    """Export windows block planned charging, but a Powerwall still stores it."""
+    if not battery_optimizer_module.HIGHS_AVAILABLE:
+        pytest.skip("requires HiGHS LP solver")
+    _module, result = _priority_window_with_solar(
+        battery_optimizer_module, 8.0, block_charge=True
+    )
+
+    actions = result.schedule.actions
+    assert [action.action for action in actions[:12]] == ["export"] * 12
+    assert actions[5].battery_charge_w == pytest.approx(3_000, abs=1)
+    assert actions[7].soc > actions[3].soc
+
+
+def test_solar_filled_export_reverts_when_solar_no_longer_fills_the_limit(
+    battery_optimizer_module,
+):
+    """A stale marker must not keep a 0 W export alive after a new forecast."""
+    if not battery_optimizer_module.HIGHS_AVAILABLE:
+        pytest.skip("requires HiGHS LP solver")
+    module, result = _priority_window_with_solar(battery_optimizer_module, 8.0)
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=54_000, max_grid_export_w=5_000, backup_reserve=0.15,
+    )
+    optimizer.solar_fill_export_limit_kw = 5.0
+    n = len(result.schedule.actions)
+    reconciled = optimizer.reconcile_result_with_schedule(
+        result, result.schedule, import_prices=[0.45] * n,
+        export_prices=[0.17] * n, solar=[3.0] * n, load=[1.0] * n,
+        initial_soc=0.5,
+    )
+
+    assert reconciled.schedule.actions[5].action == "self_consumption"
+    assert reconciled.schedule.actions[5].reason is None
+
+
 @pytest.mark.parametrize("terminal_weight", [1.0, 0.3])
 def test_grid_charge_slot_does_not_hide_solar_refill_from_priority_export(
     battery_optimizer_module, terminal_weight,
