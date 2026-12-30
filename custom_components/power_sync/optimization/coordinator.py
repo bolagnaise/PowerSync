@@ -13323,9 +13323,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             or force_state.get("type") != "charge"
         ):
             return None
-        if self._powerwall_force_on_local_dispatch("charge"):
+        one_slot_gap = self._one_slot_charge_gap(action)
+        on_local_dispatch = self._powerwall_force_on_local_dispatch("charge")
+        if on_local_dispatch and not (
+            one_slot_gap and self._scheduled_ev_preserve_active()
+        ):
             # Anti-thrash protects slow tariff episodes; local V1R watts
             # start and stop in seconds, so follow each fresh plan at once.
+            # Beside a scheduled car charge the stop also writes a reserve
+            # hold through Tesla's cloud, which can take over a minute and
+            # leaves up to 1% above the reserve for the car (#480).
             return None
         if not getattr(self._config, "allow_grid_charge", True):
             return None
@@ -13334,11 +13341,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if started_at is None:
             return None
 
-        remaining = (
+        remaining = timedelta(0) if on_local_dispatch else (
             OPTIMIZER_FORCE_CHARGE_MIN_COMMITMENT
             - (dt_util.utcnow() - started_at)
         )
-        if self._one_slot_charge_gap(action):
+        if one_slot_gap:
             # Stopping a tariff charge restores every Tesla setting and runs
             # the house from the battery until it settles, which costs more
             # than the gap. One minute over keeps the next slot in reach of

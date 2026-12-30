@@ -12516,6 +12516,42 @@ def test_one_slot_gap_keeps_a_long_running_tariff_charge(
     assert (battery.restore_normal_calls == 0) is held
 
 
+@pytest.mark.parametrize("next_action,gap_price,car_w,preserve,held", [
+    ("charge", 0.08, 0.0, True, True),
+    ("charge", 0.08, 0.0, False, False),
+    ("idle", 0.08, 0.0, True, False),
+    ("charge", 0.30, 0.0, True, False),
+    ("charge", 0.08, 5000.0, True, False),
+])
+@pytest.mark.parametrize("minutes_running", [5, 55])
+def test_one_slot_gap_keeps_a_local_charge_beside_a_scheduled_car(
+    opt_module, next_action, gap_price, car_w, preserve, held, minutes_running,
+):
+    """Ticket 480: at 03:45 a one-slot idle stopped a Local V1R charge until 03:50."""
+    now = datetime(2026, 12, 30, 17, 45, tzinfo=timezone.utc)
+    coordinator, battery = _charge_plan(
+        opt_module, ["idle", next_action, next_action, "idle"],
+        [gap_price, 0.08, 0.08, 0.08], now, car_w,
+    )
+    coordinator._set_optimizer_force_state("charge", 25, 9614)
+    coordinator._optimizer_force_state["started_at"] = now - timedelta(minutes=minutes_running)
+    coordinator._last_executed_action = "charge"
+    coordinator._powerwall_force_on_local_dispatch = lambda direction: direction == "charge"
+    coordinator._scheduled_ev_preserve_active = lambda: preserve
+    released = []
+
+    async def restore_normal(**kwargs):
+        released.append(kwargs)
+        return True
+
+    battery.restore_normal = restore_normal
+
+    asyncio.run(coordinator._execute_optimizer_action(
+        coordinator._current_schedule.actions[0]))
+
+    assert (not released) is held
+
+
 @pytest.mark.parametrize("cheap_slots,valid_slots,expected", [
     (19, 36, 65),   # 04:25 to 05:30: the block to 04:55 plus the margin
     (9, 36, 35),    # cheap until 05:10: only the 05:00 half hour is safe
