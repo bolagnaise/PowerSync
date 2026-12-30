@@ -8,6 +8,8 @@ In the **Right now** tile, active Solar, Home, Battery, and Grid state labels us
 
 The Solar, Home, Battery and Grid readings in **Right now** are buttons, as in the mobile app. Select one to see its live value, a day of power or a rolling week, month or year of energy (use the arrows to go back in time), the totals for that period, and links to related cards such as **Battery health** or **Tariff today**. Where the inverter reports its solar strings, Solar also lists each string's power now and, in the Day view, the energy it generated. Powerwall strings show power only. Grid shows import above the line and export below; Battery shows discharge above and charge below. Day power comes from the Home Assistant recorder and energy totals from PowerSync's calendar history. Up to two cars that are plugged in at home (or drawing power) also appear as tiles; select one to jump to **Car charging**.
 
+The Home, Battery, Grid and Solar rows in **Today so far**, and the same names under the **Energy since midnight** graph, open these details too.
+
 In monitoring mode PowerSync plans but does not control the battery, so the **Right now** headline describes what the battery is measured doing (charging, powering the home, or idle). The plan's intended action is shown separately, for example "The plan would charge now.", and upcoming changes read "Next it would…" rather than "will".
 
 When the optimiser plans a charge but no charge command is active, the headline also follows the measured battery. If the battery is discharging or idle instead, for example while the Powerwall runs its own calibration, the card shows what the battery is doing and adds "The plan is to charge now, but the battery is not charging."

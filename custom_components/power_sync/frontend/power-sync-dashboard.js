@@ -134,6 +134,11 @@ h1, h2, h3, p, dl { margin: 0; }
 .callout.green { background: var(--tint-green); border-color: #00e68a33; } .callout.green b { color: var(--green); }
 .callout.red { background: var(--tint-red); border-color: #ff4d6a44; } .callout.red b { color: var(--red); }
 .callout span { color: var(--fg-2); }
+.more { display: inline-flex; align-items: center; gap: 6px; margin: -5px 0; padding: 5px 0; font: inherit; color: inherit; text-align: left; background: none; border: 0; cursor: pointer; }
+.more:hover { color: var(--fg); }
+.more:focus-visible { outline: 2px solid var(--cyan); outline-offset: 0; border-radius: 4px; }
+.more .chev { color: var(--muted); line-height: 1; }
+.kv dd[data-detail] { cursor: pointer; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12.5px; color: var(--fg-2); }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend i { width: 14px; height: 8px; border-radius: 2px; background: var(--c); display: inline-block; }
@@ -1060,6 +1065,19 @@ class PsCardBase extends HTMLElement {
 
   _signal(name, detail) {
     this.dispatchEvent(new CustomEvent(name, { detail, bubbles: true, composed: true }));
+  }
+
+  // The metric whose detail (as opened from Right now) this card can show.
+  _detailMetric(metric) {
+    return psMetricEntity(this._config.detail || {}, metric) ? metric : null;
+  }
+
+  _onDetailClick(e) {
+    const el = e.target?.closest?.('[data-detail]');
+    if (!el) return;
+    // A tap on a row's value returns focus to the row's button.
+    const opener = el.previousElementSibling?.querySelector?.('button[data-detail]') || el;
+    this._signal('ps-detail-open', { metric: el.dataset.detail, entities: this._config.detail || {}, opener });
   }
 
   // Cached data now; re-render once when a request in flight lands. A
@@ -2865,7 +2883,7 @@ class PsDetailDialog extends PsCardBase {
     this._metric = metric;
     this._config = { entities: entities || {} };
     this._opener = opener;
-    this._owner = opener?.closest?.('ps-now-card') || null;
+    this._owner = opener?.closest?.('ps-now-card, ps-today-card, ps-energy-card') || null;
     this._cards = new Set(cards || []);
     this._hass = hass;
     this._period = 'day';
@@ -4544,6 +4562,8 @@ class PsPricesCard extends PsCardBase {
 // ─── Today so far ────────────────────────────────────────────────
 
 class PsTodayCard extends PsCardBase {
+  constructor() { super(); this.addEventListener('click', e => this._onDetailClick(e)); }
+
   _signature() { return `${super._signature()}#${psApiPeek('power_sync/optimization')?.predicted_savings}`; }
 
   _render() {
@@ -4576,21 +4596,32 @@ class PsTodayCard extends PsCardBase {
     }
     const savings = Number(data?.predicted_savings);
     const kvRows = [
-      ['Home used', en.load], ['EV charged', en.evCharge], ['Battery charged', en.batteryCharge], ['Battery discharged', en.batteryDischarge],
-      ['Grid imported', en.gridImport], ['Grid exported', en.gridExport], ['Solar generated', en.solar],
+      ['Home used', en.load, 'home'], ['EV charged', en.evCharge], ['Battery charged', en.batteryCharge, 'battery'], ['Battery discharged', en.batteryDischarge, 'battery'],
+      ['Grid imported', en.gridImport, 'grid'], ['Grid exported', en.gridExport, 'grid'], ['Solar generated', en.solar, 'solar'],
     ].filter(([, id]) => psState(hass, id));
+    // Rows with a power sensor open the same detail as the Right now tiles.
+    const energyRow = ([k, id, m]) => {
+      const metric = this._detailMetric(m), value = `${psFix(kwh(id))} kWh`;
+      return metric
+        ? `<dt><button type="button" class="more" data-detail="${metric}" aria-label="${psEsc(`${k} ${value}. Show ${metric} history`)}">${psEsc(k)}<span class="chev" aria-hidden="true">›</span></button></dt><dd data-detail="${metric}">${value}</dd>`
+        : `<dt>${psEsc(k)}</dt><dd>${value}</dd>`;
+    };
     const extra = (this._config.extraRows || []).filter(r => psState(hass, r.entity));
     this.innerHTML = `
       ${stats.length ? `<div class="stat-grid">${stats.join('')}</div>` : ''}
       ${Number.isFinite(savings) && savings > 0 ? `<div class="callout green"><b>Saving ${psEsc(psMoney(hass, savings))} with the battery today</b><span>Compared with the same day without a battery, as the optimizer estimates it.</span></div>` : ''}
-      ${kvRows.length || extra.length ? `<dl class="kv">${kvRows.map(([k, id]) => `<dt>${psEsc(k)}</dt><dd>${psFix(kwh(id))} kWh</dd>`).join('')}${extra.map(r => `<dt>${psEsc(r.name)}</dt><dd class="txt">${psEsc(psFormatState(hass, r.entity, r.attribute))}</dd>`).join('')}</dl>` : ''}`;
+      ${kvRows.length || extra.length ? `<dl class="kv">${kvRows.map(energyRow).join('')}${extra.map(r => `<dt>${psEsc(r.name)}</dt><dd class="txt">${psEsc(psFormatState(hass, r.entity, r.attribute))}</dd>`).join('')}</dl>` : ''}`;
   }
 }
 
 // ─── Energy since midnight ───────────────────────────────────────
 
 class PsEnergyCard extends PsCardBase {
-  constructor() { super(); this._wantsResize = true; this._hist = {}; this._histAt = 0; }
+  constructor() {
+    super();
+    this._wantsResize = true; this._hist = {}; this._histAt = 0;
+    this.addEventListener('click', e => this._onDetailClick(e));
+  }
 
   _signature() { return String(this._histAt); }
 
@@ -4602,13 +4633,19 @@ class PsEnergyCard extends PsCardBase {
       psHistory(this._hass, [en.home, en.battery, en.grid, en.solar], new Date(now.getFullYear(), now.getMonth(), now.getDate()))
         .then(h => { this._hist = h; this._histAt = Date.now(); this._invalidate(); });
     }
+    const key = (metric, color, label) => {
+      const mark = `<i class="line" style="--c:var(${color})"></i>${label}`;
+      return this._detailMetric(metric)
+        ? `<button type="button" class="more" data-detail="${metric}" aria-label="${label}. Show ${metric} history">${mark}<span class="chev" aria-hidden="true">›</span></button>`
+        : `<span>${mark}</span>`;
+    };
     this.innerHTML = `
       <svg class="chart" style="height:190px" role="img" aria-label="Home, battery, grid and solar power since midnight"></svg>
       <div class="legend">
-        ${en.home ? '<span><i class="line" style="--c:var(--purple)"></i>Home</span>' : ''}
-        ${en.battery ? '<span><i class="line" style="--c:var(--green)"></i>Battery, charging above zero</span>' : ''}
-        ${en.grid ? '<span><i class="line" style="--c:var(--cyan)"></i>Grid</span>' : ''}
-        ${en.solar ? '<span><i class="line" style="--c:var(--yellow)"></i>Solar</span>' : ''}
+        ${en.home ? key('home', '--purple', 'Home') : ''}
+        ${en.battery ? key('battery', '--green', 'Battery, charging above zero') : ''}
+        ${en.grid ? key('grid', '--cyan', 'Grid') : ''}
+        ${en.solar ? key('solar', '--yellow', 'Solar') : ''}
       </div>`;
   }
 

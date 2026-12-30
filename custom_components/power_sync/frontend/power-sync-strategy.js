@@ -9870,19 +9870,21 @@ function _boardCards(ctx) {
   const hasBattery = hasE('battery_level') || hasE('battery_power');
   const hasTesla = !!(findEntity('number', 'backup_reserve') || findEntity('select', 'operation_mode'));
 
+  // Right now and the cards that open the same solar, home, battery and grid detail.
+  const powerEntities = {
+    soc: se('battery_level'), battery: se('battery_power'), solar: se('solar_power'),
+    home: se('home_load'), grid: se('grid_power'),
+    importPrice: se('current_import_price'), exportPrice: se('current_export_price'),
+    exportEarnings: se('daily_export_earnings'),
+    backup: se('backup_time_remaining'), energyLeft: se('energy_left'), capacity: se('total_pack_energy'),
+    mode: se('battery_mode'), monitoring: reg('switch', 'monitoring_mode'),
+    optimizer: reg('switch', 'optimization_enabled'), dailySolar: se('daily_solar_energy'),
+    strings: _solarStringEntities(e, states, findSensor, findEntity, registryRows),
+  };
   if (hasEntityE('battery_level') || hasEntityE('solar_power') || hasEntityE('grid_power')) {
     add({
       key: 'now', title: 'Right now', size: 'wide', native: 'ps-now-card',
-      config: { entities: {
-        soc: se('battery_level'), battery: se('battery_power'), solar: se('solar_power'),
-        home: se('home_load'), grid: se('grid_power'),
-        importPrice: se('current_import_price'), exportPrice: se('current_export_price'),
-        exportEarnings: se('daily_export_earnings'),
-        backup: se('backup_time_remaining'), energyLeft: se('energy_left'), capacity: se('total_pack_energy'),
-        mode: se('battery_mode'), monitoring: reg('switch', 'monitoring_mode'),
-        optimizer: reg('switch', 'optimization_enabled'), dailySolar: se('daily_solar_energy'),
-        strings: _solarStringEntities(e, states, findSensor, findEntity, registryRows),
-      } },
+      config: { entities: powerEntities },
     });
   }
 
@@ -9935,7 +9937,7 @@ function _boardCards(ctx) {
   if (hasE('daily_solar_energy') || hasEntityE('daily_import_cost') || hasE('daily_grid_import')) {
     add({
       key: 'today', title: 'Today so far', native: 'ps-today-card',
-      config: { entities: {
+      config: { detail: powerEntities, entities: {
         importCost: se('daily_import_cost'), exportEarnings: se('daily_export_earnings'),
         avgCost: se('daily_avg_cost_per_kwh'), mtdAvgCost: se('mtd_avg_cost_per_kwh'),
         netCost: se('daily_net_cost'), load: se('daily_load'),
@@ -10026,7 +10028,7 @@ function _boardCards(ctx) {
   if (hasEntityE('home_load') || hasEntityE('solar_power')) {
     add({
       key: 'energy', title: 'Energy since midnight', meta: 'kW', native: 'ps-energy-card',
-      config: { entities: { home: se('home_load'), battery: se('battery_power'), grid: se('grid_power'), solar: se('solar_power') } },
+      config: { detail: powerEntities, entities: { home: se('home_load'), battery: se('battery_power'), grid: se('grid_power'), solar: se('solar_power') } },
     });
   }
 

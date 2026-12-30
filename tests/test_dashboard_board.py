@@ -125,6 +125,7 @@ def _strategy_script(board_missing: bool) -> str:
       planEntities: cards.find(c => c.key === 'plan')?.config.entities || null,
       tariffEntities: cards.find(c => c.key === 'tariff')?.config.entities || null,
       todayEntities: cards.find(c => c.key === 'today')?.config.entities || null,
+      detailEntities: ['now', 'today', 'energy'].map(k => { const c = cards.find(x => x.key === k)?.config; return c ? (k === 'now' ? c.entities : c.detail) : null; }),
       tariffMeta: cards.find(c => c.key === 'tariff')?.meta || null,
     }));
   }).catch(err => { console.error(err); process.exit(1); });
@@ -4351,6 +4352,49 @@ def test_right_now_tiles_open_details_and_cars_link_to_car_charging():
     # The To bar includes car charging.
     assert "--blue);flex:7.20" in html
     assert out["signals"] == [["ps-detail-open", "battery"], ["ps-goto", "ev"]]
+
+
+def test_today_and_energy_cards_open_the_right_now_details():
+    """Ticket #191: totals outside Right now open the same history detail."""
+    out = _run_board(r"""
+  const kwh = v => ({ state: String(v), attributes: { unit_of_measurement: 'kWh' } });
+  const states = { load: kwh(10), ev: kwh(2), charge: kwh(3), solarDay: kwh(12), home: kwh(1) };
+  const make = (cls, entities, detail) => {
+    const card = new cls();
+    card._config = { entities, detail };
+    card._hass = { states, config: { currency: 'AUD' }, locale: {}, callApi: async () => null };
+    card._histAt = Date.now();
+    card._api = () => null;
+    card._render();
+    return card;
+  };
+  const today = { load: 'load', evCharge: 'ev', batteryCharge: 'charge', solar: 'solarDay' };
+  const power = { home: 'home', battery: 'battery', solar: 'solar' };
+  const card = make(T.PsTodayCard, today, power);
+  const signals = [];
+  card._signal = (name, d) => signals.push([name, d.metric, d.entities.solar, d.opener.id]);
+  const button = { id: 'button', dataset: { detail: 'solar' } };
+  const value = { id: 'value', dataset: { detail: 'solar' }, previousElementSibling: { querySelector: () => button } };
+  card._onDetailClick({ target: { closest: () => button } });
+  card._onDetailClick({ target: { closest: () => value } });
+  card._onDetailClick({ target: { closest: () => null } });
+  console.log(JSON.stringify({
+    today: card.innerHTML, signals, plain: make(T.PsTodayCard, today).innerHTML,
+    energy: make(T.PsEnergyCard, { home: 'home', grid: 'grid' }, power).innerHTML,
+  }));
+""")
+    for metric in ("home", "battery", "solar"):
+        assert f'<button type="button" class="more" data-detail="{metric}"' in out["today"]
+    assert "<dt>EV charged</dt><dd>2.0 kWh</dd>" in out["today"]
+    # The detail reads power sensors, not the card's daily energy sensors.
+    assert out["signals"] == [["ps-detail-open", "solar", "solar", "button"]] * 2
+    assert "data-detail" not in out["plain"]
+    assert 'data-detail="home"' in out["energy"]
+    # No button without a power sensor to show.
+    assert 'data-detail="grid"' not in out["energy"] and "Grid</span>" in out["energy"]
+
+    now, *others = _run_strategy(False)["detailEntities"]
+    assert now and now["battery"] and others == [now, now]
 
 
 def test_shown_cars_reports_unknown_power_without_inventing_a_reading():
