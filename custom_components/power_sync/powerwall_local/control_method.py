@@ -34,6 +34,11 @@ GATEWAY_FAULT_AT_KEY = "powerwall_local_gateway_fault_at"
 LOCAL_REFUSED_SECONDS = 86400
 LOCAL_REFUSED_UNTIL_KEY = "powerwall_local_dispatch_refused_until"
 LOCAL_REFUSED_FIRMWARE_KEY = "powerwall_local_dispatch_refused_firmware"
+# One poll can pair a new battery reading with an old grid reading. That is no
+# evidence about the route, so Automatic keeps the route from the last reading
+# that added up. Two plan slots, so one bad reading per slot cannot flip it.
+ROUTE_MEMORY_SECONDS = 600
+ROUTE_MEMORY_KEY = "powerwall_auto_route_memory"
 
 
 class ControlTargetKind(str, Enum):
@@ -168,6 +173,34 @@ def validate_method(value):
     return value
 
 
+def flows_unbalanced(snapshot):
+    """True for a connected site whose finite power readings do not add up."""
+    flows = [getattr(snapshot, key, None) for key in ("load_w", "solar_w", "battery_w", "grid_w")]
+    if (getattr(snapshot, "grid_status", None) != "SystemGridConnected"
+            or any(type(value) not in (int, float) or not math.isfinite(value) for value in flows)
+            or flows[0] < 0):
+        return False
+    load, solar, battery, grid = flows
+    return abs(grid + battery + solar - load) > max(250, .05 * max(abs(grid), abs(battery), load))
+
+
+def _hold_route_through_unbalanced_reading(runtime, config, direction, snapshot, limit_w, route):
+    """Keep the last balanced reading's route while a reading does not add up."""
+    now = time.monotonic()
+    # Callers can pass different limits; each keeps its own decision.
+    key = (direction, limit_w, *(config.get(name) for name in (
+        f"optimization_max_{direction}_w", "optimization_max_grid_import_w",
+        "optimization_max_grid_export_w")))
+    memory = runtime.get(ROUTE_MEMORY_KEY) or {}
+    if flows_unbalanced(snapshot):
+        held, at = memory.get(key, (None, None))
+        return held if held is not None and 0 <= now - at <= ROUTE_MEMORY_SECONDS else route
+    runtime[ROUTE_MEMORY_KEY] = {
+        **{old: value for old, value in memory.items() if now - value[1] <= ROUTE_MEMORY_SECONDS},
+        key: (route, now)}
+    return route
+
+
 def select_route(config, direction, snapshot=None, *, local_available=False, local_limit_w=None):
     """Select a pre-plan actuator; unknown Auto evidence uses tariff control."""
     method = control_method(config)
@@ -185,7 +218,7 @@ def select_route(config, direction, snapshot=None, *, local_available=False, loc
         if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
             return "tariff"
         if (snapshot.grid_status != "SystemGridConnected" or load < 0 or maximum <= 0
-                or abs(grid + battery + solar - load) > max(250, .05 * max(abs(grid), abs(battery), load))):
+                or flows_unbalanced(snapshot)):
             return "tariff"
         ceiling = LOCAL_MAX_W
         if type(local_limit_w) in (int, float) and math.isfinite(local_limit_w) and local_limit_w > 0:
@@ -376,9 +409,15 @@ def runtime_route(runtime, config, direction, *, optimizer=False):
     at = getattr(coordinator, "last_success_monotonic", None)
     fresh = type(at) in (int, float) and 0 <= time.monotonic() - at <= 90
     client = local.get("client") or getattr(runtime.get("powerwall_battery_dispatch"), "client", None)
-    return select_route(config, direction, getattr(coordinator, "data", None) if fresh else None,
-        local_available=local_battery_dispatch_configured(config),
-        local_limit_w=getattr(client, f"dispatch_{direction}_limit_w", None))
+    snapshot = getattr(coordinator, "data", None) if fresh else None
+    available = local_battery_dispatch_configured(config)
+    limit_w = getattr(client, f"dispatch_{direction}_limit_w", None)
+    route = select_route(config, direction, snapshot,
+                         local_available=available, local_limit_w=limit_w)
+    if method != "auto" or not available or snapshot is None:
+        return route
+    return _hold_route_through_unbalanced_reading(
+        runtime, config, direction, snapshot, limit_w, route)
 
 
 def plan_route(config, direction, snapshot=None, *,

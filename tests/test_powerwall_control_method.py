@@ -95,6 +95,58 @@ def test_auto_missing_stale_or_unbalanced_evidence_uses_tariff():
     assert policy.runtime_route(runtime,config(),"discharge")=="tariff"
 
 
+def _ticket_480_reading(battery, grid, load):
+    state = snapshot(load=load); state.battery_w = battery; state.grid_w = grid
+    state.raw = {"config": {"site_info": {}}}
+    return state
+
+
+@pytest.mark.parametrize("before,torn", [
+    ((-8771, 12096, 3327), (-5202, 12029, 3144)),   # 31 Dec 01:54:57 and 01:54:59
+    ((-8671, 12070, 3402), (-995, 1180, 2914)),     # 31 Dec 02:44:57 and 02:44:59
+])
+def test_one_reading_that_does_not_add_up_keeps_the_automatic_route(monkeypatch, before, torn):
+    """Ticket 480: one mixed poll moved a running local charge to Tariff."""
+    cfg = config(optimization_max_charge_w=10000, optimization_max_discharge_w=10000,
+                 optimization_max_grid_import_w=12100, optimization_max_grid_export_w=None)
+    clock = [1000.0]
+    monkeypatch.setattr(policy.time, "monotonic", lambda: clock[0])
+    polled = SimpleNamespace(data=_ticket_480_reading(*torn), last_success_monotonic=clock[0])
+    runtime = {"powerwall_local": {"coordinator": polled}}
+    directions = ("charge", "discharge")
+    # Nothing to hold yet, so an unusable reading still selects tariff.
+    assert [policy.runtime_route(runtime, cfg, d) for d in directions] == ["tariff"] * 2
+    polled.data = _ticket_480_reading(*before)
+    assert [policy.runtime_route(runtime, cfg, d) for d in directions] == ["local"] * 2
+    polled.data = _ticket_480_reading(*torn)
+    clock[0] += 301; polled.last_success_monotonic = clock[0]
+    assert [policy.runtime_route(runtime, cfg, d) for d in directions] == ["local"] * 2
+    # Other limits, a lost grid, stale telemetry and a gateway fault are not held.
+    assert policy.runtime_route(runtime, {**cfg, "optimization_max_grid_import_w": 15000}, "charge") == "tariff"
+    polled.data.grid_status = "SystemIslandedActive"
+    assert policy.runtime_route(runtime, cfg, "charge") == "tariff"
+    polled.data.grid_status = "SystemGridConnected"
+    polled.last_success_monotonic = clock[0] - 91
+    assert policy.runtime_route(runtime, cfg, "charge") == "tariff"
+    polled.last_success_monotonic = clock[0]
+    policy.record_gateway_fault(runtime)
+    assert policy.runtime_route(runtime, cfg, "charge") == "tariff"
+    runtime.pop(policy.GATEWAY_FAULT_KEY)
+    # Readings that keep failing to add up stop being held.
+    clock[0] += 300; polled.last_success_monotonic = clock[0]
+    assert policy.runtime_route(runtime, cfg, "charge") == "tariff"
+
+
+def test_a_balanced_reading_still_changes_the_automatic_route():
+    polled = SimpleNamespace(data=snapshot(load=4999), last_success_monotonic=time.monotonic())
+    runtime = {"powerwall_local": {"coordinator": polled}}
+    assert policy.runtime_route(runtime, config(), "discharge") == "local"
+    polled.data = snapshot(load=8000)
+    assert policy.runtime_route(runtime, config(), "discharge") == "tariff"
+    polled.data.grid_w = 99999
+    assert policy.runtime_route(runtime, config(), "discharge") == "tariff"
+
+
 def test_auto_keeps_a_native_episode_stable_until_it_finishes():
     runtime={"force_discharge_state": {"active": True,"native_tariff_force": True},
         "powerwall_local": {"coordinator": SimpleNamespace(data=snapshot(),last_success_monotonic=time.monotonic())}}
