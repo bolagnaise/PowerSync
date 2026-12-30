@@ -4005,6 +4005,26 @@ class PsPlanCard extends PsCardBase {
       },
       car: h => (h < nowH ? 0 : planAt(h)?.evKw || 0),
     };
+    // A past cell covers a quarter-hour, so show what the battery mostly did in
+    // it. A single reading can land in the short gap at a price change, when an
+    // export pauses until the new price arrives, and label the whole cell wrong.
+    const pastCells = new Map();
+    m.cellAct = h => {
+      if (h >= nowH) return m.act(h);
+      const start = Math.floor(h * 4) / 4;
+      if (!pastCells.has(start)) {
+        const counts = new Map();
+        for (let i = 0; i < 15; i++) {
+          const t = start + (i + 0.5) / 60;
+          if (t >= nowH) break;
+          const a = m.act(t);
+          counts.set(a, (counts.get(a) || 0) + 1);
+        }
+        const top = [...counts].reduce((a, b) => (b[1] > a[1] ? b : a), ['', 0]);
+        pastCells.set(start, counts.size ? top[0] : m.act(h));
+      }
+      return pastCells.get(start);
+    };
     m.hasCar = plan.some(r => r.evKw > 0);
     m.hasExportValue = plan.some(r => r.exportValuePrice > r.exp);
     m.bonus = psExportOffer(hass, en);
@@ -4289,7 +4309,7 @@ class PsPlanCard extends PsCardBase {
     // scrub readout: anchoring them to the moving "now" re-sampled measured
     // history on every live update and made past cells change colour.
     for (let t = Math.floor(m.start * 4) / 4; t < m.end - 0.001; t += 0.25) {
-      const a = m.act(t + 0.01);
+      const a = m.cellAct(t + 0.01);
       const x0 = x(Math.max(t, m.start));
       const w = Math.max(0, x(t + 0.25) - x0 - 0.6), op = t < m.nowH - 0.01 ? 0.45 : 1;
       if (a) psSvg('rect', { x: x0 + 0.3, y: actY, width: w, height: bandH, fill: css(PS_ACT[a][1]), opacity: op }, svg);
@@ -4336,7 +4356,7 @@ class PsPlanCard extends PsCardBase {
     set('e', Number.isFinite(ev) ? `${ev.toFixed(1)} ${unit}` : '—');
     const value = m.exportValue(q);
     set('v', Number.isFinite(value) ? `${value.toFixed(1)} ${unit}` : '—');
-    const a = m.act(q + 0.01);
+    const a = isNow ? m.act(q + 0.01) : m.cellAct(q + 0.01);
     set('a', a ? PS_ACT[a][0] : '—', a && a !== 'hold' ? `var(${PS_ACT[a][1]})` : 'var(--fg)');
     const sv = m.soc(isNow ? m.nowH : q);
     set('s', Number.isFinite(sv) ? `${Math.round(sv)}%${q > m.nowH && !isNow ? ' planned' : ''}` : '—');

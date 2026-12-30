@@ -2320,6 +2320,37 @@ def test_plan_history_distinguishes_solar_and_keeps_unknown_sources_generic():
     assert out == {"W": expected, "kW": expected}
 
 
+def test_plan_past_cells_show_the_main_activity_not_a_price_change_gap():
+    """A one-minute export pause at each 5-minute price must not label the cell."""
+    out = _run_board(r"""
+  const today = new Date();
+  const midnight = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+  const nowH = (Date.now() - midnight) / 3600000;
+  const start = Math.floor(nowH * 4) / 4 - 1;
+  const at = min => midnight + start * 3600000 + min * 60000;
+  const id = name => `sensor.${name}`;
+  const card = new T.PsPlanCard();
+  card._config = { entities: { battery: id('battery'), grid: id('grid'), solar: id('solar') } };
+  card._hass = { states: Object.fromEntries(['battery', 'grid', 'solar'].map(n => [id(n), {attributes: {unit_of_measurement: 'kW'}}])) };
+  const battery = [], grid = [];
+  // First cell: export, with a solar charge pause at each price change.
+  for (const m of [0, 5, 10]) {
+    battery.push([at(m), -1.6], [at(m + 1.2), 8]);
+    grid.push([at(m), 0.1], [at(m + 1.2), -9.2]);
+  }
+  // Second cell: solar charging. Third: readings unavailable.
+  battery.push([at(15), -1.6], [at(30), NaN]);
+  grid.push([at(15), 0], [at(30), NaN]);
+  card._hist = { [id('battery')]: battery, [id('grid')]: grid, [id('solar')]: [[at(0), 2]] };
+  const m = card._buildModel({schedule: {}});
+  console.log(JSON.stringify({
+    point: m.act(start + 0.01),
+    cells: [0, 0.25, 0.5].map(o => m.cellAct(start + o + 0.01)),
+  }));
+""")
+    assert out == {"point": "solar", "cells": ["export", "solar", ""]}
+
+
 def test_plan_requests_solar_history_and_preserves_unavailable_gaps():
     out = _run_board(r"""
   (async () => {

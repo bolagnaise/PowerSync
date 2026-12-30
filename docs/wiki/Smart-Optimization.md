@@ -81,6 +81,10 @@ solar generation can cover the charging power and grid import is negligible
 source readings keep the general **Charge** label. Past activity comes from
 measurements, independently of the future optimizer plan.
 
+In the plan card's activity strip, each past block covers 15 minutes and shows
+what the battery was doing for most of that time. Short changes inside a block,
+such as a brief pause at a price update, do not change its label.
+
 ## Enabling Monitoring Mode
 
 When Monitoring Mode is switched on, PowerSync first releases its active battery control and restores any backup reserve temporarily raised for an IDLE or EV preservation hold. The switch stays off if that cleanup cannot be confirmed, retaining the saved reserve for retry. Successful cleanup enables monitoring and blocks subsequent automatic battery commands; it does not confirm that an EV has stopped charging or restore exhausted provider credits.
