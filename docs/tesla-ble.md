@@ -51,7 +51,7 @@ The device is named after its address (for example `tesla_ble_dd95d4`). PowerSyn
 2. Pair a key that may control charging. **Vehicle controls** also lets it wake the car.
 3. In PowerSync, open **Configure > EV Charging** and set the Tesla control method:
    - **Tesla BLE (ha-tesla-ble integration)** uses only this integration. There is no cloud fallback.
-   - **Both** tries an ESPHome bridge first if you have one, then ha-tesla-ble, then Teslemetry Bluetooth, then your cloud vehicle integration.
+   - **Both** tries an ESPHome bridge first if you have one, then ha-tesla-ble, then Teslemetry Bluetooth, then your cloud vehicle integration. If a Stop cannot be confirmed over Bluetooth, the next Stop uses your cloud vehicle integration. When the car has no cloud charge switch, it goes to the bridge again.
 
 PowerSync finds the car by its VIN. There is no entity prefix or VIN mapping to enter, and you can rename the entities.
 

@@ -952,6 +952,41 @@ async def _tesla_release_native_route_for_ble(hass, entry, params, operation, ve
     return released
 
 
+async def _tesla_held_bridge_is_only_stop(hass, entry, params, ble_prefix) -> bool:
+    """Whether a held Bluetooth route's Stop can only go to the car's bridge.
+
+    In Both mode a held or re-paired BLE route sends the Stop to the cloud
+    switch. A car with no cloud switch then never got one (ticket 275): every
+    automatic Stop failed, and the finite cleanup that needs a confirmed Stop
+    kept refusing the next Start. Bluetooth-only mode already sends this Stop
+    to the bridge, so do the same. Never while a bridge recovery is running,
+    never for a session carried by a cloud entity, and never to a bridge that
+    is not this car's own.
+    """
+    from ..tesla_ble_stop_recovery import ACTIVE_KEY
+    from ..tesla_ev_recovery import get_vehicle_route
+
+    if not ble_prefix or params.get("_tesla_command_entity_id"):
+        return False
+    runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if isinstance(runtime, dict) and runtime.get(ACTIVE_KEY) is not None:
+        return False
+    vehicle = params.get("vehicle_vin") or params.get("vehicle_id")
+    # The hold and the bridge must belong to the same car: without a VIN the
+    # caller's prefix can be the first configured bridge.
+    if _resolve_ble_prefix_for_vehicle(hass, entry, vehicle) != ble_prefix:
+        return False
+    held = get_vehicle_route(hass, entry, vehicle)
+    if (not isinstance(held, Mapping) or held.get("kind") != "blocked"
+            or not held.get("prefix")
+            or held.get("reason") not in ("ble_recovery", "route_identity_changed")):
+        return False
+    charger = hass.states.get(TESLA_BLE_SWITCH_CHARGER.format(prefix=ble_prefix))
+    if charger is None or charger.state == "unavailable":
+        return False
+    return await _tesla_ha_command_entity(hass, entry, params, "stop") is None
+
+
 def _is_api_credit_available(api_name: str = "teslemetry") -> bool:
     """Check if API credits are available (not in cooldown period)."""
     if api_name not in _api_credit_exhausted:
@@ -13331,6 +13366,14 @@ async def _action_stop_ev_charging(
                 "kind": "ha",
                 "entity_id": params.get("_tesla_native_cleanup_entity_id"),
             }
+    if (
+        not native_cleanup_handoff
+        and ev_config["ev_provider"] == EV_PROVIDER_BOTH
+        and ev_provider == EV_PROVIDER_FLEET_API
+        and not route.get("entity_id")
+        and await _tesla_held_bridge_is_only_stop(hass, config_entry, params, ble_prefix)
+    ):
+        ev_provider = EV_PROVIDER_TESLA_BLE
     async def _dispatch_post_native_handoff() -> bool:
         from .ha_tesla_ble_commands import available as ha_tesla_ble_available
 

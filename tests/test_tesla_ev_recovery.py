@@ -3142,6 +3142,36 @@ async def test_scheduled_external_stop_releases_stale_ble_pin(harness, blocker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hold", ["unresolved", "obligation"])
+async def test_both_mode_bridge_stop_is_admitted_on_a_held_ble_route(harness, hold):
+    """Ticket 275: the journal accepts the bridge Stop these holds must send."""
+    hass, entry, store, registrations, owners = _sidecar_harness(harness)
+    entry.data.update(ev_provider="tesla_ble", tesla_ble_entity_prefix="bridge_a")
+    assert await recovery.async_load_recovery_state(hass, entry)
+    route = {"kind": "ble", "prefix": "bridge_a", "entity_id": "switch.car_a_charger"}
+    ticket = await recovery.async_begin_attempt(
+        hass, entry, VIN_A, route, "stop", "switch.car_a_charger")
+    assert ticket and await recovery.async_finish_attempt(
+        ticket, "sent_unknown" if hold == "unresolved" else "confirmed")
+    entry.data.update(ev_provider="both", tesla_ble_vehicle_mapping=f"{VIN_A}:bridge_a")
+    if hold == "obligation":
+        # A finite session's cleanup keeps the stale pin from being released.
+        runtime = hass.data["power_sync"][entry.entry_id]
+        runtime[recovery._SIDECAR_STATE_KEY].setdefault("obligations", {}).setdefault(
+            "ev_quick_control_obligations", {})[VIN_A] = {"phase": "held"}
+        assert await recovery.async_release_stale_ble_route(
+            hass, entry, VIN_A, authorize=lambda: True) is False
+    held = recovery.get_vehicle_route(hass, entry, VIN_A)
+    assert held["kind"] == "blocked" and held["prefix"] == "bridge_a"
+    assert held["reason"] in ("ble_recovery", "route_identity_changed")
+
+    stop = await recovery.async_begin_attempt(
+        hass, entry, VIN_A, route, "stop", "switch.car_a_charger")
+
+    assert stop is not None and await recovery.async_finish_attempt(stop, "confirmed")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blocker", ["unresolved", "hazard", "obligation", "cleanup_only", "persist_failed"])
 async def test_stale_ble_pin_release_keeps_in_lock_guards(harness, blocker):
     """The release itself refuses a pin that still fences unresolved history."""
