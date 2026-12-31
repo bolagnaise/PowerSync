@@ -4442,6 +4442,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             reserve *= 100
         return max(0, min(100, int(reserve)))
 
+    @classmethod
+    def _live_reserve_percent(cls, value: Any) -> int | None:
+        """Normalize a runtime reserve already held in percent, where 1 is 1%."""
+        reserve = cls._reserve_percent(value)
+        if reserve == 100 and float(value) == 1:
+            return 1
+        return reserve
+
     @staticmethod
     def _soc_ratio(value: Any, default: float = 1.0) -> float:
         """Normalize SOC values stored as either 0-1 decimals or 0-100 percents."""
@@ -5314,10 +5322,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 reading = await battery.read_backup_reserve()
                 if reading.trust not in TRUSTED_FOR_PERSIST:
                     return startup_reserve, reserve_source
-                live_reserve = self._reserve_percent(reading.percent)
+                live_reserve = self._live_reserve_percent(reading.percent)
                 live_source = "trusted battery backup reserve"
             else:
-                live_reserve = self._reserve_percent(await battery.get_backup_reserve())
+                live_reserve = self._live_reserve_percent(await battery.get_backup_reserve())
         except Exception as exc:
             _LOGGER.debug("Could not verify live Tesla backup reserve: %s", exc)
             return startup_reserve, reserve_source
@@ -5378,7 +5386,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ``get_backup_reserve()`` read either. Returns ``None`` only if
         nothing usable exists.
         """
-        startup = self._reserve_percent(getattr(self, "_startup_backup_reserve", None))
+        startup = self._live_reserve_percent(getattr(self, "_startup_backup_reserve", None))
         if startup is not None:
             return startup
 
@@ -5400,7 +5408,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             else:
                 if reading.trust in TRUSTED_FOR_PERSIST:
-                    return self._reserve_percent(reading.percent)
+                    return self._live_reserve_percent(reading.percent)
 
         return None
 

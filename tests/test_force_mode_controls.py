@@ -5350,9 +5350,23 @@ def test_native_powerwall_mode_reports_acknowledgement_separately_from_physical_
     assert 'being force' not in attrs['description']
 
 
-@pytest.mark.parametrize("reserve_verified", [True, False])
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(0, 0), (1, 1), (1.0, 1), (2, 2), (0.2, 20), (80, 80), (81, 100), (100, 100), (None, 0)],
+)
+def test_tesla_reserve_target_treats_one_as_one_percent(value, expected):
+    """Ticket-21: a 1% optimizer hold was written to the Powerwall as 100%."""
+    from conftest import load_power_sync_function
+
+    env = {}
+    load_power_sync_function("_entry_percent_int", env)
+    normalize = load_power_sync_function("_normalize_tesla_backup_reserve_percent", env)
+    assert normalize(value) == expected
+
+
+@pytest.mark.parametrize("reserve_verified,idle_reserve", [(True, 27), (False, 27), (True, 1)])
 def test_tesla_optimizer_idle_confirms_floor_before_mode_and_pulses_same_floor(
-    reserve_verified,
+    reserve_verified, idle_reserve,
 ):
     """Run the Tesla service branch with distinct hold and exit reserves."""
     handler = _find_function(ast.parse(INIT_PATH.read_text()), "handle_set_self_consumption")
@@ -5395,14 +5409,17 @@ def test_tesla_optimizer_idle_confirms_floor_before_mode_and_pulses_same_floor(
         "_guarded_self_consumption_write": object(),
         "internal_hold_soc_transition": False,
         "hold_soc_reserve_target": None,
-        "optimizer_idle_reserve": 27,
+        "optimizer_idle_reserve": idle_reserve,
         "_tesla_force_apply_backup_reserve": write_reserve,
         "_tesla_force_apply_operation_mode": write_mode,
         "_tesla_force_pulse_backup_reserve": pulse,
         "_tesla_force_result_all_confirmed": lambda result, _sites: result,
-        "_normalize_tesla_backup_reserve_percent": int,
         "HomeAssistantError": RuntimeError,
     }
+    from conftest import load_power_sync_function
+
+    load_power_sync_function("_entry_percent_int", env)
+    load_power_sync_function("_normalize_tesla_backup_reserve_percent", env)
     run = ast.parse("async def run(): pass").body[0]
     run.body = [copy.deepcopy(tesla_branch)]
     exec(compile(ast.fix_missing_locations(ast.Module([run], type_ignores=[])),
@@ -5410,11 +5427,11 @@ def test_tesla_optimizer_idle_confirms_floor_before_mode_and_pulses_same_floor(
 
     if reserve_verified:
         asyncio.run(env["run"]())
-        assert calls == [("reserve", 27), ("mode", "self_consumption"), ("pulse", 27)]
+        assert calls == [("reserve", idle_reserve), ("mode", "self_consumption"), ("pulse", idle_reserve)]
     else:
         with pytest.raises(RuntimeError, match="IDLE reserve did not verify"):
             asyncio.run(env["run"]())
-        assert calls == [("reserve", 27)]
+        assert calls == [("reserve", idle_reserve)]
 
 
 def _run_sungrow_timer_closure(name, state_name, force_type, source, optimizer_wants):

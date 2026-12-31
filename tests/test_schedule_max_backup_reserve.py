@@ -121,6 +121,18 @@ def test_resolve_restore_target_startup_reserve_beats_trusted_live(opt_module):
     assert result != 8
 
 
+@pytest.mark.parametrize("startup", [1, None])
+def test_resolve_restore_target_one_percent_is_not_full(opt_module, startup):
+    """Ticket-21: a 1% runtime reserve must not be restored as 100%."""
+    bc = _bc_module()
+    battery = _FakeBatteryWithTrust(1, bc.ReserveTrust.LIVE)
+    coordinator = _make_coordinator(
+        opt_module, persisted_reserve=None, startup_reserve=startup, battery=battery
+    )
+
+    assert asyncio.run(coordinator.resolve_restore_target()) == 1
+
+
 def test_resolve_restore_target_persisted_beats_trusted_live(opt_module):
     bc = _bc_module()
     battery = _FakeBatteryWithTrust(15, bc.ReserveTrust.LIVE)

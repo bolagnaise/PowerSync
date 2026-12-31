@@ -335,10 +335,16 @@ def _entry_percent_int(value: Any) -> int | None:
 
 
 def _normalize_tesla_backup_reserve_percent(value: Any) -> int:
-    """Return a Tesla-supported reserve target."""
+    """Return a Tesla-supported reserve target from whole percent points.
+
+    Callers pass percentages, so exactly 1 is 1%, not the ratio 1.0 (100%).
+    Reading it as a ratio made a 1% optimizer hold charge from the grid.
+    """
     target = _entry_percent_int(value)
     if target is None:
         target = 0
+    elif target == 100 and float(value) == 1:
+        target = 1
     return 100 if 81 <= target <= 99 else target
 
 
