@@ -5514,3 +5514,61 @@ def test_sungrow_optimizer_force_timer_still_hands_off_matching_plan(
     )
     assert restore_calls == []
     assert [kind for kind, _ in handoffs] == [force_type]
+
+
+def _handler_statements(name, *markers):
+    """Return the smallest statement of a service handler naming every marker."""
+    source = INIT_PATH.read_text()
+    lines = source.splitlines()
+    found = []
+    for node in ast.walk(_find_function(ast.parse(source), name)):
+        if isinstance(node, (ast.If, ast.Assign)):
+            text = "\n".join(lines[node.lineno - 1:node.end_lineno])
+            if all(marker in text for marker in markers):
+                found.append((len(text), node.lineno, node))
+    return min(found, key=lambda item: item[:2])[2]
+
+
+@pytest.mark.parametrize("state, source, kept", [
+    ({"active": True, "source": "optimizer", "started_at": 1}, "optimizer", True),
+    ({"active": False, "source": "optimizer", "started_at": 1}, "optimizer", False),
+    ({"active": True, "source": "user", "started_at": 1}, "optimizer", False),
+    ({"active": True, "source": "optimizer", "started_at": 1}, "user", False),
+    ({"active": True, "source": "optimizer"}, "optimizer", False),
+])
+def test_tesla_charge_refresh_keeps_the_start_of_its_minimum_time(state, source, kept):
+    node = _handler_statements("handle_force_charge", '"started_at"', "if not (")
+    namespace = {
+        "force_charge_state": dict(state), "source": source,
+        "dt_util": SimpleNamespace(utcnow=lambda: 2),
+    }
+    exec(compile(ast.Module([node], []), "handler", "exec"), namespace)
+    assert namespace["force_charge_state"]["started_at"] == (1 if kept else 2)
+
+
+@pytest.mark.parametrize("all_success, unconfirmed, confirmed", [
+    (True, [], True), (True, ["site"], False), (False, [], False),
+])
+def test_tesla_charge_is_confirmed_only_after_every_readback(
+    all_success, unconfirmed, confirmed,
+):
+    node = _handler_statements("handle_force_charge", '"readback_confirmed"', "all_success")
+    namespace = {"force_charge_state": {}, "all_success": all_success,
+                 "unconfirmed_sites": unconfirmed}
+    exec(compile(ast.Module([node], []), "handler", "exec"), namespace)
+    assert namespace["force_charge_state"]["readback_confirmed"] is confirmed
+
+
+@pytest.mark.parametrize("prior, mode_success, expected", [
+    ({}, True, 2), ({"tariff_confirmed_at": 1}, True, 1),
+    ({"tariff_confirmed_at": 1}, False, None),
+])
+def test_tesla_discharge_records_when_it_was_first_confirmed(prior, mode_success, expected):
+    node = _handler_statements("handle_force_discharge", "setdefault", '"tariff_confirmed_at"')
+    namespace = {
+        "force_discharge_state": dict(prior), "all_success": True,
+        "mode_success": mode_success, "reserve_success": True, "unconfirmed_sites": [],
+        "dt_util": SimpleNamespace(utcnow=lambda: 2),
+    }
+    exec(compile(ast.Module([node], []), "handler", "exec"), namespace)
+    assert namespace["force_discharge_state"].get("tariff_confirmed_at") == expected

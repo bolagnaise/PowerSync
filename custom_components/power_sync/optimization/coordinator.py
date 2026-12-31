@@ -22,6 +22,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
 from functools import cached_property, partial
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping
 from zoneinfo import ZoneInfo
 
@@ -283,6 +284,9 @@ CHARGE_ACTIONS = {"charge"}
 FORCED_ACTIONS = CHARGE_ACTIONS | EXPORT_ACTIONS
 BOUNDARY_FRESH_SOLVE_GRACE = timedelta(seconds=30)
 OPTIMIZER_FORCE_CHARGE_MIN_COMMITMENT = timedelta(minutes=20)
+# A Tesla tariff charge keeps its minimum only when the plan still charges
+# within this time. Later than that, the charge was dropped rather than moved.
+TESLA_MOVED_CHARGE_HORIZON = timedelta(hours=2)
 # Automatic Powerwall control: a planned force block this short runs on the
 # local V1R actuator. Its start and stop take seconds, while a native tariff
 # episode needs a cloud upload and a settled restore at each end.
@@ -13202,12 +13206,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             }
         )
 
-    def _extend_tesla_optimizer_discharge_timer(
+    def _extend_tesla_optimizer_force_timer(
         self,
         shared_state: dict[str, Any],
         new_expiry: datetime,
+        force_type: str = "discharge",
     ) -> None:
-        """Move the restore timer of a Tesla discharge whose tariff still covers it."""
+        """Move the restore timer of a Tesla force whose tariff still covers it."""
         current_expiry = self._as_utc_datetime(shared_state.get("expires_at"))
         if current_expiry is not None and new_expiry == current_expiry:
             return
@@ -13219,10 +13224,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 or self._as_utc_datetime(shared_state.get("expires_at")) != new_expiry
             ):
                 return
-            _LOGGER.info("⏰ Force discharge expired (extended timer), auto-restoring")
+            _LOGGER.info(
+                "⏰ Force %s expired (extended timer), auto-restoring", force_type
+            )
             from ..const import DOMAIN as _SVC_DOMAIN
 
             restore_data: dict[str, Any] = {"_allow_monitoring_restore": True}
+            if force_type == "charge":
+                restore_data["source"] = "force_timer"
             if self.hass.data.get("power_sync_license_manager") is not None:
                 # Match the service timer this replaces.
                 restore_data.setdefault("entry_id", self.entry_id)
@@ -13241,8 +13250,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.hass, _restore_extended, new_expiry,
         )
         _LOGGER.debug(
-            "Optimizer: Tesla discharge tariff still covers %s; moved the restore "
+            "Optimizer: Tesla %s tariff still covers %s; moved the restore "
             "timer without re-sending Tesla settings",
+            force_type,
             new_expiry.isoformat(),
         )
 
@@ -13373,6 +13383,167 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self._schedule_has_future_action(action, CHARGE_ACTIONS, remaining):
             return None
         return remaining
+
+    def _tesla_tariff_charge_hold_until(
+        self,
+        action: Any,
+        soc_now: float | None,
+        soc_cap: float,
+    ) -> datetime | None:
+        """Return when a confirmed Tesla tariff charge may stop for a moved plan.
+
+        Tesla tariff charges are owned by the shared service state, not the
+        private optimizer lease, so the generic commitment never covered them
+        and each plan that moved the charge stopped it (ticket 21). Keep the
+        20-minute minimum while the plan still charges soon at the same or a
+        higher price. Price rises, charge eligibility (price cap, quota,
+        blackout, demand), exports and the SOC cap shorten or end it.
+        """
+        if getattr(self, "battery_system", None) != "tesla":
+            return None
+        runtime = self._powerwall_runtime()
+        state = runtime.get("force_charge_state") or {}
+        if (
+            state.get("active") is not True
+            or state.get("source") != "optimizer"
+            or state.get("readback_confirmed") is not True
+            or state.get("command_status") != "accepted"
+            or state.get("powerwall_local_dispatch")
+            or state.get("native_tariff_force")
+            or state.get("native_max_charge")
+            or runtime.get("pending_tesla_restore")
+            or not getattr(self._config, "allow_grid_charge", True)
+            or self._scheduled_ev_preserve_active()
+            or float(getattr(action, "ev_charge_w", 0.0) or 0.0) > 0
+        ):
+            return None
+        started_at = self._as_utc_datetime(state.get("started_at"))
+        if started_at is None:
+            return None
+        now = dt_util.utcnow()
+        hold_until = started_at + OPTIMIZER_FORCE_CHARGE_MIN_COMMITMENT
+        if hold_until <= now:
+            return None
+
+        prices = getattr(self, "_last_import_prices", None)
+        if not prices:
+            return None
+        scheduled = [
+            (when, item)
+            for item in (
+                getattr(getattr(self, "_current_schedule", None), "actions", None)
+                or []
+            )
+            if (when := self._as_utc_datetime(getattr(item, "timestamp", None)))
+            is not None
+        ]
+        next_charge = next(
+            (
+                item
+                for when, item in scheduled
+                if now < when <= now + TESLA_MOVED_CHARGE_HORIZON
+                and getattr(item, "action", None) in CHARGE_ACTIONS
+            ),
+            None,
+        )
+        if next_charge is None:
+            return None
+        next_price = self._current_import_price_for_action(prices, next_charge)
+        if next_price is None or not math.isfinite(next_price):
+            return None
+        resumes_at = self._as_utc_datetime(next_charge.timestamp)
+        if hold_until <= resumes_at <= hold_until + timedelta(minutes=1):
+            # Do not let the restore timer race the slot that resumes charging.
+            hold_until = resumes_at + timedelta(minutes=1)
+
+        eligible = [
+            bool(allowed) and not bool(blocked)
+            for allowed, blocked in zip(
+                getattr(self, "_last_grid_charge_pre_blackout_allowed", None) or [],
+                getattr(self, "_last_grid_charge_blackout_slots", None) or [],
+                strict=False,
+            )
+        ]
+
+        def may_charge(item: Any) -> bool:
+            price = self._current_import_price_for_action(prices, item)
+            return (
+                getattr(item, "action", None) not in EXPORT_ACTIONS
+                and price is not None
+                and price <= next_price + 1e-6
+                and self._action_slot_enabled(item, eligible)
+            )
+
+        if not may_charge(action):
+            return None
+        for when, item in scheduled:
+            if now < when < hold_until and not may_charge(item):
+                hold_until = when
+                break
+
+        minutes_to_demand = self._minutes_to_demand_start()
+        if minutes_to_demand is not None:
+            hold_until = min(
+                hold_until, now + timedelta(minutes=minutes_to_demand - 1)
+            )
+        remaining_minutes = math.ceil((hold_until - now).total_seconds() / 60)
+        safe_minutes, _projected_soc = self._targetless_charge_safe_duration(
+            SimpleNamespace(power_w=getattr(self._config, "max_charge_w", 0.0)),
+            soc_now,
+            soc_cap,
+            max(0, remaining_minutes),
+        )
+        if safe_minutes < remaining_minutes:
+            hold_until = min(hold_until, now + timedelta(minutes=safe_minutes))
+        return hold_until if hold_until - now >= timedelta(minutes=1) else None
+
+    async def _hold_tesla_tariff_charge(
+        self,
+        action: Any,
+        soc_now: float | None,
+        soc_cap: float,
+    ) -> bool:
+        """Keep a running Tesla tariff charge for its minimum time."""
+        hold_until = self._tesla_tariff_charge_hold_until(action, soc_now, soc_cap)
+        if hold_until is None:
+            return False
+        state = self._powerwall_runtime()["force_charge_state"]
+        remaining = hold_until - dt_util.utcnow()
+        minutes = max(1, math.ceil(remaining.total_seconds() / 60))
+        _LOGGER.info(
+            "Optimizer: Holding active Tesla force charge for %d more min; the "
+            "new plan wants %s now but still charges soon at the same or a "
+            "higher price",
+            minutes,
+            action.action,
+        )
+        timer_end = self._as_utc_datetime(state.get("expires_at"))
+        tariff_end = self._as_utc_datetime(state.get("hardware_expires_at"))
+        if tariff_end is None or hold_until > tariff_end + timedelta(minutes=1):
+            battery = self._executor.battery_controller
+            refreshed = await fenced_call(
+                self,
+                lambda: battery.force_charge(
+                    duration_minutes=minutes,
+                    power_w=self._powerwall_service_power(
+                        "charge", state.get("power_w") or 0, fast_window=False
+                    ),
+                    _extend_hardware=True,
+                ),
+                "force_charge",
+            )
+            if refreshed is False:
+                _LOGGER.warning(
+                    "Optimizer: Tesla charge tariff could not be extended for its "
+                    "minimum time; the service restores or retries it"
+                )
+        elif timer_end is None or abs(hold_until - timer_end) > timedelta(seconds=30):
+            # Also moves it earlier, so a cap, price or demand limit ends the
+            # charge even when the next optimizer cycle is late.
+            self._extend_tesla_optimizer_force_timer(
+                state, min(hold_until, tariff_end), "charge"
+            )
+        return True
 
     def _optimizer_force_discharge_commitment_remaining(
         self,
@@ -16077,7 +16248,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             else max(tesla_timer_expiry, new_expiry)
                         )
                         # Never leave the restore time past the tariff window.
-                        self._extend_tesla_optimizer_discharge_timer(
+                        self._extend_tesla_optimizer_force_timer(
                             tesla_timer_state,
                             min(timer_target, hardware_expiry),
                         )
@@ -16193,6 +16364,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 remaining_minutes,
                                 action.action,
                             )
+                            return
+                        if force_type == "charge" and await self._hold_tesla_tariff_charge(
+                            action, charge_soc_now, charge_soc_cap
+                        ):
                             return
 
                     # The EV hold below follows this release; keep its reserve in

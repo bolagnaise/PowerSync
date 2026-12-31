@@ -3476,6 +3476,13 @@ def _managed_tesla_export_rule(hass: Any, entry_id: str) -> str | None:
     return hass.data.get(DOMAIN, {}).get(entry_id, {}).get("cached_export_rule")
 
 
+def _watch_tesla_no_discharge(hass, entry_id, battery_kw, soc, sampled_at) -> None:
+    """Pass a local gateway sample to the idle force-discharge notice."""
+    from .tesla_discharge_watch import update_no_discharge_alert
+
+    update_no_discharge_alert(hass, entry_id, battery_kw, soc, sampled_at)
+
+
 def _tesla_export_limit_fields(
     hass: Any, entry_id: str, grid_kw: Any, battery_kw: Any, solar_kw: Any,
     soc_pct: Any, grid_status: Any,
@@ -3966,6 +3973,11 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
             "lifetime_totals": self._lifetime_totals,
             "data_source": "powerwall_local",
         }
+        if getattr(snap, "battery_w", None) is not None:
+            _watch_tesla_no_discharge(
+                self.hass, self._entry_id, battery_kw, soc_pct,
+                dt_util.utcnow() - timedelta(seconds=age),
+            )
         site_solar_data.update(_tesla_export_limit_fields(
             self.hass, self._entry_id, grid_kw, battery_kw, solar_kw, soc_pct, grid_status,
         ))
@@ -4583,6 +4595,12 @@ class TeslaEnergyCoordinator(DataUpdateCoordinator):
             update_storm_watch_alert(
                 self.hass, self._entry_id, self.site_id,
                 live_status.get("storm_mode_active"),
+            )
+            from .tesla_discharge_watch import update_no_discharge_alert
+
+            update_no_discharge_alert(
+                self.hass, self._entry_id, battery_kw, soc_pct,
+                wall_connector_observed_at,
             )
 
             # Refresh lifetime totals once per hour (best-effort, never fails the poll)

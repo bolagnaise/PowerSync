@@ -41457,6 +41457,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         was_already_force_discharging = (
             force_discharge_state.get("active", False) or _transitioning_from_force_charge
         )
+        if not force_discharge_state.get("active"):
+            force_discharge_state.pop("tariff_confirmed_at", None)
         force_discharge_state["active"] = True
         force_discharge_state["source"] = source
         force_discharge_state["scope"] = (
@@ -42919,6 +42921,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         duration,
                     )
 
+                if (
+                    all_success and mode_success and reserve_success
+                    and not unconfirmed_sites
+                ):
+                    # Start of this confirmed export for the no-discharge
+                    # notice. A refresh keeps the first confirmation time.
+                    force_discharge_state.setdefault(
+                        "tariff_confirmed_at", dt_util.utcnow()
+                    )
+                else:
+                    force_discharge_state.pop("tariff_confirmed_at", None)
                 force_discharge_state["command_status"] = "accepted"
 
                 # Dispatch event for switch entity
@@ -43560,6 +43573,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         was_already_force_charging = (
             force_charge_state.get("active", False) or _transitioning_from_force_discharge
         )
+        # A refresh of the same optimizer charge keeps its start, so the
+        # minimum charge time is not renewed by every tariff upload.
+        if not (
+            source == "optimizer"
+            and force_charge_state.get("active")
+            and force_charge_state.get("source") == "optimizer"
+            and force_charge_state.get("started_at")
+        ):
+            force_charge_state["started_at"] = dt_util.utcnow()
+        force_charge_state["readback_confirmed"] = False
         force_charge_state["active"] = True
         force_charge_state["source"] = source
         force_charge_state["duration"] = duration
@@ -44985,6 +45008,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     )
 
                 force_charge_state["command_status"] = "accepted"
+                force_charge_state["readback_confirmed"] = bool(
+                    all_success and not unconfirmed_sites
+                )
 
                 # Kick PW3 to ensure it starts charging immediately
                 _schedule_tesla_charge_kick(

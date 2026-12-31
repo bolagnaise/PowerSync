@@ -426,7 +426,8 @@ def test_tesla_local_primary_is_composed_before_ev_accounting_and_publication():
           "timedelta":timedelta, "_grid_status_is_off_grid":lambda _:False,
           "_stored_battery_health_capacity_kwh":lambda *args:None,
           "_get_current_prices":lambda *args:(.3,.1),
-          "_tesla_export_limit_fields":lambda *args:{}}
+          "_tesla_export_limit_fields":lambda *args:{},
+          "_watch_tesla_no_discharge":lambda *args:None}
     fn = extracted_method("custom_components/power_sync/coordinator.py", "TeslaEnergyCoordinator", "_local_powerwall_energy_data", ns)
     result = fn(obj)
     assert result["solar_power"] == 5.5

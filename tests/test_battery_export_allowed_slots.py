@@ -16639,3 +16639,154 @@ def test_tesla_optimizer_discharge_ignores_seconds_of_expiry_skew(
             seconds=1
         )
         assert shared_state["expires_at"] <= shared_state["hardware_expires_at"]
+
+
+def _moved_tesla_charge(opt_module, plan, prices, *, ran=6, tariff_left=9, **state):
+    """A confirmed tariff charge as the Tesla service records it (ticket 21)."""
+    now = datetime(2026, 12, 31, 1, 21, tzinfo=timezone.utc)
+    slot = now - timedelta(minutes=1)
+    coordinator, battery = _charge_plan(opt_module, plan, prices, slot)
+    opt_module.dt_util.now = lambda *args, **kwargs: now
+    opt_module.dt_util.utcnow = lambda *args, **kwargs: now
+    coordinator._last_grid_charge_pre_blackout_allowed = [True] * len(plan)
+    coordinator._last_grid_charge_blackout_slots = [False] * len(plan)
+    coordinator._config.max_charge_w = 20000
+    coordinator._last_executed_action = "charge"
+    force = {
+        "active": True, "type": "charge", "source": "optimizer", "power_w": 20000,
+        "command_status": "accepted", "readback_confirmed": True,
+        "started_at": now - timedelta(minutes=ran),
+        "expires_at": now + timedelta(minutes=tariff_left),
+        "hardware_expires_at": now + timedelta(minutes=tariff_left),
+        "cancel_expiry_timer": None, **state,
+    }
+    coordinator.hass.data = {"power_sync": {"entry-1": {"force_charge_state": force}}}
+    # The service getter reports no commitment fields for a charge.
+    coordinator._force_state_getter = lambda: {
+        key: force[key] for key in ("active", "type", "source", "expires_at", "power_w")
+    }
+    coordinator._force_state_clearer = lambda: force.update(active=False)
+    moved = []
+    coordinator._extend_tesla_optimizer_force_timer = (
+        lambda _state, expiry, kind: moved.append(((expiry - now).total_seconds() / 60, kind))
+    )
+    return coordinator, battery, moved
+
+
+def _run_current(coordinator):
+    asyncio.run(coordinator._execute_optimizer_action(
+        coordinator._current_schedule.actions[0]))
+
+
+_MOVED_PLAN = ["self_consumption"] * 3 + ["charge"] * 4 + ["self_consumption"] * 30
+
+
+def test_moved_tesla_tariff_charge_keeps_its_minimum(opt_module):
+    """12:21 on 31 Dec: the plan moved the charge to 12:30 and stopped it."""
+    coordinator, battery, _ = _moved_tesla_charge(opt_module, _MOVED_PLAN, [0.1] * 37)
+    _run_current(coordinator)
+    assert battery.restore_normal_calls == 0
+    # Started 6 minutes ago with 9 minutes of tariff left: re-send once, up to
+    # a minute into the 12:35 slot that resumes the charge.
+    assert battery.force_charge_calls == [(15, 20000, True)]
+
+
+def test_moved_tesla_charge_only_moves_the_timer_inside_its_tariff(opt_module):
+    coordinator, battery, moved = _moved_tesla_charge(
+        opt_module, _MOVED_PLAN, [0.1] * 37, tariff_left=39)
+    coordinator.hass.data["power_sync"]["entry-1"]["force_charge_state"][
+        "expires_at"] -= timedelta(minutes=35)
+    _run_current(coordinator)
+    assert battery.restore_normal_calls == 0
+    assert battery.force_charge_calls == []
+    assert moved == [(15, "charge")]
+
+
+@pytest.mark.parametrize("case", [
+    "price_rise", "cheaper_later", "no_later_charge", "tomorrow", "blackout",
+    "not_allowed", "twenty_minutes_done", "unconfirmed", "user_limit",
+    "car", "demand", "restore_pending", "local",
+])
+def test_tesla_charge_still_stops_early(opt_module, case):
+    plan, prices, state = list(_MOVED_PLAN), [0.1] * 37, {}
+    if case == "price_rise":
+        prices[0] = 0.3
+    elif case == "cheaper_later":
+        prices[3:7] = [0.05] * 4
+    elif case == "no_later_charge":
+        plan = ["self_consumption"] * 37
+    elif case == "tomorrow":
+        plan = ["self_consumption"] * 30 + ["charge"] * 7
+    elif case == "unconfirmed":
+        state["readback_confirmed"] = False
+    elif case == "restore_pending":
+        state["command_status"] = "restore_pending"
+    elif case == "local":
+        state["native_tariff_force"] = True
+    coordinator, battery, _ = _moved_tesla_charge(
+        opt_module, plan, prices, ran=21 if case == "twenty_minutes_done" else 6, **state)
+    if case == "blackout":
+        coordinator._last_grid_charge_blackout_slots[0] = True
+    elif case == "not_allowed":
+        coordinator._last_grid_charge_pre_blackout_allowed[0] = False
+    elif case == "user_limit":
+        coordinator._config.allow_grid_charge = False
+    elif case == "car":
+        coordinator._current_schedule.actions[0].ev_charge_w = 7000.0
+    elif case == "demand":
+        coordinator._minutes_to_demand_start = lambda: 1
+    _run_current(coordinator)
+    assert battery.restore_normal_calls == 1
+    assert battery.force_charge_calls == []
+
+
+@pytest.mark.parametrize("change, minutes", [
+    ({"price": 2}, 9), ({"export": 1}, 4), ({"blackout": 2}, 9), ({"demand": 8}, 7),
+])
+def test_tesla_charge_hold_ends_before_the_next_limit(opt_module, change, minutes):
+    prices = [0.1] * 37
+    plan = list(_MOVED_PLAN)
+    if "price" in change:
+        prices[change["price"]] = 0.3
+    if "export" in change:
+        plan[change["export"]] = "export"
+    coordinator, _, _ = _moved_tesla_charge(opt_module, plan, prices)
+    if "blackout" in change:
+        coordinator._last_grid_charge_blackout_slots[change["blackout"]] = True
+    if "demand" in change:
+        coordinator._minutes_to_demand_start = lambda: change["demand"]
+    until = coordinator._tesla_tariff_charge_hold_until(
+        coordinator._current_schedule.actions[0], 0.1, 1.0)
+    assert (until - opt_module.dt_util.utcnow()).total_seconds() / 60 == minutes
+
+
+def test_tesla_charge_hold_stays_below_the_charge_cap(opt_module):
+    coordinator, _, _ = _moved_tesla_charge(opt_module, _MOVED_PLAN, [0.1] * 37)
+    coordinator._config.battery_capacity_wh = 40000
+    coordinator._supports_target_charge_power = lambda: False
+    action = coordinator._current_schedule.actions[0]
+    until = coordinator._tesla_tariff_charge_hold_until(action, 0.75, 0.80)
+    assert until - opt_module.dt_util.utcnow() < timedelta(minutes=8)
+    assert coordinator._tesla_tariff_charge_hold_until(action, 0.799, 0.80) is None
+
+
+def test_tesla_charge_hold_moves_a_later_timer_back_to_the_cap(opt_module):
+    coordinator, battery, moved = _moved_tesla_charge(
+        opt_module, _MOVED_PLAN, [0.1] * 37, tariff_left=39)
+    coordinator._config.battery_capacity_wh = 40000
+    coordinator._supports_target_charge_power = lambda: False
+    action = coordinator._current_schedule.actions[0]
+    assert asyncio.run(coordinator._hold_tesla_tariff_charge(action, 0.75, 0.80))
+    assert battery.force_charge_calls == []
+    assert len(moved) == 1 and moved[0][0] < 8
+
+
+def test_tesla_charge_hold_reaches_a_slot_that_resumes_as_it_ends(opt_module):
+    plan = ["self_consumption"] * 3 + ["charge"] * 4 + ["self_consumption"] * 30
+    coordinator, _, _ = _moved_tesla_charge(opt_module, plan, [0.1] * 37, ran=6)
+    force = coordinator.hass.data["power_sync"]["entry-1"]["force_charge_state"]
+    resumes = coordinator._current_schedule.actions[3].timestamp
+    force["started_at"] = resumes - timedelta(minutes=20)
+    until = coordinator._tesla_tariff_charge_hold_until(
+        coordinator._current_schedule.actions[0], 0.1, 1.0)
+    assert until == resumes + timedelta(minutes=1)

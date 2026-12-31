@@ -13,6 +13,10 @@ The dashboard keeps the last completed plan during a routine refresh. When you s
 
 For Tesla Powerwall, changing the control method first restores the previous session. Once cleanup succeeds, its optimizer commitment and current-control status are cleared before replanning. If restoration cannot be confirmed, PowerSync retains the pending session and refuses the method change.
 
+On Tesla Powerwall charges that run through a Tesla tariff, a charge that has started runs for at least 20 minutes if a new plan still charges within two hours at the same or a higher price. It stops sooner when the price rises, or for a charge limit, blackout time, demand window, planned export or battery preservation for a scheduled car charge. Local Powerwall control follows each new plan at once.
+
+If Tesla confirms a force discharge on that route but the battery has not discharged after about 5 minutes, PowerSync sends one notification. It does not send the command again.
+
 ## Planned power ranges
 
 The dashboard groups consecutive slots with the same action into one window.
