@@ -16594,3 +16594,48 @@ def test_failed_charge_release_keeps_normal_reserve_as_restore_target(opt_module
         coordinator._restore_pre_idle_backup_reserve(coordinator._executor.battery_controller)
     )
     assert calls[-1][:2] == ("reserve", 6)
+
+
+@pytest.mark.parametrize(
+    ("tariff_minutes", "timer_offset", "safe_minutes", "expected_offset", "resends"),
+    [
+        # 31 Dec log: 65 min from 17:25:00.017 ends milliseconds after the tariff.
+        (90, timedelta(minutes=88), 85, timedelta(minutes=90), 0),
+        # 17:25:56: the service timer sat 9 s past the tariff end.
+        (90, timedelta(minutes=90, seconds=9), 84, timedelta(minutes=89), 0),
+        # 17:31:06: whole-minute rounding shortened the end by 4 s.
+        (120, timedelta(minutes=92, seconds=4), 87, timedelta(minutes=92), 0),
+        # 17:30:00: the tariff really is too short.
+        (90, timedelta(minutes=90), 87, None, 1),
+        # A real reserve-safe shortening still re-sends the command.
+        (90, timedelta(minutes=80), 70, None, 1),
+    ],
+)
+def test_tesla_optimizer_discharge_ignores_seconds_of_expiry_skew(
+    opt_module, tariff_minutes, timer_offset, safe_minutes, expected_offset, resends
+):
+    """Ticket 21: seconds of rounding must not re-send every Tesla setting."""
+    start, shared_state, battery, coordinator = _tesla_optimizer_discharge_lease(
+        opt_module, tariff_minutes=tariff_minutes
+    )
+    actions = _export_slots(coordinator, start, 6)
+    _run_at(opt_module, start, lambda: coordinator._execute_optimizer_action(actions[0]))
+    assert len(battery.force_discharge_calls) == 1
+    shared_state["expires_at"] = start + timer_offset
+    coordinator._optimizer_force_state["expires_at"] = start + timer_offset
+    coordinator._optimizer_force_state["hardware_expires_at"] = start + timer_offset
+
+    later = start + timedelta(minutes=5, milliseconds=17)
+    actions = _export_slots(coordinator, start + timedelta(minutes=5), 24)
+    coordinator._targetless_export_safe_duration = lambda *args, **kwargs: (
+        safe_minutes,
+        0.2,
+    )
+    _run_at(opt_module, later, lambda: coordinator._execute_optimizer_action(actions[0]))
+
+    assert len(battery.force_discharge_calls) == 1 + resends
+    if expected_offset is not None:
+        assert abs(shared_state["expires_at"] - (start + expected_offset)) < timedelta(
+            seconds=1
+        )
+        assert shared_state["expires_at"] <= shared_state["hardware_expires_at"]

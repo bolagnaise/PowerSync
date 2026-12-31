@@ -13201,7 +13201,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> None:
         """Move the restore timer of a Tesla discharge whose tariff still covers it."""
         current_expiry = self._as_utc_datetime(shared_state.get("expires_at"))
-        if current_expiry is not None and new_expiry <= current_expiry:
+        if current_expiry is not None and new_expiry == current_expiry:
             return
         shared_state["expires_at"] = new_expiry
 
@@ -15779,6 +15779,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             self.battery_system != "tesla"
                             or hardware_power_changed
                         )
+                    # Whole-minute durations, tariff period rounding and command
+                    # I/O move an unchanged end by seconds between solves.
+                    tesla_expiry_skew = timedelta(minutes=1)
+                    # The restore timer adds the upload time on top of the
+                    # rounding, so its skew can pass one minute.
+                    tesla_timer_skew = timedelta(minutes=2)
                     tesla_timer_state: dict[str, Any] | None = None
                     tesla_timer_expiry: datetime | None = None
                     if (
@@ -15810,7 +15816,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             and shared_discharge.get("source") == "optimizer"
                             and shared_discharge.get("commitment_eligible") is True
                             and shared_discharge.get("command_status") == "accepted"
-                            and tariff_end >= timer_expiry
+                            and tariff_end + tesla_timer_skew >= timer_expiry
                         ):
                             tesla_timer_state = shared_discharge
                             tesla_timer_expiry = timer_expiry
@@ -15826,7 +15832,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         should_refresh_hardware = (
                             hardware_expiry is None
                             or hardware_expiry <= now + refresh_window
-                            or new_expiry > hardware_expiry + timedelta(minutes=1)
+                            or new_expiry > hardware_expiry + tesla_expiry_skew
                             or hardware_power_changed
                             # A stop that could not finish has already handed
                             # the Powerwall back to self-consumption, so the
@@ -15852,13 +15858,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 refresh_target_w
                             )
                         )
-                    if tesla_timer_state is not None and new_expiry > hardware_expiry:
-                        # The tariff window cannot hold the restore time.
-                        should_refresh_hardware = True
                     # Tesla enforces a shortened targetless window with the
-                    # restore timer, so compare against that timer.
+                    # restore timer, so compare against that timer. Skew only
+                    # moves the timer earlier (ticket 21).
                     shortened_reference = (
-                        tesla_timer_expiry
+                        tesla_timer_expiry - tesla_timer_skew
                         if tesla_timer_state is not None
                         else hardware_expiry
                     )
@@ -16059,9 +16063,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         not should_refresh_hardware
                         and tesla_timer_state is not None
                     ):
+                        timer_target = (
+                            new_expiry
+                            if targetless_window_shortened
+                            else max(tesla_timer_expiry, new_expiry)
+                        )
+                        # Never leave the restore time past the tariff window.
                         self._extend_tesla_optimizer_discharge_timer(
                             tesla_timer_state,
-                            max(tesla_timer_expiry, new_expiry),
+                            min(timer_target, hardware_expiry),
                         )
                         _ext_state["expires_at"] = self._as_utc_datetime(
                             tesla_timer_state.get("expires_at")
