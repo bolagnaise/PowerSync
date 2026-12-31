@@ -1,4 +1,4 @@
-<!-- release: v2.12.2256 -->
+<!-- release: v2.12.2257 -->
 
 ## Optimiser plan: see past car charging
 
