@@ -2352,11 +2352,72 @@ def test_plan_past_cells_show_the_main_activity_not_a_price_change_gap():
     assert out == {"point": "solar", "cells": ["export", "solar", ""]}
 
 
+def test_plan_shows_measured_car_charging_in_past_cells():
+    """#480: the car row keeps its history, like the battery row."""
+    out = _run_board(r"""
+  const today = new Date();
+  const midnight = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+  const nowH = (Date.now() - midnight) / 3600000;
+  const start = Math.floor(nowH * 4) / 4 - 2;
+  const at = min => midnight + start * 3600000 + min * 60000;
+  const build = (unit, ev) => {
+    const card = new T.PsPlanCard();
+    card._config = { entities: { ev: 'sensor.ev' } };
+    card._hass = { states: { 'sensor.ev': {attributes: {unit_of_measurement: unit}} } };
+    card._hist = { 'sensor.ev': ev };
+    return card._buildModel({schedule: {}});
+  };
+  const cells = m => [0, 0.25, 0.5, 0.75].map(o => {
+    const v = m.car(start + o + 0.01);
+    return Number.isFinite(v) ? Math.round(v * 10) / 10 : null;
+  });
+  // 7 kW, then standby draw, then unavailable, then discharging to the home.
+  const series = k => [[at(0), 7 * k], [at(15), 0.05 * k], [at(30), NaN], [at(45), -3 * k]];
+  const kw = build('kW', series(1)), w = build('W', series(1000));
+  const idle = build('kW', [[at(0), 0]]), none = build('kW', undefined);
+  console.log(JSON.stringify({ kw: cells(kw), w: cells(w),
+    rows: [kw, w, idle, none].map(m => m.hasCar), future: kw.car(nowH + 1) }));
+""")
+    assert out["kw"] == [7, 0, None, 0]
+    assert out["w"] == out["kw"]
+    assert out["rows"] == [True, True, False, False]
+    assert out["future"] == 0
+
+
+@pytest.mark.parametrize("time_format", ["12", "24"])
+@pytest.mark.parametrize("width", [300, 360, 480, 600, 900, 1200])
+def test_plan_hour_labels_do_not_overlap(width, time_format):
+    """#480: 12-hour labels ran into each other on a phone."""
+    out = _run_board(r"""
+  class El {
+    constructor(tag = '') { this.tag = tag; this.children = []; this.attrs = {}; this.style = {}; }
+    appendChild(el) { this.children.push(el); }
+    setAttribute(k, v) { this.attrs[k] = v; }
+    set textContent(v) { this.text = v; this.children = []; }
+    get textContent() { return this.text || ''; }
+  }
+  context.document.createElementNS = (_, tag) => new El(tag);
+  const card = new T.PsPlanCard();
+  card._hass = {locale: {language: 'en-US', time_format: 'FORMAT'}, config: {}};
+  const svg = new El('svg'); svg.clientWidth = WIDTH; svg.clientHeight = 320;
+  card.querySelector = s => s === 'svg.dayline' ? svg : null;
+  card._model = card._buildModel({schedule: {}});
+  card._draw();
+  console.log(JSON.stringify(svg.children
+    .filter(e => e.tag === 'text' && e.attrs.y === 316)
+    .map(e => [e.attrs.x, e.textContent])));
+""".replace("FORMAT", time_format).replace("WIDTH", str(width)))
+    assert len(out) >= 2
+    # 11px monospace digits are about 6.6px wide.
+    for (x0, a), (x1, b) in zip(out, out[1:]):
+        assert x1 - x0 >= (len(a) + len(b)) / 2 * 6.6 + 4, out
+
+
 def test_plan_requests_solar_history_and_preserves_unavailable_gaps():
     out = _run_board(r"""
   (async () => {
     const card = new T.PsPlanCard();
-    card._config = {entities: {solar: 'sensor.solar', battery: 'sensor.battery', grid: 'sensor.grid'}};
+    card._config = {entities: {solar: 'sensor.solar', battery: 'sensor.battery', grid: 'sensor.grid', ev: 'sensor.ev'}};
     let requested;
     card._hass = {states: {}, callApi: async (_, path) => {
       requested = path;

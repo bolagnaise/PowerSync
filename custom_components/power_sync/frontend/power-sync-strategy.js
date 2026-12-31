@@ -9895,7 +9895,7 @@ function _boardCards(ctx) {
       config: { entities: {
         // Solar lets measured history show solar charging, not grid charging.
         soc: se('battery_level'), battery: se('battery_power'), grid: se('grid_power'),
-        solar: se('solar_power'), mode: se('battery_mode'),
+        solar: se('solar_power'), ev: se('ev_power'), mode: se('battery_mode'),
         importPrice: se('current_import_price'), exportPrice: se('current_export_price'),
         exportEarnings: se('daily_export_earnings'),
       } },

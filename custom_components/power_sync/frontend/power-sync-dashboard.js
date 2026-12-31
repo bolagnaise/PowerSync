@@ -3960,7 +3960,7 @@ class PsPlanCard extends PsCardBase {
     const en = this.ents;
     if (Date.now() - this._histAt < PS_HISTORY_TTL_MS) return;
     this._histAt = Date.now();
-    psHistory(this._hass, [en.soc, en.battery, en.grid, en.solar, en.importPrice, en.exportPrice], new Date(Date.now() - 12.5 * 3_600_000))
+    psHistory(this._hass, [en.soc, en.battery, en.grid, en.solar, en.ev, en.importPrice, en.exportPrice], new Date(Date.now() - 12.5 * 3_600_000))
       .then(hist => { this._hist = hist; this._histAt = Date.now(); this._invalidate(); });
   }
 
@@ -4021,7 +4021,27 @@ class PsPlanCard extends PsCardBase {
         }
         return planAt(h)?.act || '';
       },
-      car: h => (h < nowH ? 0 : planAt(h)?.evKw || 0),
+    };
+    // A past car cell shows the measured charging power averaged over its
+    // quarter-hour. No readings at all stays unknown, not "None".
+    const pastCar = new Map();
+    m.car = h => {
+      if (h >= nowH) return planAt(h)?.evKw || 0;
+      const start = Math.floor(h * 4) / 4;
+      if (!pastCar.has(start)) {
+        const scale = kwScale(en.ev);
+        const kw = [];
+        for (let i = 0; i < 15; i++) {
+          const t = start + (i + 0.5) / 60;
+          if (t >= nowH) break;
+          const v = histVal(en.ev, t, scale);
+          if (Number.isFinite(v)) kw.push(Math.max(0, v));
+        }
+        const avg = kw.length ? kw.reduce((a, b) => a + b, 0) / kw.length : NaN;
+        // Ignore charger standby draw.
+        pastCar.set(start, avg < 0.1 ? 0 : avg);
+      }
+      return pastCar.get(start);
     };
     // A past cell covers a quarter-hour, so show what the battery mostly did in
     // it. A single reading can land in the short gap at a price change, when an
@@ -4044,6 +4064,8 @@ class PsPlanCard extends PsCardBase {
       return pastCells.get(start);
     };
     m.hasCar = plan.some(r => r.evKw > 0);
+    // Keep the row after the last planned charge, while it is still in view.
+    for (let h = Math.floor(m.start * 4) / 4; !m.hasCar && h < nowH; h += 0.25) m.hasCar = m.car(h) > 0;
     m.hasExportValue = plan.some(r => r.exportValuePrice > r.exp);
     m.bonus = psExportOffer(hass, en);
     const prices = [];
@@ -4338,9 +4360,12 @@ class PsPlanCard extends PsCardBase {
       psSvg('text', { x: L - 6, y: actY + 9, 'text-anchor': 'end', class: 'row-lbl' }, svg).textContent = 'Battery';
       if (m.hasCar) psSvg('text', { x: L - 6, y: carY + 9, 'text-anchor': 'end', class: 'row-lbl' }, svg).textContent = 'Car';
     }
-    const step = narrow ? 6 : 3;
+    const hourLabel = h => psTime(hass, new Date(new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() + h * 3_600_000));
+    // "12:00 PM" needs more room than "12:00", so space labels by their width.
+    const labelW = Math.max(...[0, 12].map(h => hourLabel(h).length)) * 6.8 + 8;
+    const step = [3, 6, 12].find(n => (n / (m.end - m.start)) * (W - L - R) >= labelW) || 12;
     for (let h = Math.ceil(m.start / step) * step; h <= m.end; h += step) {
-      const label = psTime(hass, new Date(new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() + h * 3_600_000));
+      const label = hourLabel(h);
       psSvg('text', { x: x(h), y: H - 4, 'text-anchor': 'middle' }, svg).textContent = label;
     }
     psSvg('line', { x1: x(m.nowH), x2: x(m.nowH), y1: T - 6, y2: carY + bandH, stroke: css('--fg'), 'stroke-width': 1.25 }, svg);
@@ -4379,7 +4404,7 @@ class PsPlanCard extends PsCardBase {
     const sv = m.soc(isNow ? m.nowH : q);
     set('s', Number.isFinite(sv) ? `${Math.round(sv)}%${q > m.nowH && !isNow ? ' planned' : ''}` : '—');
     const c = m.car(q + 0.01);
-    set('c', c ? `${c.toFixed(1)} kW` : 'None');
+    set('c', Number.isFinite(c) ? (c ? `${c.toFixed(1)} kW` : 'None') : '—');
     const g = this.querySelector('[data-scrub]'), geo = this._geo;
     if (!g || !geo) return;
     g.style.display = isNow ? 'none' : '';

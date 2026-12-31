@@ -64,7 +64,7 @@ The dashboard uses the same look as the PowerSync cloud app: dark navy cards, DM
 Two full-width cards sit at the top:
 
 - **Right now** says in a sentence what the battery is doing and why, with charge level, export floor, backup time, and live solar, home, battery and grid power.
-- **Optimiser plan** shows the last 12 hours as measured and the next 24 hours as planned: import and export prices, the battery's charge level, what the battery will do each interval, and planned car charging. Hover over the chart, or focus it and use the arrow keys, to read any interval. Below the chart are the upcoming charge and export windows and the reserve details. The refresh button fetches the latest plan.
+- **Optimiser plan** shows the last 12 hours as measured and the next 24 hours as planned: import and export prices, the battery's charge level, what the battery will do each interval, and car charging. Past car charging comes from the **EV Power** sensor, which follows one car at a time. Hover over the chart, or focus it and use the arrow keys, to read any interval. Below the chart are the upcoming charge and export windows and the reserve details. The refresh button fetches the latest plan.
 
 The other cards sit in one to three columns, depending on screen width.
 
