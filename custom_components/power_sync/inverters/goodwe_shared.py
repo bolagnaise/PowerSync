@@ -245,7 +245,8 @@ class GoodWeSharedController(GoodWeBatteryController):
             return True  # Retain Pending/recovery evidence; all controls refuse.
         method = state.get("method", CURTAILMENT_METHOD_EXPORT_LIMIT)
         fields = ("ems_mode", "ems_power_limit") if method == CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING else ("grid_export", "grid_export_limit")
-        if method not in {CURTAILMENT_METHOD_EXPORT_LIMIT, CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING} or any(
+        owned_target = state.get("ems_target", 0)
+        if type(owned_target) is not int or not 0 <= owned_target <= 65535 or method not in {CURTAILMENT_METHOD_EXPORT_LIMIT, CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING} or any(
             type(state.get(k)) is not int or not 0 <= state[k] <= 65535 for k in fields
         ) or (fields[0] == "ems_mode" and state[fields[0]] != 1) or (fields[0] == "grid_export" and state[fields[0]] not in (0, 1)):
             self._invalid_snapshot = dict(state)
@@ -263,12 +264,14 @@ class GoodWeSharedController(GoodWeBatteryController):
     async def _clear_claim(self) -> None:
         await self._persist(None)
         self._saved_ems_mode = self._saved_ems_power_limit = None
+        self._saved_ems_target = 0
         self._saved_grid_export_enabled = self._saved_grid_export_limit = None
         self._saved_method = self._saved_binding = None
         self._grid_export_state_saved = False
         self._write_attempted = False
 
-    async def curtail(self) -> bool:
+    async def curtail(self, import_target_w: int = 0) -> bool:
+        wanted = CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING if import_target_w else self.curtailment_method
         async with self._transaction():
             try:
                 await self.connect()
@@ -277,10 +280,12 @@ class GoodWeSharedController(GoodWeBatteryController):
                 if self._grid_export_state_saved and not self._write_attempted:
                     await self._clear_claim()
                     return False
-                if self._grid_export_state_saved and self._saved_method != self.curtailment_method:
+                if self._grid_export_state_saved and (
+                    self._saved_method != wanted or self._saved_ems_target != import_target_w
+                ):
                     await self._release()
                     return False
-                ems = self.uses_ems_load_following
+                ems = wanted == CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING
                 self._require_transport()
                 self._require_settings({"ems_mode": 47511, "ems_power_limit": 47512})
                 if await self._read_register(35187) != 1:
@@ -297,11 +302,14 @@ class GoodWeSharedController(GoodWeBatteryController):
                     if (selector is None or "buy_power" not in selector.attributes.get("options", [])
                             or number is None or float(number.attributes.get("min", 1)) > 0):
                         raise GoodWeSharedControlError("GoodWe entity controls do not advertise BuyPower with a zero-watt target")
+                    if import_target_w > float(number.attributes.get("max", 0)):
+                        raise GoodWeSharedControlError("GoodWe entity controls do not accept the requested import target")
                 if not self._grid_export_state_saved:
                     if (ems and mode != 1) or (not ems and not export_mode_allowed):
                         raise GoodWeSharedControlError("GoodWe EMS is externally owned; refusing curtailment takeover")
                     self._saved_binding = dict(self._binding)
-                    self._saved_method = self.curtailment_method
+                    self._saved_method = wanted
+                    self._saved_ems_target = import_target_w
                     if ems:
                         self._saved_ems_mode, self._saved_ems_power_limit = mode, target
                     else:
@@ -317,7 +325,7 @@ class GoodWeSharedController(GoodWeBatteryController):
                         raise GoodWeSharedControlError("GoodWe EMS changed before curtailment; refusing first write")
                     if not ems and await self._export_pair() != (enabled, limit):
                         raise GoodWeSharedControlError("GoodWe export limit changed before curtailment; refusing first write")
-                elif ems and (mode, target) != (9, 0):
+                elif ems and (mode, target) != (9, import_target_w):
                     # Do not fight an upstream/native controller on a retry.
                     await self._clear_claim()
                     return False
@@ -348,8 +356,8 @@ class GoodWeSharedController(GoodWeBatteryController):
                     await self._persist(self.get_grid_export_restore_state())
                     return False
                 if ems:
-                    await self._write_ems(9, 0)
-                    return await self._verify_ems(9, 0)
+                    await self._write_ems(9, import_target_w)
+                    return await self._verify_ems(9, import_target_w)
                 await self._write_pair(47509, 1, 0)
                 return await self._verify_grid_export_settings(1, 0)
             except Exception as exc:
@@ -365,7 +373,7 @@ class GoodWeSharedController(GoodWeBatteryController):
         if self._saved_method == CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING:
             current = await self._ems_pair()
             baseline = (self._saved_ems_mode, self._saved_ems_power_limit)
-            if current == (9, 0) and current != baseline:
+            if current == (9, self._saved_ems_target) and current != baseline:
                 await self._restore_pair(47511, *baseline)
                 if not await self._verify_ems(*baseline):
                     return False

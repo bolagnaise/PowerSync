@@ -434,6 +434,9 @@ CONF_GOODWE_EMS_CONTROL_MODE = "goodwe_ems_control_mode"
 # Direct hybrid curtailment method: "export_limit" (47509/47510 zero export,
 # default) or "ems_load_following" (EMS BuyPower mode 9 at 0 W, 47511/47512).
 CONF_GOODWE_CURTAILMENT_METHOD = "goodwe_curtailment_method"
+# Opt-in: hold an EMS BuyPower import target while retail import is negative
+# and the battery is full, so the grid runs the house instead of solar.
+CONF_GOODWE_NEGATIVE_IMPORT_ENABLED = "goodwe_negative_import_enabled"
 GOODWE_CURTAILMENT_EXPORT_LIMIT = "export_limit"
 GOODWE_CURTAILMENT_EMS_LOAD_FOLLOWING = "ems_load_following"
 GOODWE_EMS_CONTROL_DIRECT = "direct"

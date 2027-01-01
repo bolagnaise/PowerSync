@@ -648,6 +648,19 @@ def test_goodwe_full_charge_yields_to_load_following(opt_module, overrides, expe
     assert reached is expected
 
 
+@pytest.mark.parametrize("eligible", [True, False])
+def test_goodwe_full_charge_yields_to_the_negative_import_hold(opt_module, eligible):
+    """#503: export is already 0 W, but the charge still owns the EMS mode."""
+    coordinator, _goodwe, runtime = _goodwe_full_coordinator(
+        opt_module, load_following=False, grid=0.0
+    )
+    runtime["goodwe_import_hold"] = SimpleNamespace(eligible=lambda: eligible)
+    runtime["goodwe_curtailment_state"] = "curtailed"
+    coordinator._last_executed_action = "self_consumption"
+    assert asyncio.run(coordinator._grid_charge_soc_cap_reached())[0] is eligible
+    assert coordinator._goodwe_load_following_hold_active() is eligible
+
+
 def test_goodwe_full_charge_yield_does_not_alternate(opt_module):
     """Working curtailment removes the export; that must not resume charging."""
     coordinator, goodwe, runtime = _goodwe_full_coordinator(opt_module)

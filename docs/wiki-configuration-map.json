@@ -9,13 +9,13 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "63f15c330385d37dd3c460069ff8834974271314b93b916e43fc0ce0b86ac62e",
-      "const.py": "8fdb0adc0341f6e15c994a70c5f7a9f8fa594979db9780ed9b31b5c08a157607",
+      "config_flow.py": "ab1a245e31e09e79a8faa9b12f4f94d262bbcd32c5cddf3bd2b512a0264834c1",
+      "const.py": "9826b2baf1910b435c1627d6e185bb2da0f4afe8c8eb53b7034e511b819771a7",
       "battery_backend/profiles.py": "b8f6ca5c51957de5b35222d4dd23eeaa5e815babb3ec086aa5ae8c108ec5ae61",
       "battery_backend/discovery.py": "93d1076c674c458dcfb4a180501e6e86087de5f4c4715b94fee8614783440e79",
       "settings_metadata.py": "e53a27e1ec932c428ced683727f3136c3e417411d0bcaebcfa9fbfe4397c1026",
-      "strings.json": "1a3eaa92abc9ad71a83c30fa62027641b462186d6bb6904a85b2660ba17b4ee5",
-      "translations/en.json": "1a3eaa92abc9ad71a83c30fa62027641b462186d6bb6904a85b2660ba17b4ee5",
+      "strings.json": "9ecb5fc897b21fad34706028f5ba33fbcce342dd8802f0591da52ed9a7535771",
+      "translations/en.json": "9ecb5fc897b21fad34706028f5ba33fbcce342dd8802f0591da52ed9a7535771",
       "services.yaml": "92092e530c289053b66eb846351a0cee1ba9b3e5e771ef651f3e5268b3be7bf0",
       "switch.py": "17b340731c377abc00135504a3a0208b08bb901a01ad196d451953793e6a74de",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
@@ -812,6 +812,7 @@
       "options.goodwe_connection_options.goodwe_ems_control_mode": "EMS control method",
       "options.goodwe_connection_options.goodwe_ems_entity_prefix": "GoodWe entity mode prefix",
       "options.goodwe_connection_options.goodwe_host": "Inverter IP address",
+      "options.goodwe_connection_options.goodwe_negative_import_enabled": "Run the house from the grid when import is negative (GoodWe, experimental)",
       "options.goodwe_connection_options.goodwe_port": "Port",
       "options.goodwe_connection_options.goodwe_protocol": "Protocol",
       "options.history_relink.confirm": "Apply ready relinks",
@@ -12437,6 +12438,10 @@
       "status": "documented"
     },
     "options.goodwe_connection_options.goodwe_host": {
+      "page": "Battery-GoodWe",
+      "status": "documented"
+    },
+    "options.goodwe_connection_options.goodwe_negative_import_enabled": {
       "page": "Battery-GoodWe",
       "status": "documented"
     },

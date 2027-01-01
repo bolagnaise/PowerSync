@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import functools
 import importlib.util
 import math
 import time
@@ -39,6 +40,7 @@ def _load_with_hysteresis():
     return module.with_hysteresis
 
 
+@functools.lru_cache(maxsize=None)
 def _nested_function_source(name: str) -> str:
     source = INIT_PATH.read_text()
     module = ast.parse(source)

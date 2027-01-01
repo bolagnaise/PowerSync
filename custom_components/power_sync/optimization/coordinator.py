@@ -14870,6 +14870,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         coordinator = runtime.get("goodwe_coordinator")
         controller = getattr(coordinator, "_controller", None)
         entry = getattr(self, "_entry", None)
+        import_hold = runtime.get("goodwe_import_hold")
+        if import_hold is not None and import_hold.eligible():
+            # A full battery stores nothing more. End the charge so the
+            # negative-import hold can use the same EMS mode register.
+            soc = self._normalise_action_soc(coordinator.data.get("battery_level"))
+            self._goodwe_full_charge_yield = soc is not None
+            return soc
         if (
             getattr(controller, "uses_ems_load_following", False) is not True
             or runtime.get("goodwe_curtail_export_uneconomic") is not True

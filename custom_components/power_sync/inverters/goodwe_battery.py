@@ -52,6 +52,9 @@ _EMS_DOCUMENTED_MODES = frozenset(range(0x0001, 0x000D)) | {_EMS_MODE_STOPPED}
 # 30 s. 2 shuts the inverter down and 3 returns to self-use, so neither can
 # hold a PowerSync curtailment between its periodic checks.
 _EMS_FALLBACK_KEEP_LAST_MODE = 10
+# ET-family operation mode: 1 is on-grid.
+_GRID_MODE_REGISTER = 35187
+_GRID_MODE_ON_GRID = 1
 
 
 async def _read_setting_keeping_definition(inverter, setting_id: str) -> Any:
@@ -116,6 +119,10 @@ class GoodWeBatteryController:
         self._saved_method: str | None = None
         self._saved_ems_mode: int | None = None
         self._saved_ems_power_limit: int | None = None
+        # BuyPower target PowerSync holds: 0 W curtails export; a positive
+        # value buys from the grid while the import price is negative.
+        self._saved_ems_target = 0
+        self._persist_callback: Any = None
         self._inverter = None  # goodwe.Inverter instance (data / TCP)
         self._lock: asyncio.Lock | None = None
         self._udp_unavailable_until: float = 0.0  # epoch time; 0 = never tried
@@ -545,11 +552,14 @@ class GoodWeBatteryController:
         if not self._grid_export_state_saved:
             return None
         if self._saved_method == CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING:
-            return {
+            state = {
                 "method": CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING,
                 "ems_mode": self._saved_ems_mode,
                 "ems_power_limit": self._saved_ems_power_limit,
             }
+            if self._saved_ems_target:
+                state["ems_target"] = self._saved_ems_target
+            return state
         return {
             "grid_export": self._saved_grid_export_enabled,
             "grid_export_limit": self._saved_grid_export_limit,
@@ -565,6 +575,7 @@ class GoodWeBatteryController:
                 power = state.get("ems_power_limit")
                 self._saved_ems_mode = int(mode) if mode is not None else None
                 self._saved_ems_power_limit = int(power) if power is not None else None
+                self._saved_ems_target = max(0, min(0xFFFF, int(state.get("ems_target") or 0)))
             except (TypeError, ValueError, OverflowError):
                 return False
             self._saved_method = CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING
@@ -610,6 +621,21 @@ class GoodWeBatteryController:
         if self._grid_export_state_saved and self._saved_method is not None:
             return self._saved_method == CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING
         return self.curtailment_method == CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING
+
+    @property
+    def owned_import_target_w(self) -> int:
+        """Positive BuyPower target PowerSync still has to restore, else 0."""
+        if (
+            self._grid_export_state_saved
+            and self._saved_method == CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING
+        ):
+            return self._saved_ems_target
+        return 0
+
+    def set_restore_persistence(self, callback: Any, allowed: Any) -> None:
+        """Install the durable store an import hold needs before it writes."""
+        del allowed  # The caller gates direct commands.
+        self._persist_callback = callback
 
     async def _read_register(self, register: int) -> int | None:
         """Read one raw holding register through the goodwe library."""
@@ -675,11 +701,26 @@ class GoodWeBatteryController:
         )
         return False
 
-    async def _curtail_ems_load_following(self) -> bool:
-        """Hold grid exchange at 0 W with native EMS BuyPower mode."""
+    async def _curtail_ems_load_following(self, target_w: int = 0) -> bool:
+        """Hold grid purchase at ``target_w`` with native EMS BuyPower mode."""
         if not await self._load_battery_hold() or self.battery_hold_pending:
             # Conserve and BuyPower share the same register. Neither should
             # capture the other as its restore target.
+            return False
+        if self._grid_export_state_saved and (
+            self._saved_method != CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING
+            or self._saved_ems_target != target_w
+        ):
+            # The owned hold must be restored before a different one starts.
+            return False
+        if target_w and (
+            self._persist_callback is None
+            or await self._read_register(_GRID_MODE_REGISTER) != _GRID_MODE_ON_GRID
+        ):
+            _LOGGER.warning(
+                "GoodWe negative import refused: on-grid operation or durable "
+                "recovery storage is not confirmed"
+            )
             return False
         if not (
             self._grid_export_state_saved
@@ -708,25 +749,35 @@ class GoodWeBatteryController:
                 # 0 means the EMS mode was never set; stopped/unknown values
                 # are not a running baseline. Self-use is the normal state.
                 mode = _EMS_MODE_AUTO
-            elif mode == _EMS_MODE_BUY_POWER and power == 0:
+            elif mode == _EMS_MODE_BUY_POWER and power in (0, target_w):
                 # Indistinguishable from a hold left by an interrupted run.
                 # Never make it the "original" setting, or restore would
                 # keep curtailing forever.
                 _LOGGER.warning(
-                    "GoodWe EMS was already in BuyPower 0 W before curtailment; "
-                    "it will be restored to self-use"
+                    "GoodWe EMS was already in BuyPower %d W before curtailment; "
+                    "it will be restored to self-use",
+                    power,
                 )
                 mode = _EMS_MODE_AUTO
             self._saved_ems_mode = mode
             self._saved_ems_power_limit = power
+            self._saved_ems_target = target_w
             self._saved_method = CURTAILMENT_METHOD_EMS_LOAD_FOLLOWING
             self._grid_export_state_saved = True
+            if target_w:
+                # A lost record would leave the inverter buying power after
+                # the price recovers. Save it before the first write.
+                try:
+                    await self._persist_callback(self.get_grid_export_restore_state())
+                except BaseException:
+                    self._clear_ems_claim()
+                    raise
 
-        await self._write_ems(_EMS_MODE_BUY_POWER, 0)
-        if not await self._verify_ems(_EMS_MODE_BUY_POWER, 0):
+        await self._write_ems(_EMS_MODE_BUY_POWER, target_w)
+        if not await self._verify_ems(_EMS_MODE_BUY_POWER, target_w):
             return False
         _LOGGER.info(
-            "GoodWe curtailed: EMS BuyPower load following at 0 W grid exchange"
+            "GoodWe curtailed: EMS BuyPower at %d W grid import", target_w
         )
         return True
 
@@ -739,7 +790,12 @@ class GoodWeBatteryController:
         if current_mode is None:
             _LOGGER.warning("GoodWe EMS restore deferred: EMS mode unreadable")
             return False
-        if not (current_mode == _EMS_MODE_BUY_POWER and current_power == 0):
+        if current_mode == _EMS_MODE_BUY_POWER and current_power is None:
+            return False
+        if not (
+            current_mode == _EMS_MODE_BUY_POWER
+            and current_power == self._saved_ems_target
+        ):
             # Something else (SEMS, an EMS entity command or a force mode)
             # has already replaced PowerSync's hold. Do not overwrite it.
             _LOGGER.info(
@@ -759,11 +815,23 @@ class GoodWeBatteryController:
                 restore_mode,
                 restore_power,
             )
+        persisted = bool(self._saved_ems_target)
+        self._clear_ems_claim()
+        if persisted and self._persist_callback is not None:
+            try:
+                await self._persist_callback(None)
+            except Exception:
+                # A stale record only causes another read: restore never
+                # writes unless the recorded hold is still on the inverter.
+                _LOGGER.warning("GoodWe recovery record could not be cleared", exc_info=True)
+        return True
+
+    def _clear_ems_claim(self) -> None:
         self._saved_ems_mode = None
         self._saved_ems_power_limit = None
+        self._saved_ems_target = 0
         self._saved_method = None
         self._grid_export_state_saved = False
-        return True
 
     async def release_ems_hold(self) -> bool:
         """Release a load-following EMS hold before another mode command."""
@@ -778,14 +846,18 @@ class GoodWeBatteryController:
             _LOGGER.error("GoodWe EMS hold release failed: %s", exc)
             return False
 
-    async def curtail(self) -> bool:
-        """Curtail grid export with the configured native GoodWe method."""
+    async def curtail(self, import_target_w: int = 0) -> bool:
+        """Curtail grid export with the configured native GoodWe method.
+
+        A positive ``import_target_w`` holds that much grid purchase through
+        EMS BuyPower instead, whichever curtailment method is configured.
+        """
         try:
             if not await self.connect():
                 return False
-            if self.uses_ems_load_following:
+            if import_target_w or self.uses_ems_load_following:
                 async with self._battery_mode_lock:
-                    return await self._curtail_ems_load_following()
+                    return await self._curtail_ems_load_following(import_target_w)
             await self._save_grid_export_state()
             if not await self._write_grid_export_enabled(1):
                 return False

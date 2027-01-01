@@ -697,6 +697,7 @@ from .const import (
     CONF_GOODWE_EMS_ENTITY_PREFIX,
     CONF_GOODWE_EMS_CONTROL_MODE,
     CONF_GOODWE_CURTAILMENT_METHOD,
+    CONF_GOODWE_NEGATIVE_IMPORT_ENABLED,
     GOODWE_CURTAILMENT_EXPORT_LIMIT,
     GOODWE_CURTAILMENT_EMS_LOAD_FOLLOWING,
     GOODWE_EMS_CONTROL_DIRECT,
@@ -11879,6 +11880,9 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                         CONF_GOODWE_PROTOCOL: protocol,
                         CONF_GOODWE_EMS_CONTROL_MODE: ems_control_mode,
                         CONF_GOODWE_CURTAILMENT_METHOD: curtailment_method,
+                        CONF_GOODWE_NEGATIVE_IMPORT_ENABLED: bool(
+                            user_input.get(CONF_GOODWE_NEGATIVE_IMPORT_ENABLED, False)
+                        ),
                     }
                     new_data.update(goodwe_values)
                     new_options.update(goodwe_values)
@@ -11979,6 +11983,12 @@ class PowerSyncOptionsFlow(AmberOptionsMixin, config_entries.OptionsFlow):
                         ],
                         mode=SelectSelectorMode.DROPDOWN,
                     )),
+                    vol.Optional(
+                        CONF_GOODWE_NEGATIVE_IMPORT_ENABLED,
+                        default=bool(
+                            self._get_option(CONF_GOODWE_NEGATIVE_IMPORT_ENABLED, False)
+                        ),
+                    ): BooleanSelector(),
                     **goodwe_site_solar_schema(
                         self._get_option(CONF_CUSTOM_SOLAR_POWER_ENTITY, "")
                     ),
