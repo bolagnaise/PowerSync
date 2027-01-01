@@ -69,7 +69,7 @@ def _install_import_stubs() -> None:
     ha_event.async_track_point_in_time = lambda *args, **kwargs: (lambda: None)
     ha_event.async_track_point_in_utc_time = lambda *args, **kwargs: (lambda: None)
     ha_event.async_call_later = lambda *args, **kwargs: (lambda: None)
-    ha_storage.Store = type("Store", (), {})
+    ha_storage.Store = type("Store", (), {"__init__": lambda self, *args, **kwargs: None})
     ha_dispatcher.async_dispatcher_send = lambda *args, **kwargs: None
     ha_dispatcher.async_dispatcher_connect = lambda *args, **kwargs: (lambda: None)
     ha_dt.now = lambda *args, **kwargs: datetime.now(timezone.utc)

@@ -25,8 +25,12 @@ HELD = {
 
 @pytest.fixture
 def car(monkeypatch):
+    import homeassistant.helpers.storage as ha_storage
     import power_sync.tesla_ev_recovery as recovery
 
+    # Another test file's stub may be installed, depending on worker order.
+    monkeypatch.setattr(ha_storage, "Store", lambda *_a, **_k: SimpleNamespace(
+        async_load=AsyncMock(return_value=None), async_save=AsyncMock()), raising=False)
     entry = SimpleNamespace(
         entry_id="entry-1", data={},
         options={"ev_provider": "both", "tesla_ble_entity_prefix": "tesla_ble"})
