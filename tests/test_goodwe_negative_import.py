@@ -16,7 +16,9 @@ from test_goodwe_curtailment_entity_profile import (
     _build_goodwe_curtailment_handler,
     _nested_function_source,
 )
-from test_goodwe_shared_control import Inverter, env  # noqa: F401 - fixture
+from test_goodwe_shared_control import env  # noqa: F401 - fixture
+
+pytestmark = pytest.mark.usefixtures("mains_limit")
 
 UNECONOMIC = 21.0
 ECONOMIC = -5.0
@@ -200,12 +202,43 @@ def test_unconfirmed_write_still_stops_export(env, route):
     assert site.data["goodwe_curtailment_state"] == "curtailed"
 
 
-def test_target_respects_import_limits_and_unknown_limits(env):
+@pytest.fixture
+def mains_limit(monkeypatch):
+    """The real Home Power conversion without loading the whole optimizer."""
+    import math
+    import sys
+    from collections.abc import Mapping
+    from pathlib import Path
+    from types import ModuleType
+    from typing import Any
+
+    from test_tesla_local_settings import load_function
+
+    path = Path(__file__).resolve().parent.parent / "custom_components/power_sync/optimization/coordinator.py"
+    module = ModuleType("power_sync.optimization.coordinator")
+    module._home_power_site_import_limit_w = load_function(
+        path, "_home_power_site_import_limit_w", {"math": math, "Mapping": Mapping, "Any": Any}
+    )
+    package = ModuleType("power_sync.optimization")
+    package.coordinator = module
+    monkeypatch.setitem(sys.modules, "power_sync.optimization", package)
+    monkeypatch.setitem(sys.modules, "power_sync.optimization.coordinator", module)
+
+
+def test_target_respects_import_limits_and_unknown_limits(env, mains_limit):
     site = Site(env, "direct", "export_limit")
-    limits = NS(_effective_charge_and_import_limits=lambda: (5000, 6000), _home_power_mains_limit_w=lambda: 4800.0)
-    site.data["optimization_coordinator"] = limits
     site.data["goodwe_curtail_export_uneconomic"] = True
+    assert site.hold.target_w() == 9999
+    # Saved limits apply with no optimizer loaded.
+    site.data["automation_store"] = NS(_data={"home_power_settings": {
+        "max_grid_import_amps": 20, "default_voltage": 240,
+    }})
     assert site.hold.target_w() == 4800
+    site.hold.entry.options["optimization_max_grid_import_w"] = 3000
+    assert site.hold.target_w() == 3000
+    limits = NS(_effective_charge_and_import_limits=lambda: (5000, 2000))
+    site.data["optimization_coordinator"] = limits
+    assert site.hold.target_w() == 2000
     limits._effective_charge_and_import_limits = lambda: (5000, 0)
     assert site.hold.target_w() == 0
 
@@ -214,6 +247,33 @@ def test_target_respects_import_limits_and_unknown_limits(env):
 
     limits._effective_charge_and_import_limits = unknown
     assert site.hold.target_w() == 0
+
+
+def test_failed_shutdown_restore_withholds_unload_and_keeps_retrying(env, route):
+    site = Site(env, route, "export_limit")
+    site.check()
+    site.inverter.accept_writes = False
+    assert asyncio.run(site.hold.shutdown()) is False
+    assert site.hold.owned_target_w == 9999
+    site.inverter.accept_writes = True
+    site.clock += 61
+    site.watch()
+    assert site.ems == (1, 321)
+    assert asyncio.run(site.hold.shutdown()) is True
+
+
+def test_unload_checks_the_hold_before_any_teardown():
+    import ast
+
+    from test_goodwe_curtailment_entity_profile import INIT_PATH
+
+    source = INIT_PATH.read_text()
+    unload = next(
+        ast.get_source_segment(source, node) for node in ast.parse(source).body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_unload_entry"
+    )
+    guard = unload.index("if not await goodwe_import_hold.shutdown():")
+    assert unload.index("return False", guard) < unload.index("powerwall_local_dispatch_stopping")
 
 
 def test_restart_recovers_the_hold_and_shutdown_releases_it(env, route):

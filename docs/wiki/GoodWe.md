@@ -149,13 +149,14 @@ the house and you are paid for what the house uses. PowerSync starts it when:
 - no force charge, force discharge or demand window is active.
 
 The target is the inverter's rated power, reduced to your optimizer grid import
-limit and Home Power mains limit when those are set. It is a ceiling: the house
+limit and Home Power mains limit when those are set, even with the optimizer off. It is a ceiling: the house
 imports only what it uses. If the house and car need more than the target, the
 battery supplies the rest.
 
 PowerSync records the original EMS settings before the first write. It restores
 them within about 15 seconds of the price, battery or telemetry condition
-ending, and when the integration unloads or Home Assistant shuts down. After a
+ending, and when the integration unloads or Home Assistant shuts down. If the
+inverter cannot be reached, PowerSync stays loaded and keeps trying. After a
 power loss, it restores them once Home Assistant is running again. Until then
 the inverter keeps the import target, because EMS fallback 47505 = 10 keeps the
 last mode.

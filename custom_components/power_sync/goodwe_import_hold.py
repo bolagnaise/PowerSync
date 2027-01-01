@@ -17,7 +17,10 @@ import logging
 import time
 from typing import Any
 
-from .const import CONF_GOODWE_NEGATIVE_IMPORT_ENABLED
+from .const import (
+    CONF_GOODWE_NEGATIVE_IMPORT_ENABLED,
+    CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
+)
 from .solar_production import finite_number
 
 _LOGGER = logging.getLogger(__name__)
@@ -119,18 +122,28 @@ class GoodWeImportHold:
         if rated is None or rated <= 0:
             return 0
         limits = [rated, _EMS_POWER_MAX_W]
-        optimizer = self.data.get("optimization_coordinator")
-        if optimizer is not None:
-            try:
-                limits.extend(
-                    limit for limit in (
-                        optimizer._effective_charge_and_import_limits()[1],
-                        optimizer._home_power_mains_limit_w(),
-                    ) if limit is not None
-                )
-            except Exception as err:  # noqa: BLE001 - never import past an unknown limit
-                _LOGGER.warning("GoodWe negative import: import limits unavailable: %s", err)
-                return 0
+        # Saved limits apply even when the optimizer is off and not loaded.
+        configured = finite_number(self.entry.options.get(
+            CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
+            self.entry.data.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
+        ))
+        if configured is not None and configured >= 0:
+            limits.append(configured)
+        try:
+            from .optimization.coordinator import _home_power_site_import_limit_w
+
+            store = getattr(self.data.get("automation_store"), "_data", None) or {}
+            mains = _home_power_site_import_limit_w(store.get("home_power_settings"))
+            if mains is not None:
+                limits.append(mains)
+            optimizer = self.data.get("optimization_coordinator")
+            if optimizer is not None:
+                effective = optimizer._effective_charge_and_import_limits()[1]
+                if effective is not None:
+                    limits.append(effective)
+        except Exception as err:  # noqa: BLE001 - never import past an unknown limit
+            _LOGGER.warning("GoodWe negative import: import limits unavailable: %s", err)
+            return 0
         ceiling = int(min(limits))
         return ceiling if ceiling >= _MIN_TARGET_W else 0
 
@@ -203,7 +216,11 @@ class GoodWeImportHold:
         return True
 
     async def shutdown(self) -> bool:
-        """Restore before unload or exit: the inverter keeps its last mode."""
+        """Restore before unload or exit: the inverter keeps its last mode.
+
+        No new hold starts afterwards. An unconfirmed restore stays due, so
+        the periodic check keeps retrying while the entry remains loaded.
+        """
         self._stopped = True
         return await self.release()
 

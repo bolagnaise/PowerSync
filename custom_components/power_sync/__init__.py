@@ -57424,6 +57424,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not await restore_meter(stop=True):
             _LOGGER.error("Solplanet meter restore is pending; integration unload withheld")
             return False
+    if goodwe_import_hold := entry_data.get("goodwe_import_hold"):
+        # The inverter would keep buying power with nothing left to stop it.
+        if not await goodwe_import_hold.shutdown():
+            _LOGGER.error("GoodWe import hold restore is pending; integration unload withheld")
+            return False
     hass.data.get(DOMAIN, {}).get(entry.entry_id, {})["powerwall_local_dispatch_stopping"] = True
     from .tesla_ev_auto_recovery import async_stop as _stop_ev_auto_recovery
     await _stop_ev_auto_recovery(hass, entry)
@@ -57484,11 +57489,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     for key in ("aemo_spike_cancel", "generic_aemo_spike_cancel", "vpp_aemo_cancel", "saving_session_cancel"):
         if cancel := entry_data.pop(key, None):
             cancel()
-    if goodwe_import_hold := entry_data.get("goodwe_import_hold"):
-        try:
-            await goodwe_import_hold.shutdown()
-        except Exception:
-            _LOGGER.exception("GoodWe import hold cleanup failed; its restore record is retained")
     if production := entry_data.get("solar_production_runtime"):
         try:
             if not await production.shutdown():
