@@ -2016,7 +2016,9 @@ import {
       let applied = false;
       Object.keys(FLOW_PATH_KEYS).forEach((pathId) => {
         const d = profile[pathId];
-        if (typeof d !== 'string' || !d.trim()) return;
+        // A blank path is deliberate: the scene draws nothing there (no car, no
+        // charging cable), so it must clear whatever path was drawn before.
+        if (typeof d !== 'string') return;
         const path = this.shadowRoot.querySelector(`#${pathId}`);
         if (!path) return;
         if (path.getAttribute('d') !== d) {
@@ -2086,7 +2088,7 @@ import {
       const sceneScale = clamp(safeNum(cfg.scene_scale, 1.06), 0.6, 1.4);
       const sceneViewBox = scaledSceneViewBox(sceneScale);
       const fontScale = clamp(safeNum(cfg.font_scale, 1), 0.75, 1.35);
-      const pathD = (id, configKey) => p[id] || cfg.paths?.[configKey] || DEFAULT_CONFIG.paths[configKey];
+      const pathD = (id, configKey) => p[id] ?? (cfg.paths?.[configKey] || DEFAULT_CONFIG.paths[configKey]);
       this._lastAppliedSceneFlowProfile = '';
       this._lastAppliedSceneFlowComponentProfile = '';
 

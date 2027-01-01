@@ -131,6 +131,53 @@ if (scenario === 'generated-idle' || scenario === 'generated-charging') {
   assert.ok(view.background.endsWith('_idle.png'), view.background);
   assert.equal(view.hidden['#ev-node-group'], true);
   assert.equal(view.hidden['#ev2-node-group'], true);
+} else if (scenario === 'car-cables-follow-scene') {
+  // The card's default paths include both charging cables, so a scene without a
+  // car has to clear them, on first load and after a car leaves.
+  const applyPaths = Card.prototype._applySceneFlowPaths;
+  let rows = [];
+  const {card, hass} = create(async () => snapshot(rows));
+  await flush();
+  const elements = new Map();
+  const line = id => {
+    if (!elements.has(id)) {
+      const attrs = {d: 'M 1 1 L 2 2'};
+      elements.set(id, {getAttribute: key => attrs[key], setAttribute: (key, value) => {attrs[key] = value;}});
+    }
+    return elements.get(id);
+  };
+  const draw = () => {
+    const view = render(card);
+    card.shadowRoot.querySelector = id => id.startsWith('#line-') ? line(id) : null;
+    applyPaths.call(card, view.background);
+    return view.background.split('/').pop();
+  };
+  const cables = () => ['#line-wallbox-ev', '#line-wallbox-ev2'].map(id => {
+    assert.equal(line(id).getAttribute('d'), line(`${id}-halo`).getAttribute('d'));
+    return line(id).getAttribute('d') !== '';
+  });
+  for (const period of ['day', 'night']) {
+    for (const weather of ['sunny', 'cloudy', 'rainy', 'snowy', 'lightning']) {
+      hass.states['sun.sun'].state = period === 'day' ? 'above_horizon' : 'below_horizon';
+      hass.states['weather.home'].state = weather;
+      for (const [cars, suffix, expected] of [
+        [[], '_idle.png', [false, false]],
+        [[row('vin-a'), row('vin-b')], '_dual_charging.png', [true, true]],
+        [[row('vin-a')], '_charging.png', [true, false]],
+        [[], '_idle.png', [false, false]],
+      ]) {
+        rows = cars;
+        await advance(30000);
+        const file = draw();
+        assert.ok(file.startsWith(`scene_${period}_`) && file.endsWith(suffix), file);
+        assert.deepEqual(cables(), expected, file);
+        assert.notEqual(line('#line-grid-load').getAttribute('d'), '', file);
+      }
+    }
+  }
+  // A custom background has no scene profile and keeps its configured paths.
+  applyPaths.call(card, '/local/my-house.png');
+  assert.deepEqual(cables(), [true, true]);
 } else if (scenario === 'zaptec-byd-soc') {
   let soc = 70;
   const {card} = create(async () => snapshot([row('zaptec_standalone', {
