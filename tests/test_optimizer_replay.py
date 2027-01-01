@@ -869,7 +869,8 @@ async def test_real_coordinator_closure_records_override_and_restores_on_error(a
         _last_zerohero_bonus_cap_kwh=None, _last_zerocharge_bonus_prices=None,
         _last_zerocharge_bonus_cap_kwh=None, _last_import_bonus_group_ids=None,
         _last_export_bonus_group_ids=None, _last_optimizer_price_valid_slots=None,
-        _should_disable_idle_schedule=lambda: False, _battery_provenance_is_usable=lambda: False)
+        _should_disable_idle_schedule=lambda: False, _battery_provenance_is_usable=lambda: False,
+        _auto_apply_reservation_base=lambda: 0.15)
     values = inputs()
     namespace = {"OptimizerResult": module.OptimizerResult, "self": owner,
         "asyncio": asyncio, "run": module.OptimizationRun(),
@@ -897,6 +898,7 @@ async def test_real_coordinator_closure_records_override_and_restores_on_error(a
         assert optimizer.backup_reserve == 0.2
     attempts = rec.export()["cycles"][0]["attempts"]
     assert [item["state"]["backup_reserve"] for item in attempts] == [0.35, 0.4]
+    assert [item["state"]["export_reservation_base"] for item in attempts] == [0.15, 0.15]
     assert attempts[1]["outcome"] == "exception"
 
 
