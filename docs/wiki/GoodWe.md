@@ -130,6 +130,43 @@ ESA/EHA-G20. Requirements and safeguards:
 The card still reports **Active** only after fresh telemetry shows export below
 the 250 W tolerance.
 
+## Running the house from the grid when import is negative
+
+This is an experimental option for GoodWe hybrids. It is off by default and has
+not been proven on every model. Turn it on under **GoodWe connection** → **Run
+the house from the grid when import is negative**. Solar curtailment must also
+be on, with either curtailment method.
+
+Ordinary curtailment stops export, but solar still runs the house. With this
+option, PowerSync sets GoodWe's EMS BuyPower mode to a grid import target. By
+GoodWe's documentation the inverter then limits its solar, so the grid supplies
+the house and you are paid for what the house uses. PowerSync starts it when:
+
+- the current retail import price is below 0c, from a provider that publishes
+  live intervals or from the import price sensor you selected;
+- export is uneconomic under your curtailment settings;
+- the battery is at least 99.5% full, continuing down to 97%; and
+- no force charge, force discharge or demand window is active.
+
+The target is the inverter's rated power, reduced to your optimizer grid import
+limit and Home Power mains limit when those are set. It is a ceiling: the house
+imports only what it uses. If the house and car need more than the target, the
+battery supplies the rest.
+
+PowerSync records the original EMS settings before the first write. It restores
+them within about 15 seconds of the price, battery or telemetry condition
+ending, and when the integration unloads or Home Assistant shuts down. After a
+power loss, it restores them once Home Assistant is running again. Until then
+the inverter keeps the import target, because EMS fallback 47505 = 10 keeps the
+last mode.
+
+If the inverter does not confirm the setting, or the battery discharges or power
+is still exported after three minutes, PowerSync returns to ordinary
+curtailment and waits 30 minutes before trying again.
+
+An AC-coupled array is not controlled by this option. Solar Surplus EV charging
+may pause while it is active because there is no surplus solar.
+
 ### Shared connection requirements and recovery
 
 The EMS select, EMS power number and selected telemetry sensors must belong to

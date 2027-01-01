@@ -29317,6 +29317,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     hass.data[DOMAIN][entry.entry_id]["solar_production_runtime"] = solar_production_runtime
 
+    if is_goodwe:
+        from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+        from .goodwe_import_hold import GoodWeImportHold
+
+        goodwe_import_hold = GoodWeImportHold(
+            hass, entry, hass.data[DOMAIN][entry.entry_id],
+            allowed=lambda: _aemo_dispatch_entry_data() is not None
+            and _goodwe_curtailment_write_allowed()
+            and not hass.data[DOMAIN][entry.entry_id].get("ev_curtailment_override"),
+        )
+        hass.data[DOMAIN][entry.entry_id]["goodwe_import_hold"] = goodwe_import_hold
+
+        async def _release_goodwe_import_on_stop(_event=None) -> None:
+            await goodwe_import_hold.shutdown()
+
+        entry.async_on_unload(
+            hass.bus.async_listen_once(
+                EVENT_HOMEASSISTANT_STOP, _release_goodwe_import_on_stop
+            )
+        )
+
     if globird_coordinator and globird_initial_refresh_failed:
         globird_coordinator.async_start_initial_retry()
 
@@ -34448,6 +34469,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
                 raise
 
+    async def _supervise_goodwe_import_hold() -> None:
+        """End an import hold as soon as its price or battery state ends.
+
+        Releasing an owned hold stays allowed when curtailment is switched
+        off or monitoring starts; only new commands need those permissions.
+        """
+        entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        import_hold = entry_data.get("goodwe_import_hold")
+        if import_hold is None or not import_hold.release_due():
+            return
+        control_lock = entry_data.setdefault("_goodwe_curtailment_lock", asyncio.Lock())
+        async with control_lock:
+            if not import_hold.release_due() or not await import_hold.release():
+                return
+            entry_data["goodwe_curtailment_state"] = "normal"
+            for key in (
+                "_last_goodwe_curtailment_reapply",
+                "_last_goodwe_curtailment_effect_retry",
+                "_goodwe_curtailment_effect_retry_used",
+                "_last_goodwe_curtailment_restore_attempt",
+            ):
+                entry_data.pop(key, None)
+            async_dispatcher_send(
+                hass, f"power_sync_curtailment_updated_{entry.entry_id}"
+            )
+        # Export may still be uneconomic, so ordinary curtailment takes over.
+        if _goodwe_curtailment_write_allowed():
+            await handle_solar_curtailment_check(None)
+
     async def _handle_goodwe_curtailment_locked(
         feedin_price=None, import_price=None
     ) -> None:
@@ -34550,6 +34600,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             "GoodWe curtailment skipped while force discharge/export is active"
                         )
                     return
+
+                import_hold = entry_data.get("goodwe_import_hold")
+                import_target_w = 0
+                if import_hold is not None:
+                    # A charge command owns the EMS mode this hold needs.
+                    if not _goodwe_force_charge_active(entry_data):
+                        import_target_w = import_hold.target_w()
+                    switched = await import_hold.switch(import_target_w)
+                    if switched is not None:
+                        await _persist_restore_snapshot()
+                        # Start the newly wanted hold now, not on the
+                        # periodic refresh of the one it replaces.
+                        current_state = "normal" if switched else "pending"
+                        entry_data["goodwe_curtailment_state"] = current_state
+                        entry_data.pop("_last_goodwe_curtailment_reapply", None)
+                        entry_data.pop("_last_goodwe_curtailment_effect_retry", None)
+                        entry_data.pop("_goodwe_curtailment_effect_retry_used", None)
+                        _notify_curtailment_update()
+                        if not switched:
+                            _LOGGER.warning(
+                                "GoodWe curtailment: previous setting is not "
+                                "restored yet; retrying at the next check"
+                            )
+                            return
 
                 if getattr(
                     controller, "uses_ems_load_following", False
@@ -34698,7 +34772,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     if _needs_effect_retry:
                         entry_data["_goodwe_curtailment_effect_retry_used"] = True
                     entry_data["goodwe_curtailment_state"] = "pending"
-                    success = await controller.curtail()
+                    if import_target_w:
+                        success = await controller.curtail(import_target_w)
+                        if success:
+                            import_hold.started()
+                        else:
+                            # Export must still stop when the inverter
+                            # does not accept the import hold.
+                            import_hold.failed("the inverter did not confirm the import setting")
+                            if await import_hold.switch(0) is not False:
+                                success = await controller.curtail()
+                    else:
+                        success = await controller.curtail()
                     await _persist_restore_snapshot()
                     if success:
                         entry_data["goodwe_curtailment_state"] = "curtailed"
@@ -53222,6 +53307,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entry_data = _aemo_dispatch_entry_data()
             if entry_data is None:
                 return
+            if entry_data.get("goodwe_import_hold"):
+                await _supervise_goodwe_import_hold()
             production = entry_data.get("solar_production_runtime")
             if production:
                 await production.tick()
@@ -57397,6 +57484,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     for key in ("aemo_spike_cancel", "generic_aemo_spike_cancel", "vpp_aemo_cancel", "saving_session_cancel"):
         if cancel := entry_data.pop(key, None):
             cancel()
+    if goodwe_import_hold := entry_data.get("goodwe_import_hold"):
+        try:
+            await goodwe_import_hold.shutdown()
+        except Exception:
+            _LOGGER.exception("GoodWe import hold cleanup failed; its restore record is retained")
     if production := entry_data.get("solar_production_runtime"):
         try:
             if not await production.shutdown():

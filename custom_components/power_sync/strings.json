@@ -2048,9 +2048,11 @@
           "goodwe_ems_control_mode": "EMS control method",
           "goodwe_ems_entity_prefix": "GoodWe entity mode prefix",
           "goodwe_curtailment_method": "Solar curtailment method",
+          "goodwe_negative_import_enabled": "Run the house from the grid when import is negative (GoodWe, experimental)",
           "custom_solar_power_entity": "Whole-site solar power sensor (all PV)"
         },
         "data_description": {
+          "goodwe_negative_import_enabled": "Off by default. When your import price is below 0c, exporting does not pay and the battery is full, PowerSync asks the inverter to buy from the grid so solar turns down and the grid runs the house. It uses GoodWe's EMS BuyPower mode and has not been proven on every model. Solar curtailment must be on. Needs a working GoodWe meter, EMS fallback 47505 = 10 and a live import price. PowerSync stays within your import limits and restores the inverter's settings when the price recovers.",
           "goodwe_curtailment_method": "How direct GoodWe control stops uneconomic export. Export limit writes a 0 W grid export limit. EMS load following holds grid exchange at 0 W with GoodWe's EMS BuyPower mode, so solar keeps supplying the house and battery while surplus PV is reduced. Use it when the export limit is accepted but the inverter keeps exporting at full battery (seen on ESA/EHA-G20). Needs a working GoodWe meter and EMS fallback 47505 = 10.",
           "goodwe_host": "Required for direct control. Leave empty to reuse your existing GoodWe Experimental Home Assistant connection.",
           "goodwe_protocol": "UDP uses direct GoodWe control on port 8899. TCP uses Modbus on port 502 for LAN/Kit-20 setups.",

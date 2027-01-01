@@ -168,7 +168,7 @@ class _Flow:
         for name in (
             "EntitySelector", "EntitySelectorConfig", "TextSelector", "TextSelectorConfig",
             "TextSelectorType", "SelectSelector", "SelectSelectorConfig", "SelectSelectorMode",
-            "SelectOptionDict", "NumberSelector", "NumberSelectorConfig", "NumberSelectorMode",
+            "SelectOptionDict", "BooleanSelector", "NumberSelector", "NumberSelectorConfig", "NumberSelectorMode",
         ):
             ns[name] = MagicMock(name=name)
         exec(self._segment(self._function("goodwe_site_solar_schema")), ns)  # noqa: S102
@@ -313,6 +313,19 @@ def test_entity_options_can_select_load_following_without_a_second_ip_connection
     assert entry.data["goodwe_curtailment_method"] == "ems_load_following"
     assert saved["data"]["goodwe_curtailment_method"] == "ems_load_following"
     assert entry.data["goodwe_host"] == ""
+
+
+def test_negative_import_option_is_off_until_chosen(flow):
+    entry = _Entry({"battery_system": "goodwe"})
+    obj = _options_flow(flow, entry, ["async_step_goodwe_connection_options"])
+    form = _submit(obj, "async_step_goodwe_connection_options", None)
+    assert _schema_key(form, "goodwe_negative_import_enabled").default is False
+    saved = _submit(obj, "async_step_goodwe_connection_options", _DIRECT_INPUT)
+    assert saved["data"]["goodwe_negative_import_enabled"] is False
+    saved = _submit(obj, "async_step_goodwe_connection_options", {
+        **_DIRECT_INPUT, "goodwe_negative_import_enabled": True,
+    })
+    assert saved["data"]["goodwe_negative_import_enabled"] is True
 
 
 def test_direct_options_still_require_an_ip_at_submission(flow):
