@@ -37,14 +37,14 @@ FRONIUS_MODELS = {
 }
 
 # GoodWe models (ET/EH/BT/BH series support export limiting)
-# Note: DT/D-NS series do NOT support export limiting via Modbus
+# Note: ES/EM and DT/D-NS series do NOT support export limiting via Modbus
 GOODWE_MODELS = {
     "et": "ET Series (Hybrid)",
     "eh": "EH Series (Hybrid)",
     "bt": "BT Series (Hybrid)",
     "bh": "BH Series (Hybrid)",
-    "es": "ES Series (Hybrid)",
-    "em": "EM Series (Hybrid)",
+    "es": "ES Series (Hybrid, no curtailment)",
+    "em": "EM Series (Hybrid, no curtailment)",
 }
 
 # Huawei SUN2000 series (via Smart Dongle Modbus TCP)
@@ -348,6 +348,7 @@ def get_inverter_controller(
             port=port,
             slave_id=slave_id,
             model=model,
+            hass=hass,
         )
 
     if brand_lower == "huawei":

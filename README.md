@@ -78,7 +78,7 @@ Solar inverters that bypass the battery can be curtailed during negative feed-in
 | **Enphase** | IQ Gateway REST API | DPEL/DER export limit |
 | **FoxESS** | Modbus TCP | Remote active power |
 | **Huawei** | Smart Dongle Modbus | Feed grid power limit |
-| **GoodWe** | Modbus TCP, or GoodWe Experimental HA entities for standalone MS | Export limit register/entity with verified restore |
+| **GoodWe** (ET/EH/BT/BH) | Modbus TCP, or GoodWe Experimental HA entities for standalone MS | Export limit register/entity with verified restore |
 | **Zeversolar** | HTTP API | Power limit percentage |
 | **Solax** | Modbus TCP or HA entity | Export control user limit (reg 0x42) |
 | **Sigenergy** | Modbus TCP | Grid export limit / DC curtailment |
