@@ -10248,6 +10248,32 @@ def test_refused_full_tariff_charge_is_tried_once_per_interval(opt_module):
     assert coordinator._last_executed_action == 'self_consumption'
 
 
+def test_refused_full_tariff_charge_keeps_the_reserve_fallback(opt_module):
+    """The cap check must not end the 100% reserve hold on the next refresh."""
+    coordinator, battery, _state, _holds, _runtime = _faulted_auto_site(opt_module)
+    attempts, reserves = [], []
+
+    async def refused(**kwargs):
+        attempts.append(kwargs)
+        return False
+
+    async def set_reserve(percent):
+        reserves.append(percent)
+        return True
+
+    battery.force_charge, battery.set_backup_reserve = refused, set_reserve
+    coordinator._pre_idle_backup_reserve = None
+    coordinator._startup_backup_reserve = 20
+    coordinator._is_in_demand_window = lambda: False
+    coordinator._minutes_to_demand_start = lambda: None
+    action = coordinator._current_schedule.actions[0]
+    for _ in range(4):
+        asyncio.run(coordinator._execute_optimizer_action(action))
+    assert len(attempts) == 1 and reserves == [100]
+    assert battery.restore_normal_calls == 0
+    assert coordinator._last_executed_action == 'idle'
+
+
 @pytest.mark.parametrize('case', ['paid', 'cap', 'no_fault', 'local'])
 def test_full_tariff_charge_needs_free_import_full_cap_and_a_fault(opt_module, case):
     coordinator, battery, _state, _holds, runtime = _faulted_auto_site(

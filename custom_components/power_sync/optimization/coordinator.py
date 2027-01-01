@@ -15009,7 +15009,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return gateway_fault_active(self._powerwall_runtime())
 
     def _keep_full_powerwall_tariff_charge(self, action: Any) -> bool:
-        """Start that charge once per interval, then keep it while it runs."""
+        """Whether a full battery's charge may start or continue this interval.
+
+        The reserve fallback's permission check also asks, so this must not
+        use up the interval's attempt; a refused command does that.
+        """
         if (
             not self.full_powerwall_tariff_charge_allowed(action)
             # The current plan must already command Tariff, not local watts.
@@ -15021,13 +15025,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         slot = getattr(action, "timestamp", None)
         if slot is not None and getattr(self, "_full_tariff_charge_slot", None) == slot:
             return False  # Refused in this interval; self-consumption stands.
-        self._full_tariff_charge_slot = slot
-        _LOGGER.info(
+        level = (logging.DEBUG if getattr(self, "_full_tariff_charge_logged", None) == slot
+                 else logging.INFO)
+        self._full_tariff_charge_logged = slot
+        _LOGGER.log(
+            level,
             "Optimizer: Powerwall full and the 0 W hold is unavailable after a "
             "gateway fault; keeping the Tariff charge on so the grid supplies the "
             "home while import is free or negative"
         )
         return True
+
+    def _note_full_tariff_charge_refused(self, action: Any) -> None:
+        """Try a refused full-battery charge again only in the next interval."""
+        if self.full_powerwall_tariff_charge_allowed(action):
+            self._full_tariff_charge_slot = getattr(action, "timestamp", None)
 
     async def _hold_for_ev_preserve_at_charge_cap(
         self, battery, action: Any, demand_protected: bool
@@ -17049,6 +17061,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 battery, action
                             ):
                                 return
+                            self._note_full_tariff_charge_refused(action)
                             _LOGGER.warning(
                                 "Optimizer: force-charge command failed — keeping "
                                 "previous action marker so the next cycle retries"
@@ -17080,6 +17093,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 battery, action
                             ):
                                 return
+                            self._note_full_tariff_charge_refused(action)
                             _LOGGER.warning(
                                 "Optimizer: force-charge command failed — keeping "
                                 "previous action marker so the next cycle retries"
