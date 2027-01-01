@@ -6,6 +6,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPONENT_ROOT = ROOT / "custom_components" / "power_sync"
@@ -246,7 +248,7 @@ def test_goodwe_modbus_reads_and_writes_share_the_same_request_lock():
         async def run_requests() -> None:
             await asyncio.gather(
                 controller._read_register(35103, 1),
-                controller._write_register(47550, 0),
+                controller._write_register(47510, 0),
             )
 
         asyncio.run(run_requests())
@@ -254,3 +256,155 @@ def test_goodwe_modbus_reads_and_writes_share_the_same_request_lock():
         assert tracker["max_active_requests"] == 1
     finally:
         restore_module()
+
+
+class _Inverter:
+    """Register map shared by every short-lived client connection."""
+
+    def __init__(self, enabled: int, limit: int) -> None:
+        # 47547-47552 is the owner's eco mode group 1 and must never change.
+        self.registers = {47509: enabled, 47510: limit, 47549: 0xFF7F, 47550: 0xFFCE}
+        self.writes: list[tuple[int, int]] = []
+        self.ignore_writes = False
+
+    def client(self, *_args, **_kwargs):
+        inverter = self
+
+        class _Client(_MappedRegisterClient):
+            async def write_register(self, **kwargs):
+                inverter.writes.append((kwargs["address"], kwargs["value"]))
+                if not inverter.ignore_writes:
+                    inverter.registers[kwargs["address"]] = kwargs["value"]
+                return _RegisterBlockResult([])
+
+        return _Client(self.registers, [])
+
+
+class _Store:
+    """Home Assistant Store double; class data survives a new controller."""
+
+    saved: dict[str, dict] = {}
+    fail_save = False
+
+    def __init__(self, _hass, _version, key) -> None:
+        self.key = key
+
+    async def async_load(self):
+        return self.saved.get(self.key)
+
+    async def async_save(self, data) -> None:
+        if self.fail_save:
+            raise OSError("disk full")
+        self.saved[self.key] = dict(data)
+
+
+@pytest.fixture
+def goodwe(monkeypatch):
+    module, restore_module = _load_goodwe_module()
+    storage = types.ModuleType("homeassistant.helpers.storage")
+    storage.Store = _Store
+    for name in ("homeassistant", "homeassistant.helpers"):
+        if name not in sys.modules:
+            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.storage", storage)
+    monkeypatch.setattr(_Store, "saved", {})
+    monkeypatch.setattr(_Store, "fail_save", False)
+    monkeypatch.setattr(module.GoodWeController, "VERIFY_DELAY_SECONDS", 0)
+
+    def make(inverter, model="et"):
+        module.AsyncModbusTcpClient = inverter.client
+        return module.GoodWeController("192.0.2.10", model=model, hass=object())
+
+    yield make
+    restore_module()
+
+
+@pytest.mark.parametrize("original", [(0, 10000), (1, 5000), (0, 0), (1, 65535)])
+def test_curtail_is_zero_export_and_restore_survives_a_restart(goodwe, original):
+    inverter = _Inverter(*original)
+
+    assert asyncio.run(goodwe(inverter).curtail(home_load_w=3200)) is True
+    assert (inverter.registers[47509], inverter.registers[47510]) == (1, 0)
+
+    # A new controller stands in for Home Assistant restarting mid-curtailment.
+    assert asyncio.run(goodwe(inverter).restore()) is True
+    assert (inverter.registers[47509], inverter.registers[47510]) == original
+    assert {address for address, _ in inverter.writes} == {47509, 47510}
+    assert (inverter.registers[47549], inverter.registers[47550]) == (0xFF7F, 0xFFCE)
+
+
+def test_repeated_curtail_does_not_rewrite_or_lose_the_original(goodwe):
+    inverter = _Inverter(1, 5000)
+    controller = goodwe(inverter)
+    assert asyncio.run(controller.curtail()) is True
+    writes = len(inverter.writes)
+    assert asyncio.run(controller.curtail(home_load_w=900)) is True
+    assert len(inverter.writes) == writes
+    assert asyncio.run(controller.restore()) is True
+    assert inverter.registers[47510] == 5000
+
+
+@pytest.mark.parametrize("limit", [(1, 0), (1, 5000)])
+def test_restore_leaves_a_limit_powersync_did_not_set(goodwe, limit):
+    inverter = _Inverter(*limit)
+    controller = goodwe(inverter)
+    if limit == (1, 0):
+        assert asyncio.run(controller.curtail()) is True
+    assert asyncio.run(controller.restore()) is True
+    assert inverter.writes == []
+
+
+def test_restore_keeps_a_limit_changed_while_curtailed(goodwe):
+    inverter = _Inverter(0, 10000)
+    controller = goodwe(inverter)
+    assert asyncio.run(controller.curtail()) is True
+    inverter.registers[47510] = 1500
+    assert asyncio.run(controller.restore()) is True
+    assert (inverter.registers[47509], inverter.registers[47510]) == (1, 1500)
+    assert asyncio.run(controller._load_snapshot()) is None
+    assert controller._snapshot is None
+
+
+def test_recurtail_restores_the_limit_the_owner_set_meanwhile(goodwe):
+    inverter = _Inverter(0, 10000)
+    controller = goodwe(inverter)
+    assert asyncio.run(controller.curtail()) is True
+    inverter.registers[47510] = 1500
+    assert asyncio.run(controller.curtail()) is True
+    assert inverter.registers[47510] == 0
+    assert asyncio.run(controller.restore()) is True
+    assert (inverter.registers[47509], inverter.registers[47510]) == (1, 1500)
+
+
+def test_unconfirmed_writes_fail_and_keep_the_restore_owed(goodwe):
+    inverter = _Inverter(0, 10000)
+    controller = goodwe(inverter)
+    inverter.ignore_writes = True
+    assert asyncio.run(controller.curtail()) is False
+    inverter.ignore_writes = False
+    assert asyncio.run(controller.curtail()) is True
+    inverter.ignore_writes = True
+    assert asyncio.run(controller.restore()) is False
+    inverter.ignore_writes = False
+    assert asyncio.run(controller.restore()) is True
+    assert (inverter.registers[47509], inverter.registers[47510]) == (0, 10000)
+
+
+@pytest.mark.parametrize("case", ["es", "em", "bad_enable", "store"])
+def test_curtail_refuses_before_writing(goodwe, monkeypatch, case):
+    inverter = _Inverter(0xFF7F if case == "bad_enable" else 0, 10000)
+    monkeypatch.setattr(_Store, "fail_save", case == "store")
+    controller = goodwe(inverter, model=case if case in ("es", "em") else "et")
+    assert asyncio.run(controller.curtail()) is False
+    assert inverter.writes == []
+
+
+def test_status_reports_curtailment_and_fault_from_the_right_registers(goodwe):
+    inverter = _Inverter(1, 0)
+    # 35200 is an energy counter; 2 there was once mistaken for a fault.
+    inverter.registers.update({35187: 1, 35200: 2})
+    state = asyncio.run(goodwe(inverter).get_status())
+    assert (state.status.value, state.is_curtailed) == ("curtailed", True)
+    inverter.registers.update({35187: 3, 47509: 0})
+    state = asyncio.run(goodwe(inverter).get_status())
+    assert (state.status.value, state.is_curtailed) == ("error", False)

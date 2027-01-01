@@ -30700,7 +30700,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 # Limit = home load + battery charge rate (so we don't export but still charge battery)
                 home_load_w = None
                 curtail_live_status = None
-                if inverter_brand in ("zeversolar", "sigenergy", "sungrow", "enphase", "enphase_envoy", "foxess", "huawei", "goodwe", "solax", "alphaess", "solaredge", "fronius"):
+                if inverter_brand in ("zeversolar", "sigenergy", "sungrow", "enphase", "enphase_envoy", "foxess", "huawei", "solax", "alphaess", "solaredge", "fronius"):
                     live_status = await get_live_status()
                     curtail_live_status = live_status
                     if _aemo_dispatch_entry_data() is not entry_data:
@@ -51242,7 +51242,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     home_load_w = 0
             else:
                 # Load-following mode - get home load for dynamic limiting
-                if inverter_brand in ("zeversolar", "sigenergy", "sungrow", "enphase", "enphase_envoy", "foxess", "huawei", "goodwe", "solax", "alphaess", "solaredge"):
+                if inverter_brand in ("zeversolar", "sigenergy", "sungrow", "enphase", "enphase_envoy", "foxess", "huawei", "solax", "alphaess", "solaredge"):
                     live_status = await get_live_status()
                     if live_status and live_status.get("load_power"):
                         home_load_w = int(live_status.get("load_power", 0))
@@ -53290,7 +53290,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 return
 
             # Only brands with load-following curtail() support
-            if inverter_brand not in ("zeversolar", "sigenergy", "sungrow", "enphase", "enphase_envoy", "foxess", "huawei", "goodwe", "solax", "alphaess", "solaredge", "fronius"):
+            if inverter_brand not in ("zeversolar", "sigenergy", "sungrow", "enphase", "enphase_envoy", "foxess", "huawei", "solax", "alphaess", "solaredge", "fronius"):
                 return
 
             if not inverter_host and inverter_brand != "enphase_envoy":

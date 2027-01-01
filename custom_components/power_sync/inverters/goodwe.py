@@ -1,13 +1,14 @@
 """GoodWe inverter controller via Modbus TCP.
 
 Supports GoodWe ET/EH/BT/BH series hybrid inverters.
-Uses export power limiting for load following curtailment.
+Curtails with the inverter's own grid export limit, set to 0 W. The inverter
+then follows house load by itself, so no home-load target is written.
 
 Reference: https://github.com/marcelblijleven/goodwe
 """
 import asyncio
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 from pymodbus.client import AsyncModbusTcpClient
 from pymodbus.exceptions import ModbusException
@@ -31,13 +32,15 @@ class GoodWeController(InverterController):
     Uses Modbus TCP to communicate with the inverter through
     the built-in WiFi/LAN module on port 502.
 
-    Supports load following curtailment via export power limiting.
+    Curtailment sets the grid export limit to 0 W. The limiter values found
+    beforehand are stored first and put back by restore().
     """
 
     # Modbus register addresses (hex -> decimal)
     # Export limiting registers
-    REG_EXPORT_LIMIT_ENABLED = 47549   # 0xB9AD - Export limit enabled (1=on, 0=off)
-    REG_EXPORT_LIMIT = 47550           # 0xB9AE - Export limit (W)
+    # Not 47549/47550: those are the switch and power of eco mode group 1.
+    REG_EXPORT_LIMIT_ENABLED = 47509   # Export limit enabled (1=on, 0=off)
+    REG_EXPORT_LIMIT = 47510           # Export limit (W)
 
     # Power registers
     REG_PV1_VOLTAGE = 35103            # 0x891F - PV1 voltage (V * 0.1)
@@ -67,13 +70,20 @@ class GoodWeController(InverterController):
     REG_DAILY_IMPORT = 35144           # 0x8948 - Daily import (kWh * 0.1)
 
     # Status register
-    REG_WORK_MODE = 35200              # 0x8980 - Work mode
+    REG_WORK_MODE = 35187              # Work mode
 
     # Work mode values
     MODE_WAIT = 0
     MODE_NORMAL = 1
-    MODE_FAULT = 2
-    MODE_CHECK = 4
+    MODE_OFF_GRID = 2
+    MODE_FAULT = 3
+
+    # ES/EM keep the export limit outside this register map (it is only known
+    # through GoodWe's AA55 UDP protocol), so 47509/47510 must not be written.
+    UNSUPPORTED_LIMIT_MODELS = frozenset({"es", "em"})
+
+    VERIFY_ATTEMPTS = 3
+    VERIFY_DELAY_SECONDS = 1.0
 
     # Timeout for Modbus operations
     TIMEOUT_SECONDS = 10.0
@@ -85,6 +95,7 @@ class GoodWeController(InverterController):
         port: int = 502,
         slave_id: int = 247,  # GoodWe default is 247
         model: Optional[str] = None,
+        hass: Any = None,
     ):
         """Initialize GoodWe controller.
 
@@ -93,11 +104,24 @@ class GoodWeController(InverterController):
             port: Modbus TCP port (default: 502)
             slave_id: Modbus slave ID (default: 247 for GoodWe)
             model: GoodWe model (e.g., 'et', 'eh', 'bt', 'bh')
+            hass: Home Assistant instance, used to keep the original limiter
+                values across restarts
         """
         super().__init__(host, int(port), int(slave_id), model)
         self._client: Optional[AsyncModbusTcpClient] = None
         self._lock = asyncio.Lock()
         self._request_lock = asyncio.Lock()
+        self._snapshot: Optional[dict[str, int]] = None
+        self._store = None
+        if hass is not None:
+            from homeassistant.helpers.storage import Store
+
+            self._store = Store(
+                hass,
+                1,
+                "power_sync.goodwe_export_restore."
+                f"{self.host.strip().lower()}.{self.port}.{self.slave_id}",
+            )
 
     async def connect(self) -> bool:
         """Connect to the GoodWe inverter via Modbus TCP."""
@@ -261,76 +285,154 @@ class GoodWeController(InverterController):
         """Convert two unsigned 16-bit registers to unsigned 32-bit."""
         return (high << 16) | low
 
+    async def _load_snapshot(self) -> None:
+        """Load the limiter values saved before PowerSync's own curtailment."""
+        if self._store is None:
+            return
+        stored = await self._store.async_load()
+        if not stored:
+            self._snapshot = None
+            return
+        enabled, limit = stored["enabled"], stored["limit"]
+        if enabled not in (0, 1) or not 0 <= limit <= 0xFFFF:
+            raise ValueError(f"Invalid saved GoodWe export limit: {stored}")
+        self._snapshot = {"enabled": enabled, "limit": limit}
+
+    async def _save_snapshot(self, snapshot: Optional[dict[str, int]]) -> None:
+        """Persist the original limiter values, or clear them."""
+        if self._store is not None:
+            await self._store.async_save(snapshot or {})
+        self._snapshot = snapshot
+
+    def _left_by_powersync(self, current: tuple[int, int]) -> bool:
+        """Return whether a complete or partial PowerSync write explains this."""
+        snapshot = self._snapshot
+        return (
+            snapshot is not None
+            and current[0] in (snapshot["enabled"], 1)
+            and current[1] in (snapshot["limit"], 0)
+        )
+
+    async def _read_export_limit(self) -> Optional[tuple[int, int]]:
+        """Return (enabled, limit), or None when it can't be read or trusted."""
+        registers = await self._read_register(self.REG_EXPORT_LIMIT_ENABLED, 2)
+        if not registers or len(registers) != 2 or registers[0] not in (0, 1):
+            _LOGGER.error(
+                "GoodWe export limit at %s is not readable (registers %d-%d: %s)",
+                self.host,
+                self.REG_EXPORT_LIMIT_ENABLED,
+                self.REG_EXPORT_LIMIT,
+                registers,
+            )
+            return None
+        return registers[0], registers[1]
+
+    async def _apply_export_limit(self, enabled: int, limit: int) -> bool:
+        """Write the export limiter and confirm it by reading it back."""
+        if not await self._write_register(self.REG_EXPORT_LIMIT, limit):
+            return False
+        if not await self._write_register(self.REG_EXPORT_LIMIT_ENABLED, enabled):
+            return False
+        actual = None
+        for _ in range(self.VERIFY_ATTEMPTS):
+            await asyncio.sleep(self.VERIFY_DELAY_SECONDS)
+            actual = await self._read_export_limit()
+            # The limit value has no effect, and may be reset, while disabled.
+            if actual and actual[0] == enabled and (not enabled or actual[1] == limit):
+                return True
+        _LOGGER.error(
+            "GoodWe export limit at %s was not confirmed: expected %s, read %s",
+            self.host,
+            (enabled, limit),
+            actual,
+        )
+        return False
+
     async def curtail(
         self,
         home_load_w: Optional[float] = None,
         rated_capacity_w: Optional[float] = None,
     ) -> bool:
-        """Enable load following curtailment on the GoodWe inverter.
+        """Stop grid export by setting the inverter's export limit to 0 W.
 
-        If home_load_w is provided, limits export to match home load.
-        Otherwise sets export limit to 0W (zero export).
+        Both arguments are ignored. The register limits power sent to the
+        grid, not solar output, so writing the home load there would allow
+        that much export.
 
         Returns:
-            True if curtailment successful
+            True if the 0 W limit is confirmed by readback
         """
-        export_limit_w = int(home_load_w) if home_load_w is not None and home_load_w > 0 else 0
-        mode_str = f"load-following: {export_limit_w}W" if export_limit_w > 0 else "zero export"
-        _LOGGER.info(f"Curtailing GoodWe inverter at {self.host} ({mode_str})")
-
-        try:
-            if not await self.connect():
-                _LOGGER.error("Cannot curtail: failed to connect to inverter")
-                return False
-
-            # Step 1: Set export limit
-            success = await self._write_register(self.REG_EXPORT_LIMIT, export_limit_w)
-            if not success:
-                _LOGGER.error(f"Failed to set export limit to {export_limit_w}W")
-                return False
-
-            # Step 2: Enable export limiting
-            success = await self._write_register(self.REG_EXPORT_LIMIT_ENABLED, 1)
-            if not success:
-                _LOGGER.error("Failed to enable export limiting")
-                return False
-
-            _LOGGER.info(f"Successfully curtailed GoodWe inverter at {self.host} ({mode_str})")
-            await asyncio.sleep(1)
-            return True
-
-        except Exception as e:
-            _LOGGER.error(f"Error curtailing GoodWe inverter: {e}")
+        if (self.model or "").lower() in self.UNSUPPORTED_LIMIT_MODELS:
+            _LOGGER.error(
+                "GoodWe %s series export limiting is not supported over Modbus TCP; "
+                "not curtailing %s",
+                self.model.upper(),
+                self.host,
+            )
             return False
+
+        async with self._get_endpoint_request_lock(self.host, self.port, self.slave_id):
+            try:
+                await self._load_snapshot()
+                current = await self._read_export_limit()
+                if current is None:
+                    return False
+                if current == (1, 0):
+                    # Already in place: PowerSync's own limit, or the owner's.
+                    return True
+                if not self._left_by_powersync(current):
+                    # A first curtailment, or the owner changed the limit since.
+                    # Save before the first write so a crash can't lose it.
+                    await self._save_snapshot(
+                        {"enabled": current[0], "limit": current[1]}
+                    )
+                if not await self._apply_export_limit(1, 0):
+                    return False
+                _LOGGER.info("Curtailed GoodWe inverter at %s (zero export)", self.host)
+                return True
+            except Exception as e:
+                _LOGGER.error(f"Error curtailing GoodWe inverter: {e}")
+                return False
 
     async def restore(self) -> bool:
-        """Restore normal operation of the GoodWe inverter.
+        """Put back the export limit that was set before curtailment.
 
-        Disables export power limiting to return to normal export behavior.
+        Without a saved limit PowerSync did not curtail, so an installer or
+        network export limit is left alone.
 
         Returns:
-            True if restore successful
+            True if nothing was owed or the original limit is confirmed
         """
-        _LOGGER.info(f"Restoring GoodWe inverter at {self.host} to normal operation")
-
-        try:
-            if not await self.connect():
-                _LOGGER.error("Cannot restore: failed to connect to inverter")
+        async with self._get_endpoint_request_lock(self.host, self.port, self.slave_id):
+            try:
+                await self._load_snapshot()
+                if self._snapshot is None:
+                    return True
+                enabled, limit = self._snapshot["enabled"], self._snapshot["limit"]
+                current = await self._read_export_limit()
+                if current is None:
+                    return False
+                if self._left_by_powersync(current):
+                    if not await self._apply_export_limit(enabled, limit):
+                        return False
+                    _LOGGER.info(
+                        "Restored GoodWe export limit at %s (enabled=%d, limit=%dW)",
+                        self.host,
+                        enabled,
+                        limit,
+                    )
+                else:
+                    _LOGGER.info(
+                        "GoodWe export limit at %s was changed outside PowerSync "
+                        "to %s; leaving it",
+                        self.host,
+                        current,
+                    )
+                await self._save_snapshot(None)
+                return True
+            except Exception as e:
+                _LOGGER.error(f"Error restoring GoodWe inverter: {e}")
                 return False
-
-            # Disable export limiting
-            success = await self._write_register(self.REG_EXPORT_LIMIT_ENABLED, 0)
-            if not success:
-                _LOGGER.error("Failed to disable export limiting")
-                return False
-
-            _LOGGER.info(f"Successfully restored GoodWe inverter at {self.host}")
-            await asyncio.sleep(1)
-            return True
-
-        except Exception as e:
-            _LOGGER.error(f"Error restoring GoodWe inverter: {e}")
-            return False
 
     async def _read_all_registers(self) -> dict:
         """Read all available registers and return as attributes dict."""
@@ -476,7 +578,7 @@ class GoodWeController(InverterController):
                 else:
                     attrs["running_state"] = f"mode_{mode_value}"
 
-            # Check if export limiting is active (load following mode)
+            # Check if zero export is active
             if attrs.get("export_limit_enabled") and attrs.get("export_limit_w", 10000) == 0:
                 is_curtailed = True
                 attrs["running_state"] = "load_following"
