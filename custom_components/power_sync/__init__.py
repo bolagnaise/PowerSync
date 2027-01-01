@@ -40294,13 +40294,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if source == "optimizer" and power_w <= 0 and grid_target is None and fixed_output is None:
             raise HomeAssistantError("Optimizer local dispatch requires positive power")
         config = {**entry.data, **entry.options}
-        from .powerwall_local.control_method import control_method, gateway_fault_active, local_retry_held
+        from .powerwall_local.control_method import control_method, idle_lease_held, local_retry_held
         if (source == "optimizer" and fixed_output is not None and control_method(config) == "auto"
-                and gateway_fault_active(_local_powerwall_runtime)):
+                and idle_lease_held(_local_powerwall_runtime, "auto")):
             # Automatic routes power requests to Tariff during the hold; a 0 W
-            # idle lease has no Tariff form, so it waits like the rest.
+            # idle lease has no Tariff form, so it only waits for the gateway
+            # to recover.
             raise HomeAssistantError(
-                "Powerwall gateway failed recently; Automatic holds local idle leases for an hour")
+                "Powerwall gateway failed recently; Automatic holds local idle leases "
+                "for 15 minutes and until the gateway reports the battery level")
         if (source == "optimizer"
                 and control_method(config) == "local" and local_retry_held(_local_powerwall_runtime)):
             # Explicit Local V1R never becomes Tariff. Give a gateway that just
@@ -40690,13 +40692,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             return _zero_power_idle_refused(
                 False, "local battery control is unavailable (monitoring mode, setup, "
                 "settings recovery or Max Backup in progress)")
-        from .powerwall_local.control_method import control_method, gateway_fault_active, local_retry_held
-        method = control_method({**entry.data, **entry.options})
-        if ((method == "local" and local_retry_held(_local_powerwall_runtime))
-                or (method == "auto" and gateway_fault_active(_local_powerwall_runtime))):
-            # A gateway that just failed gets its recovery time: 15 minutes on
-            # Local V1R, the hour-long Tariff hold on Automatic. The caller's
-            # existing fallback for a refused idle lease applies.
+        from .powerwall_local.control_method import control_method, idle_lease_held
+        if idle_lease_held(_local_powerwall_runtime, control_method({**entry.data, **entry.options})):
+            # A gateway that just failed gets 15 minutes to recover. The
+            # caller's existing fallback for a refused idle lease applies.
             return _zero_power_idle_refused(
                 False, "waiting after a recent gateway fault or local-control refusal")
         states = (force_charge_state, force_discharge_state, hold_soc_state, self_consumption_state)

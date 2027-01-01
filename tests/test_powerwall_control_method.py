@@ -172,6 +172,25 @@ def test_gateway_fault_holds_automatic_on_tariff_for_an_hour(method, expected):
     assert policy.runtime_route(runtime,config(tesla_control_method=method),"discharge")==before
 
 
+def test_idle_lease_waits_fifteen_minutes_not_the_tariff_hour():
+    """Ticket-480: only the 0 W hold, which Tariff cannot replace, returns early."""
+    now = time.monotonic()
+    healthy = SimpleNamespace(data=SimpleNamespace(soc=98.5), last_success_monotonic=now)
+    runtime = {"powerwall_local": {"coordinator": healthy}}
+    policy.record_gateway_fault(runtime, now=now - policy.LOCAL_FAULT_RETRY_SECONDS + 5)
+    assert policy.idle_lease_held(runtime, "auto", now) and policy.idle_lease_held(runtime, "local", now)
+    policy.record_gateway_fault(runtime, now=now - policy.LOCAL_FAULT_RETRY_SECONDS)
+    assert not policy.idle_lease_held(runtime, "auto", now)
+    assert policy.gateway_fault_active(runtime, now)
+    healthy.data.soc = None
+    assert policy.idle_lease_held(runtime, "auto", now)
+    assert not policy.idle_lease_held(runtime, "local", now)
+    healthy.data.soc = 98.5
+    policy.record_gateway_fault(runtime, now=now - 1800, refused=True)
+    assert policy.idle_lease_held(runtime, "auto", now)
+    assert not policy.idle_lease_held({}, "auto", now)
+
+
 def test_gateway_fault_marker_ignores_invalid_values():
     for value in (None, "soon", float("nan"), float("inf") * -1):
         assert not policy.gateway_fault_active({policy.GATEWAY_FAULT_KEY: value})

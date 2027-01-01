@@ -375,6 +375,29 @@ def local_retry_held(runtime, now=None):
             or local_refusal_active(runtime, now))
 
 
+def idle_lease_held(runtime, method, now=None):
+    """True while an optimiser 0 W idle lease waits out a recent gateway fault.
+
+    Automatic sends power requests to Tariff for an hour after a fault, but
+    Tariff cannot hold the battery at 0 W, and the reserve fallback cannot stop
+    discharge above 80% (ticket-480). The lease therefore waits the same 15
+    minutes as Local V1R. Automatic also needs a current battery reading, so a
+    gateway that is still failing is not sent another command.
+    """
+    now = time.monotonic() if now is None else now
+    if method not in ("local", "auto"):
+        return False
+    if local_retry_held(runtime, now):
+        return True
+    if method != "auto" or not gateway_fault_active(runtime, now):
+        return False
+    coordinator = (runtime.get("powerwall_local") or {}).get("coordinator")
+    at = getattr(coordinator, "last_success_monotonic", None)
+    soc = getattr(getattr(coordinator, "data", None), "soc", None)
+    return not (type(at) in (int, float) and 0 <= now - at <= 90
+                and type(soc) in (int, float) and math.isfinite(soc))
+
+
 def is_permission_refusal(err):
     """True when a local dispatch failure was the gateway refusing it as not permitted."""
     seen = set()

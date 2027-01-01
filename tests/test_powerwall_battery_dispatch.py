@@ -557,6 +557,7 @@ def load_routing(monitored=False, paired=True, **options):
               LOCAL_FAULT_RETRY_SECONDS=policy.LOCAL_FAULT_RETRY_SECONDS,
               local_retry_held=policy.local_retry_held, local_refusal_active=policy.local_refusal_active, gateway_firmware=policy.gateway_firmware,
               gateway_fault_active=policy.gateway_fault_active,
+              idle_lease_held=policy.idle_lease_held,
               is_gateway_fault=module.is_gateway_fault,
               is_permission_refusal=policy.is_permission_refusal,
               LOCAL_REFUSED_SECONDS=policy.LOCAL_REFUSED_SECONDS,
@@ -3036,7 +3037,7 @@ def test_local_v1r_hold_applies_to_optimizer_zero_power_idle_lease():
 
 
 def test_automatic_gateway_hold_applies_to_optimizer_zero_power_idle_lease():
-    """Codex review on PR 302: Automatic's hour-long hold also stops 0 W
+    """Codex review on PR 302: a fault also stops Automatic's 0 W
     optimiser idle leases, which have no Tariff form."""
     async def run():
         from test_powerwall_control_method import policy
@@ -3050,6 +3051,46 @@ def test_automatic_gateway_hold_applies_to_optimizer_zero_power_idle_lease():
                     'charge', call(source='optimizer', power_w=0), 10, 0, fixed_output=idle)
         client.dispatch_battery_power.assert_not_called()
         await c.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('soc, age, sent', [(98.5, 0, True), (None, 0, False), (98.5, 120, False)])
+def test_automatic_idle_lease_returns_before_the_tariff_hour_ends(soc, age, sent):
+    """Ticket-480: a missing SOC reading at 05:00 refused the 0 W EV-preserve hold
+    at 05:55, so a 98.5% Powerwall ran the house and car above the 80% reserve cap."""
+    async def run():
+        import time
+        from datetime import timezone
+        from types import SimpleNamespace
+        from test_powerwall_control_method import policy
+        ns, c, client, saved = load_routing(tesla_control_method='auto')
+        runtime = ns['_local_powerwall_runtime']
+        now = time.monotonic()
+        policy.record_gateway_fault(runtime, now=now - 55 * 60)
+        assert policy.gateway_fault_active(runtime)  # Power requests stay on Tariff.
+        coordinator = SimpleNamespace(
+            data=SimpleNamespace(soc=soc), last_success_monotonic=now - age)
+        runtime['powerwall_local'] = {**(runtime.get('powerwall_local') or {}), 'coordinator': coordinator}
+        ns['timezone'] = timezone  # The harness strips module imports.
+        ns['check_battery_soc_target'] = module.check_battery_soc_target
+        idle = {'power_w': 0, 'operation_id': 'idle', 'expires_at': time.time() + 600,
+                'expected_control_revision': 0}
+
+        async def lease():
+            async with ns['_local_powerwall_route_lock']:
+                return await ns['_try_local_powerwall_force_locked'](
+                    'charge', call(source='optimizer', power_w=0), 10, 0, fixed_output=idle)
+        try:
+            if sent:
+                assert await lease()
+                client.dispatch_battery_power.assert_awaited()
+                assert policy.gateway_fault_active(runtime)
+            else:
+                with pytest.raises(RuntimeError, match='Automatic holds local idle leases'):
+                    await lease()
+                client.dispatch_battery_power.assert_not_called()
+        finally:
+            await c.stop()
     asyncio.run(run())
 
 
