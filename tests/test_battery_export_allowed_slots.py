@@ -9,6 +9,8 @@ import logging
 import sys
 import time
 import types
+from unittest import mock
+import weakref
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10094,6 +10096,13 @@ def _full_free_import_site(opt_module, *, method='local', price=-0.291, hold_res
     runtime['async_zero_power_optimizer_idle'] = zero_hold
     coordinator._force_state_getter = lambda: dict(state)
     coordinator._force_state_clearer = lambda: state.update(active=False)
+    coordinator.hass.retries = []
+
+    def background(coro, _name):
+        coordinator.hass.retries.append(coro)
+        weakref.finalize(coordinator, coro.close)  # No "never awaited" warnings.
+
+    coordinator.hass.async_create_background_task = background
     return coordinator, battery, state, holds, runtime
 
 
@@ -10182,6 +10191,89 @@ def test_full_powerwall_refused_hold_falls_back_once(opt_module, result):
     assert coordinator._last_executed_action == 'self_consumption'
     asyncio.run(coordinator._execute_optimizer_action(_full_charge_action()))
     assert len(holds) == 2  # A new interval tries again.
+
+
+def _full_hold_retry_site(opt_module, monkeypatch, hold_result):
+    """A refused hold whose retry runs without the real one-minute wait."""
+    site = _full_free_import_site(opt_module, hold_result=hold_result)
+    coordinator = site[0]
+    action = _full_charge_action()
+    coordinator._current_schedule = SimpleNamespace(actions=[action])
+    coordinator._enabled = True
+    coordinator._optimization_lock = coordinator._execute_lock = None
+    coordinator.async_set_updated_data = lambda data: None
+    coordinator.get_api_data = lambda: {}
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    module = sys.modules[type(coordinator)._retry_full_battery_hold.__module__]
+    monkeypatch.setattr(module.asyncio, 'sleep', sleep)
+    return (*site, action, waits)
+
+
+def test_full_hold_refused_while_solar_stops_is_retried_in_the_same_interval(
+        opt_module, monkeypatch, caplog):
+    """ticket-276: the price turned negative while the Fronius still exported.
+
+    Solar stopped 40 s later, but the full Powerwall supplied the home until
+    the next interval because the refused hold was not tried again.
+    """
+    coordinator, battery, state, holds, runtime, action, waits = _full_hold_retry_site(
+        opt_module, monkeypatch, RuntimeError('would exceed the site export limit'))
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert coordinator._last_executed_action == 'self_consumption'
+    assert len(coordinator.hass.retries) == 1
+    assert 'would exceed the site export limit' in caplog.text
+
+    async def accepted():
+        holds.append(battery.restore_normal_calls)
+        state.update(active=True, type='charge', source='optimizer', power_w=0,
+                     powerwall_local_dispatch=True, power_target_basis='battery_output',
+                     battery_output_operation_id='retry')
+        return True
+
+    runtime['async_zero_power_optimizer_idle'] = accepted
+    asyncio.run(coordinator.hass.retries[0])
+    assert waits == [60]
+    assert len(holds) == 2
+    assert coordinator._last_executed_action == 'idle'
+    assert coordinator._full_battery_hold_active()
+
+
+def test_full_hold_is_retried_only_once_per_interval(opt_module, monkeypatch, caplog):
+    coordinator, _battery, _state, holds, _runtime, action, _waits = _full_hold_retry_site(
+        opt_module, monkeypatch, RuntimeError('still exporting'))
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    _runtime['async_zero_power_optimizer_idle'] = other_refusal = mock.AsyncMock(
+        side_effect=RuntimeError('gateway fault'))
+    # A slow solve still running does not hold up the retry.
+    coordinator._optimization_lock = SimpleNamespace(locked=lambda: True)
+    asyncio.run(coordinator.hass.retries[0])
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert len(holds) == 1
+    assert other_refusal.await_count == 1
+    assert 'gateway fault); the next plan interval' in caplog.text
+    assert len(coordinator.hass.retries) == 1
+    assert caplog.text.count('trying once more') == 1
+
+
+@pytest.mark.parametrize('change', ['plan', 'price', 'disabled'])
+def test_full_hold_retry_follows_the_current_plan(opt_module, monkeypatch, change):
+    coordinator, _battery, _state, holds, _runtime, action, _waits = _full_hold_retry_site(
+        opt_module, monkeypatch, False)
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    if change == 'plan':
+        coordinator._current_schedule = SimpleNamespace(actions=[SimpleNamespace(
+            action='self_consumption', power_w=0, timestamp=action.timestamp)])
+    elif change == 'price':
+        coordinator._last_display_import_prices = [0.30]
+    else:
+        coordinator._enabled = False
+    asyncio.run(coordinator.hass.retries[0])
+    assert len(holds) == 1
+    assert coordinator._last_executed_action == 'self_consumption'
 
 
 def test_other_zero_watt_hold_is_not_taken_for_the_full_battery_hold(opt_module):

@@ -74,6 +74,8 @@ class NearTermSnapshot:
     plan_revision: int = 0
     # Battery loss already included in ``load_kw``.
     idle_loss_kw: list[float] = field(default_factory=list)
+    # Actual import tariff per slot ($/kWh), before LP-only adjustments.
+    display_import_prices: list[float] | None = None
 
 
 def _parse_time(value: Any) -> datetime | None:

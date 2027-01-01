@@ -590,6 +590,8 @@ class OptimizationConfig:
 
 # Update interval for the coordinator
 UPDATE_INTERVAL = timedelta(minutes=FIXED_OPTIMIZATION_INTERVAL_MINUTES)
+# Solar curtailment takes about 40 s to stop an AC-coupled inverter.
+FULL_BATTERY_HOLD_RETRY_SECONDS = 60
 
 
 class CostFunction:
@@ -1131,6 +1133,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._deferred_restore_task: asyncio.Task | None = None
         self._settings_reoptimize_task: asyncio.Task | None = None
         self._blocked_action_stop_task: asyncio.Task | None = None
+        self._full_battery_hold_retry_task: asyncio.Task | None = None
         self._grid_charge_stopped_until_replan = False
         self._settings_reoptimize_requested = False
         self._economic_mode_revision = 0
@@ -8229,6 +8232,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for attr in (
             "_polling_task", "_initial_opt_task", "_deferred_restore_task",
             "_settings_reoptimize_task", "_blocked_action_stop_task",
+            "_full_battery_hold_retry_task",
             "_price_reoptimize_task",
             "_near_term_task",
         ):
@@ -11494,6 +11498,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 price_rows=list(price_rows or []),
                 optimizer_template=copy.copy(optimizer),
                 plan_revision=getattr(self, "_plan_revision", 0),
+                display_import_prices=list(
+                    getattr(self, "_last_display_import_prices", None) or []
+                ),
             )
         except Exception as err:  # Diagnostic capability only.
             _LOGGER.debug("Near-term plan refresh unavailable: %s", err)
@@ -11623,6 +11630,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "planned_action": previous.action,
             "current_action": current.action,
         }
+        # The full solve's price list still holds the superseded price. Checks
+        # on the repaired slot must see the price it was planned with, or a
+        # full Powerwall is not held when import turns free or negative
+        # within the slot (ticket-276).
+        tariff = snapshot.display_import_prices or snapshot.import_prices
+        if start < len(tariff):
+            self._near_term_import_price = (
+                snapshot.plan_revision,
+                current.timestamp,
+                float(tariff[start])
+                + inputs.kwargs["import_prices"][0]
+                - float(snapshot.import_prices[start]),
+            )
         self._current_schedule = schedule
         self._last_optimizer_result = dataclass_replace(
             committed,
@@ -14376,6 +14396,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return base_price
 
     def _current_import_price_is_free(self, action: Any | None = None) -> bool:
+        repaired = getattr(self, "_near_term_import_price", None)
+        if (
+            repaired is not None
+            and action is not None
+            and repaired[0] == getattr(self, "_plan_revision", 0)
+            and repaired[1] == getattr(action, "timestamp", None)
+        ):
+            return repaired[2] <= 0.001
         prices = getattr(self, "_last_display_import_prices", None) or getattr(
             self, "_last_import_prices", None
         )
@@ -14593,7 +14621,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self._supports_target_charge_power():
             return scheduled_w
 
-        if not self._current_import_price_is_free():
+        if not self._current_import_price_is_free(action):
             return scheduled_w
 
         live_limit_w = self._live_site_import_charge_limit_w()
@@ -14957,6 +14985,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         now = time.monotonic()
         # The lease lasts ten minutes; renew it once per plan interval.
         if not holding or now - self._full_battery_hold_at >= 240:
+            reason = None
             try:
                 held = await fenced_call(self, zero_hold, "full_battery_idle")
             except OptimizerAccessLost:
@@ -14966,12 +14995,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "Optimizer: could not hold the full Powerwall during "
                     "free import: %s", err,
                 )
+                reason = str(err) or type(err).__name__
                 held = False
             if held is not True:
                 self._full_battery_hold_at = None
                 self._full_battery_hold_refused = slot
+                self._schedule_full_battery_hold_retry(slot, reason)
                 return False
             self._full_battery_hold_at = now
+            self._full_battery_hold_refusal_reasons = None
             self._full_battery_hold_operation = (
                 self._powerwall_runtime().get("force_charge_state") or {}
             ).get("battery_output_operation_id")
@@ -14987,6 +15019,56 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_executed_action = "idle"
         publish_optimizer_action(self, action, "runtime_target", "idle")
         return True
+
+    def _schedule_full_battery_hold_retry(self, slot: Any, reason: str | None) -> None:
+        """Try a refused full-battery hold once more within its plan interval.
+
+        The slot can start while AC-coupled solar is still above the gateway's
+        export limit, or while the last charge is being released. Both clear in
+        seconds, but the plan is next executed at the following boundary, so
+        the full battery supplied the home until then (ticket-276).
+        """
+        retry = slot is not None and getattr(self, "_full_battery_hold_retry_slot", None) != slot
+        reason = (reason or self._powerwall_runtime().get("zero_power_idle_refusal")
+                  or "no reason reported")
+        # Warn once per reason until a hold succeeds; it can recur every interval.
+        known = getattr(self, "_full_battery_hold_refusal_reasons", None) or set()
+        _LOGGER.log(
+            logging.DEBUG if reason in known else logging.WARNING,
+            "Optimizer: the full Powerwall could not be held at 0 W during free or "
+            "negative import (%s); %s",
+            reason,
+            f"trying once more in {FULL_BATTERY_HOLD_RETRY_SECONDS} seconds" if retry
+            else "the next plan interval tries again",
+        )
+        self._full_battery_hold_refusal_reasons = known | {reason}
+        if not retry:
+            return
+        self._full_battery_hold_retry_slot = slot
+        task = getattr(self, "_full_battery_hold_retry_task", None)
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+        self._full_battery_hold_retry_task = self.hass.async_create_background_task(
+            self._retry_full_battery_hold(slot), "powersync_full_battery_hold_retry"
+        )
+
+    @background_work
+    async def _retry_full_battery_hold(self, slot: Any) -> None:
+        """Re-run the current plan action, with every normal check, after a wait."""
+        await asyncio.sleep(FULL_BATTERY_HOLD_RETRY_SECONDS)
+        if getattr(self, "_full_battery_hold_refused", None) != slot:
+            return
+        self._full_battery_hold_refused = None
+        if getattr(self._get_current_action(), "timestamp", None) != slot:
+            return
+        try:
+            # A solve can outlast the interval; _execute_lock still serialises.
+            await self._execute_cached_current_action_if_changed(allow_during_solve=True)
+        except OptimizerAccessLost:
+            return
+        except Exception as err:  # noqa: BLE001 - the next plan interval retries
+            _LOGGER.warning("Optimizer: full-battery hold retry failed: %s", err)
+        self.async_set_updated_data(self.get_api_data())
 
     def full_powerwall_tariff_charge_allowed(self, action: Any | None = None) -> bool:
         """True when Automatic must keep a free charge on at 100%.

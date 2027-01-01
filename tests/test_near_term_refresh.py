@@ -448,6 +448,46 @@ def test_applied_repair_replaces_only_the_window(opt_module, modules, monkeypatc
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("planned_c, live_c, free", [(30.0, -0.5, True), (-5.0, 12.0, False)])
+def test_repaired_slot_is_free_by_its_live_price(
+    opt_module, modules, monkeypatch, planned_c, live_c, free
+):
+    """ticket-276: import settled at -0.5c within a slot planned at a paid price.
+
+    The repair planned the slot as charge, but the full-Powerwall hold still
+    read the superseded price and was skipped, so the battery fed the home.
+    """
+    async def scenario():
+        coordinator, _plan_result = _applying_coordinator(opt_module, modules, monkeypatch)
+        snapshot = coordinator._near_term_snapshot
+        count = len(snapshot.timestamps)
+        # The LP price can carry an adjustment that the tariff does not.
+        coordinator._near_term_snapshot = replace(
+            snapshot,
+            price_rows=_rows(-8.0, import_now=planned_c),
+            display_import_prices=[planned_c / 100.0] * count,
+        )
+        coordinator._config = SimpleNamespace(interval_minutes=5)
+        coordinator._pending_price_timestamps = None
+        coordinator._last_price_timestamps = list(snapshot.timestamps)
+        coordinator._last_display_import_prices = [planned_c / 100.0] * count
+        live = _rows(-8.0, import_now=live_c)
+        coordinator.price_coordinator.data = {"current": live[:2], "forecast": live[2:]}
+
+        before = coordinator._current_schedule.actions[0]
+        assert coordinator._current_import_price_is_free(before) is not free
+        assert await coordinator._apply_near_term_refresh(reason="price_update") is True
+        current, following = coordinator._current_schedule.actions[:2]
+        assert coordinator._current_import_price_is_free(current) is free
+        assert coordinator._current_import_price_is_free(following) is not free
+
+        # The next full plan brings its own prices.
+        coordinator._plan_revision += 1
+        assert coordinator._current_import_price_is_free(current) is not free
+
+    asyncio.run(scenario())
+
+
 def test_repair_publishes_home_use_without_the_planned_battery_loss(
     opt_module, modules, monkeypatch
 ):
@@ -588,7 +628,7 @@ def test_charge_command_records_when_live_import_room_holds_it_below_plan(
     coordinator._config = SimpleNamespace(max_charge_w=21000.0)
     coordinator._supports_target_charge_power = lambda: True
     coordinator._should_spread_import_schedule = lambda: True
-    coordinator._current_import_price_is_free = lambda: True
+    coordinator._current_import_price_is_free = lambda _action: True
     coordinator._home_power_mains_charge_limit_w = lambda: None
     coordinator._effective_charge_and_import_limits = lambda: (21000.0, 12100.0)
     coordinator.energy_coordinator = object()
