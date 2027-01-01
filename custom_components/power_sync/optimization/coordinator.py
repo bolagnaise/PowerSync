@@ -96,6 +96,7 @@ from .planning_run import OptimizationRun, OptimizerPlanSuperseded
 from .schedule_reader import OptimizationSchedule, ScheduleAction
 from .pre_refill_floor import (
     PreRefillFloorPlan,
+    build_home_load_floor_slots,
     build_pre_refill_floor_plan,
     plan_meets_refill,
 )
@@ -3267,6 +3268,57 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._sync_energy_export_floor(floor)
             return floor
         return max(0.0, min(1.0, floor))
+
+    def _auto_apply_reservation_base(self) -> float | None:
+        """Return the floor beneath Auto-Apply's forecast home load, if active."""
+        if not self.auto_apply_reserve_enabled:
+            return None
+        manual_reserve = self._reserve_ratio(
+            getattr(self, "_manual_backup_reserve", None), None
+        )
+        if manual_reserve is None:
+            return None
+        return max(self._hardware_reserve_ratio(), manual_reserve)
+
+    def _build_home_load_floor_slots(
+        self,
+        reference_result: OptimizerResult,
+        *,
+        applied_floor: float | None,
+        solar_forecast: list[float] | None,
+        load_forecast: list[float] | None,
+    ) -> list[float] | None:
+        """Shape the Auto-Apply floor for later export windows of one night."""
+        if (
+            not self.auto_apply_reserve_enabled
+            or getattr(self, "_calibration_reserve_override", None) is not None
+            or getattr(reference_result, "degraded", False)
+            or not getattr(reference_result, "feasible", True)
+        ):
+            return None
+        applied = self._reserve_ratio(applied_floor, None)
+        minimum = self._auto_apply_reservation_base()
+        if applied is None or minimum is None:
+            return None
+        return build_home_load_floor_slots(
+            actions=list(
+                getattr(getattr(reference_result, "schedule", None), "actions", None)
+                or []
+            ),
+            load_kw=load_forecast,
+            solar_kw=solar_forecast,
+            applied_floor=applied,
+            minimum_floor=minimum,
+            capacity_kwh=float(
+                getattr(self._config, "battery_capacity_wh", 0) or 0
+            ) / 1000.0,
+            efficiency=float(
+                getattr(getattr(self, "_optimizer", None), "efficiency", 0.95) or 0.95
+            ),
+            interval_hours=max(
+                1, int(getattr(self._config, "interval_minutes", 5) or 5)
+            ) / 60.0,
+        )
 
     def _build_pre_refill_floor_plan(
         self,
@@ -10459,6 +10511,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._config.backup_reserve if reserve_floor is None else reserve_floor
                 ) > calibration_floor:
                     reserve_floor = calibration_floor
+                # An Auto-Apply floor already holds forecast home load, so the
+                # solver must reserve that load from the user's own minimum.
+                self._optimizer.export_reservation_base = (
+                    self._auto_apply_reservation_base()
+                )
                 if reserve_floor is not None:
                     self._optimizer.update_config(backup_reserve=reserve_floor)
                 try:
@@ -10872,7 +10929,23 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 (proposed_reserve_floor is not None or used_reference_override)
                 and not getattr(result, "degraded", False)
             ):
-                rerun_result = await _run_optimizer_once(proposed_reserve_floor)
+                home_load_floors = self._build_home_load_floor_slots(
+                    reference_result,
+                    applied_floor=(
+                        proposed_reserve_floor
+                        if proposed_reserve_floor is not None
+                        else self._config.backup_reserve
+                    ),
+                    solar_forecast=solar_forecast,
+                    load_forecast=load_forecast,
+                )
+                if home_load_floors is not None:
+                    rerun_result = await _run_optimizer_once(
+                        min(home_load_floors),
+                        export_reserve_floor=list(home_load_floors),
+                    )
+                else:
+                    rerun_result = await _run_optimizer_once(proposed_reserve_floor)
                 # Before a cheap or free refill window, try the same solve with
                 # the Auto-Apply floor eased to what the window can refill. The
                 # eased plan replaces the normal one only if it still refills.
@@ -10937,6 +11010,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     rerun_prepare_floor = (
                         list(pre_refill_plan.floors)
                         if pre_refill_plan is not None
+                        else list(home_load_floors)
+                        if home_load_floors is not None
                         else applied_reserve_floor
                     )
                     self._optimizer.update_config(backup_reserve=applied_reserve_floor)

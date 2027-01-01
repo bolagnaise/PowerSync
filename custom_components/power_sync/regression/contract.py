@@ -44,8 +44,8 @@ STATE_FIELDS = (
     "allow_greedy_fallback", "backup_reserve", "capacity_kwh", "capacity_wh",
     "charge_efficiency",
     "discharge_efficiency", "dt_hours", "economic_round_trip_efficiency",
-    "efficiency", "ev_shared_circuit_kw", "export_reserve_floor",
-    "export_reserve_floor_slots",
+    "efficiency", "ev_shared_circuit_kw", "export_reservation_base",
+    "export_reserve_floor", "export_reserve_floor_slots",
     "grid_charge_soc_cap", "hardware_reserve", "hardware_reserve_known",
     "horizon_hours", "interval_minutes", "max_battery_export_kw",
     "max_battery_export_w", "max_charge_kw", "max_charge_w", "max_discharge_kw",
@@ -61,11 +61,12 @@ STATE_FIELDS = (
 OPTIONAL_STATE = frozenset((
     "_acquisition_cost_known_zero", "_initial_solar_energy_kwh", "_relaxing",
     "_soc_target_bounds", "allow_greedy_fallback", "ev_shared_circuit_kw",
-    "solar_fill_export_limit_kw",
+    "export_reservation_base", "solar_fill_export_limit_kw",
 ))
 # These are intentionally mutated by optimize(), not concurrent configuration.
 SOLVE_MUTATIONS = (OPTIONAL_STATE - {
-    "allow_greedy_fallback", "ev_shared_circuit_kw", "solar_fill_export_limit_kw",
+    "allow_greedy_fallback", "ev_shared_circuit_kw", "export_reservation_base",
+    "solar_fill_export_limit_kw",
 }) | {
     "_last_grid_export_limits_w", "_below_reserve_recovery_target",
 }

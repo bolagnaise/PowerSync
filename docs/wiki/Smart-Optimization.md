@@ -329,6 +329,15 @@ midnight, this morning's exports are limited by the home load left until solar
 or grid charging starts. The coming evening's allowance applies once those
 morning exports have finished.
 
+The solver also holds back energy for later home use that would cost more to
+import than the export earns. It measures that from your selected minimum and
+then uses the higher of the two floors, so the same home load is not held twice.
+
+When a night has more than one export window, the plan lets the floor fall with
+the home load still to come, so a later window can go closer to your minimum.
+The Calculated Reserve shown is the single floor for the export window in front;
+it is recalculated as each window passes.
+
 #### Lower floor before cheap or free charging
 
 On the day of a cheap or free grid-charge window, the Calculated Reserve eases

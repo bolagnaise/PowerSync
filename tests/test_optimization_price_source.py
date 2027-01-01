@@ -2666,7 +2666,11 @@ def test_optional_second_pass_failure_keeps_previous_completed_schedule_price_pa
         ):
             # Keep the production guard and awaited solve. The injected
             # failure happens before overlays or plan publication can run.
-            boundaries.append(ast.If(test=node.test, body=[node.body[0]], orelse=[]))
+            solve = next(
+                child for child in node.body
+                if any(isinstance(inner, ast.Await) for inner in ast.walk(child))
+            )
+            boundaries.append(ast.If(test=node.test, body=[solve], orelse=[]))
         elif isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Attribute) and target.attr in {
                 "_current_schedule", "_last_optimizer_result"
@@ -2681,10 +2685,11 @@ def test_optional_second_pass_failure_keeps_previous_completed_schedule_price_pa
     assert sum(
         isinstance(node, ast.Assign) and isinstance(node.value, ast.Await)
         for boundary in boundaries for node in ast.walk(boundary)
-    ) == 1
+    ) == 2  # one solve, with or without the overnight floor slots
     function = ast.parse(
         "async def publish(self, result, _run_optimizer_once, import_prices, export_prices):\n"
         "    proposed_reserve_floor = 0.3\n"
+        "    home_load_floors = None\n"
         "    used_reference_override = False\n"
     ).body[0]
     function.body.extend(boundaries)

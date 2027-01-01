@@ -1330,6 +1330,9 @@ class BatteryOptimizer:
         self._below_reserve_recovery_target: float | None = None
         self.export_reserve_floor: float = 0.0
         self.export_reserve_floor_slots: list[float] | None = None
+        # The user's own minimum when backup_reserve is an Auto-Apply floor
+        # that already contains forecast home load. None means it does not.
+        self.export_reservation_base: float | None = None
         self._active_grid_export_limits_w: list[float | None] | None = None
         # Reconciliation runs after ``optimize`` has restored solve-local state.
         # Retain only the most recent normalized slot caps so post-solve schedule
@@ -1574,6 +1577,24 @@ class BatteryOptimizer:
             0.0,
             min(1.0, float(getattr(self, "export_reserve_floor", 0.0) or 0.0)),
             max(0.0, min(1.0, float(slot_floor or 0.0))),
+        )
+
+    def _future_export_protection_ratio(
+        self,
+        export_floor: float,
+        reserved_kwh: float,
+    ) -> float:
+        """Return the SOC a generic export must leave for later home load.
+
+        An Auto-Apply floor is the user's minimum plus forecast home load, and
+        the reservation covers that same load. Stack the reservation on the
+        user's minimum and keep the higher floor, so load is not held twice.
+        """
+        base = getattr(self, "export_reservation_base", None)
+        base = export_floor if base is None else min(export_floor, max(0.0, base))
+        return min(
+            1.0,
+            max(export_floor, base + reserved_kwh / self.capacity_kwh),
         )
 
     def _configured_export_reserve_floor_for_range(self, start: int, end: int) -> float:
@@ -5585,10 +5606,9 @@ class BatteryOptimizer:
                     periods[t].end,
                 ),
             )
-            future_protected_energy_kwh[t] = min(
-                cap,
-                period_export_floor * cap
-                + future_self_consumption_reservations[t],
+            future_protected_energy_kwh[t] = cap * self._future_export_protection_ratio(
+                period_export_floor,
+                future_self_consumption_reservations[t],
             )
         future_reservation_active = any(future_reservation_periods)
         future_solar_reservation_active = future_reservation_active and any(
@@ -9813,9 +9833,9 @@ class BatteryOptimizer:
             )
             if not _generic_future_reservation_slot(t):
                 return base_floor
-            return min(
-                1.0,
-                base_floor + future_self_consumption_reservations[t] / cap,
+            return self._future_export_protection_ratio(
+                base_floor,
+                future_self_consumption_reservations[t],
             )
 
         future_reservation_slots = [
@@ -12098,8 +12118,16 @@ class BatteryOptimizer:
                     min_export_premium = cur_import / eff + 0.02  # +2c/kWh buffer
                     # Look ahead up to 6 hours for a worthwhile export window
                     lookahead = min(n, t + 6 * 60 // self.interval_minutes)
+                    # Per-slot floors can sit above the solve reserve. A window
+                    # this SOC cannot export into is no reason to hold.
                     best_export = max(
-                        (export_prices[k] for k in range(t, lookahead)),
+                        (
+                            export_prices[k]
+                            for k in range(t, lookahead)
+                            if soc
+                            > self._configured_export_reserve_floor_for_range(k, k + 1)
+                            + 0.05
+                        ),
                         default=0,
                     )
                     if best_export >= min_export_premium:

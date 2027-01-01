@@ -5346,6 +5346,56 @@ def test_generic_export_reserves_only_forecast_future_load_energy(
     )
 
 
+@pytest.mark.parametrize("use_fallback", [False, True])
+@pytest.mark.parametrize(
+    ("auto_floor", "expected_floor"),
+    [
+        # Manual 20% plus the 1 kWh (10%) overnight load is 30%.
+        (0.20, 0.30),
+        (0.30, 0.30),
+        # A higher Auto-Apply floor still wins over the reservation.
+        (0.40, 0.40),
+    ],
+)
+def test_auto_apply_floor_does_not_reserve_the_same_home_load_twice(
+    battery_optimizer_module, monkeypatch, use_fallback, auto_floor, expected_floor,
+):
+    """ticket-244: a 30% bridge floor plus the same load held back 45%."""
+    if use_fallback:
+        monkeypatch.setattr(battery_optimizer_module, "HIGHS_AVAILABLE", False)
+    optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=10000,
+        max_charge_w=5000,
+        max_discharge_w=5000,
+        efficiency=1.0,
+        backup_reserve=auto_floor,
+        hardware_reserve=0.0,
+        interval_minutes=5,
+        horizon_hours=3,
+        terminal_weight=0.0,
+    )
+    optimizer.export_reservation_base = 0.20
+    n = 36
+    export_slots = 18
+    result = optimizer.optimize(
+        import_prices=[0.10] * export_slots + [0.50] * (n - export_slots),
+        export_prices=[0.40] * export_slots + [0.0] * (n - export_slots),
+        solar_forecast=[0.0] * n,
+        load_forecast=[0.0] * export_slots + [1.0] * 12 + [0.0] * 6,
+        current_soc=0.80,
+        acquisition_cost_kwh=0.0,
+        allow_battery_export=[True] * export_slots + [False] * (n - export_slots),
+    )
+
+    assert (result.solver_used == "highs") is not use_fallback
+    assert result.future_export_protection_floor_slots[:export_slots] == pytest.approx(
+        [expected_floor] * export_slots, abs=1e-6,
+    )
+    assert sum(result.battery_to_grid_w) / 12000.0 == pytest.approx(
+        (0.80 - expected_floor) * 10.0, abs=0.02
+    )
+
+
 @pytest.mark.parametrize("allow_grid_charge", [False, True])
 @pytest.mark.parametrize("efficiency", [1.0, 0.9])
 def test_low_soc_solar_refill_can_fund_protected_evening_export(
@@ -5914,6 +5964,31 @@ def test_planned_export_window_survives_far_horizon_import_refresh(
     assert after.lp_stats["battery_export_constraints"][
         "future_export_budget_kwh"
     ] == pytest.approx(8.0, abs=1e-6)
+
+
+def test_low_soc_is_not_held_for_a_window_its_slot_floor_forbids(
+    battery_optimizer_module,
+):
+    """A lower solve reserve with per-slot floors must not buy a useless hold."""
+    optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=54000, max_charge_w=10000, max_discharge_w=10000,
+        backup_reserve=0.15, hardware_reserve=0.05,
+        interval_minutes=5, horizon_hours=12,
+    )
+    n = 144
+    window = [idx < 24 or 84 <= idx < 108 for idx in range(n)]
+    result = optimizer.optimize(
+        import_prices=[0.30] * n,
+        export_prices=[0.50 if on else 0.0 for on in window],
+        solar_forecast=[0.0] * n,
+        load_forecast=[0.78] * n,
+        current_soc=0.27,
+        allow_battery_export=window,
+        allow_grid_charge=False,
+        export_reserve_floor=[0.30] * 120 + [0.15] * 24,
+    )
+    assert result.feasible
+    assert not [a for a in result.schedule.actions if a.action == "idle"]
 
 
 def test_future_load_reservation_still_holds_load_dearer_than_the_feed_in(

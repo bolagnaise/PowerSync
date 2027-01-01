@@ -425,3 +425,67 @@ def test_cheaper_free_segment_joins_a_later_planned_charge():
     plan = _plan(actions, prices)
     assert plan is not None
     assert plan.windows[0].refill_floor == pytest.approx(1.0 - 0.7125 + prf.REFILL_MARGIN)
+
+
+# --- overnight: the applied floor falls with the home load still to come ---
+
+
+def _overnight_floors(**overrides):
+    # 19:00 to 09:00, 0.78 kW home load, solar surplus from 07:00.
+    start = datetime(2026, 12, 13, 19, 0, tzinfo=AEST)
+    slots = 14 * 12
+    actions = [
+        SimpleNamespace(
+            timestamp=start + timedelta(minutes=5 * idx),
+            action="self_consumption", battery_charge_w=0.0,
+        )
+        for idx in range(slots)
+    ]
+    values = dict(
+        actions=actions,
+        load_kw=[0.78] * slots,
+        solar_kw=[3.0 if idx >= 144 else 0.0 for idx in range(slots)],
+        applied_floor=0.30,
+        minimum_floor=0.15,
+        capacity_kwh=54.0,
+        efficiency=0.95,
+        interval_hours=5 / 60,
+    )
+    values.update(overrides)
+    return prf.build_home_load_floor_slots(**values)
+
+
+def test_ticket_244_later_windows_only_keep_the_load_still_to_come():
+    floors = _overnight_floors()
+
+    def _at(hours_after_seven_pm):
+        return floors[int(hours_after_seven_pm * 12) - 1]
+
+    assert _at(1) == pytest.approx(0.30)  # capped at the applied floor
+    assert _at(9.25) == pytest.approx(0.20)  # 04:15, 15% + 4.2% up
+    assert _at(12) == pytest.approx(0.15)  # the last slot before solar
+    assert all(0.15 - 1e-9 <= floor <= 0.30 for floor in floors)
+    assert floors[:144] == sorted(floors[:144], reverse=True)
+    assert floors[144:] == [0.30] * 24  # charging slots keep the applied floor
+
+
+def test_overnight_floor_is_unchanged_without_a_later_charge_or_a_raise():
+    assert _overnight_floors(solar_kw=[0.0] * 168) is None
+    assert _overnight_floors(applied_floor=0.15) is None
+    assert _overnight_floors(actions=[]) is None
+
+
+@pytest.mark.parametrize(("auto_apply", "manual", "hardware", "expected"), [
+    (True, 0.15, 0.0, 0.15), (True, 0.05, 0.20, 0.20),
+    (True, None, 0.0, None), (False, 0.15, 0.0, None),
+])
+def test_reservation_base_is_the_users_minimum_only_under_auto_apply(
+    opt_module, auto_apply, manual, hardware, expected,
+):
+    coordinator = opt_module.OptimizationCoordinator.__new__(
+        opt_module.OptimizationCoordinator
+    )
+    coordinator._auto_apply_reserve_enabled = auto_apply
+    coordinator._manual_backup_reserve = manual
+    coordinator._startup_backup_reserve = hardware * 100
+    assert coordinator._auto_apply_reservation_base() == expected

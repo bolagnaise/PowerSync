@@ -264,6 +264,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(
             _apply_auto_reserve_recommendation=committed_reserves.append,
             _reserve_ratio=lambda value, default: value,
             _build_pre_refill_floor_plan=lambda *args, **kwargs: None,
+            _build_home_load_floor_slots=lambda *args, **kwargs: None,
             _commit_pre_refill_export_floors=lambda *args: None,
             _last_zerohero_bonus_prices=[], _last_zerohero_bonus_cap_kwh=None,
             _last_zerocharge_bonus_prices=[], _last_zerocharge_bonus_cap_kwh=None,
@@ -336,6 +337,19 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(
                 assert expected.reserve_recommendation["applied_optimizer_reserve_percent"] == 20
 
     asyncio.run(run())
+
+
+def test_overnight_floor_slots_reach_the_solver_and_post_processing():
+    """ticket-244: later windows are solved and spread at the eased floors."""
+    source = _run_optimization_source()
+    assert re.search(
+        r"rerun_result = await _run_optimizer_once\(\s*min\(home_load_floors\),"
+        r"\s*export_reserve_floor=list\(home_load_floors\),", source)
+    assert re.search(
+        r"else list\(home_load_floors\)\s*if home_load_floors is not None", source)
+    base = source.index("self._optimizer.export_reservation_base = (")
+    assert source.index("async def _run_optimizer_once(") < base
+    assert base < source.index("self._optimizer.optimize,")
 
 
 def test_planned_battery_loss_stays_inside_the_solve():

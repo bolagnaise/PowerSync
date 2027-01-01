@@ -20,6 +20,10 @@ day, a lower export floor that the window can still refill:
 The result only ever lowers the applied floor and never goes below the
 user's own minimum. It is pure: the coordinator feeds it plan and forecast
 data and applies the floors to the solve and the live export guard.
+
+``build_home_load_floor_slots`` is the overnight counterpart: it shapes the
+applied floor for later export windows of the plan. The live guard keeps the
+single applied floor, which every solve sizes for the window then in front.
 """
 from __future__ import annotations
 
@@ -34,6 +38,7 @@ SAME_PRICE_TOLERANCE = 0.005  # $/kWh; widen a planned charge to equal prices
 REFILL_MARGIN = 0.05  # SOC ratio kept spare for forecast and charge-rate error
 REFILL_TOLERANCE = 0.02  # SOC ratio a plan may miss the refill target by
 PLANNED_CHARGE_MIN_W = 100.0
+SOLAR_SURPLUS_MIN_KW = 0.1
 
 
 @dataclass(frozen=True)
@@ -231,6 +236,50 @@ def build_pre_refill_floor_plan(
     if not eased_windows:
         return None
     return PreRefillFloorPlan(floors=floors, windows=eased_windows)
+
+
+def build_home_load_floor_slots(
+    *,
+    actions: Sequence[Any],
+    load_kw: Sequence[float] | None,
+    solar_kw: Sequence[float] | None,
+    applied_floor: float,
+    minimum_floor: float,
+    capacity_kwh: float,
+    efficiency: float,
+    interval_hours: float,
+) -> list[float] | None:
+    """Let the Auto-Apply floor fall as the home uses the energy it holds.
+
+    The applied floor is sized for the end of the first export window. By a
+    later window in the same night the home has already used part of that
+    energy, so each slot only needs the user's minimum plus the net home load
+    still to come before the next charge. Slots at or after a charge, and
+    stretches with no later charge in the forecast, keep the applied floor.
+    Returns None when nothing can be lowered.
+    """
+    applied = max(0.0, min(1.0, float(applied_floor)))
+    minimum = max(0.0, min(applied, float(minimum_floor)))
+    if capacity_kwh <= 0 or interval_hours <= 0 or applied <= minimum + 1e-4:
+        return None
+    usable_kwh = capacity_kwh * max(0.001, min(1.0, float(efficiency)))
+
+    floors = [applied] * len(actions)
+    bridge_kwh: float | None = None  # None until a later charge is seen
+    for idx in range(len(actions) - 1, -1, -1):
+        net_kw = max(0.0, _value(load_kw, idx)) - max(0.0, _value(solar_kw, idx))
+        charge_w = _value([getattr(actions[idx], "battery_charge_w", 0.0)], 0)
+        if charge_w > PLANNED_CHARGE_MIN_W or -net_kw > SOLAR_SURPLUS_MIN_KW:
+            bridge_kwh = 0.0
+            continue
+        if bridge_kwh is None:
+            continue
+        # Whole percent, rounded up like the applied floor the live guard uses.
+        floor = math.ceil((minimum + bridge_kwh / usable_kwh) * 100 - 1e-9) / 100
+        floors[idx] = min(applied, floor)
+        # Slot idx's own load runs after an export in slot idx - 1.
+        bridge_kwh += max(0.0, net_kw) * interval_hours
+    return floors if min(floors, default=applied) < applied - 1e-4 else None
 
 
 def plan_meets_refill(
