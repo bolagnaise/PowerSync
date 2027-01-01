@@ -7,6 +7,7 @@ import asyncio
 import importlib
 import logging
 import sys
+import time
 import types
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -10199,6 +10200,68 @@ def test_full_powerwall_on_tariff_control_keeps_the_free_charge(opt_module):
     assert holds == [] and battery.restore_normal_calls == 0
     assert len(battery.force_charge_calls) == 1
     assert coordinator._last_executed_action == 'charge'
+
+
+def _faulted_auto_site(opt_module, **kwargs):
+    """Ticket-276: Automatic in its Tariff hour after a failed gateway command."""
+    site = _full_free_import_site(opt_module, method='auto', hold_result=False, **kwargs)
+    coordinator, _battery, _state, _holds, runtime = site
+    runtime['powerwall_local_gateway_fault_until'] = time.monotonic() + 3600
+    coordinator._current_schedule = SimpleNamespace(actions=[_full_charge_action()])
+    return site
+
+
+def test_full_powerwall_keeps_tariff_charge_while_automatic_cannot_hold(opt_module):
+    """Blocking both the hold and the charge let the battery feed the home."""
+    coordinator, battery, _state, holds, _runtime = _faulted_auto_site(opt_module)
+    action = coordinator._current_schedule.actions[0]
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert holds == [] and battery.restore_normal_calls == 0
+    assert [call[1] for call in battery.force_charge_calls] == [0]  # Tariff, not watts.
+    assert coordinator._last_executed_action == 'charge'
+    assert coordinator.full_powerwall_tariff_charge_allowed() is True
+
+
+def test_full_powerwall_tariff_charge_stays_on_while_running(opt_module):
+    coordinator, battery, state, _holds, _runtime = _faulted_auto_site(opt_module)
+    state.update(active=True, type='charge', source='optimizer', power_w=0, native_tariff_force=True)
+    action = coordinator._current_schedule.actions[0]
+    for _ in range(2):
+        asyncio.run(coordinator._execute_optimizer_action(action))
+    assert battery.restore_normal_calls == 0 and state['active']
+
+
+def test_refused_full_tariff_charge_is_tried_once_per_interval(opt_module):
+    coordinator, battery, _state, _holds, _runtime = _faulted_auto_site(opt_module)
+    attempts = []
+
+    async def refused(**kwargs):
+        attempts.append(kwargs)
+        return False
+
+    battery.force_charge = refused
+    action = coordinator._current_schedule.actions[0]
+    for _ in range(4):
+        asyncio.run(coordinator._execute_optimizer_action(action))
+    assert len(attempts) == 1
+    assert battery.restore_normal_calls == 1
+    assert coordinator._last_executed_action == 'self_consumption'
+
+
+@pytest.mark.parametrize('case', ['paid', 'cap', 'no_fault', 'local'])
+def test_full_tariff_charge_needs_free_import_full_cap_and_a_fault(opt_module, case):
+    coordinator, battery, _state, _holds, runtime = _faulted_auto_site(
+        opt_module, price=0.05 if case == 'paid' else -0.1)
+    if case == 'cap':
+        coordinator._config.grid_charge_soc_cap = 0.8
+    if case == 'no_fault':
+        runtime.pop('powerwall_local_gateway_fault_until')
+    if case == 'local':
+        coordinator._entry.data['tesla_control_method'] = 'local'
+    assert coordinator.full_powerwall_tariff_charge_allowed() is False
+    asyncio.run(coordinator._execute_optimizer_action(coordinator._current_schedule.actions[0]))
+    assert battery.force_charge_calls == []
+    assert coordinator._last_executed_action == 'self_consumption'
 
 
 def _preserve_site(opt_module, *, soc=100, method='local', price=0.30):

@@ -56,6 +56,13 @@ def test_native_max_cannot_erase_current_permissions_or_site_limits(changes,reas
     assert not result.eligible and result.reason==reason
 
 
+def test_full_battery_is_admitted_only_to_hold_it_at_a_full_ceiling():
+    assert eligible(soc=100,hold_full_battery=True).eligible
+    for changes in ({'soc':60,'soc_cap':60},{'soc':101},{'soc':100,'soc_cap':80},{'soc':None}):
+        assert eligible(hold_full_battery=True,**changes).reason=='charge_soc_limit_reached_or_unknown'
+    assert not eligible(soc=100,hold_full_battery=True,control_permitted=False).eligible
+
+
 def test_blank_import_limit_is_unlimited_and_zero_blocks_charging():
     assert eligible(native_import_max_w=None,software_import_max_w=None).eligible
     # A saved 0 W means no grid import, so full-rate grid charging is refused.

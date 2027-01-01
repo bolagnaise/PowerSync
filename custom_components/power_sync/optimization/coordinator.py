@@ -14988,6 +14988,47 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         publish_optimizer_action(self, action, "runtime_target", "idle")
         return True
 
+    def full_powerwall_tariff_charge_allowed(self, action: Any | None = None) -> bool:
+        """True when Automatic must keep a free charge on at 100%.
+
+        After a failed or refused gateway command Automatic uses Tariff and
+        cannot send the 0 W hold. Blocking the Tariff charge as well left a
+        full Powerwall supplying the home during free or negative import
+        (ticket-276). Explicit Tariff control already keeps that charge on.
+        """
+        if action is None:
+            action = self._get_current_action()
+        if (
+            getattr(action, "action", None) != "charge"
+            or self._powerwall_control_method() != "auto"
+            or self._soc_ratio(getattr(self._config, "grid_charge_soc_cap", 1.0), 1.0) < 0.999
+            or not self._current_import_price_is_free(action)
+        ):
+            return False
+        from ..powerwall_local.control_method import gateway_fault_active
+        return gateway_fault_active(self._powerwall_runtime())
+
+    def _keep_full_powerwall_tariff_charge(self, action: Any) -> bool:
+        """Start that charge once per interval, then keep it while it runs."""
+        if (
+            not self.full_powerwall_tariff_charge_allowed(action)
+            # The current plan must already command Tariff, not local watts.
+            or self._powerwall_service_power("charge", 1, fast_window=False) != 0
+        ):
+            return False
+        if (self._get_active_force_state() or {}).get("active"):
+            return True
+        slot = getattr(action, "timestamp", None)
+        if slot is not None and getattr(self, "_full_tariff_charge_slot", None) == slot:
+            return False  # Refused in this interval; self-consumption stands.
+        self._full_tariff_charge_slot = slot
+        _LOGGER.info(
+            "Optimizer: Powerwall full and the 0 W hold is unavailable after a "
+            "gateway fault; keeping the Tariff charge on so the grid supplies the "
+            "home while import is free or negative"
+        )
+        return True
+
     async def _hold_for_ev_preserve_at_charge_cap(
         self, battery, action: Any, demand_protected: bool
     ) -> bool:
@@ -15048,6 +15089,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if self._full_battery_hold_active():
                         # Do not swap the hold for a charge over standby losses.
                         return soc >= 0.97, soc, cap
+                    if soc >= cap and self._keep_full_powerwall_tariff_charge(action):
+                        return False, soc, cap
                 return soc >= cap - (0.0001 if cap < 0.999 else 0), soc, cap
         full_soc = self._goodwe_full_charge_blocks_curtailment()
         if full_soc is not None:

@@ -39594,6 +39594,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     and local_battery_dispatch_configured(config)
                     and not _is_monitoring_mode())
 
+        def full_charge_allowed():
+            allowed = getattr(_local_powerwall_runtime.get("optimization_coordinator"),
+                              "full_powerwall_tariff_charge_allowed", None)
+            return callable(allowed) and allowed() is True
+
         async def normal_tariff_source():
             configured = site_config()
             result = await _handle_sync_tou_internal(None, build_only=True)
@@ -39612,7 +39617,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             normal_tariff_source=normal_tariff_source,
             normal_tariff_allowed=normal_tariff_allowed,
             tariff_park_allowed=tariff_park_allowed,
-            powersync_force_tariff=_is_powersync_force_tariff)
+            powersync_force_tariff=_is_powersync_force_tariff,
+            full_charge_allowed=full_charge_allowed)
         current = NativeMaxChargeSession(adapter, _native_max_store, changed=changed)
         await current.load()
         if not _local_powerwall_generation_current():

@@ -31,12 +31,15 @@ def native_max_charge_eligibility(*, source: str, requested_power_w,
         native_import_max_w, native_import_known: bool, pending_ev_w,
         native_ev_active: bool, grid_charging_allowed: bool,
         grid_connected: bool, soc, soc_cap, evidence_fresh: bool,
-        control_permitted: bool, ev_coexistence: bool = False) -> NativeMaxChargeEligibility:
+        control_permitted: bool, ev_coexistence: bool = False,
+        hold_full_battery: bool = False) -> NativeMaxChargeEligibility:
     """Select deliberate native Max; never convert a precise generation.
 
     A finite software site-import cap requires a fresh native cap no higher
     than it. No nominal output rating or inferred AC rating supplies a
     charge-power bound. The positive planning setting remains unchanged.
+    ``hold_full_battery`` admits a battery already at a 100% ceiling, so the
+    charge keeps it from supplying the home; lower ceilings still refuse.
     """
     def denied(reason):
         return NativeMaxChargeEligibility(False, reason)
@@ -67,7 +70,9 @@ def native_max_charge_eligibility(*, source: str, requested_power_w,
             and (pending is None or pending != 0 or native_ev_active is not False)):
         return denied("ev_demand_requires_local_control")
     level, ceiling = _number(soc), _number(soc_cap)
-    if level is None or ceiling is None or not 0 <= level < ceiling <= 100:
+    holding_full = hold_full_battery is True and level == ceiling == 100
+    if level is None or ceiling is None or not (
+            0 <= level < ceiling <= 100 or holding_full):
         return denied("charge_soc_limit_reached_or_unknown")
     if grid_connected is not True or grid_charging_allowed is not True:
         return denied("grid_charging_not_permitted")

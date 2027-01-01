@@ -54,7 +54,8 @@ class NativeMaxChargeAdapter:
                  read_export_rule=None, write_export_rule=None,
                  reconcile_managed=None, reconcile_timeout=20,
                  normal_tariff_source=None, normal_tariff_allowed=None,
-                 tariff_park_allowed=None, powersync_force_tariff=None):
+                 tariff_park_allowed=None, powersync_force_tariff=None,
+                 full_charge_allowed=None):
         self.client, self.identity = client, identity
         self.current_identity, self.policy, self.config = current_identity, policy, config
         self.read_tariff, self.upload, self.restorable = read_tariff, upload, restorable
@@ -70,6 +71,8 @@ class NativeMaxChargeAdapter:
         # Callable: is a readback one of this integration's own temporary
         # force tariffs (any session's)? Cleanup may replace those.
         self.powersync_force_tariff = powersync_force_tariff
+        # Callable: may an optimizer charge stay on at 100% (free import)?
+        self.full_charge_allowed = full_charge_allowed
         self.token = None
         self._grid_charge_ready = False
         self._snapshot = None
@@ -474,6 +477,9 @@ class NativeMaxChargeAdapter:
                     and config.get("optimization_allow_grid_charge") is True)),
                 grid_connected=snapshot.grid_status == "SystemGridConnected",
                 soc=snapshot.soc, soc_cap=config.get("optimization_grid_charge_soc_cap", 1)*100,
+                hold_full_battery=(self.planning_request is True
+                    and callable(self.full_charge_allowed)
+                    and self.full_charge_allowed() is True),
                 evidence_fresh=0 <= self.monotonic()-self._observed_at <= 5,
                 control_permitted=(authority_current := self.authority()))
             # Keep the precise runtime denial from the final authority fence;

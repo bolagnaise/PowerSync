@@ -1243,6 +1243,22 @@ async def test_native_charge_guard_retains_the_specific_admission_failure(setup,
 
 
 @pytest.mark.asyncio
+async def test_full_battery_charge_is_kept_only_for_an_allowed_optimizer_request(setup):
+    """Ticket-276: the live check is read on every guard, so it ends with the free price."""
+    s = setup
+    s.settings['powerwall_native_capacity_w'] = 14700
+    s.state.soc = 100
+    allowed = [True]
+    s.adapter.full_charge_allowed = lambda: allowed[0]
+    assert not await s.adapter.guard()  # A manual Max charge still stops at 100%.
+    s.adapter.planning_request = True
+    assert await s.adapter.guard()
+    allowed[0] = False
+    assert not await s.adapter.guard()
+    assert s.adapter.guard_denial_reason == 'charge_soc_limit_reached_or_unknown'
+
+
+@pytest.mark.asyncio
 async def test_structured_policy_denial_reaches_guard_and_safe_diagnostics(setup, caplog):
     s = setup
     policy = importlib.import_module('native_max_adapter_probe.powerwall_local.control_method')
