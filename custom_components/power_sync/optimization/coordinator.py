@@ -3760,7 +3760,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Each reference window is frozen from the manual-baseline schedule before
         Spread Export rewrites it. Bounded priority windows extend that episode;
         generic export permission does not, because a flat positive tariff may
-        leave export permitted for the entire forecast horizon.
+        leave export permitted for the entire forecast horizon. Windows after
+        the first window's next charge opportunity belong to a later cycle and
+        are left to the solves that run nearer to them.
         """
         if not self.auto_apply_reserve_enabled or getattr(result, "degraded", False):
             return
@@ -3831,12 +3833,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except (TypeError, ValueError, OverflowError):
                 return False
 
-        for raw_start, raw_end, boundary_source in reference_export_windows:
+        # The scalar floor governs the export running now, so it may only hold
+        # energy for the discharge cycle that export belongs to. After midnight
+        # the coming evening is also "today", but the battery recharges first.
+        cycle_end_idx: int | None = None
+        for raw_start, raw_end, boundary_source in sorted(
+            reference_export_windows, key=lambda window: int(window[0])
+        ):
             window_start = int(raw_start)
             if window_start < 0 or window_start >= slot_count:
                 continue
             if not _is_current_local_day(window_start):
                 continue
+            if cycle_end_idx is not None and window_start >= cycle_end_idx:
+                break
             window_end = max(window_start + 1, min(slot_count, int(raw_end)))
 
             next_charge_idx: int | None = None
@@ -3863,6 +3873,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             bridge_end = (
                 next_charge_idx if next_charge_idx is not None else slot_count
             )
+            if cycle_end_idx is None:
+                cycle_end_idx = bridge_end
             bridge_kwh = sum(
                 max(
                     0.0,

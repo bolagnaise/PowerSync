@@ -1946,6 +1946,68 @@ def test_auto_apply_forecast_bridge_uses_current_local_day_only(opt_module):
 
 
 @pytest.mark.parametrize(
+    ("now_hour", "export_hours", "expected_reserve", "expected_start_hour"),
+    [
+        # 01:00: overnight export until 03:00, then 4 h of home load to 07:00.
+        (1, {1, 2, 19, 20}, 25, 1),
+        # 05:00: only 1 h of home load is left before solar.
+        (5, {5, 19, 20}, 18, 5),
+        # 09:00: the evening export is next and needs the whole night.
+        (9, {19, 20}, 40, 19),
+    ],
+)
+def test_auto_apply_forecast_bridge_excludes_evening_after_recharge(
+    opt_module, now_hour, export_hours, expected_reserve, expected_start_hour
+):
+    """ticket-244: tonight's home load must not hold back this morning's export."""
+    coordinator = opt_module.OptimizationCoordinator.__new__(
+        opt_module.OptimizationCoordinator
+    )
+    coordinator._auto_apply_reserve_enabled = True
+    coordinator._manual_backup_reserve = 0.15
+    coordinator._startup_backup_reserve = 0
+    coordinator._config = opt_module.OptimizationConfig(
+        battery_capacity_wh=40000, backup_reserve=0.15, interval_minutes=60
+    )
+    coordinator._optimizer = SimpleNamespace(efficiency=1.0)
+
+    midnight = datetime(2026, 5, 4, tzinfo=timezone.utc)
+    start = midnight + timedelta(hours=now_hour)
+    opt_module.dt_util.now = lambda *_args, **_kwargs: start
+    opt_module.dt_util.as_local = lambda value: value
+    hours = range(now_hour, 36)
+    actions = [
+        opt_module.ScheduleAction(
+            timestamp=midnight + timedelta(hours=hour),
+            action="export" if hour in export_hours else "self_consumption",
+            power_w=5000 if hour in export_hours else 0,
+            soc=0.50,
+            battery_charge_w=0,
+            battery_discharge_w=5000 if hour in export_hours else 0,
+        )
+        for hour in hours
+    ]
+    schedule = opt_module.OptimizationSchedule(actions, 0, 0, start)
+    solar = [8.0 if 7 <= hour % 24 < 18 else 0.0 for hour in hours]
+    result = SimpleNamespace(schedule=schedule, reserve_recommendation={})
+
+    coordinator._set_forecast_bridge_reserve_recommendation(
+        result,
+        coordinator._reference_export_bridge_windows(
+            schedule, [True] * len(actions), [False] * len(actions)
+        ),
+        solar,
+        [1.0] * len(actions),
+    )
+
+    recommendation = result.reserve_recommendation
+    assert recommendation["suggested_optimizer_reserve_percent"] == expected_reserve
+    assert recommendation["forecast_bridge_export_window_start"] == (
+        midnight + timedelta(hours=expected_start_hour)
+    ).isoformat()
+
+
+@pytest.mark.parametrize(
     "unknown_timestamp",
     [None, datetime(2026, 5, 4, 0, 30)],
 )

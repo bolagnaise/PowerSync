@@ -324,6 +324,11 @@ that begin on the current local calendar day can raise it. A future-day export
 episode is recalculated when that local day begins, so tomorrow's forecast load
 cannot block an eligible export today.
 
+Only exports before the battery's next forecast charge count together. After
+midnight, this morning's exports are limited by the home load left until solar
+or grid charging starts. The coming evening's allowance applies once those
+morning exports have finished.
+
 #### Lower floor before cheap or free charging
 
 On the day of a cheap or free grid-charge window, the Calculated Reserve eases
