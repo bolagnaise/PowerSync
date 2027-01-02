@@ -1046,10 +1046,12 @@ class LocalBatteryDispatch:
         return snapshot, observed_at
 
     async def _write(self, *, retry_stale_snapshot=False) -> float:
+        was_cloud = self._cloud_route()
         try:
             return await self._write_once(retry_stale_snapshot=retry_stale_snapshot)
         except (_StaleRenewalTelemetry, ControlTelemetryExpired):
-            if not retry_stale_snapshot or not self.allowed(self._mode):
+            switched = not was_cloud and self._cloud_route()
+            if not (retry_stale_snapshot or switched) or not self.allowed(self._mode):
                 raise
             remaining = self._deadline - time.monotonic()
             if self._target_basis == "battery_output":
@@ -1142,6 +1144,7 @@ class LocalBatteryDispatch:
             previous_lease_bound = self._lease_possible_until
             self._lease_possible_until = max(previous_lease_bound,
                 time.time() + self._signature_ttl() + _LEASE_BOUND_MARGIN_SECONDS + remaining)
+            was_cloud = self._cloud_route()
             try:
                 if self._target_basis == "battery_output":
                     async def stage(expires_at):
@@ -1165,7 +1168,11 @@ class LocalBatteryDispatch:
                 else:
                     accepted = await self.client.dispatch_battery_power(watts, remaining)
             except ControlTelemetryExpired as err:
-                if retry_stale_snapshot:
+                # The first dispatch after a restart can be refused locally,
+                # then outlive its sample while Remote Service Access opens for
+                # the cloud route. Nothing ran: _write samples again and sends
+                # it through the cloud at once (ticket-276).
+                if retry_stale_snapshot or (not was_cloud and self._cloud_route()):
                     raise
                 raise DispatchCommandFailed("Local battery dispatch stopped before submission") from err
             except Exception as err:

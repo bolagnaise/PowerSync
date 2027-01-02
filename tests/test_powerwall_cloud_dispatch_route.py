@@ -631,3 +631,97 @@ async def test_a_window_opened_for_a_dispatch_that_never_started_is_closed():
     assert relay.remote_service_opened_by_powersync is False
     await transport.close_remote_service(DIN)  # nothing of ours left to close
     assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS, 0]
+
+
+# --- First 0 W hold after a restart (ticket-276) ------------------------------
+
+def _first_hold(monkeypatch, *, toggle_seconds, cloud):
+    """A fresh controller whose first 0 W hold is refused locally.
+
+    Opening Remote Service Access takes ``toggle_seconds`` of monotonic time.
+    """
+    import time as real_time
+    offset = [0.0]
+    monkeypatch.setattr(battery_dispatch, "time", SimpleNamespace(
+        monotonic=lambda: real_time.monotonic() + offset[0], time=real_time.time))
+    transport, relay, sent, _clock = _routed_transport(
+        {"rsa": _rsa_accepted(), "dispatch": _refused_envelope()}, cloud)
+    local = transport.post_v1r.side_effect
+
+    async def slow_toggle(envelope, din, **kwargs):
+        if transport_pb2.MessageEnvelope.FromString(envelope).HasField("authorization"):
+            offset[0] += toggle_seconds
+        return await local(envelope, din, **kwargs)
+
+    transport.post_v1r = AsyncMock(side_effect=slow_toggle)
+
+    class Client:
+        snapshots = 0
+        dispatch_route = property(lambda self: transport.dispatch_route)
+        dispatch_signature_ttl_seconds = property(lambda self: transport.dispatch_signature_ttl_seconds)
+        last_dispatch_refusal = property(lambda self: _refusal())
+
+        async def get_snapshot(self):
+            self.snapshots += 1
+            return SimpleNamespace(
+                soc=100, backup_reserve_percent=20, battery_w=0, grid_w=1000,
+                load_w=1000, solar_w=0,
+                grid_status="SystemGridConnected", raw={})
+
+        async def prepare_dispatch_route(self):
+            await transport.prepare_dispatch_route(DIN)
+
+        async def close_remote_service(self):
+            await transport.close_remote_service(DIN)
+
+        async def dispatch_battery_power(self, watts, seconds, **kwargs):
+            return await transport.dispatch_battery_power(DIN, watts, seconds, **kwargs)
+
+        async def resume_battery_operation(self, **kwargs):
+            raise AssertionError("the hold was released")
+
+    client = Client()
+    config = {"optimization_max_charge_w": 5000, "optimization_max_discharge_w": 5000,
+              "optimization_max_grid_import_w": 15000, "optimization_max_grid_export_w": 5000}
+    controller = battery_dispatch.LocalBatteryDispatch(
+        client, lambda: config, lambda _mode: True, AsyncMock(), AsyncMock())
+    return controller, client, transport, relay, sent
+
+
+def _local_dispatches(transport):
+    return sum(transport_pb2.MessageEnvelope.FromString(call.args[0]).HasField("teg")
+               for call in transport.post_v1r.await_args_list)
+
+
+@pytest.mark.parametrize("toggle_seconds, snapshots", [(0.5, 1), (6, 2)])
+def test_first_hold_refused_locally_goes_through_the_cloud_in_the_same_attempt(
+        monkeypatch, toggle_seconds, snapshots):
+    async def run():
+        controller, client, transport, relay, sent = _first_hold(
+            monkeypatch, toggle_seconds=toggle_seconds,
+            cloud=[(200, _cloud_body(_accepted_envelope()))])
+        result = await controller.start("charge", 0, 600, target_basis="battery_output")
+        controller._task.cancel()
+        assert result["success"] is True and result["battery_power_w"] == 0
+        assert relay.local_refused is True
+        assert _local_dispatches(transport) == 1
+        assert len(sent) == 1  # one cloud command, never an expired one
+        assert client.snapshots == snapshots
+        assert _rsa_requests(transport, sent) == [cloud_mod.REMOTE_SERVICE_WINDOW_SECONDS]
+    asyncio.run(run())
+
+
+def test_a_stale_sample_on_the_cloud_route_is_not_retried_again(monkeypatch):
+    async def run():
+        controller, client, _transport_, relay, sent = _first_hold(
+            monkeypatch, toggle_seconds=6, cloud=[])
+        relay.local_refused = True  # not the first command any more
+
+        async def expired(*_args, **_kwargs):
+            raise battery_dispatch.ControlTelemetryExpired("aged out")
+        client.dispatch_battery_power = expired
+        controller._release = AsyncMock()
+        with pytest.raises(battery_dispatch.DispatchCommandFailed):
+            await controller.start("charge", 0, 600, target_basis="battery_output")
+        assert client.snapshots == 1 and sent == []
+    asyncio.run(run())
