@@ -34,6 +34,10 @@ _MIN_TARGET_W = 500
 _SETTLE_SECONDS = 180
 _FAILURE_BACKOFF_SECONDS = 1800
 _RELEASE_RETRY_SECONDS = 60
+# A price interval expires before the provider's next one has been fetched.
+# A running hold waits this long for it instead of switching off and on.
+_PRICE_GAP_SECONDS = 120
+_PRICE_REFRESH_SECONDS = 30
 
 
 class GoodWeImportHold:
@@ -57,6 +61,8 @@ class GoodWeImportHold:
         self._started_at: float | None = None
         self._blocked_until = 0.0
         self._release_retry_at = 0.0
+        self._negative_seen_at: float | None = None
+        self._price_refresh_at = 0.0
         self._stopped = False
 
     @property
@@ -93,6 +99,45 @@ class GoodWeImportHold:
 
     def eligible(self) -> bool:
         """True when price and battery call for buying, whoever owns the EMS."""
+        if not self._eligible_except_price():
+            return False
+        if self._price_calls_for_import():
+            return True
+        self._was_full = False
+        return False
+
+    def _price_calls_for_import(self) -> bool:
+        # A timestamped current retail interval only; never a wholesale feed.
+        price = self.data["solar_production_runtime"].price()
+        now = self._monotonic()
+        if price is not None:
+            self._negative_seen_at = now if price < 0 else None
+            return price < 0
+        # Between two intervals the price is unknown. Only a hold that is
+        # already running may bridge that gap, and only briefly.
+        return bool(
+            self.owned_target_w
+            and self._negative_seen_at is not None
+            and now - self._negative_seen_at <= _PRICE_GAP_SECONDS
+        )
+
+    def refresh_expired_price(self) -> None:
+        """Ask for the next price interval when only the price is missing.
+
+        The provider's own refresh timer is not aligned to price intervals, so
+        an expired price could otherwise stay in place for most of the next one.
+        """
+        now = self._monotonic()
+        if now < self._price_refresh_at or not self._eligible_except_price():
+            return
+        runtime = self.data["solar_production_runtime"]
+        if runtime.price() is None:
+            self._price_refresh_at = now + _PRICE_REFRESH_SECONDS
+            runtime.request_current_price()
+            if not self.owned_target_w:
+                self._was_full = False  # A new hold needs a full battery.
+
+    def _eligible_except_price(self) -> bool:
         runtime = self.data.get("solar_production_runtime")
         if self._stopped or not self.enabled or runtime is None or not self._allowed():
             return False
@@ -103,9 +148,7 @@ class GoodWeImportHold:
             return False  # Another PV stop already serves this price.
         if self.data.get("goodwe_curtail_export_uneconomic") is not True:
             return False  # Solar that can be sold is not stopped.
-        # A timestamped current retail interval only; never a wholesale feed.
-        price = runtime.price()
-        if price is None or price >= 0 or runtime.demand_protected():
+        if runtime.demand_protected():
             self._was_full = False
             return False
         data = self._telemetry()

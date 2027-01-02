@@ -77,6 +77,14 @@ class SolarProductionRuntime:
         }.get(provider)
         return current_import_price((retail,), datetime.now(timezone.utc))
 
+    def request_current_price(self):
+        """Fetch Amber's next interval now; other providers keep their own timing."""
+        if self.option(PRICE_ENTITY) or self.option("electricity_provider", "amber") != "amber":
+            return
+        coordinator = self.coordinators[0]
+        if coordinator is not None:
+            self.hass.async_create_task(coordinator.async_request_refresh())
+
     def grid_connected(self):
         now = datetime.now(timezone.utc)
         entity = self.option("solar_production_grid_connected_entity")

@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import sys
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace as NS
+from types import ModuleType, SimpleNamespace as NS
 
 import pytest
 
@@ -52,7 +53,7 @@ class Site:
             coordinator_data=self.telemetry, last_update_success=True,
         )
         self.data["solar_production_runtime"] = NS(
-            price=lambda: self.price, demand_protected=lambda: self.demand,
+            price=lambda: self.price, request_current_price=lambda: None, demand_protected=lambda: self.demand,
             manager=NS(owns_control=False),
         )
         hold_module = importlib.import_module("power_sync.goodwe_import_hold")
@@ -154,6 +155,9 @@ def test_lost_condition_releases_without_a_price_callback(env, route, change):
         site.price = 0.0
     elif change == "unknown":
         site.price = None
+        site.watch()
+        assert site.ems == (9, 9999)  # The next interval may still be coming.
+        site.clock += 121
     elif change == "demand":
         site.demand = True
     elif change == "battery":
@@ -331,3 +335,128 @@ def test_unconfirmed_release_keeps_ownership_and_retries(env, route):
     site.clock += 61
     site.watch()
     assert site.ems == (1, 321)
+
+
+class AmberFeed:
+    """Real retail-price reader over an Amber feed with expiring intervals."""
+
+    def __init__(self, site, monkeypatch, *, options=None):
+        storage = ModuleType("homeassistant.helpers.storage")
+        storage.Store = object
+        monkeypatch.setitem(sys.modules, "homeassistant.helpers.storage", storage)
+        module = importlib.import_module("power_sync.solar_production_runtime")
+        feed, self.now, self.next_price, self.refreshes = self, datetime(2027, 1, 2, 2, 42, tzinfo=timezone.utc), -14.4, 0
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return feed.now
+
+        monkeypatch.setattr(module, "datetime", Clock)
+        self.site, self.tasks = site, []
+        self.coordinator = NS(data={}, last_update_success=True, async_request_refresh=self.refresh)
+        runtime = object.__new__(module.SolarProductionRuntime)
+        runtime.hass = NS(async_create_task=self.tasks.append, states=NS(get=lambda _entity: None))
+        runtime.entry = NS(options={"electricity_provider": "amber", **(options or {})}, data={})
+        runtime.data = site.data
+        runtime.coordinators = (self.coordinator, None, None, None)
+        runtime.manager = NS(owns_control=False)
+        runtime.demand_protected = lambda: site.demand
+        site.data["solar_production_runtime"] = runtime
+        self.runtime = runtime
+        self.publish()
+
+    def publish(self):
+        start = self.now.replace(minute=self.now.minute - self.now.minute % 5, second=0)
+        self.coordinator.data = {"current": [{
+            "type": "CurrentInterval", "channelType": "general", "perKwh": self.next_price,
+            "startTime": start.isoformat(), "endTime": (start + timedelta(minutes=5)).isoformat(),
+        }]}
+
+    async def refresh(self):
+        self.refreshes += 1
+        if self.next_price is not None:
+            self.publish()
+
+    def advance(self, seconds):
+        self.now += timedelta(seconds=seconds)
+        self.site.clock += seconds
+
+    def tick(self):
+        self.site.watch()
+        while self.tasks:
+            asyncio.run(self.tasks.pop())
+
+
+def test_hold_survives_the_gap_between_two_negative_price_intervals(env, route, monkeypatch):
+    site = Site(env, route, "export_limit")
+    feed = AmberFeed(site, monkeypatch)
+    site.check()
+    writes = len([e for e in env.inverter.events if e[0] == "write"])
+    for _ in range(60):  # 15 minutes of 15-second checks
+        feed.advance(15)
+        feed.tick()
+        assert site.ems == (9, 9999)
+    assert len([e for e in env.inverter.events if e[0] == "write"]) == writes
+    assert feed.refreshes == 3  # Once per expired interval.
+
+
+def test_hold_ends_when_the_next_interval_is_not_negative(env, route, monkeypatch):
+    site = Site(env, route, "export_limit")
+    feed = AmberFeed(site, monkeypatch)
+    site.check()
+    feed.next_price = 0.0
+    feed.advance(175)
+    feed.tick()
+    feed.advance(15)
+    feed.tick()  # The old interval has expired; the new price is fetched.
+    assert site.ems == (9, 9999)
+    feed.advance(15)
+    feed.tick()
+    assert site.ems == (1, 321)
+
+
+def test_hold_ends_when_the_next_interval_never_arrives(env, route, monkeypatch):
+    site = Site(env, route, "export_limit")
+    feed = AmberFeed(site, monkeypatch)
+    site.check()
+    feed.next_price = None
+    feed.advance(175)
+    feed.tick()
+    for _ in range(8):  # 120 seconds without a price
+        feed.advance(15)
+        feed.tick()
+        assert site.ems == (9, 9999)
+    feed.advance(15)
+    feed.tick()
+    assert site.ems == (1, 321)
+    assert feed.refreshes <= 5
+    site.check()
+    assert site.ems == (1, 321)  # An unknown price never starts a hold.
+
+
+def test_expired_price_is_refreshed_before_a_hold_can_start(env, route, monkeypatch):
+    site = Site(env, route, "export_limit")
+    feed = AmberFeed(site, monkeypatch)
+    feed.advance(200)
+    site.check()
+    assert site.hold.owned_target_w == 0
+    feed.tick()
+    site.check()
+    assert site.ems == (9, 9999)
+
+
+def test_price_refresh_is_limited_to_an_amber_feed_and_a_waiting_hold(env, monkeypatch):
+    site = Site(env, "direct", "export_limit")
+    feed = AmberFeed(site, monkeypatch)
+    site.data["goodwe_curtail_export_uneconomic"] = True
+    site.hold.refresh_expired_price()
+    assert feed.refreshes == 0  # Price is current.
+    feed.advance(200)
+    site.telemetry["battery_level"] = 90
+    site.hold.refresh_expired_price()
+    assert feed.refreshes == 0
+    site.telemetry["battery_level"] = 100
+    feed.runtime.entry.options["electricity_provider"] = "octopus"
+    site.hold.refresh_expired_price()
+    assert feed.refreshes == 0

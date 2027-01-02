@@ -34477,7 +34477,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         """
         entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
         import_hold = entry_data.get("goodwe_import_hold")
-        if import_hold is None or not import_hold.release_due():
+        if import_hold is None:
+            return
+        import_hold.refresh_expired_price()
+        if not import_hold.release_due():
             return
         control_lock = entry_data.setdefault("_goodwe_curtailment_lock", asyncio.Lock())
         async with control_lock:
