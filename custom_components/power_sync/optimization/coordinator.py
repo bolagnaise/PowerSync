@@ -1135,6 +1135,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._settings_reoptimize_task: asyncio.Task | None = None
         self._blocked_action_stop_task: asyncio.Task | None = None
         self._full_battery_hold_retry_task: asyncio.Task | None = None
+        self._full_battery_fill_task: asyncio.Task | None = None
+        self._full_battery_fill_slot: Any = None
+        self._local_soc_source: Any = None
+        self._local_soc_unsub: Callable[[], None] | None = None
         self._grid_charge_stopped_until_replan = False
         self._settings_reoptimize_requested = False
         self._economic_mode_revision = 0
@@ -8290,13 +8294,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 async with lock:
                     pass
 
+        self._stop_full_powerwall_watch()
         # In particular, join any deferred startup restore before shutdown
         # restores hardware. A cancelled startup operation may do async cleanup.
         pending_tasks = []
         for attr in (
             "_polling_task", "_initial_opt_task", "_deferred_restore_task",
             "_settings_reoptimize_task", "_blocked_action_stop_task",
-            "_full_battery_hold_retry_task",
+            "_full_battery_hold_retry_task", "_full_battery_fill_task",
             "_price_reoptimize_task",
             "_near_term_task",
         ):
@@ -15164,6 +15169,78 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.warning("Optimizer: full-battery hold retry failed: %s", err)
         self.async_set_updated_data(self.get_api_data())
 
+    def _watch_for_full_powerwall(self, local: Any) -> None:
+        """Follow local SOC so a charge that fills the Powerwall is noticed."""
+        if local is getattr(self, "_local_soc_source", None):
+            return
+        subscribe = getattr(local, "async_add_listener", None)
+        if not callable(subscribe):
+            return
+        self._stop_full_powerwall_watch()
+        self._local_soc_unsub = subscribe(self._on_local_powerwall_update)
+        self._local_soc_source = local
+
+    def _stop_full_powerwall_watch(self) -> None:
+        unsub = getattr(self, "_local_soc_unsub", None)
+        self._local_soc_unsub = self._local_soc_source = None
+        if unsub is not None:
+            unsub()
+
+    def _on_local_powerwall_update(self) -> None:
+        """Start the 0 W hold when a free charge fills the Powerwall.
+
+        The plan is otherwise next executed at the following interval, so the
+        full battery supplied the home for up to five minutes (ticket-276).
+        """
+        if (
+            getattr(self, "_last_executed_action", None) != "charge"
+            or not getattr(self, "_enabled", False)
+        ):
+            return
+        local = getattr(self, "_local_soc_source", None)
+        soc = getattr(getattr(local, "data", None), "soc", None)
+        if (
+            getattr(local, "last_update_success", False) is not True
+            or not isinstance(soc, (int, float))
+            or soc != 100
+        ):
+            return
+        action = self._get_current_action()
+        slot = getattr(action, "timestamp", None)
+        task = getattr(self, "_full_battery_fill_task", None)
+        if (
+            slot is None
+            or getattr(action, "action", None) != "charge"
+            or getattr(self, "_full_battery_fill_slot", None) == slot
+            or (task is not None and not task.done())
+            or self._powerwall_control_method() not in ("local", "auto")
+            or self._soc_ratio(getattr(self._config, "grid_charge_soc_cap", 1.0), 1.0) < 0.999
+            or self._should_disable_idle_schedule()
+            or not self._current_import_price_is_free(action)
+            # Automatic's Tariff fallback keeps its charge on; do not resend it.
+            or self.full_powerwall_tariff_charge_allowed(action)
+        ):
+            return
+        self._full_battery_fill_slot = slot  # One early check per interval.
+        self._full_battery_fill_task = self.hass.async_create_background_task(
+            self._hold_newly_full_powerwall(slot), "powersync_full_battery_hold"
+        )
+
+    @background_work
+    async def _hold_newly_full_powerwall(self, slot: Any) -> None:
+        """Re-run the current charge, whose normal checks replace it with a hold."""
+        if getattr(self._get_current_action(), "timestamp", None) != slot:
+            return
+        # This slot's charge was already accepted; let it be evaluated again.
+        self._boundary_execution = None
+        try:
+            await self._execute_cached_current_action_if_changed(allow_during_solve=True)
+        except OptimizerAccessLost:
+            return
+        except Exception as err:  # noqa: BLE001 - the next plan interval retries
+            _LOGGER.warning("Optimizer: full-battery hold failed: %s", err)
+        self.async_set_updated_data(self.get_api_data())
+
     def full_powerwall_tariff_charge_allowed(self, action: Any | None = None) -> bool:
         """True when Automatic must keep a free charge on at 100%.
 
@@ -15257,6 +15334,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 DOMAIN, {}
             ).get(getattr(self, "entry_id", None), {})
             local = (runtime.get("powerwall_local") or {}).get("coordinator")
+            self._watch_for_full_powerwall(local)
             stamp = getattr(local, "last_success_monotonic", None)
             raw_soc = getattr(getattr(local, "data", None), "soc", None)
             if (getattr(local, "last_update_success", False) is True

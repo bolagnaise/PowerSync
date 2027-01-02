@@ -10338,6 +10338,91 @@ def test_full_hold_retry_follows_the_current_plan(opt_module, monkeypatch, chang
     assert coordinator._last_executed_action == 'self_consumption'
 
 
+def _filling_site(opt_module, monkeypatch, *, soc=99.5, hold_result=True):
+    """A free charge accepted this interval, with local SOC updates followed."""
+    coordinator, battery, state, holds, runtime, action, _waits = _full_hold_retry_site(
+        opt_module, monkeypatch, hold_result)
+    local = runtime['powerwall_local']['coordinator']
+    listeners = []
+
+    def add_listener(update):
+        listeners.append(update)
+        return lambda: listeners.remove(update)
+
+    local.async_add_listener = add_listener
+    local.data.soc = soc
+    asyncio.run(coordinator._execute_cached_current_action_if_changed())
+    assert coordinator._last_executed_action == 'charge'
+    assert len(listeners) == 1 and holds == []
+    state.update(active=True, type='charge', source='optimizer', power_w=8174,
+                 powerwall_local_dispatch=True, power_target_basis='battery')
+    return coordinator, battery, holds, runtime, action, local, listeners
+
+
+def test_powerwall_filling_mid_interval_is_held_at_once(opt_module, monkeypatch):
+    """ticket-276: full at 12:52:42, but it fed the home until 12:55:13."""
+    coordinator, battery, holds, _runtime, _action, local, listeners = _filling_site(
+        opt_module, monkeypatch)
+    listeners[0]()
+    assert coordinator.hass.retries == []  # Not full yet.
+    local.data.soc = 100
+    listeners[0]()
+    asyncio.run(coordinator.hass.retries[0])
+    assert len(holds) == 1 and battery.restore_normal_calls == 1
+    assert coordinator._last_executed_action == 'idle'
+    assert coordinator._full_battery_hold_active()
+    # Later readings and the periodic refresh leave the hold alone.
+    listeners[0]()
+    asyncio.run(coordinator._execute_cached_current_action_if_changed())
+    assert len(holds) == 1 and len(coordinator.hass.retries) == 1
+    assert len(listeners) == 1
+    coordinator._stop_full_powerwall_watch()
+    assert listeners == []
+
+
+@pytest.mark.parametrize('change', [
+    'paid', 'no_idle', 'cap', 'plan', 'disabled', 'stale', 'tariff', 'fault'])
+def test_filling_powerwall_keeps_its_charge_when_no_hold_applies(
+        opt_module, monkeypatch, change):
+    coordinator, battery, holds, runtime, action, local, listeners = _filling_site(
+        opt_module, monkeypatch)
+    local.data.soc = 100
+    if change == 'paid':
+        coordinator._last_display_import_prices = [0.30]
+    elif change == 'no_idle':
+        coordinator._config.disable_idle_enabled = True
+    elif change == 'cap':
+        coordinator._config.grid_charge_soc_cap = 0.8
+    elif change == 'plan':
+        coordinator._current_schedule = SimpleNamespace(actions=[SimpleNamespace(
+            action='self_consumption', power_w=0, timestamp=action.timestamp)])
+    elif change == 'disabled':
+        coordinator._enabled = False
+    elif change == 'stale':
+        local.last_update_success = False
+    elif change == 'tariff':
+        coordinator._entry.data['tesla_control_method'] = 'tariff'
+    else:
+        coordinator._entry.data['tesla_control_method'] = 'auto'
+        runtime['powerwall_local_gateway_fault_until'] = time.monotonic() + 3600
+    listeners[0]()
+    assert coordinator.hass.retries == [] and holds == []
+    assert len(battery.force_charge_calls) == 1
+
+
+def test_refused_hold_on_a_filling_powerwall_uses_the_normal_retry(opt_module, monkeypatch):
+    coordinator, _battery, holds, _runtime, _action, local, listeners = _filling_site(
+        opt_module, monkeypatch, hold_result=RuntimeError('still exporting'))
+    local.data.soc = 100
+    for _ in range(3):
+        listeners[0]()
+        if len(coordinator.hass.retries) == 1:
+            asyncio.run(coordinator.hass.retries[0])
+    assert len(holds) == 1
+    assert len(coordinator.hass.retries) == 2  # The fill check, then the 60 s retry.
+    assert coordinator._last_executed_action == 'self_consumption'
+
+
 def test_other_zero_watt_hold_is_not_taken_for_the_full_battery_hold(opt_module):
     coordinator, _battery, state, _holds, _runtime = _full_free_import_site(opt_module)
     asyncio.run(coordinator._execute_optimizer_action(_full_charge_action()))
