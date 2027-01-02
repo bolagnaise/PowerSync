@@ -148,6 +148,46 @@ def ble_only_vin_for_prefix(config: Mapping[str, Any], prefix: str) -> str | Non
     )
 
 
+def _is_vin(value: Any) -> bool:
+    text = str(value or "").strip()
+    return len(text) == 17 and text.isalnum() and not text.isdigit()
+
+
+def ble_only_profile_prefix(
+    config: Mapping[str, Any],
+    vehicle_id: Any,
+    profile_ids: Sequence[Any],
+    resolved_prefixes: Sequence[str] | None = None,
+) -> str | None:
+    """Return the bridge that is the car of a saved VIN profile in BLE-only mode.
+
+    An explicit mapping decides. Without one, a single bridge and a single
+    saved VIN are the same car. Anything else stays unmatched.
+    """
+    mapped = ble_only_mapped_prefix(config, vehicle_id)
+    if mapped:
+        return mapped
+    if config.get(CONF_EV_PROVIDER) != EV_PROVIDER_TESLA_BLE or not _is_vin(vehicle_id):
+        return None
+    try:
+        if parse_tesla_ble_vehicle_mapping(config.get(CONF_TESLA_BLE_VEHICLE_MAPPING)):
+            return None
+    except TeslaBleMappingError:
+        return None
+    prefixes = (
+        configured_ble_prefixes(config)
+        if resolved_prefixes is None else list(resolved_prefixes)
+    )
+    vins = {str(item).strip().upper() for item in profile_ids if _is_vin(item)}
+    if (
+        len(configured_ble_prefixes(config)) != 1
+        or len(prefixes) != 1
+        or vins != {str(vehicle_id).strip().upper()}
+    ):
+        return None
+    return prefixes[0]
+
+
 def vehicle_ble_prefix(
     config: Mapping[str, Any],
     vehicle_vin: str | None,

@@ -19108,6 +19108,7 @@ class EVVehicleCommandView(HomeAssistantView):
             safe_configs = _safe_vehicle_charging_configs(
                 config_entry,
                 stored.get("vehicle_charging_configs", []),
+                self._hass,
             )
             for config in safe_configs:
                 if str(config.get("vehicle_id")) in wanted:
@@ -24095,6 +24096,7 @@ class EVLoadpointStatusView(HomeAssistantView):
             )
             from .automations.ev_ownership import (
                 EXTERNAL_CONTROL_POLICY_YIELD,
+                ble_only_bridge_id,
                 get_ev_last_commands,
                 get_ev_ownership,
                 get_ev_ownerships,
@@ -24127,6 +24129,16 @@ class EVLoadpointStatusView(HomeAssistantView):
             automation_store = entry_data.get("automation_store")
             stored_data = getattr(automation_store, "_data", {}) or {}
             vehicle_configs = stored_data.get("vehicle_charging_configs", [])
+            # A BLE-only car saved under its VIN is the bridge's row.
+            saved_ids = {item.get("vehicle_id") for item in vehicle_configs}
+            vehicle_configs = [
+                {**item, "vehicle_id": bridge_id}
+                if (bridge_id := ble_only_bridge_id(
+                    self._hass, self._config_entry,
+                    item.get("vehicle_id"), vehicle_configs,
+                )) and bridge_id not in saved_ids else item
+                for item in vehicle_configs
+            ]
             configured_vehicle_ids = tuple(
                 str(item.get("vehicle_id") or "").strip()
                 for item in vehicle_configs

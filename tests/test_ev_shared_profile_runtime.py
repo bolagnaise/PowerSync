@@ -77,7 +77,7 @@ def test_selected_shared_profile_supplies_generic_and_sigenergy_limits():
     namespace = {
         "__name__": "power_sync.automations.test_runtime",
         "__package__": "power_sync.automations",
-        "_safe_vehicle_charging_configs": lambda _entry, configs: [
+        "_safe_vehicle_charging_configs": lambda _entry, configs, _hass=None: [
             config for config in configs if isinstance(config, dict)
         ],
         "_vehicle_config_matches": lambda left, right: str(left) == str(right),

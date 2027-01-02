@@ -26561,3 +26561,33 @@ def test_missing_ev_draw_combines_with_the_site_ev_drift(
         live, current_kw, {"surplus_calculation": "grid_based", "household_buffer_kw": 0},
         ev_draw_missing_kw=missing_kw,
     ) == pytest.approx(expected)
+
+
+def test_ble_only_vin_and_bridge_are_one_loadpoint_for_scheduled():
+    """Ticket 278: Scheduled started a second session beside Solar Surplus."""
+    from power_sync.automations import ev_charging_planner as planner
+    from power_sync.automations.ev_ownership import claim_ev_ownership, release_ev_ownership
+
+    vin = "LRW3TEST000000278"
+    hass = _Hass([_State("binary_sensor.tesla_ble_status", "on")])
+    hass.data["power_sync"]["entry-1"]["automation_store"]._data[
+        "vehicle_charging_configs"
+    ] = [{"vehicle_id": vin}]
+    entry = _Entry()
+    entry.options = {
+        "ev_provider": actions.EV_PROVIDER_TESLA_BLE,
+        "tesla_ble_entity_prefix": "tesla_ble",
+    }
+    actions._dynamic_ev_state.pop(entry.entry_id, None)
+    canonical = actions._canonical_dynamic_tesla_vehicle_id
+    assert canonical(hass, entry, vin) == canonical(hass, entry, "ble_tesla_ble") == "ble_tesla_ble"
+
+    claim_ev_ownership(hass, entry, canonical(hass, entry, vin), owner_mode="solar_surplus")
+    assert planner.ScheduledChargingExecutor(hass, entry)._tesla_owner_groups() == {
+        "ble_tesla_ble": ["solar_surplus"]
+    }
+    release_ev_ownership(hass, entry, "ble_tesla_ble")
+
+    # A session already running under the VIN keeps that id until it ends.
+    claim_ev_ownership(hass, entry, vin, owner_mode="manual")
+    assert canonical(hass, entry, vin) == vin

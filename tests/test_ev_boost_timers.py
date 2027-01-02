@@ -136,7 +136,9 @@ class BoostHarness:
         self.canonical = compile_node(
             source_node(ROOT / "automations/actions.py", "_canonical_dynamic_tesla_vehicle_id"),
             {
+                "__package__": "boost_timer_actual.automations",
                 "canonical_tesla_vehicle_id": mapping.canonical_tesla_vehicle_id,
+                "_dynamic_ev_state": self.states,
                 "_LOGGER": logging.getLogger(__name__),
             },
         )

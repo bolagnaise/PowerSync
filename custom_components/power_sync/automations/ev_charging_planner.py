@@ -61,6 +61,7 @@ from ..solar_surplus_config import (
 )
 from ..tesla_ble_mapping import (
     ble_only_mapped_prefix,
+    ble_only_profile_prefix,
     canonical_tesla_vehicle_id,
     coalesce_paired_vehicle_configs,
     configured_ble_prefixes,
@@ -7773,6 +7774,7 @@ class AutoScheduleExecutor:
                 vehicle_configs = _safe_vehicle_charging_configs(
                     self.config_entry,
                     stored_data.get("vehicle_charging_configs", []),
+                    self.hass,
                 )
                 selected_config = _effective_vehicle_charging_config(
                     vehicle_configs,
@@ -11455,8 +11457,14 @@ def _with_configured_charger_entities(
 def _safe_vehicle_charging_configs(
     config_entry: "ConfigEntry",
     raw_configs: Sequence[Mapping[str, Any]],
+    hass: Optional["HomeAssistant"] = None,
 ) -> list[dict[str, Any]]:
-    """Exclude ambiguous stale VIN profiles from multi-bridge BLE-only control."""
+    """Name saved BLE-only cars by their bridge, as every other mode does.
+
+    A car saved under its VIN but discovered as ``ble_<prefix>`` would hold two
+    sessions, each blind to the other. With several bridges, a VIN that is not
+    mapped to one of them is ambiguous and is left out.
+    """
     configs = [dict(config) for config in raw_configs if isinstance(config, Mapping)]
     opts = {
         **getattr(config_entry, "data", {}),
@@ -11464,11 +11472,10 @@ def _safe_vehicle_charging_configs(
     }
     from ..const import CONF_EV_PROVIDER, EV_PROVIDER_TESLA_BLE
 
-    if (
-        opts.get(CONF_EV_PROVIDER) != EV_PROVIDER_TESLA_BLE
-        or len(configured_ble_prefixes(opts)) <= 1
-    ):
+    if opts.get(CONF_EV_PROVIDER) != EV_PROVIDER_TESLA_BLE:
         return configs
+    single_bridge = len(configured_ble_prefixes(opts)) <= 1
+    resolved_prefixes = _configured_ble_prefixes(config_entry, None, hass=hass)
 
     safe_configs: list[dict[str, Any]] = []
     rejected_ids: list[str] = []
@@ -11480,14 +11487,24 @@ def _safe_vehicle_charging_configs(
             and vehicle_id.isalnum()
             and not vehicle_id.isdigit()
         )
-        mapped_prefix = ble_only_mapped_prefix(opts, vehicle_id) if is_stale_vin else None
+        if single_bridge and (
+            config.get("loadpoint_id")
+            or str(config.get("charger_type") or "tesla").lower() != "tesla"
+        ):
+            # Charged by another charger, so the bridge is not its loadpoint.
+            safe_configs.append(config)
+            continue
+        mapped_prefix = (
+            ble_only_profile_prefix(opts, vehicle_id, profile_ids, resolved_prefixes)
+            if is_stale_vin else None
+        )
         if mapped_prefix:
             # The owner mapped this VIN to a bridge, so its saved settings are
             # that bridge's. The bridge's own profile wins when both exist.
             if f"ble_{mapped_prefix}" not in profile_ids:
                 safe_configs.append({**config, "vehicle_id": f"ble_{mapped_prefix}"})
             continue
-        if is_stale_vin:
+        if is_stale_vin and not single_bridge:
             rejected_ids.append(vehicle_id)
             continue
         safe_configs.append(config)
@@ -11540,7 +11557,7 @@ def get_solar_surplus_vehicle_configs(
     # Telemetry-only provider profiles (BYD/Geely capacity metadata) are not
     # loadpoints: they must not replace the entry-configured charger fallback.
     configs = [
-        config for config in _safe_vehicle_charging_configs(config_entry, raw_configs)
+        config for config in _safe_vehicle_charging_configs(config_entry, raw_configs, hass)
         if config.get("provider_only") is not True
     ]
     if configs:
@@ -12212,6 +12229,7 @@ def _get_vehicle_charger_params(
             configs = _safe_vehicle_charging_configs(
                 config_entry,
                 stored_data.get("vehicle_charging_configs", []),
+                hass,
             )
             selected_config = _effective_vehicle_charging_config(
                 configs,
@@ -13015,6 +13033,7 @@ class PriceLevelChargingExecutor:
         raw_configs = _safe_vehicle_charging_configs(
             self.config_entry,
             stored.get("vehicle_charging_configs", []),
+            self.hass,
         )
         if _configured_charger_type(opts) == "ocpp" and not opts.get("generic_charger_enabled"):
             # A saved generic profile may outlive switching to OCPP. It is not

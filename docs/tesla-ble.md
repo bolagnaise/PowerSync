@@ -98,6 +98,11 @@ Wall Connector entry, so EV Battery Level and the dashboard are not left at
 `--%`. A connector that reports no VIN, or an unmapped VIN, still shows no
 battery level.
 
+With **Tesla BLE** as the only EV provider, PowerSync controls a car by its
+bridge. Settings saved under the car's VIN still apply: PowerSync uses your
+Tesla BLE vehicle mapping, or matches them itself when there is one bridge and
+one saved VIN. If settings exist under both names, the bridge's are used.
+
 An unavailable native cable sensor and an expired idle charging-state report do
 not establish that the car is plugged in. If native connectivity is also unknown,
 an expired home location is no longer presented as confirmed home presence.

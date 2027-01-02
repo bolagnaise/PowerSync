@@ -710,3 +710,99 @@ def test_only_an_unidentified_external_stop_is_held_back(monkeypatch, caplog, no
     assert coordinator._external_scheduled_stop_recent(
         None, "Outside schedule"
     ) is no_target
+
+
+# --- Ticket 278: one BLE-only car, saved under its VIN ---
+
+_T278_VIN = "LRW3TEST000000278"
+
+
+def _t278(profiles, mapping="", stored=None):
+    _install_registry_stubs()
+    entry = _Entry()
+    entry.options = {
+        "ev_provider": "tesla_ble",
+        "tesla_ble_entity_prefix": "tesla_ble",
+        "tesla_ble_vehicle_mapping": mapping,
+    }
+    hass = _Hass([
+        _State("binary_sensor.tesla_ble_status", "on"),
+        _State("sensor.tesla_ble_charging_state", "Stopped"),
+        _State("switch.tesla_ble_charger", "off"),
+    ])
+    data = {"vehicle_charging_configs": profiles, **(stored or {})}
+    hass.data = {"power_sync": {"entry-1": {
+        "automation_store": types.SimpleNamespace(_data=data),
+    }}}
+    return hass, entry, data
+
+
+@pytest.mark.parametrize("mapping", ["", f"{_T278_VIN}=tesla_ble"])
+def test_single_bridge_vin_profile_shares_the_discovered_loadpoint(mapping):
+    """Solar Surplus ran under the VIN and Scheduled under the bridge."""
+    hass, entry, stored = _t278(
+        [{"vehicle_id": _T278_VIN, "display_name": "Tesla", "max_amps": 16}], mapping,
+    )
+    discovered = asyncio.run(ev_planner.discover_all_tesla_vehicles(hass, entry))
+    solar = ev_planner.get_solar_surplus_vehicle_configs(hass, entry, stored)
+    assert [v["vin"] for v in discovered] == ["ble_tesla_ble"]
+    assert solar == [
+        {"vehicle_id": "ble_tesla_ble", "display_name": "Tesla", "max_amps": 16}
+    ]
+    # Scheduled now reads this car's own saved amps.
+    assert ev_planner._get_vehicle_charger_params(
+        hass, "power_sync", entry, "ble_tesla_ble"
+    )["max_charge_amps"] == 16
+
+
+def test_single_bridge_profile_is_not_guessed_when_ambiguous():
+    other = "LRW3TEST000000279"
+    for profiles, mapping in (
+        ([{"vehicle_id": _T278_VIN}, {"vehicle_id": other}], ""),
+        ([{"vehicle_id": _T278_VIN}], f"{other}=tesla_ble"),
+        ([{"vehicle_id": _T278_VIN, "charger_type": "ocpp"}], ""),
+    ):
+        hass, entry, stored = _t278(profiles, mapping)
+        assert ev_planner.get_solar_surplus_vehicle_configs(
+            hass, entry, stored
+        ) == profiles
+
+
+def test_single_bridge_own_profile_wins_over_the_vin_profile():
+    hass, entry, stored = _t278([
+        {"vehicle_id": _T278_VIN, "max_amps": 32},
+        {"vehicle_id": "ble_tesla_ble", "max_amps": 10},
+    ])
+    assert ev_planner.get_solar_surplus_vehicle_configs(hass, entry, stored) == [
+        {"vehicle_id": "ble_tesla_ble", "max_amps": 10}
+    ]
+
+
+def test_bridge_loadpoint_keeps_the_vin_profiles_external_policy():
+    from power_sync.automations import ev_ownership
+
+    hass, entry, _stored = _t278(
+        [{"vehicle_id": _T278_VIN, "external_control_policy": "yield"}]
+    )
+    assert ev_ownership.get_external_control_policy(
+        hass, entry, "ble_tesla_ble"
+    ) == "yield"
+    # A visitor's VIN read from a charger is not the bridge's car.
+    assert ev_ownership.ble_only_bridge_id(hass, entry, "LRW3TEST000000279") is None
+
+
+def test_solar_lease_saved_under_the_vin_is_recovered_for_the_bridge():
+    from power_sync.automations import ev_ownership
+
+    hass, entry, _stored = _t278([{"vehicle_id": _T278_VIN}], stored={
+        "ev_runtime_state": {
+            "saved_at": ev_ownership._now_iso(),
+            "active_ownership": {
+                _T278_VIN: {"owner": "powersync", "owner_mode": "solar_surplus"},
+            },
+        },
+    })
+    ev_ownership.restore_ev_runtime_state(hass, entry)
+    assert ev_ownership.consume_recovered_ev_ownership(
+        hass, entry, "ble_tesla_ble", expected_owner_family="solar_surplus"
+    )

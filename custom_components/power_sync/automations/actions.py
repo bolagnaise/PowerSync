@@ -3820,15 +3820,30 @@ def _canonical_dynamic_tesla_vehicle_id(
     config_entry: ConfigEntry,
     vehicle_id: str | None,
 ) -> str:
-    """Collapse a paired BLE alias onto its physical VIN for runtime state."""
-    normalized_id = str(vehicle_id or "")
-    if not normalized_id.startswith("ble_"):
-        return normalized_id
+    """Return the one runtime id of a Tesla.
 
+    Paired bridges use the VIN. A BLE-only car uses its bridge id, even when
+    its settings are saved under the VIN.
+    """
+    normalized_id = str(vehicle_id or "")
     config = {
         **getattr(config_entry, "data", {}),
         **getattr(config_entry, "options", {}),
     }
+    if not normalized_id.startswith("ble_"):
+        if config.get("ev_provider") != "tesla_ble":
+            return normalized_id
+        from .ev_ownership import ble_only_bridge_id, has_ev_runtime_record
+
+        if (
+            normalized_id in _dynamic_ev_state.get(config_entry.entry_id, {})
+            or has_ev_runtime_record(hass, config_entry, normalized_id)
+        ):
+            # A session already running under the VIN must still be stopped and
+            # confirmed under it; the next session uses the bridge id.
+            return normalized_id
+        return ble_only_bridge_id(hass, config_entry, normalized_id) or normalized_id
+
     explicitly_canonical_id = canonical_tesla_vehicle_id(config, normalized_id)
     if explicitly_canonical_id != normalized_id:
         return explicitly_canonical_id
@@ -24135,8 +24150,9 @@ async def _action_start_ev_charging_dynamic_locked(
         )
         if canonical_vehicle_id and canonical_vehicle_id != vehicle_id:
             _LOGGER.info(
-                "Dynamic EV: paired BLE alias %s resolved to its physical VIN",
+                "Dynamic EV: %s is controlled as %s",
                 vehicle_id,
+                canonical_vehicle_id,
             )
             params = {
                 **params,

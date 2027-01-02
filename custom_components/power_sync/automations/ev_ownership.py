@@ -288,6 +288,51 @@ def get_external_session_policy(
         return None
 
 
+def has_ev_runtime_record(hass: Any, config_entry: Any, vehicle_id: Any) -> bool:
+    """Whether a live lease, Boost or finite session is stored under this exact id."""
+    try:
+        entry = _entry_data(hass, config_entry.entry_id)
+    except Exception:
+        return False
+    vid = normalize_vehicle_id(vehicle_id)
+    return any(
+        isinstance(records := entry.get(key), Mapping) and vid in records
+        for key in ("ev_ownership", "ev_boost_sessions", EV_QUICK_OBLIGATIONS_KEY)
+    )
+
+
+def ble_only_bridge_id(
+    hass: Any,
+    config_entry: Any,
+    vehicle_id: Any,
+    configs: list[Mapping[str, Any]] | None = None,
+) -> str | None:
+    """Return the ``ble_*`` loadpoint of a car saved under its VIN, if certain.
+
+    Only saved cars count: a visitor's VIN read from a charger is not the
+    bridge's car.
+    """
+    try:
+        from ..tesla_ble_mapping import ble_only_profile_prefix, resolve_ble_prefixes
+
+        options = {
+            **getattr(config_entry, "data", {}),
+            **getattr(config_entry, "options", {}),
+        }
+        prefix = ble_only_profile_prefix(
+            options,
+            vehicle_id,
+            [config.get("vehicle_id") for config in (
+                _stored_vehicle_charging_configs(hass, config_entry)
+                if configs is None else configs
+            )],
+            resolve_ble_prefixes(hass, options),
+        )
+    except Exception:
+        return None
+    return f"ble_{prefix}" if prefix else None
+
+
 def _canonical_external_policy_id(
     hass: Any,
     config_entry: Any,
@@ -296,6 +341,9 @@ def _canonical_external_policy_id(
     *extra_ids: Any,
 ) -> str:
     value = normalize_vehicle_id(vehicle_id)
+    bridge_id = ble_only_bridge_id(hass, config_entry, value, configs)
+    if bridge_id:
+        return bridge_id
     if not value.startswith("ble_"):
         return value
     try:
@@ -1468,6 +1516,12 @@ def restore_ev_runtime_state(
                 continue
             vid = normalize_vehicle_id(vehicle_id)
             owner_mode = str(lease.get("owner_mode") or "dynamic")
+            if owner_family(owner_mode) == "solar_surplus":
+                # Saved by a version that ran Solar Surplus under the VIN.
+                vid = ble_only_bridge_id(
+                    hass, config_entry, vid,
+                    runtime_store._data.get("vehicle_charging_configs") or [],
+                ) or vid
             recovered[vid] = dict(lease)
             if (not authoritative_obligations
                     and owner_mode == "boost" and isinstance(entry["ev_boost_sessions"], dict)
