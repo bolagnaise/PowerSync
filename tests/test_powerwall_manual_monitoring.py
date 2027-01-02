@@ -8,7 +8,7 @@ import pytest
 
 def guards():
     source = Path(__file__).resolve().parents[1] / "custom_components/power_sync/__init__.py"
-    names = {"_battery_output_allowed", "_native_limits_allowed", "_native_limits_block_reason", "_backup_preparation_allowed"}
+    names = {"_battery_output_allowed", "_battery_output_block_reason", "_native_limits_allowed", "_native_limits_block_reason", "_backup_preparation_allowed"}
     nodes = [node for node in ast.walk(ast.parse(source.read_text()))
              if isinstance(node, ast.FunctionDef) and node.name in names]
 

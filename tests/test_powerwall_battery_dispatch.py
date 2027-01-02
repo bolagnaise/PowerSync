@@ -2323,6 +2323,62 @@ def test_retained_settings_incident_preserves_timed_watts_without_settings_chang
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('incident,sent', [
+    ({'id': 'old', 'site_id': 'site', 'resume_cloud': True}, True),
+    ({'id': 'old', 'site_id': 'site'}, True),
+    ({'id': 'limits', 'site_id': 'site', 'kind': 'native_site_limits'}, False),
+])
+@pytest.mark.parametrize('fence', [None, 'powerwall_settings_recovering', 'max_backup_end_ts', 'monitoring'])
+def test_retained_settings_incident_does_not_refuse_the_zero_watt_idle_hold(incident, sent, fence):
+    """Ticket-276: charging ran under a retained settings incident but the 0 W hold
+    did not, so a full Powerwall fed the home through negative import prices."""
+    async def run():
+        import logging
+        from datetime import timezone
+        from uuid import uuid4
+        from test_tesla_local_settings import load_function
+
+        ns, _, client, saved = load_routing(tesla_control_method='auto', tesla_energy_site_id='site')
+        client._transport = SimpleNamespace(write_config=AsyncMock())
+        runtime = ns['_local_powerwall_runtime']
+        runtime['powerwall_settings_pending'] = incident
+        if incident.get('resume_cloud'):
+            runtime['powerwall_settings_cloud_handoff'] = incident['id']
+        saved['tesla_settings_pending'] = dict(incident)
+        if fence and fence != 'monitoring':
+            runtime[fence] = 1
+        ns.update(timezone=timezone, logging=logging, ServiceCall=CurrentServiceCall, _output_uuid4=uuid4,
+                  check_battery_soc_target=module.check_battery_soc_target,
+                  resolve_connection_profile=lambda *_: SimpleNamespace(monitoring_only=False),
+                  _is_monitoring_mode=lambda: fence == 'monitoring',
+                  _battery_output_revision=lambda: 'revision')
+        path = ROOT / 'custom_components/power_sync/__init__.py'
+        for name in ('_battery_output_block_reason', '_battery_output_allowed',
+                     '_zero_power_idle_refused', '_zero_power_optimizer_idle'):
+            ns[name] = load_function(path, name, ns, strip_imports=True)
+        controller = await install_actual_local_dispatch(ns, client)
+        try:
+            held = await ns['_zero_power_optimizer_idle']()
+            if sent and not fence:
+                assert held is True
+                client.dispatch_battery_power.assert_awaited_once()
+                assert client.dispatch_battery_power.await_args.args[0] == 0
+            else:
+                assert held is False
+                client.dispatch_battery_power.assert_not_awaited()
+                assert 'local battery control is unavailable: ' in runtime['zero_power_idle_refusal']
+            # A user's fixed battery output keeps its existing settings fence.
+            assert not ns['_battery_output_allowed']()
+        finally:
+            await controller.stop()
+        # Releasing the hold neither writes settings nor settles the incident.
+        assert not controller.pending
+        client._transport.write_config.assert_not_awaited()
+        assert runtime['powerwall_settings_pending'] is incident
+        assert saved['tesla_settings_pending'] == incident
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('incident_site,configured_site,blocked', [
     ('00042', 42, True), (None, 'site', True), ('previous-site', 'site', False),
 ])

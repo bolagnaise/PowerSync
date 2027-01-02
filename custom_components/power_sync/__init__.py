@@ -40569,22 +40569,39 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "stopping": bool(_local_powerwall_runtime.get("powerwall_local_dispatch_stopping")),
         })
 
-    def _battery_output_allowed(automatic=False):
+    def _battery_output_block_reason(automatic=False, settings_incident_ok=False):
+        """Name the fence that refuses a fixed battery output, or None."""
         from .powerwall_host import local_battery_dispatch_configured
         from .battery_backend.profiles import resolve_connection_profile
-        return (active_battery_system == BATTERY_SYSTEM_TESLA
-                and not _local_powerwall_runtime.get("_monitoring_handoff_active")
-                and local_battery_dispatch_configured(entry.data)
-                and _local_powerwall_generation_current()
-                and not getattr(_local_powerwall_runtime.get("powerwall_native_max_charge"), "pending", False)
-                and not _local_powerwall_runtime.get("native_max_recovery_unavailable")
-                and (not automatic or not _is_monitoring_mode())
-                and not resolve_connection_profile(entry.data, entry.options).monitoring_only
-                and not any(_local_powerwall_runtime.get(key) for key in (
-                    "powerwall_local_dispatch_stopping", "powerwall_settings_pending",
-                    "powerwall_settings_recovering", "tesla_control_method_changing",
-                    "native_max_startup_pending", "powerwall_local_recovery_pending",
-                    "max_backup_end_ts", "max_backup_recovery_unavailable")))
+        runtime = _local_powerwall_runtime
+        if active_battery_system != BATTERY_SYSTEM_TESLA:
+            return "the battery system is not Tesla"
+        if runtime.get("_monitoring_handoff_active"):
+            return "monitoring mode is being switched"
+        if not local_battery_dispatch_configured(entry.data):
+            return "the Powerwall gateway is not paired"
+        if not _local_powerwall_generation_current():
+            return "PowerSync is reloading"
+        if getattr(runtime.get("powerwall_native_max_charge"), "pending", False):
+            return "a full-rate charge or discharge is still being restored"
+        if (automatic and _is_monitoring_mode()) or resolve_connection_profile(entry.data, entry.options).monitoring_only:
+            return "monitoring mode is on"
+        pending = runtime.get("powerwall_settings_pending")
+        if pending and not (settings_incident_ok and isinstance(pending, dict) and pending.get("kind") is None):
+            return "a Powerwall settings update is unresolved"
+        return next((reason for key, reason in (
+            ("powerwall_local_dispatch_stopping", "PowerSync is stopping"),
+            ("powerwall_settings_recovering", "Powerwall settings recovery is running"),
+            ("tesla_control_method_changing", "the battery control method is being changed"),
+            ("native_max_startup_pending", "PowerSync is still starting"),
+            ("native_max_recovery_unavailable", "an earlier full-rate charge or discharge could not be restored"),
+            ("powerwall_local_recovery_pending", "an earlier local battery command is still being released"),
+            ("max_backup_end_ts", "Max Backup is in progress"),
+            ("max_backup_recovery_unavailable", "Max Backup recovery is unresolved"),
+        ) if runtime.get(key)), None)
+
+    def _battery_output_allowed(automatic=False, settings_incident_ok=False):
+        return _battery_output_block_reason(automatic, settings_incident_ok) is None
 
     def _battery_output_status():
         states = (force_charge_state, force_discharge_state, hold_soc_state, self_consumption_state)
@@ -40688,10 +40705,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not local_battery_dispatch_configured(entry.data):
             # Unpaired sites retain their existing hold mechanism.
             return _zero_power_idle_refused(None, "Powerwall gateway is not paired")
-        if not _battery_output_allowed(automatic=True):
-            return _zero_power_idle_refused(
-                False, "local battery control is unavailable (monitoring mode, setup, "
-                "settings recovery or Max Backup in progress)")
+        # A 0 W hold changes no Powerwall setting, so a retained settings
+        # incident does not block it, like other timed battery-power commands.
+        # It used to, and a full Powerwall then supplied the home through every
+        # negative-price period until the incident was settled (ticket-276).
+        blocked = _battery_output_block_reason(automatic=True, settings_incident_ok=True)
+        if blocked is not None:
+            return _zero_power_idle_refused(False, f"local battery control is unavailable: {blocked}")
         from .powerwall_local.control_method import control_method, idle_lease_held
         if idle_lease_held(_local_powerwall_runtime, control_method({**entry.data, **entry.options})):
             # A gateway that just failed gets 15 minutes to recover. The
@@ -40705,8 +40725,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                      "expires_at": time.time() + max(60, min(int(duration_seconds), 86400)),
                      "expected_control_revision": _battery_output_revision()}
         async with _local_powerwall_route_lock:
-            if not _battery_output_allowed(automatic=True):
-                return _zero_power_idle_refused(False, "local battery control became unavailable")
+            blocked = _battery_output_block_reason(automatic=True, settings_incident_ok=True)
+            if blocked is not None:
+                return _zero_power_idle_refused(False, f"local battery control became unavailable: {blocked}")
             call = ServiceCall(hass, DOMAIN, "dispatch_battery_power",
                                {"source": "optimizer", "entry_id": entry.entry_id, "power_w": 0})
             result = await _try_local_powerwall_force_locked("charge", call, duration_seconds / 60, 0,
