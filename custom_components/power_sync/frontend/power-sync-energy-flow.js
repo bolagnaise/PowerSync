@@ -2488,11 +2488,12 @@ import {
         ? (cfg.grid_invert ? -gridRaw : gridRaw)
         : null;
       const roofAPower = toWatt(this._entityState(cfg.entities.roof_a_power));
-      const roofAVoltage = safeNum(this._entityState(cfg.entities.roof_a_voltage)?.state, 0);
-      const roofACurrent = safeNum(this._entityState(cfg.entities.roof_a_current)?.state, 0);
+      // Volts and amps are optional: leave the line out instead of showing a made-up zero.
+      const roofAVoltage = safeNum(this._entityState(cfg.entities.roof_a_voltage)?.state, null);
+      const roofACurrent = safeNum(this._entityState(cfg.entities.roof_a_current)?.state, null);
       const roofBPower = toWatt(this._entityState(cfg.entities.roof_b_power));
-      const roofBVoltage = safeNum(this._entityState(cfg.entities.roof_b_voltage)?.state, 0);
-      const roofBCurrent = safeNum(this._entityState(cfg.entities.roof_b_current)?.state, 0);
+      const roofBVoltage = safeNum(this._entityState(cfg.entities.roof_b_voltage)?.state, null);
+      const roofBCurrent = safeNum(this._entityState(cfg.entities.roof_b_current)?.state, null);
       let batteryPower = toOptionalWatt(this._entityState(cfg.entities.battery_power));
       if (Number.isFinite(batteryPower) && cfg.battery_invert) batteryPower *= -1;
       const rawLoadPower = homeLoadWatt(this._entityState(cfg.entities.load_power));
@@ -2563,12 +2564,12 @@ import {
       this._setText('#flow-grid-power', Number.isFinite(gridPower) ? this._formatKW(gridPower) : '--');
       this._setText('#flow-roof-a-label', String(cfg.roof_a_label || 'ARRAY A'));
       this._setText('#flow-roof-a-power', this._formatKW(roofAPower));
-      this._setText('#flow-roof-a-voltage', `${Math.round(roofAVoltage)} V`);
-      this._setText('#flow-roof-a-current', `${roofACurrent.toFixed(1)} A`);
+      this._setText('#flow-roof-a-voltage', Number.isFinite(roofAVoltage) ? `${Math.round(roofAVoltage)} V` : '');
+      this._setText('#flow-roof-a-current', Number.isFinite(roofACurrent) ? `${roofACurrent.toFixed(1)} A` : '');
       this._setText('#flow-roof-b-label', String(cfg.roof_b_label || 'ARRAY B'));
       this._setText('#flow-roof-b-power', this._formatKW(roofBPower));
-      this._setText('#flow-roof-b-voltage', `${Math.round(roofBVoltage)} V`);
-      this._setText('#flow-roof-b-current', `${roofBCurrent.toFixed(1)} A`);
+      this._setText('#flow-roof-b-voltage', Number.isFinite(roofBVoltage) ? `${Math.round(roofBVoltage)} V` : '');
+      this._setText('#flow-roof-b-current', Number.isFinite(roofBCurrent) ? `${roofBCurrent.toFixed(1)} A` : '');
       this._setText('#flow-load-power', loadPowerKnown ? this._formatKW(loadPower) : '--');
       this._setText('#flow-battery-power', batteryConfigured ? (Number.isFinite(batteryPower) ? this._formatKW(batteryPower) : '--') : '');
       this._setText('#flow-battery-pct', batteryConfigured ? (Number.isFinite(batteryLevel) ? `${Math.round(batteryLevel)}%` : '--') : '');

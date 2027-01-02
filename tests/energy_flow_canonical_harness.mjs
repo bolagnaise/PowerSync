@@ -178,6 +178,44 @@ if (scenario === 'generated-idle' || scenario === 'generated-charging') {
   // A custom background has no scene profile and keeps its configured paths.
   applyPaths.call(card, '/local/my-house.png');
   assert.deepEqual(cables(), [true, true]);
+} else if (scenario === 'roof-optional-readings') {
+  // The generated dashboard gives each array a power sensor only.
+  const {card, hass} = create(async () => snapshot([]));
+  await flush();
+  const config = structuredClone(card._config);
+  for (const [roof, watts] of [['a', '4900'], ['b', '1200']]) {
+    for (const [kind, value, unit] of [['power', watts, 'W'], ['voltage', '0', 'V'], ['current', '7.25', 'A']]) {
+      const id = `sensor.roof_${roof}_${kind}`;
+      hass.states[id] = state(id, value, {unit_of_measurement: unit});
+    }
+    config.entities[`roof_${roof}_power`] = `sensor.roof_${roof}_power`;
+    config.entities[`roof_${roof}_voltage`] = '';
+    config.entities[`roof_${roof}_current`] = '';
+  }
+  const check = (volts, amps) => {
+    const view = render(card);
+    for (const [roof, power] of [['a', '4.9 kW'], ['b', '1.2 kW']]) {
+      assert.equal(view.texts[`#flow-roof-${roof}-power`], power);
+      assert.equal(view.texts[`#flow-roof-${roof}-voltage`], volts);
+      assert.equal(view.texts[`#flow-roof-${roof}-current`], amps);
+    }
+  };
+  card.setConfig(config);
+  await flush();
+  check('', '');
+  // A configured sensor keeps its real reading, including a true zero.
+  const full = structuredClone(config);
+  for (const roof of ['a', 'b']) {
+    for (const kind of ['voltage', 'current']) full.entities[`roof_${roof}_${kind}`] = `sensor.roof_${roof}_${kind}`;
+  }
+  card.setConfig(full);
+  await flush();
+  check('0 V', (7.25).toFixed(1) + ' A');
+  for (const roof of ['a', 'b']) {
+    hass.states[`sensor.roof_${roof}_voltage`].state = 'unavailable';
+    hass.states[`sensor.roof_${roof}_current`].state = 'unknown';
+  }
+  check('', '');
 } else if (scenario === 'zaptec-byd-soc') {
   let soc = 70;
   const {card} = create(async () => snapshot([row('zaptec_standalone', {
